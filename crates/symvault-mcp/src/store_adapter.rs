@@ -31,7 +31,7 @@ use symvault_platform::approval::{
     SecureInputRequest, format_go_duration,
 };
 use symvault_store::{
-    Entry, Store, StoreError, WriteRecord,
+    Entry, MetadataView, Store, StoreError, WriteRecord,
     sharing::{SHARE_STORE_FILE, ShareFilter, ShareStore},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -355,6 +355,26 @@ impl StoreReadOnlyAdapter {
 }
 
 impl ReadOnlyStore for StoreReadOnlyAdapter {
+    /// The ungated metadata surfaces never build a plaintext projection: the
+    /// store classifies and drops the values and returns the value-free view
+    /// (§5.10).
+    fn metadata(&self, path: &str) -> Result<Option<MetadataView>, String> {
+        match self.store.metadata(path, &self.identity) {
+            Ok(view) => Ok(Some(view)),
+            Err(StoreError::EntryNotFound(_)) => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
+
+    fn list_metadata(&self) -> Result<Vec<MetadataView>, String> {
+        let reader = self.store.read_session(&self.identity);
+        let paths = reader.list().map_err(store_error)?;
+        paths
+            .into_iter()
+            .map(|path| reader.metadata(&path).map_err(store_error))
+            .collect()
+    }
+
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String> {
         let reader = self.store.read_session(&self.identity);
         let paths = reader.list().map_err(store_error)?;

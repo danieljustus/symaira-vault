@@ -8,10 +8,11 @@
 //! no digest and no emptiness flag, so a projection built from it cannot leak
 //! one by accident.
 //!
-//! There is no public constructor and no constructor that accepts values: the
-//! only way to obtain a view is [`crate::Store::metadata`] (or
-//! [`crate::Entry::metadata_view`], which already received the decrypted
-//! entry). A value-carrying constructor is not expressible:
+//! No constructor accepts a value. A view comes from [`crate::Store::metadata`]
+//! or [`crate::Entry::metadata_view`] (which already received the decrypted
+//! entry), or from [`MetadataView::from_structural`] with names, kinds and
+//! timestamps only — the shape a bounded read-only port uses. A value-carrying
+//! constructor is not expressible:
 //!
 //! ```compile_fail
 //! use symvault_store::MetadataView;
@@ -27,6 +28,7 @@
 
 use serde_json::{Map, Value};
 use symvault_core::gate::FieldKind;
+use symvault_core::metadata::{self, TotpStructure};
 
 use crate::Entry;
 
@@ -35,6 +37,7 @@ use crate::Entry;
 pub struct FieldMetadata {
     name: String,
     kind: FieldKind,
+    totp: Option<TotpStructure>,
 }
 
 impl FieldMetadata {
@@ -56,7 +59,14 @@ impl FieldMetadata {
         self.kind.is_revealable()
     }
 
-    fn to_json(&self) -> Value {
+    /// The structural TOTP parameters (`digits`, `period`, `algorithm`) of a
+    /// `totp` field. The seed, the issuer and the account never appear.
+    #[must_use]
+    pub fn totp_structure(&self) -> Option<&TotpStructure> {
+        self.totp.as_ref()
+    }
+
+    fn to_json(&self, totp_keys: bool) -> Value {
         let mut map = Map::new();
         map.insert("name".to_owned(), Value::String(self.name.clone()));
         map.insert(
@@ -64,6 +74,14 @@ impl FieldMetadata {
             Value::String(self.kind.as_str().to_owned()),
         );
         map.insert("revealable".to_owned(), Value::Bool(self.revealable()));
+        if totp_keys && let Some(structure) = &self.totp {
+            map.insert(
+                "algorithm".to_owned(),
+                Value::String(structure.algorithm.clone()),
+            );
+            map.insert("digits".to_owned(), Value::from(structure.digits));
+            map.insert("period".to_owned(), Value::from(structure.period));
+        }
         Value::Object(map)
     }
 }
@@ -87,13 +105,17 @@ impl MetadataView {
         let fields = entry
             .data
             .iter()
-            .map(|(name, value)| FieldMetadata {
-                name: name.clone(),
-                kind: classify(
-                    name,
-                    &entry.secret_metadata.attachments,
-                    value.expose_secret(),
-                ),
+            .map(|(name, value)| {
+                let value = value.expose_secret();
+                let kind = metadata::field_kind(
+                    value,
+                    entry.secret_metadata.attachments.contains_key(name),
+                );
+                FieldMetadata {
+                    name: name.clone(),
+                    kind,
+                    totp: TotpStructure::from_value(value),
+                }
             })
             .collect();
         Self {
@@ -143,6 +165,35 @@ impl MetadataView {
         self.auto_rotate
     }
 
+    /// Builds a view from an already value-free projection.
+    ///
+    /// Every parameter is structural: names, kinds, the optional TOTP
+    /// configuration and timestamps. There is no value parameter, so a caller
+    /// that holds values still has no way to put one into a view.
+    #[must_use]
+    pub fn from_structural(
+        path: &str,
+        version: i64,
+        created: &str,
+        updated: &str,
+        expires_at: Option<&str>,
+        auto_rotate: bool,
+        fields: impl IntoIterator<Item = (String, FieldKind, Option<TotpStructure>)>,
+    ) -> Self {
+        Self {
+            path: path.to_owned(),
+            version,
+            created: created.to_owned(),
+            updated: updated.to_owned(),
+            expires_at: expires_at.map(str::to_owned),
+            auto_rotate,
+            fields: fields
+                .into_iter()
+                .map(|(name, kind, totp)| FieldMetadata { name, kind, totp })
+                .collect(),
+        }
+    }
+
     /// Number of fields (structural).
     #[must_use]
     pub fn field_count(&self) -> usize {
@@ -163,6 +214,11 @@ impl MetadataView {
     }
 
     /// The §5.10 JSON projection. Contains only allow-listed keys and no value.
+    ///
+    /// A `totp` field carries its structural configuration (`digits`, `period`,
+    /// `algorithm`); every other field carries `name`, `kind` and `revealable`.
+    /// Use [`Self::to_field_json`] for the three-key field shape the shipping
+    /// MCP metadata tool emits.
     #[must_use]
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
@@ -181,36 +237,29 @@ impl MetadataView {
         );
         map.insert(
             "fields".to_owned(),
-            Value::Array(self.fields.iter().map(FieldMetadata::to_json).collect()),
+            Value::Array(
+                self.fields
+                    .iter()
+                    .map(|field| field.to_json(true))
+                    .collect(),
+            ),
         );
         Value::Object(map)
     }
-}
 
-/// Classifies one stored value without copying it out.
-fn classify(
-    name: &str,
-    attachments: &std::collections::BTreeMap<String, crate::AttachmentInfo>,
-    value: &Value,
-) -> FieldKind {
-    if attachments.contains_key(name) {
-        return FieldKind::Attachment;
+    /// The three-key field projection (`name`, `kind`, `revealable`) without the
+    /// structural TOTP parameters — the shape the shipping MCP
+    /// `get_entry_metadata` and `access fields` emit (`access fields` adds the
+    /// parameters only once the surface is wired in S5).
+    #[must_use]
+    pub fn to_field_json(&self) -> Value {
+        Value::Array(
+            self.fields
+                .iter()
+                .map(|field| field.to_json(false))
+                .collect(),
+        )
     }
-    match value {
-        Value::String(_) => FieldKind::String,
-        Value::Object(map) if is_totp_object(map) => FieldKind::Totp,
-        _ => FieldKind::Object,
-    }
-}
-
-/// A TOTP object holds a non-empty seed; `issuer` and `account` are values and
-/// never appear in the view.
-fn is_totp_object(map: &Map<String, Value>) -> bool {
-    !matches!(map.get("type").and_then(Value::as_str), Some(other) if other != "totp")
-        && map
-            .get("secret")
-            .and_then(Value::as_str)
-            .is_some_and(|secret| !secret.is_empty())
 }
 
 #[cfg(test)]
@@ -218,6 +267,7 @@ mod tests {
     use super::MetadataView;
     use crate::{Entry, EntryData};
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
 
     fn entry() -> Entry {
         Entry {
@@ -286,6 +336,80 @@ mod tests {
         let mut field_keys: Vec<_> = field.keys().map(String::as_str).collect();
         field_keys.sort_unstable();
         assert_eq!(field_keys, ["kind", "name", "revealable"]);
+    }
+
+    #[test]
+    fn a_totp_field_carries_its_structural_parameters() {
+        let view = MetadataView::from_entry(&entry());
+        let totp = view
+            .fields()
+            .iter()
+            .find(|field| field.name() == "totp")
+            .expect("totp field");
+        let structure = totp.totp_structure().expect("structure");
+        assert_eq!(structure.digits, 6);
+        assert_eq!(structure.period, 30);
+        assert_eq!(structure.algorithm, "SHA1");
+
+        let projected = view.to_json();
+        let field = projected["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .find(|field| field["name"] == "totp")
+            .expect("totp projection");
+        let mut keys: Vec<_> = field
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "algorithm",
+                "digits",
+                "kind",
+                "name",
+                "period",
+                "revealable"
+            ]
+        );
+        assert_eq!(field["algorithm"], "SHA1");
+        assert_eq!(field["digits"], 6);
+        assert_eq!(field["period"], 30);
+
+        // The three-key shape the shipping MCP surface emits stays compact.
+        let compact = view.to_field_json();
+        let compact_totp = compact
+            .as_array()
+            .expect("fields")
+            .iter()
+            .find(|field| field["name"] == "totp")
+            .expect("totp projection");
+        assert_eq!(
+            compact_totp
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["kind", "name", "revealable"])
+        );
+    }
+
+    #[test]
+    fn only_a_totp_field_carries_parameters() {
+        let view = MetadataView::from_entry(&entry());
+        for field in view.fields() {
+            assert_eq!(
+                field.totp_structure().is_some(),
+                field.kind() == symvault_core::gate::FieldKind::Totp,
+                "{}",
+                field.name()
+            );
+        }
     }
 
     #[test]

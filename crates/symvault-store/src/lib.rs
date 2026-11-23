@@ -404,6 +404,16 @@ impl Entry {
     }
 }
 
+/// The value-free view of a decrypted entry, filling an absent stored path with
+/// the requested logical path (pseudonymized names, legacy records).
+fn metadata_view_of(entry: Entry, requested_path: &str) -> MetadataView {
+    let mut view = MetadataView::from_entry(&entry);
+    if view.path().is_empty() {
+        view.set_path(requested_path);
+    }
+    view
+}
+
 impl<'a> IntoIterator for &'a EntryData {
     type Item = (&'a String, &'a Secret<serde_json::Value>);
     type IntoIter = std::collections::btree_map::Iter<'a, String, Secret<serde_json::Value>>;
@@ -626,6 +636,14 @@ impl ReadSession<'_> {
         self.batch.consume(0)?;
         self.store
             .get_with_budget(path, self.identity, Some(&self.batch))
+    }
+
+    /// The value-free metadata of one entry, under the same read allowance
+    /// (design §5.10). Listing surfaces use this instead of decrypting a full
+    /// entry only to count its fields.
+    pub fn metadata(&self, path: &str) -> Result<MetadataView, StoreError> {
+        let entry = self.get(path)?;
+        Ok(metadata_view_of(entry, path))
     }
 }
 
@@ -1170,12 +1188,7 @@ impl Store {
     /// (design §5.10). The entry is decrypted inside the store; the values are
     /// classified and dropped (wiped by [`Secret`]) and never returned.
     pub fn metadata(&self, path: &str, identity: &Identity) -> Result<MetadataView, StoreError> {
-        let entry = self.get(path, identity)?;
-        let mut view = MetadataView::from_entry(&entry);
-        if view.path().is_empty() {
-            view.set_path(path);
-        }
-        Ok(view)
+        Ok(metadata_view_of(self.get(path, identity)?, path))
     }
 
     /// Returns a sorted recursive manifest of the vault tree.

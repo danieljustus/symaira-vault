@@ -154,11 +154,14 @@ pub fn list(root: &Path, identity: &Identity, prefix: &str) -> Result<Vec<ListEn
         .into_iter()
         .filter(|path| prefix.is_empty() || path.starts_with(prefix))
         .map(|path| {
-            let info = match reader.get(&path) {
-                Ok(entry) => ListEntryInfo {
+            // The ungated store read (§5.10): a value-free view, never the
+            // decrypted entry. A non-resource failure still lists the path with
+            // no details, as Go did for an unreadable entry.
+            let info = match reader.metadata(&path) {
+                Ok(view) => ListEntryInfo {
                     path,
-                    auto_rotate: entry.secret_metadata.auto_rotate,
-                    field_count: entry.data.len(),
+                    auto_rotate: view.auto_rotate(),
+                    field_count: view.field_count(),
                 },
                 Err(error) if error.is_resource_failure() => return Err(error.to_string()),
                 Err(_) => ListEntryInfo {

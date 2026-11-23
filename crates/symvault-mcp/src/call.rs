@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use symvault_core::gate::FieldKind;
+use symvault_core::metadata::TotpStructure;
 use symvault_core::secret_ref::SecretHandle;
+use symvault_store::MetadataView;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// A result returned by an MCP tool handler.
@@ -243,6 +246,19 @@ pub trait ReadOnlyStore: Send + Sync {
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String>;
     fn get(&self, path: &str) -> Result<Option<ReadOnlyEntry>, String>;
 
+    /// The ungated metadata of one entry (design §5.10). The default projects
+    /// the read-only entry's structure into a value-free view so every existing
+    /// store keeps working; a store that can read the view directly avoids
+    /// materialising values at all.
+    fn metadata(&self, path: &str) -> Result<Option<MetadataView>, String> {
+        Ok(self.get(path)?.map(|entry| structural_view(&entry)))
+    }
+
+    /// The ungated metadata of every entry, in store order.
+    fn list_metadata(&self) -> Result<Vec<MetadataView>, String> {
+        Ok(self.list()?.iter().map(structural_view).collect::<Vec<_>>())
+    }
+
     /// Whether the stored entry at `path` is flagged as a canary/honeytoken.
     /// Feeds the anomaly detector's canary rule; stores without the flag, and
     /// unreadable or missing entries, report `false`.
@@ -289,6 +305,29 @@ pub trait ReadOnlyStore: Send + Sync {
     ) -> Result<(), String> {
         Err("store does not support writes".into())
     }
+}
+
+/// Projects a read-only entry onto the §5.10 allow-list without keeping any
+/// value: each field is classified and reduced to its structural TOTP
+/// parameters.
+fn structural_view(entry: &ReadOnlyEntry) -> MetadataView {
+    MetadataView::from_structural(
+        &entry.path,
+        entry.version,
+        &entry.created,
+        &entry.updated,
+        entry.expires_at.as_deref(),
+        entry.auto_rotate,
+        entry.fields.iter().map(|(name, value)| {
+            let kind = symvault_core::metadata::field_kind(value, entry.attachments.contains(name));
+            let totp = if kind == FieldKind::Totp {
+                TotpStructure::from_value(value)
+            } else {
+                None
+            };
+            (name.clone(), kind, totp)
+        }),
+    )
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1565,24 +1604,26 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             .get("include_details")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // The ungated metadata surfaces read the value-free view (§5.10), so a
+        // listing never materialises a field value.
         let mut entries = self
             .store
-            .list()
+            .list_metadata()
             .map_err(|error| format!("list entries: {error}"))?;
-        entries.retain(|entry| prefix.is_empty() || entry.path.starts_with(prefix));
-        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        entries.retain(|entry| prefix.is_empty() || entry.path().starts_with(prefix));
+        entries.sort_by(|left, right| left.path().cmp(right.path()));
 
         if !include_details {
             return json_text(Value::Array(
                 entries
-                    .into_iter()
-                    .map(|entry| Value::String(entry.path))
+                    .iter()
+                    .map(|entry| Value::String(entry.path().to_owned()))
                     .collect(),
             ));
         }
 
         let summaries = entries
-            .into_iter()
+            .iter()
             .map(|entry| {
                 // The ungated metadata allow-list (§5.10, D10): path,
                 // `field_count` and `auto_rotate`. The stored `type`, the
@@ -1591,14 +1632,14 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 let mut summary = Map::new();
                 summary.insert(
                     "path".into(),
-                    Value::String(crate::render::sanitize_for_mcp(&entry.path)),
+                    Value::String(crate::render::sanitize_for_mcp(entry.path())),
                 );
-                if entry.auto_rotate {
+                if entry.auto_rotate() {
                     summary.insert("auto_rotate".into(), Value::Bool(true));
                 }
                 summary.insert(
                     "field_count".into(),
-                    Value::from(i64::try_from(entry.fields.len()).unwrap_or(i64::MAX)),
+                    Value::from(i64::try_from(entry.field_count()).unwrap_or(i64::MAX)),
                 );
                 Value::Object(summary)
             })
@@ -1828,50 +1869,40 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 "access denied: path {path:?} outside allowed scope"
             ));
         }
+        // One ungated read of the value-free view (§5.10): the projection
+        // carries names, kinds and timestamps, never a field value.
         let Some(entry) = self
             .store
-            .get(path)
+            .metadata(path)
             .map_err(|error| format!("get entry: {error}"))?
         else {
             return Ok(ToolCallResult::error(format!("entry not found: {path}")));
         };
-        let fields = entry
-            .fields
-            .iter()
-            .map(|(name, value)| {
-                let kind =
-                    symvault_core::metadata::field_kind(value, entry.attachments.contains(name));
-                let mut field = Map::new();
-                field.insert("name".into(), Value::String(name.clone()));
-                field.insert("kind".into(), Value::String(kind.as_str().to_owned()));
-                field.insert("revealable".into(), Value::Bool(kind.revealable()));
-                Value::Object(field)
-            })
-            .collect::<Vec<_>>();
+        let fields = entry.to_field_json();
         let mut meta = Map::new();
         meta.insert(
             "created".into(),
-            Value::String(go_seconds_timestamp(&entry.created)),
+            Value::String(go_seconds_timestamp(entry.created())),
         );
         meta.insert(
             "updated".into(),
-            Value::String(go_seconds_timestamp(&entry.updated)),
+            Value::String(go_seconds_timestamp(entry.updated())),
         );
-        meta.insert("version".into(), Value::from(entry.version));
+        meta.insert("version".into(), Value::from(entry.version()));
         // The ungated metadata allow-list (§5.10, D10). `has_value`, `tags`,
         // `type`, `usage_hint` and the per-field `handle`/`usage` hints are not
         // structural metadata: an ungated read does not emit them.
         let mut result = Map::new();
-        result.insert("auto_rotate".into(), Value::Bool(entry.auto_rotate));
+        result.insert("auto_rotate".into(), Value::Bool(entry.auto_rotate()));
         result.insert(
             "field_count".into(),
-            Value::from(i64::try_from(entry.fields.len()).unwrap_or(i64::MAX)),
+            Value::from(i64::try_from(entry.field_count()).unwrap_or(i64::MAX)),
         );
-        result.insert("fields".into(), Value::Array(fields));
+        result.insert("fields".into(), fields);
         result.insert("meta".into(), Value::Object(meta));
         result.insert("path".into(), Value::String(path.into()));
-        if let Some(expires_at) = entry.expires_at {
-            result.insert("expires_at".into(), Value::String(expires_at));
+        if let Some(expires_at) = entry.expires_at() {
+            result.insert("expires_at".into(), Value::String(expires_at.to_owned()));
         }
         json_text(Value::Object(result))
     }

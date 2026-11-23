@@ -24,8 +24,17 @@ pub const ENTRY_KEYS: &[&str] = &[
     "expires_at",
 ];
 
-/// Field-level keys an ungated projection may emit.
-pub const FIELD_KEYS: &[&str] = &["name", "kind", "revealable"];
+/// Field-level keys an ungated projection may emit. `digits`, `period` and
+/// `algorithm` are the structural TOTP parameters: a TOTP object projects as
+/// its configuration, never as its seed, issuer or account.
+pub const FIELD_KEYS: &[&str] = &[
+    "name",
+    "kind",
+    "revealable",
+    "digits",
+    "period",
+    "algorithm",
+];
 
 /// The structural TOTP parameters. `secret` is the seed, `issuer` and
 /// `account` are values, and a generated `code` is a value.
@@ -43,39 +52,13 @@ pub fn field_key_allowed(key: &str) -> bool {
     FIELD_KEYS.contains(&key)
 }
 
-/// The structural kind of a stored field value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FieldKind {
-    /// A single scalar string (the only kind that carries one value).
-    Str,
-    /// A TOTP object (`type: totp` with a non-empty seed).
-    Totp,
-    /// A field recorded in the entry's attachment map.
-    Attachment,
-    /// Any other object, array, number, boolean or null.
-    Object,
-}
-
-impl FieldKind {
-    /// The wire spelling of the kind.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Str => "string",
-            Self::Totp => "totp",
-            Self::Attachment => "attachment",
-            Self::Object => "object",
-        }
-    }
-
-    /// Whether one approval can release this field as a value. Attachments and
-    /// objects are not single scalars: an attachment goes through the file
-    /// surface and an object is not revealable as a whole.
-    #[must_use]
-    pub fn revealable(self) -> bool {
-        matches!(self, Self::Str | Self::Totp)
-    }
-}
+/// The structural kinds a stored field can have.
+///
+/// This is the gate's own [`crate::gate::FieldKind`], re-exported rather than
+/// duplicated: one definition keeps the ungated metadata surface and the field
+/// policy (`is_revealable`, the audit vocabulary) from drifting apart (V1
+/// review S2 M1).
+pub use crate::gate::FieldKind;
 
 /// Classifies a stored value. `attachment` says whether the entry records the
 /// field in its attachment map, which a value of any shape cannot express.
@@ -85,7 +68,7 @@ pub fn field_kind(value: &Value, attachment: bool) -> FieldKind {
         return FieldKind::Attachment;
     }
     match value {
-        Value::String(_) => FieldKind::Str,
+        Value::String(_) => FieldKind::String,
         Value::Object(map) if is_totp_object(map) => FieldKind::Totp,
         _ => FieldKind::Object,
     }
@@ -103,28 +86,61 @@ fn is_totp_object(map: &Map<String, Value>) -> bool {
             .is_some_and(|secret| !secret.is_empty())
 }
 
+/// The structural TOTP parameters of one field: `digits`, `period` and
+/// `algorithm`, with the defaults `entry_totp` applies when it generates a code.
+///
+/// This is the only shape in which a TOTP object may cross an ungated surface:
+/// the seed, the issuer, the account and a generated `code` are values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TotpStructure {
+    /// Code length in digits.
+    pub digits: i64,
+    /// Code lifetime in seconds.
+    pub period: i64,
+    /// Hash algorithm name (`SHA1`, `SHA256`, `SHA512`).
+    pub algorithm: String,
+}
+
+impl TotpStructure {
+    /// The structure of a stored value, or `None` when the value is not a TOTP
+    /// object.
+    #[must_use]
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        if !is_totp_object(map) {
+            return None;
+        }
+        Some(Self {
+            digits: map.get("digits").and_then(Value::as_i64).unwrap_or(6),
+            period: map.get("period").and_then(Value::as_i64).unwrap_or(30),
+            algorithm: map
+                .get("algorithm")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("SHA1")
+                .to_owned(),
+        })
+    }
+
+    /// The three allow-listed keys as a JSON object.
+    #[must_use]
+    pub fn to_map(&self) -> Map<String, Value> {
+        Map::from_iter([
+            (
+                "algorithm".to_owned(),
+                Value::String(self.algorithm.clone()),
+            ),
+            ("digits".to_owned(), Value::from(self.digits)),
+            ("period".to_owned(), Value::from(self.period)),
+        ])
+    }
+}
+
 /// The structural view of a TOTP object: `digits`, `period` and `algorithm`
 /// only. The seed, the issuer, the account and a generated code never appear.
 #[must_use]
 pub fn totp_structure(value: &Value) -> Option<Map<String, Value>> {
-    let map = value.as_object()?;
-    if !is_totp_object(map) {
-        return None;
-    }
-    // The same defaults `entry_totp` applies when it generates the code, so the
-    // structural view always names all three parameters.
-    let digits = map.get("digits").and_then(Value::as_i64).unwrap_or(6);
-    let period = map.get("period").and_then(Value::as_i64).unwrap_or(30);
-    let algorithm = map
-        .get("algorithm")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("SHA1");
-    let mut structural = Map::new();
-    structural.insert("algorithm".to_owned(), Value::String(algorithm.to_owned()));
-    structural.insert("digits".to_owned(), Value::from(digits));
-    structural.insert("period".to_owned(), Value::from(period));
-    Some(structural)
+    TotpStructure::from_value(value).map(|structure| structure.to_map())
 }
 
 #[cfg(test)]
@@ -150,10 +166,19 @@ mod tests {
         ] {
             assert!(!entry_key_allowed(key), "{key}");
         }
-        for key in ["name", "kind", "revealable"] {
+        for key in [
+            "name",
+            "kind",
+            "revealable",
+            "digits",
+            "period",
+            "algorithm",
+        ] {
             assert!(field_key_allowed(key), "{key}");
         }
-        for key in ["value", "length", "digest", "handle", "usage"] {
+        for key in [
+            "value", "length", "digest", "handle", "usage", "secret", "code",
+        ] {
             assert!(!field_key_allowed(key), "{key}");
         }
     }
@@ -162,7 +187,7 @@ mod tests {
     fn kinds_and_revealability() {
         assert_eq!(
             field_kind(&Value::String("v".into()), false),
-            FieldKind::Str
+            FieldKind::String
         );
         assert_eq!(
             field_kind(&serde_json::json!([1, 2]), false),
@@ -178,10 +203,10 @@ mod tests {
         );
         let totp = serde_json::json!({"type": "totp", "secret": "JBSWY3DP"});
         assert_eq!(field_kind(&totp, false), FieldKind::Totp);
-        assert!(FieldKind::Str.revealable());
-        assert!(FieldKind::Totp.revealable());
-        assert!(!FieldKind::Attachment.revealable());
-        assert!(!FieldKind::Object.revealable());
+        assert!(FieldKind::String.is_revealable());
+        assert!(FieldKind::Totp.is_revealable());
+        assert!(!FieldKind::Attachment.is_revealable());
+        assert!(!FieldKind::Object.is_revealable());
     }
 
     #[test]
