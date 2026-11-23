@@ -32,6 +32,7 @@ use std::{
 use symvault_mcp::store_adapter::StoreReadOnlyRuntime;
 use symvault_mcp::{ProtocolHandler, ReadOnlyRuntimeConfig, read_only_tool_names, run_stream};
 use symvault_platform::desktop_commands::{CommandClipboard, SystemHost, go_split_list};
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
 use tempfile::tempdir;
 
@@ -313,7 +314,7 @@ fn copy_to_clipboard_matches_go_linux_command_clipboard() {
                 "github",
                 &Entry {
                     path: "github".into(),
-                    data: BTreeMap::from([
+                    data: EntryData::from([
                         ("username".into(), serde_json::json!("fixture-user")),
                         ("password".into(), serde_json::json!(PASSWORD)),
                         (
@@ -337,7 +338,7 @@ fn copy_to_clipboard_matches_go_linux_command_clipboard() {
                     "big",
                     &Entry {
                         path: "big".into(),
-                        data: BTreeMap::from([
+                        data: EntryData::from([
                             ("username".into(), serde_json::json!("fixture-user")),
                             (
                                 "password".into(),

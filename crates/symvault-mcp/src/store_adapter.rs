@@ -297,7 +297,7 @@ impl StoreReadOnlyAdapter {
                 if candidate_field.is_empty() {
                     return Ok(format_go_secret_map(&entry.data));
                 }
-                return Ok(format_go_secret_value(value));
+                return Ok(format_go_secret_value(value.expose_secret()));
             }
         }
         if reference != expected_path {
@@ -326,13 +326,20 @@ impl StoreReadOnlyAdapter {
     }
 
     fn project(path: &str, entry: Entry) -> ReadOnlyEntry {
+        // Release site: the MCP read-only port hands the store's secret values
+        // to the in-process projection. The gate for MCP tools arrives in S7.
+        let fields: BTreeMap<String, Value> = entry
+            .data
+            .into_iter()
+            .map(|(name, value)| (name, value.expose_secret().clone()))
+            .collect();
         ReadOnlyEntry {
             path: if entry.path.is_empty() {
                 path.to_owned()
             } else {
                 entry.path
             },
-            fields: entry.data,
+            fields,
             secret_type: entry.secret_metadata.secret_type,
             usage_hint: entry.secret_metadata.usage_hint,
             auto_rotate: entry.secret_metadata.auto_rotate,
@@ -412,7 +419,13 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             Err(error) => return Err(store_error(error)),
         };
         validate_field_lengths(field, &value)?;
-        match (entry.data.get_mut(field), &value) {
+        match (
+            entry
+                .data
+                .get_mut(field)
+                .map(|item| item.expose_secret_mut()),
+            &value,
+        ) {
             (Some(Value::Object(existing)), Value::Object(incoming)) => {
                 merge_json_objects(existing, incoming);
             }
@@ -425,7 +438,7 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             let weak = entry
                 .data
                 .get(field)
-                .and_then(Value::as_str)
+                .and_then(|item| item.expose_secret().as_str())
                 .map(symvault_core::password::assess_password_strength)
                 .is_some_and(|assessment| assessment.weak);
             entry.metadata.tags.retain(|tag| tag != WEAK_PASSWORD_TAG);
@@ -4193,10 +4206,10 @@ fn sanitize_approval_summary(input: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
-fn format_go_secret_map(values: &BTreeMap<String, Value>) -> String {
+fn format_go_secret_map(values: &symvault_store::EntryData) -> String {
     let values = values
         .iter()
-        .map(|(key, value)| format!("{key}:{}", format_go_secret_value(value)))
+        .map(|(key, value)| format!("{key}:{}", format_go_secret_value(value.expose_secret())))
         .collect::<Vec<_>>();
     format!("map[{}]", values.join(" "))
 }
@@ -5267,7 +5280,7 @@ mod tests {
             "github",
             &Entry {
                 path: "github".into(),
-                data: BTreeMap::from([("password".into(), json!("synthetic-secret"))]),
+                data: EntryData::from([("password".into(), json!("synthetic-secret"))]),
                 ..Entry::default()
             },
             &identity,
@@ -5326,7 +5339,7 @@ mod tests {
             "github",
             &Entry {
                 path: "github".into(),
-                data: BTreeMap::from([("password".into(), json!("synthetic-secret"))]),
+                data: EntryData::from([("password".into(), json!("synthetic-secret"))]),
                 ..Entry::default()
             },
             &identity,
@@ -5377,7 +5390,7 @@ mod tests {
             "github",
             &Entry {
                 path: "github".into(),
-                data: BTreeMap::from([("password".into(), json!("synthetic-secret"))]),
+                data: EntryData::from([("password".into(), json!("synthetic-secret"))]),
                 ..Entry::default()
             },
             &prompt_identity,
@@ -5657,7 +5670,7 @@ mod tests {
                     "api-fixture",
                     &Entry {
                         path: "api-fixture".into(),
-                        data: BTreeMap::from([
+                        data: EntryData::from([
                             ("credential".into(), json!("fixture-api-token")),
                             (
                                 "nested".into(),
@@ -5971,7 +5984,7 @@ mod tests {
             "service",
             &Entry {
                 path: "service".into(),
-                data: BTreeMap::from([("token".into(), json!("synthetic-secret"))]),
+                data: EntryData::from([("token".into(), json!("synthetic-secret"))]),
                 ..Entry::default()
             },
             &identity,
@@ -6024,7 +6037,7 @@ mod tests {
             "service",
             &Entry {
                 path: "service".into(),
-                data: BTreeMap::from([
+                data: EntryData::from([
                     ("pin".into(), json!("synthetic-file-pin")),
                     ("certificate".into(), json!(encoded)),
                 ]),
@@ -6098,7 +6111,7 @@ mod tests {
                 "allowed/foo",
                 &Entry {
                     path: "allowed/foo".into(),
-                    data: BTreeMap::from([("other".into(), json!("inside"))]),
+                    data: EntryData::from([("other".into(), json!("inside"))]),
                     ..Entry::default()
                 },
                 &identity,
@@ -6109,7 +6122,7 @@ mod tests {
                 "allowed/foo.bar",
                 &Entry {
                     path: "allowed/foo.bar".into(),
-                    data: BTreeMap::from([("token".into(), json!("outside"))]),
+                    data: EntryData::from([("token".into(), json!("outside"))]),
                     ..Entry::default()
                 },
                 &identity,
@@ -6169,7 +6182,7 @@ mod tests {
                 "allowed/foo",
                 &Entry {
                     path: "allowed/foo".into(),
-                    data: BTreeMap::from([("other".into(), json!("inside"))]),
+                    data: EntryData::from([("other".into(), json!("inside"))]),
                     ..Entry::default()
                 },
                 &identity,
@@ -6180,7 +6193,7 @@ mod tests {
                 "allowed/foo.bar",
                 &Entry {
                     path: "allowed/foo.bar".into(),
-                    data: BTreeMap::from([("token".into(), json!("outside"))]),
+                    data: EntryData::from([("token".into(), json!("outside"))]),
                     ..Entry::default()
                 },
                 &identity,
@@ -6408,7 +6421,7 @@ mod tests {
         .write_new_entry(
             "control",
             &Entry {
-                data: BTreeMap::from(data),
+                data: EntryData::from(data),
                 ..Default::default()
             },
             &identity,

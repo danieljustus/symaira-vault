@@ -122,7 +122,10 @@ fn prompt_write_waits_on_the_live_queue_before_mutating_store() {
     .expect("reopen approved vault");
     let entry = store.get("github", &verifier).expect("read approved entry");
     assert_eq!(
-        entry.data.get("username"),
+        entry
+            .data
+            .get("username")
+            .map(|value| value.expose_secret()),
         Some(&Value::String("approved-user".into()))
     );
 }
@@ -190,7 +193,7 @@ fn write_synthetic_vault() -> (
             "github",
             &Entry {
                 path: "github".into(),
-                data,
+                data: data.into(),
                 metadata: EntryMetadata {
                     created: "2026-01-01T00:00:00Z".into(),
                     updated: "2026-01-01T00:00:00Z".into(),
@@ -288,8 +291,13 @@ fn set_entry_matches_source_bound_go_fixture_and_persists() {
             .iter()
             .map(|record| serde_json::json!({"field": record.field, "action": record.action}))
             .collect::<Vec<_>>();
+        let data: std::collections::BTreeMap<String, Value> = entry
+            .data
+            .iter()
+            .map(|(name, value)| (name.clone(), value.expose_secret().clone()))
+            .collect();
         let state = serde_json::json!({
-            "data": entry.data,
+            "data": data,
             "version": entry.metadata.version,
             "write_history": history,
         });

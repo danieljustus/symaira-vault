@@ -80,7 +80,7 @@ pub fn find(
             .map_err(|error| format!("search entry {path}: {error}"))?;
         let mut fields = Vec::new();
         for (field, value) in &entry.data {
-            collect_field_matches(value, field, &needle, &mut fields);
+            collect_field_matches(value.expose_secret(), field, &needle, &mut fields);
         }
         fields.sort();
         fields.dedup();
@@ -179,7 +179,7 @@ fn entry_has_host(entry: &Entry, target: &str) -> bool {
     let Some(value) = entry.data.get("url") else {
         return false;
     };
-    match value {
+    match value.expose_secret() {
         serde_json::Value::String(value) => normalize_host(value).is_ok_and(|host| host == target),
         serde_json::Value::Array(values) => values.iter().any(|value| {
             value

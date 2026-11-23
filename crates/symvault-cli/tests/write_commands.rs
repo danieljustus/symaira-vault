@@ -134,10 +134,17 @@ fn writes_preserve_other_fields_reject_corruption_and_delete() {
 
     let entry = store.get("totp_test", &identity).unwrap();
     assert_eq!(
-        entry.data.get("password"),
+        entry
+            .data
+            .get("password")
+            .map(|value| value.expose_secret()),
         Some(&serde_json::json!("SecretPassword123"))
     );
-    let totp_val = entry.data.get("totp").expect("totp field present");
+    let totp_val = entry
+        .data
+        .get("totp")
+        .expect("totp field present")
+        .expose_secret();
     assert_eq!(
         totp_val.get("secret"),
         Some(&serde_json::json!(valid_secret))

@@ -59,7 +59,7 @@ fn entry_for(path: &str) -> Entry {
     );
     Entry {
         path: path.to_owned(),
-        data,
+        data: data.into(),
         ..Entry::default()
     }
 }

@@ -269,7 +269,7 @@ struct SecretEntry(Entry);
 impl Drop for SecretEntry {
     fn drop(&mut self) {
         for value in self.0.data.values_mut() {
-            erase(value);
+            erase(value.expose_secret_mut());
         }
     }
 }
@@ -728,7 +728,9 @@ impl<'a> Model<'a> {
                 let text = if !self.revealed && sensitive(name) {
                     Zeroizing::new("••••".into())
                 } else {
-                    Zeroizing::new(terminal_text(&crate::run_commands::format_go_value(value)))
+                    Zeroizing::new(terminal_text(&crate::run_commands::format_go_value(
+                        value.expose_secret(),
+                    )))
                 };
                 details.push_str(&format!("{}: {}\n", terminal_text(name), *text));
             }
@@ -786,7 +788,8 @@ fn sensitive(name: &str) -> bool {
     .iter()
     .any(|s| name.contains(s))
 }
-fn copy_field(data: &BTreeMap<String, Value>) -> Option<(&str, &Value)> {
+// Release site: the TUI copy action puts one value on the pasteboard.
+fn copy_field(data: &symvault_store::EntryData) -> Option<(&str, &Value)> {
     for name in [
         "password",
         "secret",
@@ -795,12 +798,13 @@ fn copy_field(data: &BTreeMap<String, Value>) -> Option<(&str, &Value)> {
         "api_key",
         "private_key",
     ] {
-        if let Some((key, value)) = data.get_key_value(name) {
-            return Some((key, value));
+        if let Some((key, value)) = data.iter().find(|(key, _)| key.as_str() == name) {
+            return Some((key.as_str(), value.expose_secret()));
         }
     }
-    data.first_key_value()
-        .map(|(key, value)| (key.as_str(), value))
+    data.iter()
+        .next()
+        .map(|(key, value)| (key.as_str(), value.expose_secret()))
 }
 fn fuzzy_match(query: &str, value: &str) -> bool {
     let query = query.trim().to_lowercase();
@@ -1145,7 +1149,7 @@ mod tests {
             ("token".into(), Value::String("fixture".into())),
             ("password".into(), Value::String("preferred".into())),
         ]);
-        assert_eq!(copy_field(&data).unwrap().0, "password");
+        assert_eq!(copy_field(&data.into()).unwrap().0, "password");
     }
     #[test]
     fn updated_sort_compares_instants_and_generator_does_not_write_entry() {

@@ -382,7 +382,7 @@ fn replacement_is_atomic_and_never_follows_symlink_targets() {
     data.insert("token".into(), serde_json::Value::String("old".into()));
     let entry = Entry {
         path: "replace".into(),
-        data,
+        data: data.into(),
         ..Entry::default()
     };
     store.write_entry("replace", &entry, &identity).unwrap();
@@ -583,7 +583,7 @@ fn stale_or_corrupt_search_index_is_discarded() {
         .write_entry(
             "new",
             &Entry {
-                data,
+                data: data.into(),
                 ..Entry::default()
             },
             &identity,
@@ -662,7 +662,7 @@ fn fresh_and_legacy_layouts_open_list_and_get_every_entry() {
             );
             let debug = format!("{got:?}");
             for value in got.data.values() {
-                if let serde_json::Value::String(value) = value {
+                if let serde_json::Value::String(value) = value.expose_secret() {
                     assert!(!debug.contains(value), "debug leaked entry value");
                 }
             }
@@ -720,7 +720,7 @@ fn fresh_layout_writes_a_new_entry_atomically_and_reads_it_back() {
     );
     let entry = Entry {
         path: "written".to_owned(),
-        data,
+        data: data.into(),
         ..Entry::default()
     };
 
@@ -922,7 +922,7 @@ fn writer_refuses_entries_larger_than_the_read_budget() {
         );
     }
     let entry = Entry {
-        data,
+        data: data.into(),
         ..Entry::default()
     };
     assert!(matches!(
@@ -949,7 +949,7 @@ fn fresh_layout_write_supports_pseudonymized_nested_and_dotted_paths() {
     .unwrap();
     let store = Store::open(root, &identity).unwrap();
     let entry = Entry {
-        data: BTreeMap::from([(
+        data: EntryData::from([(
             "token".to_owned(),
             serde_json::Value::String("pseudonymized-secret".to_owned()),
         )]),
@@ -1193,7 +1193,7 @@ fn single_recipient_writer_infers_go_classification_from_string_values() {
     ];
     for (name, value, expected) in cases {
         let entry = Entry {
-            data: BTreeMap::from([(
+            data: EntryData::from([(
                 "value".to_owned(),
                 serde_json::Value::String(value.to_owned()),
             )]),
@@ -1467,7 +1467,7 @@ fn concurrent_same_target_fresh_writes_have_one_winner_and_no_temp_leak() {
         let identity = parse_identity(IDENTITY).unwrap();
         workers.push(thread::spawn(move || {
             let entry = Entry {
-                data: BTreeMap::from([(
+                data: EntryData::from([(
                     "winner".to_owned(),
                     serde_json::Value::String(format!("payload-{index}")),
                 )]),
@@ -1483,7 +1483,7 @@ fn concurrent_same_target_fresh_writes_have_one_winner_and_no_temp_leak() {
     assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
     assert_eq!(results.iter().filter(|result| result.is_err()).count(), 7);
     let stored = store.get("same-target", &identity).unwrap();
-    let payload = stored.data["winner"].as_str().unwrap();
+    let payload = stored.data["winner"].expose_secret().as_str().unwrap();
     assert!(payload.starts_with("payload-"));
     assert!(
         !fs::read_dir(temp.path().join("entries"))
@@ -2648,7 +2648,7 @@ fn search_index_store_preserves_errors_and_memory_state() {
         .write_entry(
             "new",
             &Entry {
-                data,
+                data: data.into(),
                 ..Entry::default()
             },
             &identity,
@@ -2895,7 +2895,7 @@ fn optional_index_retention_failure_preserves_file_and_entry_read() {
         .collect();
     assert!(text.len() < MAX_VALUE_BYTES);
     let entry = Entry {
-        data: BTreeMap::from([(
+        data: EntryData::from([(
             "public_fixture".into(),
             serde_json::Value::String(text.clone()),
         )]),

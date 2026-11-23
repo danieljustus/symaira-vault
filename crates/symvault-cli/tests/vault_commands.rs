@@ -7,6 +7,7 @@ mod vault_commands;
 use std::{collections::BTreeMap, fs, io::Cursor};
 
 use symvault_crypto::{SecretBytes, decrypt_identity};
+use symvault_store::EntryData;
 use symvault_store::{Entry, EntryMetadata, SecretMetadata, Store};
 
 fn temporary_root() -> test_temp_root::TempRoot {
@@ -39,7 +40,7 @@ fn initialize_round_trip_and_read_only_commands() {
         .write_new_entry(
             "work/github",
             &Entry {
-                data,
+                data: data.into(),
                 metadata: EntryMetadata {
                     created: "2026-01-01T00:00:00Z".to_owned(),
                     updated: "2026-01-02T03:04:05Z".to_owned(),
@@ -108,7 +109,7 @@ fn initialize_round_trip_and_read_only_commands() {
         .write_new_entry(
             dotted_path,
             &Entry {
-                data: BTreeMap::from([(String::from("value"), serde_json::json!("dotted"))]),
+                data: EntryData::from([(String::from("value"), serde_json::json!("dotted"))]),
                 ..Entry::default()
             },
             &identity,
@@ -137,7 +138,7 @@ fn initialize_rejects_existing_vault_and_empty_passphrase() {
 #[test]
 fn get_totp_matches_go_fixed_clock_json_and_text_contract() {
     let entry = Entry {
-        data: BTreeMap::from([
+        data: EntryData::from([
             ("password".to_owned(), serde_json::json!("secret")),
             (
                 "totp".to_owned(),
@@ -185,7 +186,7 @@ fn get_totp_invalid_secret_warns_only_in_text_mode() {
     let result = vault_commands::GetResult::Entry {
         path: "bad-totp".to_owned(),
         entry: Box::new(Entry {
-            data: BTreeMap::from([(
+            data: EntryData::from([(
                 "totp".to_owned(),
                 serde_json::json!({"secret": "INVALID!!!SECRET!!!"}),
             )]),

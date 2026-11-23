@@ -19,6 +19,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use symvault_crypto::SecretBytes;
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
 
 fn decode_base64(value: &str) -> Vec<u8> {
@@ -213,7 +214,7 @@ fn failed_overwrite_keeps_the_existing_entry() {
         .write_new_entry(
             "existing",
             &Entry {
-                data: BTreeMap::from([("password".into(), serde_json::json!("old"))]),
+                data: EntryData::from([("password".into(), serde_json::json!("old"))]),
                 ..Entry::default()
             },
             &identity,

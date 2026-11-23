@@ -247,7 +247,9 @@ fn import_and_intake_adapters_are_bounded_and_deterministic() {
     assert_eq!(watcher.scan_at(now, &s).unwrap().len(), 0);
     let json = serde_json::to_string(&results[0]).unwrap();
     assert!(!json.contains("alice"));
-    assert!(!json.contains("secret"));
+    // The literal value, as a JSON string; a bare substring check would also
+    // match an unrelated path (e.g. a worktree named `…-secret`).
+    assert!(!json.contains("\"secret\""));
 }
 
 struct Sink {

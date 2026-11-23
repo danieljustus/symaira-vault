@@ -378,7 +378,7 @@ fn write_synthetic_vault() -> (tempfile::TempDir, symvault_crypto::Identity) {
             "github",
             &Entry {
                 path: "github".into(),
-                data,
+                data: data.into(),
                 metadata: EntryMetadata {
                     created: "2024-01-01T00:00:00Z".into(),
                     ..EntryMetadata::default()
@@ -419,7 +419,7 @@ fn write_get_value_vault() -> (tempfile::TempDir, symvault_crypto::Identity) {
             "secret",
             &Entry {
                 path: "secret".into(),
-                data: secret_data,
+                data: secret_data.into(),
                 classification: 3,
                 metadata: EntryMetadata {
                     created: "<fixture-time>".into(),
@@ -445,7 +445,7 @@ fn write_get_value_vault() -> (tempfile::TempDir, symvault_crypto::Identity) {
             "payment",
             &Entry {
                 path: "payment".into(),
-                data: payment_data,
+                data: payment_data.into(),
                 secret_metadata: SecretMetadata {
                     secret_type: "payment".into(),
                     ..SecretMetadata::default()
@@ -469,7 +469,7 @@ fn write_get_value_vault() -> (tempfile::TempDir, symvault_crypto::Identity) {
             "quarantine/bad",
             &Entry {
                 path: "quarantine/bad".into(),
-                data: quarantine_data,
+                data: quarantine_data.into(),
                 metadata: EntryMetadata {
                     created: "<fixture-time>".into(),
                     updated: "<fixture-time>".into(),

@@ -433,9 +433,14 @@ fn stored_entry(root: &Path) -> Value {
         "`add` must store no write history, got {:?}",
         entry.metadata.write_history
     );
+    let data: std::collections::BTreeMap<String, Value> = entry
+        .data
+        .iter()
+        .map(|(name, value)| (name.clone(), value.expose_secret().clone()))
+        .collect();
     json!({
         "path": entry.path,
-        "data": entry.data,
+        "data": data,
         "secret_meta": serde_json::to_value(&entry.secret_metadata).expect("secret metadata"),
         "version": entry.metadata.version,
         "tags": entry.metadata.tags,

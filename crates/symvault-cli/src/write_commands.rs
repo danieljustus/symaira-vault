@@ -267,7 +267,7 @@ fn write_fields(
         ..WriteRecord::default()
     };
     for (key, value) in data {
-        merge(entry.data.entry(key).or_insert(Value::Null), value);
+        merge(entry.data.entry(key).expose_secret_mut(), value);
     }
     // Go's existing-entry merge rereads the entry, dropping the pending write record.
     store

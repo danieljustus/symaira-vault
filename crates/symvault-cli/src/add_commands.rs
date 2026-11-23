@@ -235,7 +235,7 @@ pub fn add(root: &Path, identity: &Identity, options: &AddOptions) -> Result<(),
     // write history.
     let now = GoTime::now().to_rfc3339_nano();
     let mut entry = Entry {
-        data,
+        data: data.into(),
         secret_metadata,
         ..Entry::default()
     };

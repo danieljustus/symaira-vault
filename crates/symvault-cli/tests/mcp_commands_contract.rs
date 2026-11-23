@@ -5,6 +5,9 @@ mod mcp_commands;
 #[path = "../src/run_commands.rs"]
 mod run_commands;
 
+use std::collections::BTreeMap;
+use symvault_store::EntryData;
+
 /// Go's `symvault mcp --stdio` subscribes SIGINT/SIGTERM/SIGQUIT for the whole
 /// process (`cmd/mcp/serve_deps.go`: `ServeSignalNotify(sigCh, SIGINT, SIGTERM,
 /// SIGQUIT)`), so an external SIGINT/SIGTERM never takes the OS default action:
@@ -31,7 +34,6 @@ fn unix_platform_approval_pty_acceptance() {
     assert_eq!(std::env::var("SYMVAULT_PTY_ACCEPTANCE").as_deref(), Ok("1"));
 
     use std::{
-        collections::BTreeMap,
         fs,
         io::{BufRead, BufReader, Read, Write},
         os::unix::fs::PermissionsExt,
@@ -81,7 +83,7 @@ fn unix_platform_approval_pty_acceptance() {
             "fixture",
             &Entry {
                 path: "fixture".into(),
-                data: BTreeMap::from([("username".into(), serde_json::json!("before"))]),
+                data: EntryData::from([("username".into(), serde_json::json!("before"))]),
                 metadata: EntryMetadata::default(),
                 ..Entry::default()
             },
@@ -704,7 +706,6 @@ fn run_source_bound_api_template_fixture(before_setup: impl FnOnce()) {
     use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{
-        collections::BTreeMap,
         fs,
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
@@ -963,7 +964,7 @@ fn run_source_bound_api_template_fixture(before_setup: impl FnOnce()) {
                     "api-fixture",
                     &Entry {
                         path: "api-fixture".into(),
-                        data: entry_fields,
+                        data: entry_fields.into(),
                         metadata: EntryMetadata::default(),
                         ..Entry::default()
                     },

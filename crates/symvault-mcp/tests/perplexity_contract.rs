@@ -283,7 +283,7 @@ fn perplexity_replays_go_fixture_against_loopback_tls_mock() {
                     &entry.path,
                     &Entry {
                         path: entry.path.clone(),
-                        data: entry.data.clone(),
+                        data: entry.data.clone().into(),
                         ..Entry::default()
                     },
                     &identity,

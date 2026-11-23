@@ -4,7 +4,6 @@
 //! cases pin the individual rules with zero-side-effect checks.
 
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
 use symvault_core::platform::{Autotype, PlatformError};
@@ -13,6 +12,7 @@ use symvault_mcp::{
     ProtocolHandler, ReadOnlyRuntimeConfig, ReadOnlyUnavailableTool, StoreReadOnlyRuntime,
     read_only_tool_names, run_stream,
 };
+use symvault_store::EntryData;
 use symvault_store::{Entry, EntryMetadata, Store};
 use tempfile::tempdir;
 
@@ -54,7 +54,7 @@ fn fixture(config: ReadOnlyRuntimeConfig, with_autotype: bool) -> Fixture {
             "public/site",
             &Entry {
                 path: "public/site".into(),
-                data: BTreeMap::from([
+                data: EntryData::from([
                     ("password".into(), json!("hunter2-fixture")),
                     ("attempts".into(), json!(3)),
                 ]),

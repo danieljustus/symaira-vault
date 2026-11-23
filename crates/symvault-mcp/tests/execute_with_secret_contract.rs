@@ -8,6 +8,7 @@ use symvault_mcp::{
     CommandExecution, CommandExecutor, ReadOnlyRuntimeConfig, StoreReadOnlyRuntime, ToolCallRuntime,
 };
 use symvault_platform::approval::{ApprovalError, ApprovalRequest, ApprovalResult};
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
 use tempfile::tempdir;
 
@@ -206,7 +207,7 @@ fn source_bound_go_execute_with_secret_contract() {
                     path,
                     &Entry {
                         path: path.into(),
-                        data,
+                        data: data.into(),
                         ..Entry::default()
                     },
                     &identity,
@@ -329,7 +330,7 @@ fn source_bound_go_execute_with_secret_approval_contract() {
                 "github",
                 &Entry {
                     path: "github".into(),
-                    data: BTreeMap::from([("password".into(), json!("testpass123"))]),
+                    data: EntryData::from([("password".into(), json!("testpass123"))]),
                     ..Entry::default()
                 },
                 &identity,

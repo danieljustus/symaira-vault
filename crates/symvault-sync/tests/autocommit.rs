@@ -33,7 +33,7 @@ fn auto_commit_entry_records_message_and_affected_paths() {
             "github",
             &Entry {
                 path: "github".into(),
-                data,
+                data: data.into(),
                 metadata: EntryMetadata {
                     created: "2026-01-01T00:00:00Z".into(),
                     updated: "2026-01-01T00:00:00Z".into(),

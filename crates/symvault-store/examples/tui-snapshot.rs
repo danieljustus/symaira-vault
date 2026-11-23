@@ -66,7 +66,12 @@ fn run() -> Result<(), String> {
         let entry = store
             .get(&path, &identity)
             .map_err(|error| error.to_string())?;
-        let data = serde_json::to_string(&entry.data).map_err(|error| error.to_string())?;
+        let released: std::collections::BTreeMap<&String, &serde_json::Value> = entry
+            .data
+            .iter()
+            .map(|(name, value)| (name, value.expose_secret()))
+            .collect();
+        let data = serde_json::to_string(&released).map_err(|error| error.to_string())?;
         let digest = Sha256::digest(go_escape(&data).as_bytes());
         let tags = if entry.metadata.tags.is_empty() {
             Value::Null

@@ -483,7 +483,14 @@ impl<'a> EgressBroker<'a> {
             let Ok(mut entry) = self.store.read_session(self.identity).get(&path) else {
                 return write_error(transport, 500, "cannot load credentials for host");
             };
-            let fields = SecretFields(std::mem::take(&mut entry.data));
+            // Release site: the egress broker injects these values into the
+            // upstream request for one approved host definition.
+            let released: std::collections::BTreeMap<String, Value> =
+                std::mem::take(&mut entry.data)
+                    .into_iter()
+                    .map(|(name, value)| (name, value.expose_secret().clone()))
+                    .collect();
+            let fields = SecretFields(released);
             for value in fields.0.values() {
                 collect_strings(value, &mut known);
             }

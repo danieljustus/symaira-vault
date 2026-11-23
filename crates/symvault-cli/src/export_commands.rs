@@ -165,9 +165,14 @@ where
                 };
                 format!("{prefix}read entry {path}: cannot read entry {path}: {error}")
             })?;
+            // Release site: export writes the values to stdout/file.
             Ok(ExportEntry {
                 path: path.clone(),
-                data: entry.data,
+                data: entry
+                    .data
+                    .into_iter()
+                    .map(|(name, value)| (name, value.expose_secret().clone()))
+                    .collect(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;

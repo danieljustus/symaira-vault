@@ -519,6 +519,7 @@ fn decode_attachment_content(entry: &Entry, field: &str) -> Result<Vec<u8>, Stri
         .get(field)
         .ok_or_else(|| format!("field {field:?} not found in entry"))?;
     let encoded = raw
+        .expose_secret()
         .as_str()
         .ok_or_else(|| format!("field {field:?} is not string-encoded content"))?;
     let encoded = if let Some(manifest) = encoded.strip_prefix("chunked-v1:") {
@@ -532,10 +533,16 @@ fn decode_attachment_content(entry: &Entry, field: &str) -> Result<Vec<u8>, Stri
         for count_key in [format!("{field}_chunk_count"), "chunk_count".to_owned()] {
             if let Some(value) = entry.data.get(&count_key) {
                 let expected = value
+                    .expose_secret()
                     .as_i64()
-                    .or_else(|| value.as_u64().map(|value| value as i64))
-                    .or_else(|| value.as_f64().map(|value| value as i64))
-                    .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+                    .or_else(|| value.expose_secret().as_u64().map(|value| value as i64))
+                    .or_else(|| value.expose_secret().as_f64().map(|value| value as i64))
+                    .or_else(|| {
+                        value
+                            .expose_secret()
+                            .as_str()
+                            .and_then(|value| value.parse().ok())
+                    })
                     .unwrap_or_default();
                 if expected > 0 && expected as usize != chunk_names.len() {
                     return Err(format!(
@@ -557,6 +564,7 @@ fn decode_attachment_content(entry: &Entry, field: &str) -> Result<Vec<u8>, Stri
                 .get(chunk)
                 .ok_or_else(|| format!("chunk field {chunk:?} not found in entry"))?;
             let value = raw
+                .expose_secret()
                 .as_str()
                 .ok_or_else(|| format!("chunk field {chunk:?} is not string-encoded content"))?;
             combined.push_str(value);

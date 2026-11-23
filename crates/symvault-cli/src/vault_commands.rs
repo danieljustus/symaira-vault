@@ -4,6 +4,7 @@
 //! functions accept an already-unlocked identity so callers can reuse the
 //! same session boundary for every command without duplicating key handling.
 
+use serde_json::Value;
 use std::{collections::BTreeMap, io::Write, path::Path};
 
 #[cfg(test)]
@@ -183,9 +184,12 @@ pub fn list(root: &Path, identity: &Identity, prefix: &str) -> Result<Vec<ListEn
 }
 
 fn has_value(entry: &Entry) -> bool {
-    ["password", "secret"]
-        .into_iter()
-        .any(|field| entry.data.get(field).is_some_and(|value| !value.is_null()))
+    ["password", "secret"].into_iter().any(|field| {
+        entry
+            .data
+            .get(field)
+            .is_some_and(|value| !value.expose_secret().is_null())
+    })
 }
 
 /// Why `get` could not resolve a query to one entry or field.
@@ -239,15 +243,12 @@ pub fn exact_field_with(
                     entry: Box::new(entry),
                 }));
             }
-            Ok(entry
-                .data
-                .get(field)
-                .cloned()
-                .map(|value| GetResult::Field {
-                    path: path.to_owned(),
-                    field: field.to_owned(),
-                    value,
-                }))
+            Ok(entry.data.get(field).map(|value| GetResult::Field {
+                path: path.to_owned(),
+                field: field.to_owned(),
+                // Release site: `get` returns the value to its caller.
+                value: value.expose_secret().clone(),
+            }))
         }
         Err(error) if error.is_resource_failure() => Err(error.to_string()),
         Err(_) => Ok(None),
@@ -431,8 +432,14 @@ pub fn write_get_at<W: Write, E: Write>(
                 if quiet {
                     return Ok(());
                 }
+                // Release site: `get --output json` writes every field.
+                let fields: BTreeMap<String, Value> = entry
+                    .data
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.expose_secret().clone()))
+                    .collect();
                 let value = GetEntryOutput {
-                    fields: &entry.data,
+                    fields: &fields,
                     totp: entry_totp(entry, unix_time).ok().flatten(),
                     path,
                     modified: modified_text(&entry.metadata.updated),
@@ -459,7 +466,9 @@ pub fn write_get_at<W: Write, E: Write>(
                             entry
                                 .data
                                 .iter()
-                                .map(|(name, value)| (name.clone(), Node::from_json(value)))
+                                .map(|(name, value)| {
+                                    (name.clone(), Node::from_json(value.expose_secret()))
+                                })
                                 .collect(),
                         ),
                     ),
@@ -482,7 +491,9 @@ pub fn write_get_at<W: Write, E: Write>(
 }
 
 fn entry_totp(entry: &Entry, unix_time: i64) -> Result<Option<TotpOutput>, String> {
-    let Some(serde_json::Value::Object(totp)) = entry.data.get("totp") else {
+    let Some(serde_json::Value::Object(totp)) =
+        entry.data.get("totp").map(|value| value.expose_secret())
+    else {
         return Ok(None);
     };
     let Some(secret) = totp.get("secret").and_then(serde_json::Value::as_str) else {
@@ -542,7 +553,8 @@ fn write_entry_text<W: Write>(output: &mut W, path: &str, entry: &Entry) -> Resu
     .map_err(|e| e.to_string())?;
     writeln!(output).map_err(|e| e.to_string())?;
     for (field, value) in &entry.data {
-        writeln!(output, "{field}: {}", value_text(value)).map_err(|e| e.to_string())?;
+        writeln!(output, "{field}: {}", value_text(value.expose_secret()))
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

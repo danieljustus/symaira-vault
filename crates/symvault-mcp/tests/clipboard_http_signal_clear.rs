@@ -7,13 +7,13 @@
 #![cfg(unix)]
 
 use std::{
-    collections::BTreeMap,
     fs,
     sync::{Arc, Mutex},
 };
 use symvault_core::platform::{Clipboard, PlatformError};
 use symvault_mcp::store_adapter::StoreReadOnlyRuntime;
 use symvault_mcp::{ProtocolHandler, ReadOnlyRuntimeConfig, read_only_tool_names, run_stream};
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
 use tempfile::tempdir;
 
@@ -56,7 +56,7 @@ fn copy_over_protocol(auto_clear_seconds: i64) -> Arc<FakeClipboard> {
             "login",
             &Entry {
                 path: "login".into(),
-                data: BTreeMap::from([("password".into(), serde_json::json!("fixture-secret"))]),
+                data: EntryData::from([("password".into(), serde_json::json!("fixture-secret"))]),
                 ..Entry::default()
             },
             &identity,

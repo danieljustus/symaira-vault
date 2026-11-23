@@ -901,7 +901,7 @@ pub(crate) fn decode_entry(text: &str) -> Result<Entry, String> {
                                 // A duplicate key replaces the earlier value, as in Go.
                                 if let Some(mut replaced) = entry.data.insert(name.clone(), decoded)
                                 {
-                                    scrub_value(&mut replaced);
+                                    scrub_value(replaced.expose_secret_mut());
                                 }
                             }
                         }
@@ -970,7 +970,7 @@ impl Drop for ScrubbedEntry {
 pub(crate) fn scrub_entry(entry: &mut Entry) {
     for (mut key, mut value) in std::mem::take(&mut entry.data) {
         key.zeroize();
-        scrub_value(&mut value);
+        scrub_value(value.expose_secret_mut());
     }
 }
 

@@ -73,7 +73,10 @@ fn invalid_approval_mode_fails_closed_on_the_direct_queue_path() {
     let entry = store
         .get("github", &verifier)
         .expect("read unchanged entry");
-    assert_eq!(entry.data.get("username"), Some(&json!("fixture-user")));
+    assert_eq!(
+        entry.data.get("username").map(|v| v.expose_secret()),
+        Some(&json!("fixture-user"))
+    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -306,7 +309,10 @@ fn set_and_delete_tty_approval_replay_go_handlers_and_mutation_order() {
         let exists = entry.is_ok();
         assert_eq!(exists, case.exists, "entry existence for {}", case.name);
         if let (Ok(entry), Some(username)) = (entry, case.username) {
-            assert_eq!(entry.data.get("username"), Some(&Value::String(username)));
+            assert_eq!(
+                entry.data.get("username").map(|v| v.expose_secret()),
+                Some(&Value::String(username))
+            );
         }
     }
 }
@@ -346,7 +352,7 @@ fn synthetic_vault() -> (
             "github",
             &Entry {
                 path: "github".into(),
-                data,
+                data: data.into(),
                 metadata: EntryMetadata {
                     created: "2026-01-01T00:00:00Z".into(),
                     updated: "2026-01-01T00:00:00Z".into(),

@@ -53,7 +53,7 @@ mod tests {
     use crate::{Entry, WriteRecord};
     use serde::Deserialize;
     use serde_json::Value;
-    use std::{collections::BTreeMap, fs};
+    use std::fs;
 
     const FIXTURE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -148,7 +148,7 @@ mod tests {
     #[test]
     fn pending_record_is_explicit_and_timestamped_without_entry_wire_field() {
         let entry = Entry {
-            data: BTreeMap::new(),
+            data: crate::EntryData::new(),
             ..Entry::default()
         };
         let pending = WriteRecord {

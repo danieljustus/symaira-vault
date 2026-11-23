@@ -180,7 +180,7 @@ fn prepare_payment_replays_go_fixture() {
         for entry in &case.entries {
             let mut item = Entry {
                 path: entry.path.clone(),
-                data: entry.data.clone(),
+                data: entry.data.clone().into(),
                 ..Entry::default()
             };
             item.secret_metadata.secret_type = entry.secret_type.clone();

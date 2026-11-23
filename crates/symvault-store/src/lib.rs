@@ -16,6 +16,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use symvault_core::secret::Secret;
 use symvault_crypto::{Identity, encrypt, parse_recipient, recipient_string};
 use thiserror::Error;
 #[cfg(not(unix))]
@@ -33,6 +34,9 @@ pub mod grant_key;
 
 /// Pure fixed-clock write metadata preparation.
 pub mod metadata;
+
+/// The value-free entry projection used by every ungated surface (§5.10).
+pub mod metadata_view;
 
 /// Thread-safe process-local ownership of encrypted search indexes.
 pub mod search_index_store;
@@ -189,12 +193,17 @@ pub enum FileKind {
 }
 
 /// A decrypted vault entry. Its JSON field names and omission rules match the Go model.
+///
+/// Every field value is a [`Secret`] (design §5.10, slice S2b): the store never
+/// hands a bare plaintext value to a caller. `data` is [`EntryData`], which
+/// keeps the map API but wraps each value on the way in and exposes it only
+/// through `expose_secret`.
 #[derive(Clone, Default, Deserialize, Eq, PartialEq)]
 pub struct Entry {
     #[serde(default)]
     pub path: String,
     #[serde(default, deserialize_with = "deserialize_null_map")]
-    pub data: BTreeMap<String, serde_json::Value>,
+    pub data: EntryData,
     #[serde(
         rename = "meta",
         default,
@@ -211,6 +220,206 @@ pub struct Entry {
     pub classification: i32,
     #[serde(default, deserialize_with = "deserialize_null_bool")]
     pub canary: bool,
+}
+
+pub use metadata_view::{FieldMetadata, MetadataView};
+
+/// The field map of a decrypted entry: field name → [`Secret`] value.
+///
+/// The map keeps the familiar `BTreeMap`-like surface so write sites keep
+/// working, but a value can only be read through [`Secret::expose_secret`].
+/// `insert` accepts a plain value because construction is not a release.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct EntryData(BTreeMap<String, Secret<serde_json::Value>>);
+
+impl EntryData {
+    /// An empty field map.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of fields.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the entry has no fields.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The secret value of one field.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Secret<serde_json::Value>> {
+        self.0.get(name)
+    }
+
+    /// The secret value of one field, for in-place modification.
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Secret<serde_json::Value>> {
+        self.0.get_mut(name)
+    }
+
+    /// Field names, sorted as the Go model sorts them.
+    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, String, Secret<serde_json::Value>> {
+        self.0.keys()
+    }
+
+    /// Secret values in field-name order.
+    pub fn values(
+        &self,
+    ) -> std::collections::btree_map::Values<'_, String, Secret<serde_json::Value>> {
+        self.0.values()
+    }
+
+    /// Secret values in field-name order, mutably.
+    pub fn values_mut(
+        &mut self,
+    ) -> std::collections::btree_map::ValuesMut<'_, String, Secret<serde_json::Value>> {
+        self.0.values_mut()
+    }
+
+    /// Iterates the secret field pairs.
+    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, String, Secret<serde_json::Value>> {
+        self.0.iter()
+    }
+
+    /// Iterates the secret field pairs, mutably.
+    pub fn iter_mut(
+        &mut self,
+    ) -> std::collections::btree_map::IterMut<'_, String, Secret<serde_json::Value>> {
+        self.0.iter_mut()
+    }
+
+    /// Whether a field exists.
+    #[must_use]
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Inserts a field value, replacing an existing one. Construction is not a
+    /// release, so the argument is a plain value.
+    pub fn insert(
+        &mut self,
+        name: String,
+        value: serde_json::Value,
+    ) -> Option<Secret<serde_json::Value>> {
+        self.0.insert(name, Secret::new(value))
+    }
+
+    /// Removes a field and returns its secret value.
+    pub fn remove(&mut self, name: &str) -> Option<Secret<serde_json::Value>> {
+        self.0.remove(name)
+    }
+
+    /// The writable slot of one field, creating a `null` value when absent.
+    pub fn entry(&mut self, name: String) -> &mut Secret<serde_json::Value> {
+        self.0
+            .entry(name)
+            .or_insert_with(|| Secret::new(serde_json::Value::Null))
+    }
+
+    /// A plain map of the values for the one wire serializer in
+    /// [`Entry`]'s `Serialize`. Every other read goes through `expose_secret`.
+    fn plain(&self) -> BTreeMap<&String, &serde_json::Value> {
+        self.0
+            .iter()
+            .map(|(name, value)| (name, value.expose_secret()))
+            .collect()
+    }
+}
+
+impl std::ops::Index<&str> for EntryData {
+    type Output = Secret<serde_json::Value>;
+
+    fn index(&self, name: &str) -> &Self::Output {
+        &self.0[name]
+    }
+}
+
+impl From<BTreeMap<String, serde_json::Value>> for EntryData {
+    fn from(map: BTreeMap<String, serde_json::Value>) -> Self {
+        Self(
+            map.into_iter()
+                .map(|(name, value)| (name, Secret::new(value)))
+                .collect(),
+        )
+    }
+}
+
+impl FromIterator<(String, serde_json::Value)> for EntryData {
+    fn from_iter<I: IntoIterator<Item = (String, serde_json::Value)>>(iter: I) -> Self {
+        Self(
+            iter.into_iter()
+                .map(|(name, value)| (name, Secret::new(value)))
+                .collect(),
+        )
+    }
+}
+
+impl<const N: usize> From<[(String, serde_json::Value); N]> for EntryData {
+    fn from(pairs: [(String, serde_json::Value); N]) -> Self {
+        pairs.into_iter().collect()
+    }
+}
+
+impl<'de> Deserialize<'de> for EntryData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Self(
+            BTreeMap::<String, Secret<serde_json::Value>>::deserialize(deserializer)?,
+        ))
+    }
+}
+
+impl fmt::Debug for EntryData {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Field names are structural and ungated (§5.10); values never print.
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|name| (name, "<redacted>")))
+            .finish()
+    }
+}
+
+impl IntoIterator for EntryData {
+    type Item = (String, Secret<serde_json::Value>);
+    type IntoIter = std::collections::btree_map::IntoIter<String, Secret<serde_json::Value>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl Entry {
+    /// The ungated structural view of this entry (design §5.10). Values are
+    /// classified but never copied into the view.
+    #[must_use]
+    pub fn metadata_view(&self) -> MetadataView {
+        MetadataView::from_entry(self)
+    }
+}
+
+impl<'a> IntoIterator for &'a EntryData {
+    type Item = (&'a String, &'a Secret<serde_json::Value>);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Secret<serde_json::Value>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut EntryData {
+    type Item = (&'a String, &'a mut Secret<serde_json::Value>);
+    type IntoIter = std::collections::btree_map::IterMut<'a, String, Secret<serde_json::Value>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
 }
 
 impl fmt::Debug for Entry {
@@ -249,7 +458,7 @@ impl Serialize for Entry {
         if !self.path.is_empty() {
             state.serialize_field("path", &self.path)?;
         }
-        state.serialize_field("data", &self.data)?;
+        state.serialize_field("data", &self.data.plain())?;
         state.serialize_field("meta", &self.metadata)?;
         // Go's encoding/json does not omit a non-pointer struct, even with
         // `omitempty`, so secret_meta is present for every Entry.
@@ -264,15 +473,14 @@ impl Serialize for Entry {
     }
 }
 
-fn deserialize_null_map<'de, D>(
-    deserializer: D,
-) -> Result<BTreeMap<String, serde_json::Value>, D::Error>
+fn deserialize_null_map<'de, D>(deserializer: D) -> Result<EntryData, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     Ok(
         Option::<BTreeMap<String, serde_json::Value>>::deserialize(deserializer)?
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .into(),
     )
 }
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -958,6 +1166,18 @@ impl Store {
         Ok(self.get(path, identity)?.metadata)
     }
 
+    /// The only ungated read of an entry: a value-free [`MetadataView`]
+    /// (design §5.10). The entry is decrypted inside the store; the values are
+    /// classified and dropped (wiped by [`Secret`]) and never returned.
+    pub fn metadata(&self, path: &str, identity: &Identity) -> Result<MetadataView, StoreError> {
+        let entry = self.get(path, identity)?;
+        let mut view = MetadataView::from_entry(&entry);
+        if view.path().is_empty() {
+            view.set_path(path);
+        }
+        Ok(view)
+    }
+
     /// Returns a sorted recursive manifest of the vault tree.
     pub fn files(&self) -> Result<Vec<FileInfo>, StoreError> {
         self.files_with_limits(MAX_VAULT_ENTRY_PATH_DEPTH + 1, MAX_VAULT_ENTRY_COUNT)
@@ -1289,7 +1509,7 @@ fn validate_entry_values(entry: &Entry) -> Result<(), StoreError> {
     validate_entry_data(&entry.data)
 }
 
-fn validate_entry_data(data: &BTreeMap<String, serde_json::Value>) -> Result<(), StoreError> {
+fn validate_entry_data(data: &EntryData) -> Result<(), StoreError> {
     if data.len() > MAX_ENTRY_FIELDS {
         return Err(StoreError::ValueLimit("too many top-level fields".into()));
     }
@@ -1298,7 +1518,7 @@ fn validate_entry_data(data: &BTreeMap<String, serde_json::Value>) -> Result<(),
         if key.len() > MAX_VALUE_BYTES {
             return Err(StoreError::ValueLimit("field name too large".into()));
         }
-        validate_json_value(value, 1, &mut fields)?;
+        validate_json_value(value.expose_secret(), 1, &mut fields)?;
     }
     Ok(())
 }
@@ -1320,7 +1540,7 @@ fn infer_classification(entry: &Entry) -> i32 {
         .data
         .values()
         .fold(entry.classification, |current, value| {
-            let serde_json::Value::String(value) = value else {
+            let serde_json::Value::String(value) = value.expose_secret() else {
                 return current;
             };
             current.max(classify_secret_type(detect_secret_type(value)))
@@ -3254,7 +3474,12 @@ impl SearchIndex {
             if let Ok(entry) = result {
                 let mut values = Vec::new();
                 for (field, value) in &entry.data {
-                    collect_index_strings(&mut values, field, value, &mut remaining)?;
+                    collect_index_strings(
+                        &mut values,
+                        field,
+                        value.expose_secret(),
+                        &mut remaining,
+                    )?;
                 }
                 values.sort();
                 if !values.is_empty() {

@@ -1,3 +1,4 @@
+use symvault_store::EntryData;
 // Focused PR1218 regressions through StoreReadOnlyRuntime::call.
 thread_local! {
     pub(super) static API_REVIEW_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -489,7 +490,7 @@ fn review_assert_substitution_echo_with_bytes(
             "api-fixture",
             &Entry {
                 path: "api-fixture".into(),
-                data,
+                data: data.into(),
                 ..Entry::default()
             },
             &identity,
@@ -611,7 +612,7 @@ fn api_review_entry_policy_matches_corrected_go_observations() {
         store.write_new_entry(
             "api-policy",
             &Entry {
-                data: BTreeMap::from([("credential".into(), json!("synthetic-api-policy-credential"))]),
+                data: EntryData::from([("credential".into(), json!("synthetic-api-policy-credential"))]),
                 ..Entry::default()
             },
             &identity,

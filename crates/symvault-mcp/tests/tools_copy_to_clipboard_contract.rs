@@ -1,7 +1,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
     fs,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -10,6 +9,7 @@ use symvault_core::platform::{Clipboard, PlatformError};
 use symvault_mcp::store_adapter::{ApprovalSeam, StoreReadOnlyRuntime};
 use symvault_mcp::{ProtocolHandler, ReadOnlyRuntimeConfig, read_only_tool_names, run_stream};
 use symvault_platform::approval::{ApprovalRequest, ApprovalResult};
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
 use tempfile::tempdir;
 
@@ -132,7 +132,7 @@ fn copy_to_clipboard_replays_source_bound_go_dispatcher() {
                 "github",
                 &Entry {
                     path: "github".into(),
-                    data: BTreeMap::from([
+                    data: EntryData::from([
                         ("username".into(), serde_json::json!("fixture-user")),
                         ("password".into(), serde_json::json!("StrongP@ssw0rd123")),
                     ]),
@@ -146,7 +146,7 @@ fn copy_to_clipboard_replays_source_bound_go_dispatcher() {
                 "missing-password",
                 &Entry {
                     path: "missing-password".into(),
-                    data: BTreeMap::from([("username".into(), serde_json::json!("fixture-user"))]),
+                    data: EntryData::from([("username".into(), serde_json::json!("fixture-user"))]),
                     ..Entry::default()
                 },
                 &identity,
@@ -157,7 +157,7 @@ fn copy_to_clipboard_replays_source_bound_go_dispatcher() {
                 "wrong-type",
                 &Entry {
                     path: "wrong-type".into(),
-                    data: BTreeMap::from([("password".into(), serde_json::json!(17))]),
+                    data: EntryData::from([("password".into(), serde_json::json!(17))]),
                     ..Entry::default()
                 },
                 &identity,
@@ -388,7 +388,7 @@ fn copy_to_clipboard_signal_clears_active_timer_and_continues() {
                 "github",
                 &Entry {
                     path: "github".into(),
-                    data: BTreeMap::from([(
+                    data: EntryData::from([(
                         "password".into(),
                         serde_json::json!("synthetic-clipboard-value"),
                     )]),

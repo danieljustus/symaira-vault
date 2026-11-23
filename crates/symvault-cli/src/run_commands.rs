@@ -248,12 +248,12 @@ fn format_resolved_value(path: &str, field: Option<&str>, entry: &Entry) -> Resu
             .data
             .get(field)
             .ok_or_else(|| format!("field not found in secret ref {path}.{field}"))?;
-        return Ok(format_go_value(value));
+        return Ok(format_go_value(value.expose_secret()));
     }
     Ok(format_go_map(&entry.data))
 }
 
-fn format_go_map(values: &BTreeMap<String, Value>) -> String {
+fn format_go_map(values: &symvault_store::EntryData) -> String {
     let mut rendered = String::from("map[");
     for (index, (key, value)) in values.iter().enumerate() {
         if index > 0 {
@@ -261,7 +261,7 @@ fn format_go_map(values: &BTreeMap<String, Value>) -> String {
         }
         rendered.push_str(key);
         rendered.push(':');
-        rendered.push_str(&format_go_value(value));
+        rendered.push_str(&format_go_value(value.expose_secret()));
     }
     rendered.push(']');
     rendered
@@ -1188,7 +1188,7 @@ mod tests {
                 path,
                 &Entry {
                     path: path.to_owned(),
-                    data,
+                    data: data.into(),
                     ..Entry::default()
                 },
                 identity,

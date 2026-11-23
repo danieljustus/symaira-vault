@@ -10,7 +10,6 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
     fs,
     sync::{Arc, Mutex},
     time::Duration,
@@ -18,6 +17,7 @@ use std::{
 use symvault_core::platform::{Clipboard, PlatformError};
 use symvault_mcp::store_adapter::StoreReadOnlyRuntime;
 use symvault_mcp::{ProtocolHandler, ReadOnlyRuntimeConfig, read_only_tool_names, run_stream};
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
 use tempfile::tempdir;
 
@@ -103,7 +103,7 @@ fn non_positive_auto_clear_is_used_verbatim_like_go() {
                 "login",
                 &Entry {
                     path: "login".into(),
-                    data: BTreeMap::from([("password".into(), serde_json::json!(PASSWORD))]),
+                    data: EntryData::from([("password".into(), serde_json::json!(PASSWORD))]),
                     ..Entry::default()
                 },
                 &identity,
@@ -114,7 +114,7 @@ fn non_positive_auto_clear_is_used_verbatim_like_go() {
                 "totp",
                 &Entry {
                     path: "totp".into(),
-                    data: BTreeMap::from([(
+                    data: EntryData::from([(
                         "totp".into(),
                         serde_json::json!({
                             "secret": "JBSWY3DPEHPK3PXP",

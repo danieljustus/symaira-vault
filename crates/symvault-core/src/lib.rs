@@ -20,6 +20,7 @@ pub mod platform;
 pub mod policy;
 pub mod quota;
 pub mod redact;
+pub mod secret;
 pub mod secret_ref;
 pub mod session;
 pub mod test_support;

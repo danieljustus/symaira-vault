@@ -94,7 +94,7 @@ fn resolve(reader: &ReadSession<'_>, reference: &str) -> Result<String, String> 
             go_quote(field)
         )
     })?;
-    match value {
+    match value.expose_secret() {
         serde_json::Value::Null => Err("resolved value is nil".to_owned()),
         serde_json::Value::String(value) => Ok(value.clone()),
         // fmt.Sprintf("%v", v) of the JSON-decoded value.
@@ -108,6 +108,7 @@ fn resolve(reader: &ReadSession<'_>, reference: &str) -> Result<String, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use symvault_store::EntryData;
     #[test]
     fn template_resolutions_share_the_operation_allowance() {
         let temp = tempfile::tempdir().unwrap();
@@ -138,7 +139,7 @@ mod tests {
             .write_new_entry(
                 "control",
                 &symvault_store::Entry {
-                    data: BTreeMap::from(data),
+                    data: EntryData::from(data),
                     ..Default::default()
                 },
                 &identity,

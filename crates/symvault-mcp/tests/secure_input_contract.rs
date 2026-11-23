@@ -1,7 +1,6 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
     sync::{Arc, Mutex},
 };
@@ -13,6 +12,7 @@ use symvault_mcp::{
 use symvault_platform::approval::{
     ApprovalError, ApprovalRequest, ApprovalResult, SecureInputError, SecureInputRequest,
 };
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
 use tempfile::tempdir;
 
@@ -147,7 +147,7 @@ fn secure_input_contract_replays_source_bound_go_handlers() {
                 "allowed/service",
                 &Entry {
                     path: "allowed/service".into(),
-                    data: BTreeMap::from([("existing".into(), json!("synthetic-before"))]),
+                    data: EntryData::from([("existing".into(), json!("synthetic-before"))]),
                     ..Entry::default()
                 },
                 &identity,
@@ -300,7 +300,7 @@ fn secure_input_contract_replays_source_bound_go_handlers() {
             .get("field")
             .and_then(Value::as_str)
             .and_then(|field| entry.data.get(field))
-            .and_then(Value::as_str);
+            .and_then(|v| v.expose_secret().as_str());
         assert_eq!(
             stored,
             case.stored_value.as_deref(),
@@ -339,7 +339,7 @@ fn secure_input_signal_cancel_maps_to_go_context_canceled_without_storing() {
                 "allowed/service",
                 &Entry {
                     path: "allowed/service".into(),
-                    data: BTreeMap::from([("existing".into(), json!("synthetic-before"))]),
+                    data: EntryData::from([("existing".into(), json!("synthetic-before"))]),
                     ..Entry::default()
                 },
                 &identity,

@@ -4166,7 +4166,7 @@ fn mask_sensitive(result: vault_commands::GetResult) -> vault_commands::GetResul
         vault_commands::GetResult::Entry { path, mut entry } => {
             for (name, value) in entry.data.iter_mut() {
                 if write_commands::sensitive_field(name) {
-                    *value = masked();
+                    *value.expose_secret_mut() = masked();
                 }
             }
             vault_commands::GetResult::Entry { path, entry }
@@ -6451,7 +6451,7 @@ mod mask_sensitive_tests {
     #[test]
     fn structured_get_masks_sensitive_fields() {
         let entry = symvault_store::Entry {
-            data: BTreeMap::from([
+            data: symvault_store::EntryData::from([
                 ("username".to_owned(), serde_json::json!("alice")),
                 ("password".to_owned(), serde_json::json!("s3cret")),
                 ("api_token".to_owned(), serde_json::json!("t0k")),
@@ -6764,11 +6764,11 @@ mod get_clipboard_wiring_tests {
                 .unwrap();
             replayed += 1;
             negative_zero += usize::from(name.ends_with("_negative_zero"));
-            let text = crate::run_commands::format_go_value(&value);
+            let text = crate::run_commands::format_go_value(value.expose_secret());
             if name.starts_with("copy_") {
                 let outcome = run(
                     vault.path(),
-                    field("value", value),
+                    field("value", value.expose_secret().clone()),
                     "text",
                     false,
                     true,
@@ -6783,7 +6783,7 @@ mod get_clipboard_wiring_tests {
             } else if name.starts_with("print_") {
                 let outcome = run(
                     vault.path(),
-                    field("value", value),
+                    field("value", value.expose_secret().clone()),
                     "text",
                     false,
                     false,
@@ -6873,12 +6873,12 @@ mod get_clipboard_wiring_tests {
                 .data
                 .remove("value")
                 .unwrap();
-            let json_text = serde_json::to_string(&value).unwrap();
+            let json_text = serde_json::to_string(value.expose_secret()).unwrap();
             assert_eq!(json_text == go_text, json_equal, "{name}: JSON text");
             differs_from_json_text += usize::from(json_text != go_text);
             let outcome = run(
                 vault.path(),
-                field("value", value),
+                field("value", value.expose_secret().clone()),
                 "text",
                 false,
                 true,
@@ -6942,7 +6942,10 @@ mod get_clipboard_wiring_tests {
             .data
             .remove("value")
             .unwrap();
-        assert_eq!(crate::run_commands::format_go_value(&decoded), "-0");
+        assert_eq!(
+            crate::run_commands::format_go_value(decoded.expose_secret()),
+            "-0"
+        );
     }
 
     #[test]

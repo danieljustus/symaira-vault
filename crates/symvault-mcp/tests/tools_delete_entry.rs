@@ -209,7 +209,7 @@ fn write_synthetic_vault() -> (
             "github",
             &Entry {
                 path: "github".into(),
-                data,
+                data: data.into(),
                 metadata: EntryMetadata {
                     created: "2026-01-01T00:00:00Z".into(),
                     updated: "2026-01-01T00:00:00Z".into(),

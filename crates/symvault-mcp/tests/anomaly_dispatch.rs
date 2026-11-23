@@ -14,6 +14,7 @@ use symvault_mcp::anomaly::AnomalyClock;
 use symvault_mcp::store_adapter::{ApprovalSeam, StoreReadOnlyRuntime};
 use symvault_mcp::{ProtocolHandler, ReadOnlyRuntimeConfig, read_only_tool_names, run_stream};
 use symvault_platform::approval::{ApprovalRequest, ApprovalResult};
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store, audit::RotationConfig};
 use tempfile::TempDir;
 use time::{OffsetDateTime, UtcOffset};
@@ -136,7 +137,7 @@ fn session_with_sink(options: Options, sink: Option<symvault_mcp::anomaly::WarnS
                 path,
                 &Entry {
                     path: path.into(),
-                    data: BTreeMap::from([
+                    data: EntryData::from([
                         ("username".into(), json!("fixture-user")),
                         ("password".into(), json!("StrongP@ssw0rd123")),
                     ]),

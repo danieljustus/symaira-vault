@@ -94,7 +94,7 @@ fn write_vault() -> (TempDir, Identity) {
                 path,
                 &Entry {
                     path: path.into(),
-                    data,
+                    data: data.into(),
                     ..Entry::default()
                 },
                 &identity,

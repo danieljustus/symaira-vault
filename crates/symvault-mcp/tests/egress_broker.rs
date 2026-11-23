@@ -1,7 +1,6 @@
 //! Real encrypted entries, TCP/TLS peers and service cancellation; no network mocks.
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -13,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use symvault_mcp::broker::{EgressBroker, EgressOptions};
+use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
 
 fn vault(root: &std::path::Path) -> (symvault_crypto::Identity, Store) {
@@ -30,7 +30,7 @@ fn vault(root: &std::path::Path) -> (symvault_crypto::Identity, Store) {
         .write_entry(
             "fixture",
             &Entry {
-                data: BTreeMap::from([
+                data: EntryData::from([
                     ("credential".into(), json!("public-fixture-secret-9f31")),
                     ("username".into(), json!("public-fixture-user")),
                     (
@@ -475,7 +475,7 @@ fn egress_template_selection_limits_injection_to_the_named_templates() {
             .write_entry(
                 name,
                 &Entry {
-                    data: BTreeMap::from([("credential".into(), json!(token))]),
+                    data: EntryData::from([("credential".into(), json!(token))]),
                     ..Entry::default()
                 },
                 &identity,

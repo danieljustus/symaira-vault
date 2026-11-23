@@ -200,7 +200,7 @@ fn run_case(fixture: &Fixture, case: &Case) {
         &fixture.vault.entry,
         &Entry {
             path: fixture.vault.entry.clone(),
-            data: fixture.vault.data.clone(),
+            data: fixture.vault.data.clone().into(),
             ..Entry::default()
         },
         &identity,

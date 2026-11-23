@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, fs};
 use symvault_core::{config::Config, session::MemoryKeyring};
 use symvault_crypto::generate_identity;
 use symvault_mcp::handle_line;
+use symvault_store::EntryData;
 use symvault_store::{Entry, EntryMetadata, Store};
 
 const FIXTURE_DARWIN: &str = include_str!("../../../testdata/port/mcp/authz-matrix.json");
@@ -336,7 +337,7 @@ fn replay(goos: &str, fixture_text: &str) {
                 "public/fixture",
                 &Entry {
                     path: "public/fixture".into(),
-                    data: BTreeMap::from([
+                    data: EntryData::from([
                         ("username".into(), json!("public-fixture-user")),
                         ("password".into(), json!("public-mcp-secret-6af2")),
                         (
