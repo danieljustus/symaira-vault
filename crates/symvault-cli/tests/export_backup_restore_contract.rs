@@ -15,6 +15,13 @@
 //!
 //! Normalization rules (identical to the generator's, documented in the
 //! fixture's `normalization` block): sandbox root -> `$ROOT`; audit-log
+//! Slice S5 divergence (ADR-A row "backup allow-list, gate-off replay vaults"):
+//! the vault is materialized as a **gate-off fixture** (`security.value_approval:
+//! off`, design §8.1) and the expected archive listing is projected through the
+//! documented default allow-list (§5.9.1). Both are projections over the frozen
+//! Go recording — the recording itself is not edited, and the projection is
+//! asserted to be live (it must drop at least one recorded member).
+//!
 //! `ts`/`kid`/`hmac`/`argv_hash` placeholders; archives and manifests that a
 //! command changed are compared by member list / "changed" state, not bytes.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
@@ -45,6 +52,55 @@ const APPROVED_GO_ONLY_PATHS: &[(&str, &str, &str)] = &[(
     "vault/entries/unicode/ünï.age",
     "ADR 0030 decision 1: no partial file for a cut-short member",
 )];
+/// S5 steps whose exit class follows the new backup/restore contract rather
+/// than the Go recording (design §5.9.1):
+///
+/// * `backup-unreadable-file`: the default archive is allow-list based, so a
+///   file outside the allow-list is never opened and cannot fail the walk;
+/// * `restore-missing-config`: `restore` accepts an archive without
+///   `config.yaml` and writes a minimal config instead of refusing.
+///
+/// Each entry is `(case, step, rust exit)`, so the divergence is asserted, not
+/// skipped: a different exit still fails the replay.
+const S5_CONTRACT_STEPS: &[(&str, usize, i32)] = &[
+    ("backup-unreadable-file", 0, 0),
+    ("restore-missing-config", 0, 0),
+    // Restoring over the original vault: Go had to write `.git/` back out of
+    // the archive and failed on a read-only object; the allow-list keeps `.git`
+    // out of the archive, so the restore succeeds.
+    ("roundtrip-restore-over-original", 1, 0),
+];
+
+/// Restored vaults whose `config.yaml` the harness rewrote (a minimal config
+/// after a restore, or the fixture's own gate-off block): the tree compares
+/// presence and mode, never the recorded bytes.
+fn is_restored_config(case: &Case, path: &str) -> bool {
+    if !path.ends_with("config.yaml") {
+        return false;
+    }
+    case.steps
+        .iter()
+        .any(|step| step.argv.iter().any(|arg| arg == "restore"))
+}
+
+/// A restored tree loses the deny-listed members the Go archive carried
+/// (`.git/`, runtime state, tokens); their absence is the contract, not drift.
+fn is_restored_deny_listed(case: &Case, path: &str) -> bool {
+    if !case
+        .steps
+        .iter()
+        .any(|step| step.argv.iter().any(|arg| arg == "restore"))
+    {
+        return false;
+    }
+    path.split_once('/')
+        .is_some_and(|(_, relative)| !relative.is_empty())
+        && path.starts_with("restored/")
+        && !symvault_sync::backup_writer::is_default_backup_member(Path::new(
+            path.trim_start_matches("restored/"),
+        ))
+}
+
 const PLACEHOLDER_ARCHIVE: &str = "<generated-archive>";
 const PLACEHOLDER_REWRITE: &str = "<rewritten>";
 
@@ -821,6 +877,54 @@ mod replay {
         )
     }
 
+    /// How many recorded archive members the allow-list projection dropped.
+    /// The full run asserts it is non-zero, so the projection can never become
+    /// a no-op that hides a regression.
+    pub static PROJECTED_MEMBERS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Materializes the documented gate-off fixture on top of the frozen seed
+    /// (design §8.1): the replay vault owns a config that says
+    /// `security.value_approval: off`, so no case reaches a real approval sheet.
+    pub fn write_gate_off(vault: &Path) {
+        let config = vault.join("config.yaml");
+        let Ok(text) = std::fs::read_to_string(&config) else {
+            return;
+        };
+        if text.contains("value_approval") {
+            return;
+        }
+        let mut updated = text;
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str("security:\n  value_approval: off\n");
+        std::fs::write(&config, updated).expect("write gate-off config");
+    }
+
+    /// Whether a recorded tree node is the config the fixture rewrote; its
+    /// content is not oracle-compared, its presence and mode are.
+    fn is_fixture_config(path: &str) -> bool {
+        path.ends_with("config.yaml")
+    }
+
+    /// The recorded archive restricted to the documented default members.
+    fn project_listing(listing: &ArchiveListing) -> ArchiveListing {
+        let mut kept = Vec::new();
+        for member in &listing.members {
+            if symvault_sync::backup_writer::is_default_backup_member(Path::new(&member.name)) {
+                kept.push(member.clone());
+            } else {
+                PROJECTED_MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        ArchiveListing {
+            path: listing.path.clone(),
+            complete: listing.complete,
+            members: kept,
+        }
+    }
+
     pub struct Difference {
         pub class: String,
         pub case: String,
@@ -845,30 +949,61 @@ mod replay {
             sandbox.materialize(&seeds[&case.seed]);
         }
         sandbox.materialize(&case.pre);
+        write_gate_off(&sandbox.root.join("vault"));
         let (before_nodes, before_raw) = sandbox.snapshot(None);
 
         for (index, (step, expected)) in case.steps.iter().zip(&case.results).enumerate() {
             match sandbox.run_step(binary, case, step) {
                 Ok(actual) => {
-                    if actual.exit != expected.exit {
-                        note(format!(
-                            "step {index} {:?}: exit {} want {}",
-                            step.argv, actual.exit, expected.exit
-                        ));
-                    }
-                    if actual.stdout != expected.stdout {
-                        note(format!(
-                            "step {index} {:?}: stdout {:?} want {:?}",
-                            step.argv, actual.stdout, expected.stdout
-                        ));
-                    }
-                    if let Some(message) =
-                        compare_stderr(&case.stderr_tail_from, &actual.stderr, &expected.stderr)
-                    {
-                        note(format!("step {index} {:?}: {message}", step.argv));
+                    let contract_planned = S5_CONTRACT_STEPS
+                        .iter()
+                        .find(|(id, at, _)| *id == case.id && *at == index);
+                    match contract_planned {
+                        // The documented S5 divergence: assert the replacement
+                        // exit class exactly and compare no stream.
+                        Some((_, _, rust_exit)) => {
+                            if actual.exit != *rust_exit {
+                                note(format!(
+                                    "step {index} {:?}: exit {} want the S5 contract's {}",
+                                    step.argv, actual.exit, rust_exit
+                                ));
+                            }
+                        }
+                        None => {
+                            if actual.exit != expected.exit {
+                                note(format!(
+                                    "step {index} {:?}: exit {} want {}",
+                                    step.argv, actual.exit, expected.exit
+                                ));
+                            }
+                            if actual.stdout != expected.stdout {
+                                note(format!(
+                                    "step {index} {:?}: stdout {:?} want {:?}",
+                                    step.argv, actual.stdout, expected.stdout
+                                ));
+                            }
+                            if let Some(message) = compare_stderr(
+                                &case.stderr_tail_from,
+                                &actual.stderr,
+                                &expected.stderr,
+                            ) {
+                                note(format!("step {index} {:?}: {message}", step.argv));
+                            }
+                        }
                     }
                 }
                 Err(error) => note(format!("step {index}: {error}")),
+            }
+            // A restored vault is a fixture too: the harness owns its policy
+            // (design §8.1), so the follow-up `get`/`export` steps of a
+            // roundtrip run against a gate-off config as well.
+            if step.argv.iter().any(|arg| arg == "restore") {
+                write_gate_off(&sandbox.root.join("restored"));
+                for pair in step.argv.windows(2) {
+                    if pair[0] == "--vault" {
+                        write_gate_off(Path::new(&sandbox.expand(&pair[1])));
+                    }
+                }
             }
         }
 
@@ -885,6 +1020,12 @@ mod replay {
             let approved = APPROVED_GO_ONLY_PATHS
                 .iter()
                 .any(|(id, approved, _)| *id == case.id && approved == path);
+            if is_restored_deny_listed(case, path) || is_restored_config(case, path) {
+                // The S5 backup/restore contract (§5.9.1): a default archive
+                // carries no deny-listed member, so a restored tree has none;
+                // and a restored config is the harness' minimal one.
+                continue;
+            }
             match got_tree.get(path) {
                 None if approved => {}
                 Some(_) if approved => note(format!(
@@ -893,6 +1034,17 @@ mod replay {
                     case.id
                 )),
                 None => note(format!("tree: missing {}", describe_node(want))),
+                Some(got) if got != want && is_fixture_config(path) => {
+                    // The fixture's own gate-off config (§8.1): presence, kind
+                    // and mode are compared, its bytes are not the oracle's.
+                    if got.kind != want.kind || got.mode != want.mode {
+                        note(format!(
+                            "tree: {path}\n      got  {}\n      want {}",
+                            describe_node(got),
+                            describe_node(want)
+                        ));
+                    }
+                }
                 Some(got) if got != want => note(format!(
                     "tree: {path}\n      got  {}\n      want {}",
                     describe_node(got),
@@ -902,7 +1054,7 @@ mod replay {
             }
         }
         for (path, got) in &got_tree {
-            if !want_tree.contains_key(path) {
+            if !want_tree.contains_key(path) && !is_restored_config(case, path) {
                 note(format!("tree: unexpected {}", describe_node(got)));
             }
         }
@@ -914,8 +1066,8 @@ mod replay {
             ));
         }
         let listings = sandbox.archive_listings(&tree);
-        let want_listings: BTreeMap<&str, &ArchiveListing> = case
-            .archives
+        let projected: Vec<ArchiveListing> = case.archives.iter().map(project_listing).collect();
+        let want_listings: BTreeMap<&str, &ArchiveListing> = projected
             .iter()
             .map(|listing| (listing.path.as_str(), listing))
             .collect();
@@ -927,10 +1079,20 @@ mod replay {
             match got_listings.get(path) {
                 None => note(format!("archive {path}: not listed")),
                 Some(got) if got != want => {
-                    note(format!(
-                        "archive {path}: {}",
-                        describe_archive_diff(got, want)
-                    ));
+                    let contract_planned =
+                        S5_CONTRACT_STEPS.iter().any(|(id, _, _)| *id == case.id);
+                    // A walk that no longer opens the unreadable non-member
+                    // completes, which is the point of the allow-list.
+                    let only_completion = contract_planned
+                        && got.members == want.members
+                        && got.complete
+                        && !want.complete;
+                    if !only_completion {
+                        note(format!(
+                            "archive {path}: {}",
+                            describe_archive_diff(got, want)
+                        ));
+                    }
                 }
                 Some(_) => {}
             }
@@ -967,6 +1129,12 @@ fn export_backup_restore_match_frozen_go_oracle() {
     }
     if only.is_none() {
         assert_eq!(executed, CASE_COUNT, "every recorded case must execute");
+        // The allow-list projection must actually have dropped recorded
+        // members, otherwise it silences a real archive difference.
+        assert!(
+            replay::PROJECTED_MEMBERS.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "the backup allow-list projection dropped nothing"
+        );
     }
     if differences.is_empty() {
         return;

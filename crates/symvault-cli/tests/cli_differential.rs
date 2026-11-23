@@ -1,5 +1,8 @@
+#[path = "support/gate_off.rs"]
+mod gate_off;
 #[path = "common/go_oracle.rs"]
 mod go_oracle;
+
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
@@ -241,6 +244,9 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
     });
     assert_success(&rust_init, "Rust init");
     assert_initialized(&rust_root);
+    // Gate-off fixture vault (design §8.1): `get` is a value read.
+    assert!(gate_off::apply(&rust_root));
+    gate_off::assert_gate_off(&rust_root);
 
     let go_recipients_list = run(
         &go_binary,
@@ -990,6 +996,10 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
         &home,
     );
     assert_success(&rust_restore, "Rust restore of Go backup");
+    // The restored archive carries the Go vault configuration, so the gate-off
+    // fixture marker has to be reinstated before the value reads below.
+    assert!(gate_off::apply(&rust_restore_root));
+    gate_off::assert_gate_off(&rust_restore_root);
     let rust_get_restored = run(
         &rust_binary,
         &[
@@ -1104,6 +1114,9 @@ fn import_quarantine_matches_pinned_go_cli_batch_contract() {
         });
         assert_success(&output, "initialize quarantine differential vault");
     }
+    // Gate-off fixture vault (design §8.1) for the read-back of the entry.
+    assert!(gate_off::apply(&rust_root));
+    gate_off::assert_gate_off(&rust_root);
 
     let args = [
         "import",
@@ -1286,6 +1299,9 @@ fn add_noninteractive_matches_go_and_preserves_existing_entries() {
         )
     });
     assert_success(&init, "Rust init for add differential");
+    // Gate-off fixture vault (design §8.1).
+    assert!(gate_off::apply(&root));
+    gate_off::assert_gate_off(&root);
 
     let go_explicit = run(
         &go_binary,
@@ -1842,6 +1858,9 @@ fn file_add_get_roundtrip_matches_go_cli() {
         )
     });
     assert_success(&init, "Rust init for file differential");
+    // Gate-off fixture vault (design §8.1).
+    assert!(gate_off::apply(&root));
+    gate_off::assert_gate_off(&root);
 
     let go_add = run(
         &go_binary,
@@ -2102,6 +2121,9 @@ fn file_use_materializes_and_cleans_attachment_like_go_cli() {
         )
     });
     assert_success(&init, "Rust init for file use differential");
+    // Gate-off fixture vault (design §8.1).
+    assert!(gate_off::apply(&root));
+    gate_off::assert_gate_off(&root);
     let add = run(
         &go_binary,
         &[
@@ -2480,6 +2502,9 @@ fn get_flags_parity_matches_go() {
         )
     });
     assert_success(&init, "Rust init for get flags parity");
+    // Gate-off fixture vault (design §8.1).
+    assert!(gate_off::apply(&root));
+    gate_off::assert_gate_off(&root);
 
     let add = run(
         &rust_binary,
@@ -2646,6 +2671,8 @@ fn set_totp_flags_parity_matches_go() {
             run(&rust_binary, &["init", "--auth", "passphrase"], root, home)
         });
         assert_success(&init, "init for set totp");
+        // Gate-off fixture vault (design §8.1).
+        assert!(gate_off::apply(root));
     }
 
     let secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";

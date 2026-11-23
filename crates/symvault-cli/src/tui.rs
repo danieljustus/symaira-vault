@@ -24,9 +24,12 @@ use std::{
     },
     time::Duration,
 };
+use symvault_core::gate::GateOperation;
 use symvault_core::platform::Clipboard;
 use symvault_crypto::Identity;
-use symvault_store::{Entry, EntryMetadata, Store};
+use symvault_store::{Entry, EntryMetadata, MetadataView, Store};
+
+use crate::value_gate::{ApprovalRequest, ValueApproval};
 use zeroize::{Zeroize, Zeroizing};
 
 const KEYBINDINGS: &[(&str, &str)] = &[
@@ -121,7 +124,12 @@ pub(crate) fn auto_clear_seconds(configured: Option<i64>) -> u64 {
         .unwrap_or(30)
 }
 
-pub fn run(root: &Path, identity: &Identity) -> Result<(), String> {
+pub fn run(
+    root: &Path,
+    store: &Store,
+    identity: &Identity,
+    approval: &dyn ValueApproval,
+) -> Result<(), String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("ui requires an interactive terminal".into());
     }
@@ -129,7 +137,13 @@ pub fn run(root: &Path, identity: &Identity) -> Result<(), String> {
         symvault_core::config::Config::load(root.join("config.yaml")).map_err(|e| e.to_string())?;
     let ttl = auto_clear_seconds(config.clipboard.as_ref().map(|c| c.auto_clear_duration));
     let clipboard = symvault_platform::native_text_clipboard();
-    let mut model = Model::new(root, identity, clipboard, Duration::from_secs(ttl))?;
+    let mut model = Model::new(
+        store,
+        identity,
+        approval,
+        clipboard,
+        Duration::from_secs(ttl),
+    )?;
     let stopping = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
     install_signals(&stopping, &interrupted, model.clipboard.handle())?;
@@ -167,6 +181,7 @@ pub fn run(root: &Path, identity: &Identity) -> Result<(), String> {
                         crate::edit_commands::edit(
                             root,
                             identity,
+                            approval,
                             &crate::edit_commands::EditOptions {
                                 path: path.clone(),
                                 editor: String::new(),
@@ -283,12 +298,18 @@ fn erase(value: &mut Value) {
 }
 
 struct Model<'a> {
-    store: Store,
+    store: &'a Store,
     identity: &'a Identity,
     entries: Vec<String>,
     filtered: Vec<String>,
     selected: usize,
-    detail: Option<SecretEntry>,
+    /// The value-free field list of the selected entry (design §7.3): the pane
+    /// never holds a value until the person approves one.
+    detail: Option<MetadataView>,
+    /// The decrypted snapshot of a reveal that was approved with `tui_display`;
+    /// dropped (and wiped) when the reveal is toggled off or the selection moves.
+    values: Option<SecretEntry>,
+    approval: &'a dyn ValueApproval,
     cache: BTreeMap<String, (EntryMetadata, String)>,
     mode: Mode,
     input: String,
@@ -304,12 +325,12 @@ struct Model<'a> {
 }
 impl<'a> Model<'a> {
     fn new(
-        root: &Path,
+        store: &'a Store,
         identity: &'a Identity,
+        approval: &'a dyn ValueApproval,
         clipboard: Arc<dyn Clipboard>,
         clipboard_ttl: Duration,
     ) -> Result<Self, String> {
-        let store = Store::open_with_legacy_migration(root, identity).map_err(|e| e.to_string())?;
         let mut model = Self {
             store,
             identity,
@@ -317,6 +338,8 @@ impl<'a> Model<'a> {
             filtered: vec![],
             selected: 0,
             detail: None,
+            values: None,
+            approval,
             cache: BTreeMap::new(),
             mode: Mode::Normal,
             input: String::new(),
@@ -432,15 +455,55 @@ impl<'a> Model<'a> {
     }
     fn load(&mut self) {
         self.detail = None;
+        // Moving the selection drops (and wipes) any approved reveal: a reveal
+        // is per entry and per approval, never a cached capability (§5.1).
+        self.values = None;
+        self.revealed = false;
         if let Some(path) = self.path() {
-            match self.store.read_session(self.identity).get(path) {
-                Ok(entry) => self.detail = Some(SecretEntry(entry)),
+            match self.store.read_session(self.identity).metadata(path) {
+                Ok(view) => self.detail = Some(view),
                 Err(error) => {
                     self.status = format!(
                         "Could not read entry: {}",
                         terminal_text(&error.to_string())
                     )
                 }
+            }
+        }
+    }
+
+    /// `r`: reveal the selected entry's fields, or mask them again.
+    ///
+    /// One `tui_display` approval per reveal (design §7.3); the decrypted
+    /// snapshot is wiped when the reveal ends, the selection moves or the model
+    /// is dropped. The pane holds nothing to show before the grant.
+    fn toggle_reveal(&mut self) {
+        if self.revealed {
+            self.revealed = false;
+            self.values = None;
+            return;
+        }
+        let Some(path) = self.path().map(str::to_owned) else {
+            return;
+        };
+        let request = ApprovalRequest::single(GateOperation::TuiDisplay, &path)
+            .path(&path)
+            .reason("details pane");
+        if let Err(error) = self.approval.authorize(&request) {
+            let vault = self.store.root();
+            self.status = terminal_text(&crate::value_gate::refusal_message(error, vault));
+            return;
+        }
+        match self.store.read_session(self.identity).get(&path) {
+            Ok(entry) => {
+                self.values = Some(SecretEntry(entry));
+                self.revealed = true;
+            }
+            Err(error) => {
+                self.status = format!(
+                    "Could not read entry: {}",
+                    terminal_text(&error.to_string())
+                )
             }
         }
     }
@@ -473,10 +536,11 @@ impl<'a> Model<'a> {
                             new_entry: false,
                         };
                     }
+                    // The store is a shared read handle; deletes go through it.
                     match self.store.delete_entry_with_identity(&path, self.identity) {
                         Ok(()) => {
                             crate::write_commands::auto_commit(
-                                &self.store,
+                                self.store,
                                 self.identity,
                                 &path,
                                 "Delete",
@@ -579,7 +643,7 @@ impl<'a> Model<'a> {
         match key.code {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('?') => self.help = !self.help,
-            KeyCode::Char('r') => self.revealed = !self.revealed,
+            KeyCode::Char('r') => self.toggle_reveal(),
             KeyCode::Char('/') => {
                 self.mode = Mode::Name;
                 self.input = self.name_query.clone();
@@ -632,6 +696,16 @@ impl<'a> Model<'a> {
         let Some(path) = self.path().map(str::to_owned) else {
             return;
         };
+        // One `tui_copy` approval per copy (design §7.3); a reveal that is
+        // already on screen does not stand in for it.
+        let request = ApprovalRequest::single(GateOperation::TuiCopy, &path)
+            .path(&path)
+            .reason("copy from details pane");
+        if let Err(error) = self.approval.authorize(&request) {
+            let vault = self.store.root();
+            self.status = terminal_text(&crate::value_gate::refusal_message(error, vault));
+            return;
+        }
         let entry = match self.store.read_session(self.identity).get(&path) {
             Ok(e) => SecretEntry(e),
             Err(_) => {
@@ -714,23 +788,28 @@ impl<'a> Model<'a> {
         });
         frame.render_stateful_widget(list, panes[0], &mut state);
         let mut details = Zeroizing::new(String::new());
-        if let Some(entry) = &self.detail {
-            details.push_str(&format!(
-                "Updated: {}\n\n",
-                terminal_text(&entry.0.metadata.updated)
-            ));
+        if let Some(view) = &self.detail {
+            details.push_str(&format!("Updated: {}\n\n", terminal_text(view.updated())));
             let rows = usize::from(panes[1].height.saturating_sub(6).max(1));
-            for (index, (name, value)) in entry.0.data.iter().enumerate() {
+            let revealed = self.values.as_ref().filter(|_| self.revealed);
+            for (index, field) in view.fields().iter().enumerate() {
                 if index >= rows {
                     details.push_str("...\n");
                     break;
                 }
-                let text = if !self.revealed && sensitive(name) {
-                    Zeroizing::new("••••".into())
-                } else {
-                    Zeroizing::new(terminal_text(&crate::run_commands::format_go_value(
-                        value.expose_secret(),
-                    )))
+                let name = field.name();
+                // Deny by default: every field is masked, whether its name
+                // looks sensitive or not (design §7.3, D10 — `username` and
+                // `url` are values too).
+                let text = match revealed.and_then(|entry| {
+                    entry.0.data.get(name).map(|value| {
+                        Zeroizing::new(terminal_text(&crate::run_commands::format_go_value(
+                            value.expose_secret(),
+                        )))
+                    })
+                }) {
+                    Some(text) => text,
+                    None => Zeroizing::new("••••".into()),
                 };
                 details.push_str(&format!("{}: {}\n", terminal_text(name), *text));
             }
@@ -779,14 +858,6 @@ impl Drop for Model<'_> {
     fn drop(&mut self) {
         self.clear_clipboard();
     }
-}
-fn sensitive(name: &str) -> bool {
-    let name = name.to_lowercase();
-    [
-        "pass", "secret", "token", "key", "otp", "pin", "backup", "seed",
-    ]
-    .iter()
-    .any(|s| name.contains(s))
 }
 // Release site: the TUI copy action puts one value on the pasteboard.
 fn copy_field(data: &symvault_store::EntryData) -> Option<(&str, &Value)> {
@@ -875,6 +946,7 @@ fn terminal_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value_gate::VaultApproval;
     use ratatui::backend::TestBackend;
     use std::{fs, sync::Mutex};
     #[derive(Default)]
@@ -893,6 +965,25 @@ mod tests {
             Ok(())
         }
     }
+    /// The gate-off fixture switch (design §8.1): a vault whose own config sets
+    /// `security.value_approval: off`. No test can reach a real LA sheet, and
+    /// no feature flag exists.
+    fn gate_off(root: &Path) {
+        fs::write(
+            root.join("config.yaml"),
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+        )
+        .unwrap();
+    }
+
+    fn open_store(root: &Path, id: &Identity) -> Store {
+        Store::open(
+            symvault_store::data_safety::test_support_pre_marked(root),
+            id,
+        )
+        .unwrap()
+    }
+
     fn fixture() -> (tempfile::TempDir, Identity) {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("entries")).unwrap();
@@ -945,15 +1036,21 @@ mod tests {
     #[test]
     fn encrypted_browser_masks_sensitive_values_until_explicit_reveal() {
         let (root, id) = fixture();
+        gate_off(root.path());
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
         let mut m = Model::new(
-            root.path(),
+            &store,
             &id,
+            &approval,
             Arc::new(TestClipboard::default()),
             Duration::from_secs(30),
         )
         .unwrap();
         let view = screen(&m);
-        assert!(view.contains("public-user"));
+        // Deny by default: even `username`, which used to be shown, is a value
+        // (design §7.3, D10). The pane says which fields exist and nothing more.
+        assert!(!view.contains("public-user"), "{view}");
         assert!(view.contains("••••"));
         assert!(!view.contains("canary-"));
         m.key(key('r'));
@@ -964,9 +1061,13 @@ mod tests {
     #[test]
     fn browser_filters_navigation_and_canceled_delete_preserve_encrypted_entries() {
         let (root, id) = fixture();
+        gate_off(root.path());
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
         let mut m = Model::new(
-            root.path(),
+            &store,
             &id,
+            &approval,
             Arc::new(TestClipboard::default()),
             Duration::from_secs(30),
         )
@@ -990,9 +1091,13 @@ mod tests {
     #[test]
     fn successful_copy_owns_ttl_and_quit_cleanup_even_with_disabled_timer() {
         let (root, id) = fixture();
+        gate_off(root.path());
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
         let clipboard = Arc::new(TestClipboard::default());
         {
-            let mut m = Model::new(root.path(), &id, clipboard.clone(), Duration::ZERO).unwrap();
+            let mut m =
+                Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
             m.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
             assert_eq!(clipboard.values.lock().unwrap()[0], b"canary-alpha/login");
             assert!(m.clipboard.take_clear_result().is_none());
@@ -1003,8 +1108,9 @@ mod tests {
             &Vec::<u8>::new()
         );
         let mut m = Model::new(
-            root.path(),
+            &store,
             &id,
+            &approval,
             clipboard.clone(),
             Duration::from_millis(5),
         )
@@ -1063,6 +1169,9 @@ mod tests {
         let failures = recorded["failures"].as_array().unwrap();
         assert_eq!(failures.len(), 18);
         let (root, id) = fixture();
+        gate_off(root.path());
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
         let mut kinds = [0, 0, 0];
         for case in failures {
             let name = case["name"].as_str().unwrap();
@@ -1075,7 +1184,8 @@ mod tests {
                         clear_error: None,
                     });
                     let mut m =
-                        Model::new(root.path(), &id, clipboard, Duration::from_secs(30)).unwrap();
+                        Model::new(&store, &id, &approval, clipboard, Duration::from_secs(30))
+                            .unwrap();
                     m.copy_selected();
                     assert_eq!(m.status, expected, "{name}");
                     kinds[0] += 1;
@@ -1086,7 +1196,8 @@ mod tests {
                         clear_error: Some(cause),
                     });
                     let mut m =
-                        Model::new(root.path(), &id, clipboard, Duration::from_millis(5)).unwrap();
+                        Model::new(&store, &id, &approval, clipboard, Duration::from_millis(5))
+                            .unwrap();
                     m.copy_selected();
                     let deadline = std::time::Instant::now() + Duration::from_secs(30);
                     while m.status != expected && std::time::Instant::now() < deadline {
@@ -1101,7 +1212,8 @@ mod tests {
                         set_error: None,
                         clear_error: Some(cause),
                     });
-                    let mut m = Model::new(root.path(), &id, clipboard, Duration::ZERO).unwrap();
+                    let mut m =
+                        Model::new(&store, &id, &approval, clipboard, Duration::ZERO).unwrap();
                     m.copy_selected();
                     m.clear_clipboard();
                     assert_eq!(m.status, expected, "{name}");
@@ -1127,19 +1239,7 @@ mod tests {
         }
     }
     #[test]
-    fn all_sensitive_fields_and_terminal_escape_surfaces_remain_masked() {
-        for name in [
-            "Password",
-            "secret_value",
-            "TOKEN",
-            "api_key",
-            "totp_seed",
-            "pin",
-            "backup_code",
-        ] {
-            assert!(sensitive(name));
-        }
-        assert!(!sensitive("username"));
+    fn terminal_escape_surfaces_remain_stripped_and_copy_prefers_the_password() {
         assert_eq!(
             terminal_text("a\x1b[2Jb\x1b]8;;https://bad\x07c\x1b]8;;\x1b\\\x00"),
             "abc"
@@ -1151,12 +1251,65 @@ mod tests {
         ]);
         assert_eq!(copy_field(&data.into()).unwrap().0, "password");
     }
+
+    /// T-A7 (design §7.3, D10): every details-pane value is masked by default —
+    /// `username` and `url` included — and only an approved reveal shows one.
+    #[test]
+    fn every_field_is_masked_until_an_approved_reveal() {
+        let (root, id) = fixture();
+        gate_off(root.path());
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
+        let mut m = Model::new(
+            &store,
+            &id,
+            &approval,
+            Arc::new(TestClipboard::default()),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let view = screen(&m);
+        assert!(!view.contains("public-user"), "{view}");
+        assert!(!view.contains("canary-"), "{view}");
+        assert!(view.contains("username"));
+        assert!(view.contains("password"));
+        // One approved reveal shows the fields; toggling again masks them.
+        m.key(key('r'));
+        assert!(screen(&m).contains("canary-alpha/login"));
+        assert!(screen(&m).contains("public-user"));
+        m.key(key('r'));
+        assert!(!screen(&m).contains("canary-"));
+    }
+
+    /// A `required` gate with no usable approver refuses the reveal and keeps
+    /// the pane masked; nothing is decrypted into the model.
+    #[test]
+    fn a_required_gate_refuses_the_reveal_without_a_sheet() {
+        let (root, id) = fixture();
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
+        let mut m = Model::new(
+            &store,
+            &id,
+            &approval,
+            Arc::new(TestClipboard::default()),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        m.key(key('r'));
+        assert!(m.values.is_none());
+        assert!(m.status.contains("needs approval"), "{}", m.status);
+        assert!(!screen(&m).contains("canary-"));
+    }
     #[test]
     fn updated_sort_compares_instants_and_generator_does_not_write_entry() {
         assert!(parsed_time("2026-10-04T10:00:00+02:00") < parsed_time("2026-10-04T09:00:00Z"));
         let (root, id) = fixture();
+        gate_off(root.path());
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
         let clipboard = Arc::new(TestClipboard::default());
-        let mut m = Model::new(root.path(), &id, clipboard.clone(), Duration::ZERO).unwrap();
+        let mut m = Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
         let before = m.store.get("alpha/login", &id).unwrap();
         m.key(key('g'));
         m.key(key('8'));
@@ -1194,9 +1347,18 @@ mod tests {
     #[test]
     fn armed_signal_clear_follows_the_copy_lifetime() {
         let (root, id) = fixture();
+        gate_off(root.path());
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
         let clipboard = Arc::new(TestClipboard::default());
-        let mut m =
-            Model::new(root.path(), &id, clipboard.clone(), Duration::from_secs(30)).unwrap();
+        let mut m = Model::new(
+            &store,
+            &id,
+            &approval,
+            clipboard.clone(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
         let handle = m.clipboard.handle();
         assert!(!handle.clear_if_armed(), "nothing copied yet");
         m.copy_selected();
@@ -1219,7 +1381,8 @@ mod tests {
             "nothing held"
         );
 
-        let mut kept = Model::new(root.path(), &id, clipboard.clone(), Duration::ZERO).unwrap();
+        let mut kept =
+            Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
         let handle = kept.clipboard.handle();
         kept.copy_selected();
         assert!(!handle.clear_if_armed(), "no timer, no Go subscription");
@@ -1252,10 +1415,14 @@ mod tests {
             };
             let events = std::path::PathBuf::from(env::var("SYMVAULT_UI_SIGNAL_EVENTS").unwrap());
             let (root, id) = fixture();
+            gate_off(root.path());
+            let store = open_store(root.path(), &id);
+            let approval = VaultApproval::new(root.path(), &store, &id);
             let ttl = Duration::from_secs(ttl.parse().unwrap());
             let mut m = Model::new(
-                root.path(),
+                &store,
                 &id,
+                &approval,
                 Arc::new(EventClipboard(events.clone())),
                 ttl,
             )

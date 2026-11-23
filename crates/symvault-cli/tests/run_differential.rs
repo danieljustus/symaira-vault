@@ -1,7 +1,10 @@
 #![cfg(unix)]
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
 #[path = "common/go_oracle.rs"]
 mod go_oracle;
+
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
@@ -158,6 +161,9 @@ fn run_matches_go_for_secret_env_file_passthrough_pattern_and_exit() {
         )
     });
     assert_success(&init, "Rust init");
+    // Gate-off fixture vault (design §8.1): `edit`/`run` release values.
+    assert!(gate_off::apply(&root));
+    gate_off::assert_gate_off(&root);
 
     let set = run(
         &go_binary,

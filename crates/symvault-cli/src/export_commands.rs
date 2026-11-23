@@ -107,19 +107,23 @@ pub fn render(
 }
 
 /// Runs export after the dispatcher has supplied the security-sensitive
-/// callbacks. `confirm` is called before `unlock`, and `audit` is called only
+/// callbacks. `confirm` is called before `unlock`, `authorize` after the entry
+/// list is known and before the first value is read (slice S5: one `export`
+/// approval over the whole vault, design §5.6), and `audit` is called only
 /// after successful output. Audit failure follows Go: it is reported as a
 /// warning and does not discard an already completed export.
-pub fn run_export<Confirm, Unlock, Audit>(
+pub fn run_export<Confirm, Unlock, Authorize, Audit>(
     vault: &Path,
     options: &ExportOptions,
     confirm: Confirm,
     unlock: Unlock,
+    authorize: Authorize,
     audit: Audit,
 ) -> Result<ExportResult, String>
 where
     Confirm: FnOnce() -> Result<bool, String>,
     Unlock: FnOnce() -> Result<Identity, String>,
+    Authorize: FnOnce(&symvault_store::Store, &Identity, &[String]) -> Result<(), String>,
     Audit: FnOnce(&Path, usize) -> Result<(), String>,
 {
     const WARNING: &str =
@@ -151,6 +155,9 @@ where
             canceled: false,
         });
     }
+    // The approval covers every entry in scope; the gate re-hashes them after
+    // the grant and refuses with `entry_changed` on any drift (§5.6).
+    authorize(&store, &identity, &paths)?;
     // Go creates (and truncates) the output file before it reads a single
     // entry, so a failing read leaves an empty file behind.
     let mut sink = open_output(options.output.as_deref())?;

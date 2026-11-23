@@ -120,6 +120,10 @@ use symvault_platform::OsKeyring;
 use symvault_sync::{CommitOptions, GitError, GitRepository, GoTime};
 use zeroize::Zeroizing;
 
+// The gate seam's trait: `authorize` is a trait method, so the commands below
+// need it in scope (slice S5).
+use value_gate::ValueApproval as _;
+
 const VERSION: &str = match option_env!("SYMVAULT_VERSION") {
     Some(version) => version,
     None => "dev",
@@ -1459,8 +1463,13 @@ fn run_cli() -> ExitCode {
                     let root = resolve_vault(cli.vault.as_deref(), cli._profile.as_deref())?;
                     require_initialized(&root)?;
                     let identity = device::unlock_vault(&root)?;
+                    let store = symvault_store::Store::open_with_legacy_migration(&root, &identity)
+                        .map_err(|error| error.to_string())?;
+                    // The details pane and the copy action need an approval
+                    // (design §7.3); `VaultApproval` is that seam.
+                    let approval = value_gate::VaultApproval::new(&root, &store, &identity);
                     // Go prints a failed `ui` twice (cobra, then `ExecuteRoot`).
-                    tui::run(&root, &identity).map_err(|error| {
+                    tui::run(&root, &store, &identity, &approval).map_err(|error| {
                         if error == tui::INTERRUPTED_MESSAGE {
                             reported(1, &error, None)
                         } else {
@@ -1580,9 +1589,12 @@ fn run_cli() -> ExitCode {
                 let vault = resolve_vault(cli.vault.as_deref(), cli._profile.as_deref())?;
                 require_initialized(&vault)?;
                 let identity = device::unlock_vault(&vault)?;
+                let store = symvault_store::Store::open_with_legacy_migration(&vault, &identity)
+                    .map_err(|error| error.to_string())?;
                 edit_commands::edit(
                     &vault,
                     &identity,
+                    &value_gate::VaultApproval::new(&vault, &store, &identity),
                     &edit_commands::EditOptions {
                         path: name.clone(),
                         editor: editor.unwrap_or_default(),
@@ -1843,6 +1855,45 @@ fn run_cli() -> ExitCode {
                 let store = symvault_store::Store::open_with_legacy_migration(&root, &identity)
                     .map_err(|error| error.to_string())?;
                 let reader = store.read_session(&identity);
+                // The gate runs before any reference is resolved (design §5.6:
+                // "all resolved refs and argv hash"); one approval covers this
+                // whole `run`.
+                let mappings = run_commands::parse_reference_mappings(&env, &env_file)?;
+                if !mappings.is_empty() {
+                    let mut targets: Vec<String> = Vec::new();
+                    for mapping in &mappings {
+                        let candidates =
+                            run_commands::candidate_paths(&store, &identity, &mapping.reference)?;
+                        if candidates.is_empty() {
+                            return Err(format!("secret ref not found: {}", mapping.reference));
+                        }
+                        for candidate in candidates {
+                            if !targets.contains(&candidate) {
+                                targets.push(candidate);
+                            }
+                        }
+                    }
+                    let mut request = value_gate::ApprovalRequest::many(
+                        symvault_core::gate::GateOperation::Run,
+                        targets.clone(),
+                    )
+                    .statement("argv", command.join("\u{0}").into_bytes())
+                    .statement(
+                        "env",
+                        mappings
+                            .iter()
+                            .map(|mapping| mapping.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\u{0}")
+                            .into_bytes(),
+                    );
+                    if let Some(first) = targets.first() {
+                        request = request.path(first).reason("run");
+                    }
+                    let _approved = value_gate::VaultApproval::new(&root, &store, &identity)
+                        .authorize(&request)
+                        .map_err(|error| value_gate::gate_failure(&root, error))?;
+                }
                 let environment =
                     run_commands::build_secret_environment(&env, &env_file, |reference| {
                         let resolved =
@@ -1916,6 +1967,8 @@ fn run_cli() -> ExitCode {
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
                 && !error.starts_with(READ_PASSPHRASE_PREFIX)
+                // A gate refusal printed its own sentence (slice S5).
+                && !error.starts_with(REPORTED_PREFIX)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -1949,6 +2002,8 @@ fn run_cli() -> ExitCode {
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
                 && !error.starts_with(READ_PASSPHRASE_PREFIX)
+                // A gate refusal printed its own sentence (slice S5).
+                && !error.starts_with(REPORTED_PREFIX)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2982,16 +3037,24 @@ fn run_cli() -> ExitCode {
                 ConfigCommand::Validate { .. } => unreachable!("handled by the arm above"),
             };
             let result = match operation {
-                ConfigOperation::Get { key } => config::get(
-                    &path,
-                    &key,
-                    if cli.json {
-                        "json"
-                    } else {
-                        cli.output.as_deref().unwrap_or("text")
-                    },
-                    cli.quiet,
-                ),
+                ConfigOperation::Get { key } => {
+                    let gate_dir = path
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    let approval = value_gate::FileSubjectApproval::new(gate_dir);
+                    config::get(
+                        &path,
+                        &key,
+                        if cli.json {
+                            "json"
+                        } else {
+                            cli.output.as_deref().unwrap_or("text")
+                        },
+                        cli.quiet,
+                        &approval,
+                    )
+                }
                 ConfigOperation::List => config::list(&path, cli.quiet),
                 ConfigOperation::Set { key, value } => config::set(&path, &key, &value, cli.quiet),
             };
@@ -3000,6 +3063,14 @@ fn run_cli() -> ExitCode {
                 Err(config::ConfigFailure::Plain(error)) => {
                     let _ = writeln!(io::stderr(), "Error: {error}");
                     ExitCode::from(6)
+                }
+                Err(config::ConfigFailure::Gate(error)) => {
+                    // The sentence and the exit class were already written.
+                    let code = error
+                        .strip_prefix(REPORTED_PREFIX)
+                        .and_then(|code| code.parse().ok())
+                        .unwrap_or(5);
+                    ExitCode::from(code)
                 }
                 Err(config::ConfigFailure::GoConfigBytes(error)) => {
                     print_error_bytes_like_go(&error);
@@ -3660,6 +3731,41 @@ fn run_file(
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
         let identity = device::unlock_vault(&vault)?;
+        // `file get` and `file use` release an attachment: one approval per
+        // command, before the entry is decrypted (design §5.1 `file_export` /
+        // `file_use`). The manifest binds the entry named by the query; a field
+        // the query does not name is resolved after the grant (§5.6).
+        let attachment_gate = |query: &str,
+                               field: &str,
+                               operation: symvault_core::gate::GateOperation|
+         -> Result<(), String> {
+            let (path, embedded_field) = file_commands::split_path_field(query);
+            let field = if embedded_field.is_empty() {
+                field.to_owned()
+            } else {
+                embedded_field
+            };
+            let store = symvault_store::Store::open_with_legacy_migration(&vault, &identity)
+                .map_err(|error| error.to_string())?;
+            // A path with no ciphertext is a read failure, not an approval
+            // request: report it in the reader's own words so the arm's
+            // existing mapping keeps Go's exit class (`not found`, 2).
+            if store
+                .ciphertext(&path, &identity)
+                .map_err(|error| error.to_string())?
+                .is_none()
+            {
+                return Err(format!("cannot read entry: entry not found: {path}"));
+            }
+            let mut request = value_gate::ApprovalRequest::single(operation, &path).path(&path);
+            if !field.is_empty() {
+                request = request.field(&field);
+            }
+            value_gate::VaultApproval::new(&vault, &store, &identity)
+                .authorize(&request)
+                .map(|_approved| ())
+                .map_err(|error| value_gate::gate_failure(&vault, error))
+        };
         match command {
             FileCommand::Add {
                 path,
@@ -3694,16 +3800,23 @@ fn run_file(
             }
             FileCommand::Get { query, field, out } => {
                 let output = PathBuf::from(out.ok_or_else(|| "--out is required".to_owned())?);
-                let result = file_commands::get(
-                    &vault,
-                    &identity,
-                    &file_commands::GetOptions {
-                        query,
-                        field: field.unwrap_or_default(),
-                        output,
-                    },
-                )
-                .map_err(report_file_error)?;
+                let result = match attachment_gate(
+                    &query,
+                    field.as_deref().unwrap_or_default(),
+                    symvault_core::gate::GateOperation::FileExport,
+                ) {
+                    Ok(()) => file_commands::get(
+                        &vault,
+                        &identity,
+                        &file_commands::GetOptions {
+                            query,
+                            field: field.unwrap_or_default(),
+                            output,
+                        },
+                    )
+                    .map_err(report_file_error),
+                    Err(error) => Err(report_file_error(error)),
+                }?;
                 // The attachment left as a plaintext file (F1 item e).
                 emit_exposure_audit(&vault, &result.path, &result.field);
                 if !quiet {
@@ -3730,17 +3843,25 @@ fn run_file(
                     .flatten();
                 // Kept for the exposure-audit row: `UseOptions` consumes them.
                 let (audit_path, audit_field) = (query.clone(), field.clone().unwrap_or_default());
-                let result = file_commands::use_attachment(
-                    &vault,
-                    &identity,
-                    &file_commands::UseOptions {
-                        query,
-                        field: field.unwrap_or_default(),
-                        as_name: as_name.unwrap_or_default(),
-                        timeout,
-                        command,
-                    },
+                let gate = attachment_gate(
+                    &query,
+                    field.as_deref().unwrap_or_default(),
+                    symvault_core::gate::GateOperation::FileUse,
                 );
+                let result = match gate {
+                    Err(error) => Err(error),
+                    Ok(()) => file_commands::use_attachment(
+                        &vault,
+                        &identity,
+                        &file_commands::UseOptions {
+                            query,
+                            field: field.unwrap_or_default(),
+                            as_name: as_name.unwrap_or_default(),
+                            timeout,
+                            command,
+                        },
+                    ),
+                };
                 let result = match result {
                     Err(error) if error.starts_with("cannot read entry: entry not found: ") => {
                         return Err(reported(
@@ -3928,10 +4049,65 @@ fn run_get(
         // stdin is not a terminal.
         let identity =
             device::unlock_vault_for_transport(&vault, io::IsTerminal::is_terminal(&io::stdin()))?;
+        let store = symvault_store::Store::open_with_legacy_migration(&vault, &identity)
+            .map_err(|error| format!("cannot open vault: {error}"))?;
+        let reader = store.read_session(&identity);
+        // The gate runs before the first decrypt (§5.1, §6.2). `--quiet` and
+        // masked structured output release nothing, so they need no approval;
+        // every other shape (text, `--print`, the clipboard route, and the
+        // length/digest/metadata projections, which are value-derived) does.
+        let format = if json { "json" } else { output };
+        let masked_output = matches!(format, "json" | "yaml") && !print;
+        let releases = !quiet && (!masked_output || length || digest || metadata);
+        // Resolution is path-only and needs no decrypt, so it runs for every
+        // shape: even masked output must not learn which entries contain a
+        // value (that is `find --scope values`, §6.8).
+        let (path, field) =
+            resolve_get_target(&store, &identity, query, length || digest || metadata)?;
+        // Go checks the projection's field requirement before it looks anything
+        // up, so a query without a resolvable `path.field` is exit 9 even when
+        // neither the path nor the entry exists.
+        if (length || digest || metadata) && field.is_none() {
+            return Err(reported(
+                9,
+                "field is required for --length, --digest, or --metadata",
+                None,
+            ));
+        }
+        let approved = if releases {
+            let operation = if field.is_some() {
+                symvault_core::gate::GateOperation::Reveal
+            } else {
+                symvault_core::gate::GateOperation::RevealEntry
+            };
+            let mut request = value_gate::ApprovalRequest::single(operation, &path).path(&path);
+            if let Some(field) = field.as_deref() {
+                request = request.field(field);
+            }
+            Some(
+                value_gate::VaultApproval::new(&vault, &store, &identity)
+                    .authorize(&request)
+                    .map_err(|error| value_gate::gate_failure(&vault, error))?,
+            )
+        } else {
+            None
+        };
         if length || digest || metadata {
             // Go demands an exact `path.field` before it searches anything.
-            let value = match vault_commands::exact_field(&vault, &identity, query)? {
-                Some(vault_commands::GetResult::Field { value, .. }) => value,
+            let (target_path, target_field) = match field.as_deref() {
+                Some(field) => (path.as_str(), Some(field)),
+                None => {
+                    return Err(reported(
+                        9,
+                        "field is required for --length, --digest, or --metadata",
+                        None,
+                    ));
+                }
+            };
+            let value = match vault_commands::read_target(&reader, target_path, target_field)
+                .map_err(report_get_error)?
+            {
+                vault_commands::GetResult::Field { value, .. } => value,
                 _ => {
                     return Err(reported(
                         9,
@@ -3976,9 +4152,39 @@ fn run_get(
             }
             return Ok(());
         }
-        let result = match search_commands::get_or_search(&vault, &identity, query) {
-            Ok(result) => result,
-            Err(error) => return Err(report_get_error(error)),
+        let result = {
+            if let Some(call) = approved.as_ref() {
+                // The ciphertext that is about to be decrypted must be the one
+                // the manifest hashed for the prompt (§5.6): a path that was
+                // approved as absent must still be absent, a path that was
+                // approved with a token must still hash to that token.
+                let current = entry_bytes(&store, &identity, &path)?;
+                let unchanged = match (call.version_of(&path), current.as_deref()) {
+                    (Some(token), Some(bytes)) => {
+                        token == symvault_core::gate::VersionToken::from_ciphertext(bytes)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !unchanged {
+                    return Err(reported(
+                        1,
+                        "entry changed while approval was pending",
+                        None,
+                    ));
+                }
+            }
+            vault_commands::read_target(&reader, &path, field.as_deref()).map_err(|error| {
+                match error {
+                    // Go reports a miss through the query the caller typed, so
+                    // `get a/b.pass` that splits into `a/b` + `pass` names the
+                    // whole query, not the entry it resolved.
+                    vault_commands::GetError::NotFound(_) if path != query => {
+                        report_get_error(vault_commands::GetError::NotFound(query.to_owned()))
+                    }
+                    other => report_get_error(other),
+                }
+            })?
         };
         // Exposure audit (F1 item e): every branch that lets a plaintext value
         // out of the vault records it, not only `--print`. Masked structured
@@ -3987,7 +4193,6 @@ fn run_get(
             vault_commands::GetResult::Entry { path, .. } => (path.clone(), String::new()),
             vault_commands::GetResult::Field { path, field, .. } => (path.clone(), field.clone()),
         };
-        let format = if json { "json" } else { output };
         let clipboard = symvault_platform::get_clipboard::native_get_clipboard();
         let clock = symvault_platform::get_clipboard::RealClock::with_termination_signals();
         let environment = GetEnvironment {
@@ -4013,6 +4218,79 @@ fn run_get(
         Ok(())
     })();
     finish_vault_result_doubled_exit3(result)
+}
+
+/// The entry one `get` query names, resolved **without decrypting** (design
+/// §5.6: the manifest is built from ciphertext and a field's existence is
+/// checked after the grant).
+///
+/// The rules are Go's: `path.field` wins when `path` exists, an exact path
+/// comes next, and only when neither exists does the substring search run —
+/// over entry *paths* only, because matching a value would be a value read
+/// before the approval (§6.8 moves value search to `find --scope values`).
+fn resolve_get_target(
+    store: &symvault_store::Store,
+    identity: &symvault_crypto::Identity,
+    query: &str,
+    projection: bool,
+) -> Result<(String, Option<String>), String> {
+    // An empty query is an invalid path in Go, not a search for everything.
+    if query.trim().is_empty() {
+        return Err(report_get_error(vault_commands::GetError::InvalidPath(
+            query.to_owned(),
+        )));
+    }
+    let exact_field = query.rfind('.').filter(|index| *index > 0);
+    if let Some(index) = exact_field {
+        let candidate = &query[..index];
+        if entry_bytes(store, identity, candidate)?.is_some() {
+            let field = &query[index + 1..];
+            return Ok((
+                candidate.to_owned(),
+                (!field.is_empty()).then(|| field.to_owned()),
+            ));
+        }
+    }
+    // Go's value projections (`--length`, `--digest`, `--metadata`) demand an
+    // exact `path.field` before any lookup: an unresolved query is reported as
+    // "field is required" (9), never as a miss or an ambiguous search.
+    if projection {
+        return Ok((query.to_owned(), None));
+    }
+    if entry_bytes(store, identity, query)?.is_some() {
+        return Ok((query.to_owned(), None));
+    }
+    let needle = symvault_core::go_to_lower(query);
+    let matches: Vec<String> = store
+        .list(identity)
+        .map_err(|error| format!("search entry: {error}"))?
+        .into_iter()
+        .filter(|path| symvault_core::go_to_lower(path).contains(&needle))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(report_get_error(vault_commands::GetError::NotFound(
+            query.to_owned(),
+        ))),
+        [single] => Ok((single.clone(), None)),
+        _ => Err(report_get_error(vault_commands::GetError::Ambiguous {
+            query: query.to_owned(),
+            paths: matches,
+        })),
+    }
+}
+
+/// The ciphertext of one entry, `None` when it does not exist. A refused path
+/// is `None` too: the caller then reports `not found`, as Go does.
+fn entry_bytes(
+    store: &symvault_store::Store,
+    identity: &symvault_crypto::Identity,
+    path: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    match store.ciphertext(path, identity) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.is_resource_failure() => Err(error.to_string()),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Go's failure shapes of `get`: a miss is a `not found` (2) with the `find`
@@ -4367,6 +4645,10 @@ fn finish_execution_result(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            // A gate refusal carries its exit class (§6.6) and printed itself.
+            if let Some(code) = error.strip_prefix(REPORTED_PREFIX) {
+                return ExitCode::from(code.parse().unwrap_or(1));
+            }
             if let Some(code) = report_failed_passphrase_read(&error, false) {
                 return code;
             }
@@ -4685,6 +4967,11 @@ fn finish_go_command_result(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            // A gate refusal already printed its §5.3 sentence and carries its
+            // exit class (slice S5: `export` on a `required` gate exits 5).
+            if let Some(code) = error.strip_prefix(REPORTED_PREFIX) {
+                return ExitCode::from(code.parse().unwrap_or(1));
+            }
             if let Some(code) = report_failed_passphrase_read(&error, false) {
                 return code;
             }
@@ -4768,6 +5055,16 @@ fn run_export(
             || {
                 require_initialized(&vault)?;
                 device::unlock_vault(&vault)
+            },
+            |store, identity, _paths| {
+                let request = value_gate::ApprovalRequest::all_entries(
+                    symvault_core::gate::GateOperation::Export,
+                )
+                .reason("export");
+                value_gate::VaultApproval::new(&vault, store, identity)
+                    .authorize(&request)
+                    .map(|_approved| ())
+                    .map_err(|error| value_gate::gate_failure(&vault, error))
             },
             |root, _entries| {
                 let runtime = runtime_session_manager();

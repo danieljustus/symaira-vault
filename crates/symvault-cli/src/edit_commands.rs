@@ -14,9 +14,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use symvault_core::gate::GateOperation;
 use symvault_crypto::Identity;
 use symvault_store::{Entry, StoreError};
 use symvault_sync::{GoTime, safeio};
+
+use crate::value_gate::{ApprovalRequest, ValueApproval};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_EDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -33,9 +36,33 @@ pub struct EditResult {
 }
 
 /// Edits an existing entry with an external editor and persists the result.
-pub fn edit(root: &Path, identity: &Identity, options: &EditOptions) -> Result<EditResult, String> {
+///
+/// Slice S5: one `edit` approval covers the entry before it is decrypted, so
+/// the editor never receives values that were not approved (design §5.1,
+/// §3.4). `approval` is the gate seam; the `add` path has no stored value to
+/// approve and does not take one.
+pub fn edit(
+    root: &Path,
+    identity: &Identity,
+    approval: &dyn ValueApproval,
+    options: &EditOptions,
+) -> Result<EditResult, String> {
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| error.to_string())?;
+    // Ciphertext presence decides "not found" before the prompt, so a typo does
+    // not cost an approval.
+    let exists = store
+        .ciphertext(&options.path, identity)
+        .map_err(|error| format!("cannot read entry {}: {error}", options.path))?;
+    if exists.is_none() {
+        return Err(format!("entry not found: {}", options.path));
+    }
+    let request = ApprovalRequest::single(GateOperation::Edit, &options.path)
+        .path(&options.path)
+        .reason("edit");
+    let _approved = approval
+        .authorize(&request)
+        .map_err(|error| crate::value_gate::gate_failure(root, error))?;
     let entry = store
         .get(&options.path, identity)
         .map_err(|error| match error {

@@ -252,8 +252,14 @@ pub fn exact_field(
 }
 
 /// Resolves a `path.field` query or an exact entry path. A miss is
-/// [`GetError::NotFound`]; `search_commands::get_or_search` adds Go's substring
-/// search fallback on top of it.
+/// [`GetError::NotFound`].
+///
+/// The command no longer uses this path: slice S5 resolves the target from
+/// ciphertext presence (`Store::ciphertext`) and reads through
+/// [`read_target`], so nothing is decrypted before the approval. Kept because
+/// the module's integration tests exercise the store-level contract.
+// The integration tests include this file without the binary that calls it.
+#[allow(dead_code)]
 pub fn get(root: &Path, identity: &Identity, query: &str) -> Result<GetResult, GetError> {
     let store = open_vault(root, identity).map_err(GetError::Other)?;
     let reader = store.read_session(identity);
@@ -270,6 +276,37 @@ pub fn get_exact(root: &Path, identity: &Identity, path: &str) -> Result<GetResu
     let store = open_vault(root, identity).map_err(GetError::Other)?;
     let reader = store.read_session(identity);
     read_exact(&reader, path)
+}
+
+/// Reads one entry, or one named field of it, from an opened session.
+///
+/// This is the release-side half of `get` (slice S5): the caller has already
+/// obtained an `ApprovedCall` for this exact path, so this function decrypts and
+/// nothing else. A missing field is [`GetError::NotFound`], which is what Go's
+/// exact-`path.field` probe reports after its fallback fails.
+// The integration tests include this file without the binary that calls it.
+#[allow(dead_code)]
+pub fn read_target(
+    reader: &symvault_store::ReadSession<'_>,
+    path: &str,
+    field: Option<&str>,
+) -> Result<GetResult, GetError> {
+    let result = read_exact(reader, path)?;
+    let Some(field) = field.filter(|field| !field.is_empty()) else {
+        return Ok(result);
+    };
+    match result {
+        GetResult::Entry { entry, .. } => match entry.data.get(field) {
+            // Release site: `get` returns the value to its caller.
+            Some(value) => Ok(GetResult::Field {
+                path: path.to_owned(),
+                field: field.to_owned(),
+                value: value.expose_secret().clone(),
+            }),
+            None => Err(GetError::NotFound(path.to_owned())),
+        },
+        other => Ok(other),
+    }
 }
 
 fn read_exact(reader: &symvault_store::ReadSession<'_>, path: &str) -> Result<GetResult, GetError> {

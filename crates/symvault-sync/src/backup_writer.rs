@@ -15,6 +15,40 @@ use std::{
 };
 use tar::{Builder, EntryType, Header};
 
+/// Which vault paths an archive may contain (design §5.9.1, D11).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackupMembers {
+    /// Every regular file under the vault root, as Go's `admin.CreateBackup`
+    /// walks it. The pre-mutation data-safety copy uses this: a rollback must
+    /// be able to restore `config.yaml` and everything else it replaced.
+    All,
+    /// The documented allow-list only: `identity.age`, `entries/**`,
+    /// the store manifest and `versions/**`, `templates/**`. No `config.yaml`,
+    /// no `mcp-token*`/`mcp-tokens.json`, no runtime state, no locks, no logs,
+    /// no `.git/`.
+    DefaultAllowList,
+}
+
+/// The default backup member rule (design §5.9.1).
+///
+/// The archive is allow-list based: a path is included only when its first
+/// component is one of the documented members. A leading directory member
+/// (`entries`, `versions`, `templates`) includes the whole subtree; the deny
+/// list of the design is therefore structural, not a name filter that a new
+/// file could dodge.
+#[must_use]
+pub fn is_default_backup_member(relative: &Path) -> bool {
+    let text = relative.to_string_lossy().replace('\\', "/");
+    let text = text.trim_start_matches("./").trim_matches('/');
+    if text.is_empty() {
+        return true;
+    }
+    matches!(
+        text.split('/').next().unwrap_or(text),
+        "identity.age" | "manifest.age" | "entries" | "versions" | "templates"
+    )
+}
+
 /// `backup` command semantics: a `.tar.gz` suffix is appended when missing and
 /// failures read `backup failed: ...`.
 ///
@@ -26,8 +60,13 @@ pub fn backup(root: &Path, destination: &Path, exclude_git: bool) -> Result<Path
         destination.push(".tar.gz");
     }
     let destination = PathBuf::from(destination);
-    create_backup(root, &destination, exclude_git)
-        .map_err(|error| format!("backup failed: {error}"))?;
+    create_backup_with(
+        root,
+        &destination,
+        exclude_git,
+        BackupMembers::DefaultAllowList,
+    )
+    .map_err(|error| format!("backup failed: {error}"))?;
     Ok(destination)
 }
 
@@ -128,6 +167,16 @@ fn make_private_dir(path: &Path) -> io::Result<()> {
 }
 
 pub fn create_backup(vault: &Path, archive_path: &Path, exclude_git: bool) -> Result<(), String> {
+    create_backup_with(vault, archive_path, exclude_git, BackupMembers::All)
+}
+
+/// The writer with an explicit member rule.
+pub fn create_backup_with(
+    vault: &Path,
+    archive_path: &Path,
+    exclude_git: bool,
+    members: BackupMembers,
+) -> Result<(), String> {
     go_mkdir_all(&go_dir(archive_path)).map_err(|(path, reason)| {
         format!(
             "create backup directory: mkdir {}: {reason}",
@@ -170,7 +219,7 @@ pub fn create_backup(vault: &Path, archive_path: &Path, exclude_git: bool) -> Re
             archive::go_reason(&error)
         )),
         Ok(meta) if meta.file_type().is_symlink() => Ok(()),
-        Ok(_) => walk(vault, vault, exclude_git, &mut builder),
+        Ok(_) => walk(vault, vault, exclude_git, members, &mut builder),
     };
     // Go's deferred closers: the footer only when no entry is left unfinished,
     // then the gzip trailer; their errors are not reported.
@@ -192,6 +241,7 @@ fn walk(
     root: &Path,
     dir: &Path,
     exclude_git: bool,
+    members: BackupMembers,
     builder: &mut Builder<Gate>,
 ) -> Result<(), String> {
     let open_error =
@@ -211,11 +261,23 @@ fn walk(
         }
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let excluded = exclude_git && relative.as_os_str().as_encoded_bytes().starts_with(b".git");
-        if !excluded {
+        let member = match members {
+            BackupMembers::All => true,
+            BackupMembers::DefaultAllowList => is_default_backup_member(relative),
+        };
+        if !excluded && member {
             append_member(builder, &path, relative, &meta)?;
         }
         if meta.is_dir() {
-            walk(root, &path, exclude_git, builder)?;
+            // A directory outside the allow-list cannot contain a member (its
+            // first component is the member name), so it is not descended into.
+            let descend = match members {
+                BackupMembers::All => true,
+                BackupMembers::DefaultAllowList => is_default_backup_member(relative),
+            };
+            if descend {
+                walk(root, &path, exclude_git, members, builder)?;
+            }
         }
     }
     Ok(())

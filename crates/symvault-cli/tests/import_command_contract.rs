@@ -28,11 +28,19 @@
 //! Streams are compared as raw bytes. Go echoes an entry path that is not valid
 //! UTF-8 unchanged, so such a stream is recorded as `stdout_b64`/`stderr_b64`
 //! (authoritative when present; the text field is only a readable copy).
+//!
+//! Slice S5 divergence: a case whose post steps release values runs against a
+//! gate-off fixture vault (`security.value_approval: off`, design §8.1). The
+//! corpus itself is untouched; the switch lives in the vault, which is the
+//! only place a policy can live (§5.2).
 //! A case with platform `darwin` depends on macOS refusing non-UTF-8 file
 //! names and runs on macOS only (Linux creates such a file; see ADR 0030).
 //!
 //! Post commands compare stdout and exit status only (export stderr carries a
 //! wall-clock log line in the oracle).
+
+#[path = "support/gate_off.rs"]
+mod gate_off;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -448,6 +456,15 @@ fn run_case(binary: &str, case: &Case) -> Vec<String> {
             ));
             return problems;
         }
+    }
+    // Gate-off fixture (design §8.1) for the post steps of a value command.
+    if case
+        .post
+        .iter()
+        .any(|post| gate_off::releases_a_value(&post.argv))
+        && gate_off::apply(&sandbox.vault)
+    {
+        gate_off::assert_gate_off(&sandbox.vault);
     }
     let output = sandbox.run(binary, &case.argv);
     let exit = exit_code(&output);

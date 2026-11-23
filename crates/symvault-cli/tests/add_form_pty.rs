@@ -7,6 +7,9 @@
 #![cfg(unix)]
 #![allow(unsafe_code)]
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
@@ -70,6 +73,8 @@ fn init_vault() -> test_temp_root::TempRoot {
         "init failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Gate-off fixture (design §8.1): the PTY flow reads the entry back.
+    assert!(gate_off::apply(&root.join("h/.data/symaira-vault")));
     root
 }
 

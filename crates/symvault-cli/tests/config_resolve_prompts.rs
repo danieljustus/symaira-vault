@@ -19,6 +19,9 @@
 //! `get`/`mcp serve --stdio`); this file adds the answers and the other
 //! commands.
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
@@ -141,6 +144,28 @@ fn normalize_root(root: &Path, raw: &str) -> String {
     text
 }
 
+/// The gate-off block this harness writes for a value command (design §8.1);
+/// it is stripped from the compared `config.yaml` again, so the recorded bytes
+/// keep their meaning. Go's save re-renders the document, so the block may come
+/// back with the file's own indentation.
+fn strip_gate_off(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_key = false;
+    for line in text.lines() {
+        if pending_key && line.trim() == "value_approval: off" {
+            pending_key = false;
+            continue;
+        }
+        pending_key = line.trim() == "security:";
+        if pending_key {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 struct Run {
     code: i32,
     stdout: String,
@@ -166,6 +191,12 @@ fn run(case: &Case, seed: &[SeedFile]) -> Run {
         .find(|entry| entry.kind == "file" && entry.path.ends_with("/config.yaml"))
         .map(|entry| root.join(&entry.path))
         .expect("seed holds a config.yaml");
+    if gate_off::releases_a_value(&case.args) {
+        // Gate-off fixture (design §8.1): the run itself is what is recorded.
+        assert!(gate_off::apply(
+            config_path.parent().expect("config parent")
+        ));
+    }
     let mut command = Command::new(env!("CARGO_BIN_EXE_symvault"));
     command
         .env_clear()
@@ -272,7 +303,7 @@ fn native_cli_matches_go_scripted_config_prompt_answers() {
         );
         check(
             "config.yaml after",
-            &run.config_after,
+            &strip_gate_off(&run.config_after),
             &fixture.configs[case.config_after_id],
         );
     }

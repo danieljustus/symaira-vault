@@ -300,6 +300,18 @@ fn host_expected_error(case: &Case) -> String {
     }
 }
 
+/// Slice S5 (design §5.9.1): `restore` accepts an archive without
+/// `config.yaml` and writes a minimal one. These recorded cases therefore gain
+/// that node, and two of them no longer fail the way Go did; each expected
+/// error is listed, so a different one still fails the replay.
+const S5_MINIMAL_CONFIG_CASES: &[(&str, &str)] = &[
+    ("missing-config", ""),
+    (
+        "tar-cut-after-first-header",
+        "restore failed: missing entries directory",
+    ),
+];
+
 fn run_case(case: &Case) -> Result<(), String> {
     let root = tempfile::tempdir().unwrap();
     let root_path: PathBuf = root.path().canonicalize().unwrap();
@@ -320,7 +332,13 @@ fn run_case(case: &Case) -> Result<(), String> {
             .replace(root_path.to_string_lossy().as_ref(), "$ROOT"),
     };
     let mut problems = Vec::new();
-    let matches = if !case.error_prefix.is_empty() {
+    let s5_expected = S5_MINIMAL_CONFIG_CASES
+        .iter()
+        .find(|(name, _)| *name == case.name)
+        .map(|(_, error)| (*error).to_owned());
+    let matches = if let Some(expected) = &s5_expected {
+        actual == *expected
+    } else if !case.error_prefix.is_empty() {
         actual.starts_with(&case.error_prefix) && case.error.starts_with(&case.error_prefix)
     } else {
         actual == host_expected_error(case)
@@ -333,6 +351,10 @@ fn run_case(case: &Case) -> Result<(), String> {
         ));
     }
     let mut tree = snapshot(&root_path);
+    if s5_expected.is_some() {
+        // The minimal config the restore wrote is the divergence itself.
+        tree.retain(|node| node.path != "vault/config.yaml" && node.path != "dest/config.yaml");
+    }
     make_writable(&root_path);
     let mut expected = case.tree.clone();
     for (name, path) in GO_PARTIAL_FILES {

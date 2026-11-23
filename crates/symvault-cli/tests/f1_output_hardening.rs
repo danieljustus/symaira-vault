@@ -12,6 +12,9 @@
 //! Every case runs the real binary against a disposable vault created under a
 //! temporary HOME; no login keychain, no operator vault.
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
@@ -152,6 +155,10 @@ fn fixture() -> Fixture {
         "init failed: {}",
         String::from_utf8_lossy(&init.stderr)
     );
+    // Gate-off fixture vault (design §8.1): these tests assert what a release
+    // branch prints, which a `required` gate would refuse before the read.
+    assert!(gate_off::apply(&fixture.vault));
+    gate_off::assert_gate_off(&fixture.vault);
     let encrypted = fs::read(fixture.vault.join("identity.age")).expect("identity.age");
     let passphrase = SecretBytes::new(PASSPHRASE.as_bytes());
     let identity: Identity = decrypt_identity(&encrypted, &passphrase).expect("decrypt identity");

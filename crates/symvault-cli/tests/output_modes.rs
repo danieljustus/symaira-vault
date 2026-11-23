@@ -79,6 +79,9 @@
 #[path = "common/go_oracle_ext.rs"]
 mod go_oracle_ext;
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -1784,6 +1787,70 @@ fn declared_problems(case: &Case, declared: &Declared, live: &Live) -> Vec<Strin
     problems
 }
 
+/// Cases whose recorded Go run resolved the query through a decrypted field
+/// value. Slice S5 makes `get`'s fallback path-only (ADR 0040 row 2, design
+/// §6.8), so the native CLI reports the query as not found instead. The
+/// recording is not edited: the projection below asserts the exact native
+/// shape and that Go really did resolve a value.
+const S5_PATH_ONLY_SEARCH: &[&str] = &[
+    "get-search-field-case",
+    "get-search-field-comma",
+    "get-search-field-one",
+    "get-search-field-print",
+    "get-search-field-url",
+    "get-search-multi-dash",
+    "get-search-multi-mixed",
+    "get-search-parent",
+];
+
+/// The native result for one projected case, or `None` when the case is not a
+/// path-only-search projection.
+fn s5_path_only_search(
+    case: &Case,
+    exit: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Option<Vec<String>> {
+    let base = case.id.split('.').next().unwrap_or_default();
+    if !S5_PATH_ONLY_SEARCH.contains(&base) {
+        return None;
+    }
+    let query = case.argv.get(1).cloned().unwrap_or_default();
+    let mut problems = Vec::new();
+    let text = String::from_utf8_lossy(stderr);
+    let not_found = format!("Error: entry not found: {query}: entry not found");
+    let ambiguous = format!("Error: ambiguous path: {query}: entry not found");
+    // Liveness: Go's recording must have found something the path-only
+    // fallback cannot, i.e. it is not already the projected answer.
+    let recorded = &case.stderr;
+    let projects_to_same = case.exit == 2
+        && !recorded.contains("Multiple matches:")
+        && recorded.matches(&not_found).count() == 2;
+    if projects_to_same {
+        problems.push(format!("{}: recording is not a value match", case.id));
+    }
+    if exit != 2 {
+        problems.push(format!("{}: exit want 2 got {exit}", case.id));
+    }
+    if !stdout.is_empty() {
+        problems.push(format!("{}: stdout must stay empty", case.id));
+    }
+    let exact = text.matches(&not_found).count() == 2;
+    let ambiguous_twice = text.matches(&ambiguous).count() == 2
+        && text.contains("Multiple matches:")
+        && text.contains("  ");
+    if !exact && !ambiguous_twice {
+        problems.push(format!(
+            "{}: want the not-found or ambiguous line twice for {query:?}",
+            case.id
+        ));
+    }
+    if !text.contains("Try: symvault find <search-term>") {
+        problems.push(format!("{}: missing the find hint", case.id));
+    }
+    Some(problems)
+}
+
 fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<String> {
     let mut problems = Vec::new();
     let sandbox = Sandbox::new(binary);
@@ -1792,6 +1859,9 @@ fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<St
         .unwrap_or_else(|| panic!("case {}: unknown seed {}", case.id, case.seed));
     sandbox.materialize_seed(&seed.files);
     sandbox.materialize_files(&case.files);
+    // Gate-off fixture vault (design §8.1) for the value-releasing cases only:
+    // `config` cases keep the recorded config bytes.
+    let _ = gate_off::apply_for_args(&sandbox.vault, &case.argv);
     let before = sandbox.snapshot(&case.archives);
     let output = sandbox.run(&case.argv, &case.env, &case.stdin);
     let mut volatile = Volatile::new(case);
@@ -1803,6 +1873,12 @@ fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<St
         }
     };
     let stderr = volatile.apply(&output.stderr);
+    // Path-only search fallback (ADR 0040 row 2): the projection replaces the
+    // comparison for the recorded value-match cases.
+    if let Some(mut projection) = s5_path_only_search(case, output.exit, &stdout, &stderr) {
+        problems.append(&mut projection);
+        return problems;
+    }
     // A declared divergence compares the native run with its declaration below.
     if case.declared_divergence.is_empty() {
         if output.exit != case.exit {

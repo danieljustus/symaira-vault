@@ -22,6 +22,9 @@
 #[path = "common/go_oracle.rs"]
 mod go_oracle;
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -552,6 +555,9 @@ fn bare_dash_get_matches_go_in_the_go_initialized_vault() {
         oracle.seed(label, &[root.path(), home.path()], || {
             go_vault(&oracle, root.path(), home.path(), entries)
         });
+        // Gate-off fixture vault (design §8.1): these cases read values with
+        // `get`, which needs an approval on a `required` gate.
+        assert!(gate_off::apply(root.path()));
         for args in cases {
             let vault = Some((root.path(), true));
             let go = observe(

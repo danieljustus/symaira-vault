@@ -41,6 +41,9 @@
 //! which no scenario creates. The session cache stays in memory because the sandbox
 //! sets `CI=1`, so no run reads or writes the developer's keychain.
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
@@ -823,6 +826,20 @@ fn run_case_full(case: &ScenarioCase, seed: &[SeedFile]) -> RunOutput {
         for entry in &mut seed {
             if entry.kind == "file" && entry.path.ends_with("/config.yaml") {
                 entry.data.push_str(suffix);
+            }
+        }
+    }
+    // Gate-off fixture (design §8.1): a scenario of a value command runs against
+    // a vault whose own config says `value_approval: off`, so the recorded Go
+    // answer for the command itself (not a refusal) stays the expectation.
+    // A config the syntax case deliberately corrupts never parses, so the gate
+    // never runs and the extra block would only move the YAML error line.
+    if suffix != Some(SYNTAX_INVALID_CONFIG_SUFFIX)
+        && gate_off::releases_a_value(&case.observation.args)
+    {
+        for entry in &mut seed {
+            if entry.kind == "file" && entry.path.ends_with("/config.yaml") {
+                entry.data.push_str("\nsecurity:\n  value_approval: off\n");
             }
         }
     }

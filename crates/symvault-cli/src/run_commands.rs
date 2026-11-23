@@ -18,7 +18,6 @@ use std::{
 
 use serde_json::Value;
 use symvault_core::redact::{PatternDetector, ScanOptions, Scanner, redact_known_values};
-#[cfg(test)]
 use symvault_crypto::Identity;
 use symvault_mcp::{CommandExecution, CommandExecutor};
 use symvault_store::{Entry, StoreError};
@@ -142,6 +141,81 @@ pub(crate) struct SecretEnvironment {
     pub(crate) values: BTreeMap<String, String>,
 }
 
+/// One `--env`/`--env-file` mapping, parsed but not resolved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SecretMapping {
+    pub(crate) name: String,
+    pub(crate) reference: String,
+}
+
+/// Parses `--env` and `--env-file` into mappings **without resolving** them.
+///
+/// The value gate needs the reference list before it may decrypt anything
+/// (design §5.6: "all resolved refs and argv hash"), so the parse and the
+/// resolution are separate steps with the same order and duplicate rules as
+/// [`build_secret_environment`].
+pub(crate) fn parse_reference_mappings(
+    env_flags: &[String],
+    env_files: &[PathBuf],
+) -> Result<Vec<SecretMapping>, String> {
+    let mut mappings: Vec<SecretMapping> = Vec::new();
+    for env_flag in env_flags {
+        let (name, reference) = env_flag
+            .split_once('=')
+            .ok_or_else(|| invalid_env_format(env_flag))?;
+        mappings.push(SecretMapping {
+            name: name.to_owned(),
+            reference: reference.to_owned(),
+        });
+    }
+    let mut seen: std::collections::BTreeSet<String> = mappings
+        .iter()
+        .map(|mapping| mapping.name.clone())
+        .collect();
+    for env_file in env_files {
+        for (name, reference) in read_env_file(env_file)? {
+            if !seen.insert(name.clone()) {
+                return Err(format!(
+                    "duplicate env var {name:?}: defined in both --env and --env-file (or in multiple --env-file)"
+                ));
+            }
+            mappings.push(SecretMapping { name, reference });
+        }
+    }
+    Ok(mappings)
+}
+
+/// The entry paths one reference can name, in the order the resolution rule
+/// tests them: the prefix of a dotted reference, then the whole reference
+/// (design §5.6, "both candidates `PATH.FIELD` and `PATH`").
+///
+/// Only existing entries are returned, so an approval never names a path that
+/// is not there; an empty result means the reference cannot resolve.
+pub(crate) fn candidate_paths(
+    store: &symvault_store::Store,
+    identity: &Identity,
+    reference: &str,
+) -> Result<Vec<String>, String> {
+    let exists = |path: &str| -> Result<bool, String> {
+        match store.ciphertext(path, identity) {
+            Ok(bytes) => Ok(bytes.is_some()),
+            Err(error) if error.is_resource_failure() => Err(error.to_string()),
+            Err(_) => Ok(false),
+        }
+    };
+    let mut paths = Vec::new();
+    if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
+        let prefix = &reference[..index];
+        if exists(prefix)? {
+            paths.push(prefix.to_owned());
+        }
+    }
+    if exists(reference)? {
+        paths.push(reference.to_owned());
+    }
+    Ok(paths)
+}
+
 /// Parse and resolve all `--env` and `--env-file` mappings.
 ///
 /// The order mirrors Go's `newRunCmd`: repeated `--env` flags are processed
@@ -157,29 +231,14 @@ pub(crate) fn build_secret_environment<R>(
 where
     R: FnMut(&str) -> Result<String, String>,
 {
+    let mappings = parse_reference_mappings(env_flags, env_files)?;
     let mut environment = SecretEnvironment::default();
-
-    for env_flag in env_flags {
-        let (name, reference) = env_flag
-            .split_once('=')
-            .ok_or_else(|| invalid_env_format(env_flag))?;
-        let value = resolve(reference)?;
-        environment.values.insert(name.to_owned(), value);
+    for mapping in mappings {
+        let value = resolve(&mapping.reference)?;
+        // Repeated `--env` flags keep the last value for a name; the duplicate
+        // check above only rejects a collision between the two sources.
+        environment.values.insert(mapping.name, value);
     }
-
-    for env_file in env_files {
-        let mappings = read_env_file(env_file)?;
-        for (name, reference) in mappings {
-            if environment.values.contains_key(&name) {
-                return Err(format!(
-                    "duplicate env var {name:?}: defined in both --env and --env-file (or in multiple --env-file)"
-                ));
-            }
-            let value = resolve(&reference)?;
-            environment.values.insert(name, value);
-        }
-    }
-
     Ok(environment)
 }
 

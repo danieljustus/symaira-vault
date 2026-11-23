@@ -18,6 +18,9 @@ pub enum ConfigFailure {
     /// The same, for a cause that is not valid UTF-8 (yaml.v3 cuts a value at
     /// seven BYTES, which can split a character).
     GoConfigBytes(Vec<u8>),
+    /// A value-gate refusal whose sentence and exit class were already emitted
+    /// (slice S5: `config get` of a secret-bearing key needs `config_reveal`).
+    Gate(String),
 }
 
 impl From<String> for ConfigFailure {
@@ -124,12 +127,84 @@ fn read_config_file(path: &Path, wrapped: bool) -> Result<Vec<u8>, ConfigFailure
 pub fn list(path: &Path, quiet: bool) -> Result<(), ConfigFailure> {
     let bytes = read_config_file(path, false)?;
     if !quiet {
-        let _ = io::stdout().write_all(&bytes);
+        // Design §5.9.2: `config list` prints a `symvault://` reference as-is
+        // and `***` for any plaintext secret-bearing value; it never reveals.
+        // A config without a secret-bearing leaf is written byte-for-byte.
+        let masked = mask_secret_values(&bytes);
+        match masked {
+            Some(masked) => {
+                let _ = io::stdout().write_all(&masked);
+            }
+            None => {
+                let _ = io::stdout().write_all(&bytes);
+            }
+        }
     }
     Ok(())
 }
 
-pub fn get(path: &Path, key: &str, output: &str, quiet: bool) -> Result<(), ConfigFailure> {
+/// Rewrites a config document with every secret-bearing value masked, or
+/// `None` when the document holds no such value (the caller then writes the
+/// original bytes, so a config with no secrets keeps byte-identical output).
+///
+/// The classifier is `symvault_core::config::leaf_is_secret_bearing`, the same
+/// one the backup switch and the migration will use (§5.9.2). A secret-bearing
+/// leaf is masked whether it holds a scalar or a nested structure.
+fn mask_secret_values(bytes: &[u8]) -> Option<Vec<u8>> {
+    use serde_yaml_ng::Value;
+    use yaml_edit::path::YamlPath;
+
+    fn collect(value: &Value, prefix: &str, out: &mut Vec<String>) {
+        let Value::Mapping(mapping) = value else {
+            return;
+        };
+        for (key, child) in mapping {
+            let Some(key) = key.as_str() else {
+                continue;
+            };
+            let path = if prefix.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            if symvault_core::config::leaf_is_secret_bearing(key) {
+                out.push(path.clone());
+            }
+            collect(child, &path, out);
+        }
+    }
+
+    let source = std::str::from_utf8(bytes).ok()?;
+    let document: Value = serde_yaml_ng::from_str(source).ok()?;
+    let mut paths = Vec::new();
+    collect(&document, "", &mut paths);
+    if paths.is_empty() {
+        return None;
+    }
+    let file = yaml_edit::YamlFile::from_str(source).ok()?;
+    let document = file.documents().next()?;
+    for path in paths {
+        // A path the editor cannot address is left alone; the value stays
+        // visible rather than the listing failing, and `doctor` reports the
+        // config as secret-bearing.
+        let _ = document.try_set_path(path.as_str(), "***");
+    }
+    Some(document.to_string().into_bytes())
+}
+
+/// `config get`: one scalar, or a refusal.
+///
+/// A secret-bearing key is a value: the plaintext leaves the vault/config only
+/// with one `config_reveal` approval whose manifest binds the config file's
+/// bytes (design §5.6, §5.9.2). Non-secret keys and `--quiet` read nothing
+/// sensitive and ask nothing.
+pub fn get(
+    path: &Path,
+    key: &str,
+    output: &str,
+    quiet: bool,
+    approval: &dyn crate::value_gate::ValueApproval,
+) -> Result<(), ConfigFailure> {
     let bytes = read_config_file(path, true)?;
     go_syntax_gate(&bytes)?;
     let source = std::str::from_utf8(&bytes)
@@ -144,6 +219,28 @@ pub fn get(path: &Path, key: &str, output: &str, quiet: bool) -> Result<(), Conf
     })?;
     if quiet {
         return Ok(());
+    }
+    if symvault_core::config::is_secret_bearing_key(key) {
+        // The manifest binds the exact config bytes the value came from; the
+        // gate re-reads them after the grant (`config_changed` on drift).
+        let vault = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let request = crate::value_gate::ApprovalRequest::new(
+            symvault_core::gate::GateOperation::ConfigReveal,
+        )
+        .subject(
+            "config.yaml",
+            symvault_core::gate::SubjectKind::Config,
+            path,
+            bytes.clone(),
+        )
+        .path(&path.to_string_lossy())
+        .reason("config get");
+        approval
+            .authorize(&request)
+            .map_err(|error| ConfigFailure::Gate(crate::value_gate::gate_failure(vault, error)))?;
     }
     if output == "json" {
         let key = json_string(key)?;

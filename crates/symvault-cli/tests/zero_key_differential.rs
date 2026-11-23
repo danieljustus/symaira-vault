@@ -35,6 +35,9 @@
 #[path = "common/go_oracle_ext.rs"]
 mod go_oracle_ext;
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -566,6 +569,10 @@ fn prepare(session: &Session, parent: &Path, case: &Case) -> (PathBuf, PathBuf, 
     let subs = masks(&root, &home);
     install_tree(&root, &base["root"], &subs);
     install_tree(&home, &base["home"], &subs);
+    // Gate-off fixture (design §8.1) for the value commands of this replay.
+    if gate_off::apply_for_args(&root, &case.args) {
+        gate_off::assert_gate_off(&root);
+    }
     let original = match &case.prep {
         Prep::ZeroKey {
             fixture: name,

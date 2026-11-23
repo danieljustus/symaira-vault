@@ -4,6 +4,9 @@
 //! manual lines of the Rust-only flag.
 #![cfg(unix)]
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 use std::{
     fs,
     io::Write,
@@ -41,6 +44,8 @@ fn sandbox() -> Sandbox {
     };
     let init = run(&sandbox, &["init", "--auth", "passphrase"], "");
     assert!(init.status.success(), "init: {}", text(&init.stderr));
+    // Gate-off fixture (design §8.1): the tests read the entry back.
+    assert!(gate_off::apply(&sandbox.vault));
     sandbox
 }
 

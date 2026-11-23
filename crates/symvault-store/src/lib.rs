@@ -1079,6 +1079,35 @@ impl Store {
         Err(StoreError::EntryNotFound(path.to_owned()))
     }
 
+    /// The raw ciphertext bytes of one entry, without decrypting it.
+    ///
+    /// This is what the value gate hashes before a prompt and re-hashes after
+    /// the grant (design §5.6): the bytes of the first existing candidate, in
+    /// the same order [`Self::get`] would pick, so the version token always
+    /// describes the file that a later read decrypts. `Ok(None)` means no
+    /// candidate exists — the caller decides whether that is `entry_changed`,
+    /// `not found` or a compare-and-set create.
+    ///
+    /// # Errors
+    /// A refused path ([`StoreError::InvalidEntryPath`]) or a read/resource
+    /// failure; never a decryption error, because nothing is decrypted.
+    pub fn ciphertext(
+        &self,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        validate_entry_path(path)?;
+        let batch = read_admission::Batch::default();
+        for candidate in self.candidates_for(path, identity)? {
+            if self.regular_exists_path(&candidate.path)? {
+                return self
+                    .read_candidate_bytes(&candidate, Some(&batch))
+                    .map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     /// Writes a new encrypted entry to the current `entries/` layout using
     /// Go-compatible metadata and best-effort manifest bookkeeping.
     ///

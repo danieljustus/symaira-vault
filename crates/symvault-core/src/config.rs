@@ -264,6 +264,52 @@ impl ApprovalFallback {
 /// required") and records this once so the CLI can warn.
 pub const INVALID_SECURITY_VALUE_WARNING: &str = "security: an unrecognised value was ignored (value_approval accepts required|off, approval_fallback accepts device_password|none|passphrase_tty)";
 
+/// The leaf names the config-secret rule treats as secret-bearing (design
+/// §5.9.2): a leaf ending in one of these is a value, not configuration.
+const SECRET_LEAF_SUFFIXES: [&str; 9] = [
+    "api_key",
+    "apikey",
+    "token",
+    "password",
+    "passphrase",
+    "secret",
+    "credential",
+    "webhook",
+    "private_key",
+];
+
+/// The documented non-secret leaves: they look like secrets but are not.
+const NON_SECRET_LEAVES: [&str; 3] = ["base_url", "rate_limit_per_min", "allow_private"];
+
+/// Whether one config leaf name is secret-bearing (design §5.9.2).
+///
+/// The rule is the documented one: case-insensitive suffix match on
+/// `api_key|apikey|token|password|passphrase|secret|credential|webhook|private_key`,
+/// minus the three documented non-secret leaves. It is deliberately the *only*
+/// classifier: `config list` redaction, `backup --include-config`,
+/// `config migrate-secrets` and the pre-push scan must agree, so there is one
+/// function rather than four predicates.
+///
+/// A leaf, not a dotted path: `mcp.perplexity.api_key` and a top-level
+/// `token` are both secret-bearing, and `mcp.tokens_ttl` is not.
+#[must_use]
+pub fn leaf_is_secret_bearing(leaf: &str) -> bool {
+    let lower = leaf.to_ascii_lowercase();
+    if NON_SECRET_LEAVES.contains(&lower.as_str()) {
+        return false;
+    }
+    SECRET_LEAF_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Whether a dotted config path ends in a secret-bearing leaf.
+#[must_use]
+pub fn is_secret_bearing_key(dotted: &str) -> bool {
+    let leaf = dotted.rsplit('.').next().unwrap_or(dotted);
+    leaf_is_secret_bearing(leaf)
+}
+
 impl SecurityConfig {
     /// The configured gate state, if the key is present and valid.
     #[must_use]
@@ -938,6 +984,18 @@ impl Config {
     /// sink the guard is deliberately not consumed: a load that shows the
     /// operator nothing has not told them anything, so it must not use up the
     /// message a later load that does show warnings is entitled to.
+    /// Loads a config without routing its warnings through [`set_warn_hook`].
+    ///
+    /// Go prints a loader warning once per load it performs for the operator;
+    /// a policy read that Go does not repeat (the value gate's
+    /// `value_approval` lookup) must not add a line the recording does not
+    /// have, so it uses this instead of [`Config::load`].
+    pub fn load_quiet(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let bytes = fs::read(path)?;
+        Self::load_from_bytes_with_warnings_in(&bytes, &WarningState::default())
+            .map(|(config, _)| config)
+    }
+
     pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, ConfigError> {
         let Some(hook) = WARN_HOOK.get() else {
             return Self::load_from_bytes_with_warnings_in(bytes, &WarningState::default())
@@ -4341,6 +4399,39 @@ mod tests {
             "\u{a0}[\n".as_bytes(),
         ] {
             assert!(!is_go_blank(not_blank), "{not_blank:?}");
+        }
+    }
+
+    #[test]
+    fn the_config_secret_classifier_follows_the_documented_suffix_rule() {
+        for secret in [
+            "mcp.perplexity.api_key",
+            "mcp.anything.api_key",
+            "mcp.anything.token",
+            "token",
+            "API_KEY",
+            "github.apikey",
+            "db.password",
+            "db.passphrase",
+            "signing.secret",
+            "aws.credential",
+            "hooks.webhook",
+            "tls.private_key",
+        ] {
+            assert!(is_secret_bearing_key(secret), "{secret} must be secret");
+        }
+        for plain in [
+            "mcp.perplexity.base_url",
+            "vault.base_url",
+            "mcp.perplexity.rate_limit_per_min",
+            "mcp.perplexity.allow_private",
+            "mcp.tokens_ttl",
+            "audit.max_file_size",
+            "git.auto_push",
+            // A suffix must end the leaf: `tokens` is not `token`.
+            "mcp.tokens",
+        ] {
+            assert!(!is_secret_bearing_key(plain), "{plain} must not be secret");
         }
     }
 }

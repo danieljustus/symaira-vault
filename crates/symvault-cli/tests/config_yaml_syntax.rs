@@ -17,6 +17,9 @@
 //! to differ from Go, with the Go bytes of the commands the difference shows
 //! on; `recorded_open_divergences_are_still_open` keeps every one honest.
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
@@ -1779,6 +1782,10 @@ fn native_warning_count(row: &LoaderWarningRun, config: &str) -> usize {
     let mut text = fs::read_to_string(&config_path).expect("read vault config");
     text.push_str(config);
     fs::write(&config_path, text).expect("append the deprecated key");
+    // Gate-off fixture (design §8.1) for the value commands of the matrix.
+    if gate_off::releases_a_value(&row.args) {
+        assert!(gate_off::apply(&vault));
+    }
     let args: Vec<&str> = row.args.iter().map(String::as_str).collect();
     let (code, stderr) = run_isolated(root, vault_env.as_deref(), &args);
     assert_eq!(code, 0, "{} ({}): {stderr}", row.command, row.layout);

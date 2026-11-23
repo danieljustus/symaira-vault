@@ -3,6 +3,9 @@
 #[path = "common/go_oracle.rs"]
 mod go_oracle;
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
@@ -79,6 +82,9 @@ fn edit_matches_go_editor_json_roundtrip_and_cleans_private_temp_file() {
         )
     });
     assert_success(&init, "Rust init");
+    // Gate-off fixture vault (design §8.1): `edit`/`run` release values.
+    assert!(gate_off::apply(&root));
+    gate_off::assert_gate_off(&root);
 
     let set = run(
         &go_binary,

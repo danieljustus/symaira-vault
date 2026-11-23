@@ -475,7 +475,7 @@ fn run_file_command(
     })
 }
 
-fn split_path_field(query: &str) -> (String, String) {
+pub(crate) fn split_path_field(query: &str) -> (String, String) {
     query
         .rfind('#')
         .filter(|index| *index > 0)

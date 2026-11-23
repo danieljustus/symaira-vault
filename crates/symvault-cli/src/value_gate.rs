@@ -28,10 +28,13 @@ use std::time::{Duration, SystemTime};
 
 use symvault_core::config::Config;
 use symvault_core::gate::{
-    ApprovalAvailability, ApprovalDecision, ApprovalStateStore, EffectiveGate, GateApprover,
-    GateAudit, GateAuditRow, GateError, GatePlatform, LimiterState, PromptText, RefusalClass,
-    SealCheck, ValueGate,
+    ApprovalAvailability, ApprovalDecision, ApprovalStateStore, ApprovedCall, EffectiveGate,
+    GateApprover, GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform, GateRequest,
+    LimiterState, Manifest, ManifestSource, PromptText, RefusalClass, SealCheck, SubjectKind,
+    ValueGate,
 };
+use symvault_crypto::Identity;
+use symvault_store::Store;
 
 use crate::session_commands::gui_session_available;
 
@@ -307,7 +310,9 @@ pub fn approver() -> Arc<dyn GateApprover> {
 /// silently (§4.3).
 #[must_use]
 pub fn effective_gate(vault: &Path) -> EffectiveGate {
-    let config = Config::load(vault.join("config.yaml")).ok();
+    // Quiet: Go does not load the config again for the gate, so this read must
+    // not repeat a loader warning on stderr.
+    let config = Config::load_quiet(vault.join("config.yaml")).ok();
     let security = config.as_ref().and_then(|config| config.security.as_ref());
     EffectiveGate::resolve(
         security.and_then(|security| security.value_approval()),
@@ -357,19 +362,396 @@ pub fn build_gate(vault: &Path) -> ValueGate {
     )
 }
 
+/// Which entries one approval covers (design §5.6, manifest classes).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ApprovalScope {
+    /// No entry target: the approval binds a file subject or statements only.
+    #[default]
+    None,
+    /// One entry, or one entry revealed whole (`reveal_entry`).
+    Single(String),
+    /// A fixed set — the candidate paths of one `run` reference.
+    Many(Vec<String>),
+    /// Every entry currently in the vault (bulk `export`).
+    AllEntries,
+}
+
+impl ApprovalScope {
+    /// The entry paths this scope names, re-enumerating for `AllEntries` so a
+    /// drift between the prompt and the grant is visible (design §5.6).
+    fn paths(&self, store: &Store, identity: &Identity) -> Result<Vec<String>, GateError> {
+        match self {
+            Self::None => Ok(Vec::new()),
+            Self::Single(path) => Ok(vec![path.clone()]),
+            Self::Many(paths) => Ok(paths.clone()),
+            Self::AllEntries => store.list(identity).map_err(|_| GateError::InvalidManifest),
+        }
+    }
+}
+
+/// A file whose exact bytes are shown to the approver and re-read after the
+/// grant (`config.yaml`). The label is what the prompt and the manifest name;
+/// the path is where the re-read happens.
+#[derive(Clone, Debug)]
+pub struct ApprovalSubject {
+    label: String,
+    kind: SubjectKind,
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+/// One approval a command asks for: operation, entry scope, file subjects and
+/// the statements that only enter the manifest digest (design §5.6).
+#[derive(Clone, Debug)]
+pub struct ApprovalRequest {
+    operation: GateOperation,
+    scope: ApprovalScope,
+    subjects: Vec<ApprovalSubject>,
+    statements: Vec<(String, Vec<u8>)>,
+    path: Option<String>,
+    field: Option<String>,
+    reason: Option<String>,
+}
+
+impl ApprovalRequest {
+    /// A request for one operation and no target yet.
+    #[must_use]
+    pub fn new(operation: GateOperation) -> Self {
+        Self {
+            operation,
+            scope: ApprovalScope::None,
+            subjects: Vec::new(),
+            statements: Vec::new(),
+            path: None,
+            field: None,
+            reason: None,
+        }
+    }
+
+    /// An approval over exactly one entry.
+    #[must_use]
+    pub fn single(operation: GateOperation, path: &str) -> Self {
+        Self::new(operation).in_scope(ApprovalScope::Single(path.to_owned()))
+    }
+
+    /// An approval over a fixed set of entries.
+    #[must_use]
+    pub fn many(operation: GateOperation, paths: Vec<String>) -> Self {
+        Self::new(operation).in_scope(ApprovalScope::Many(paths))
+    }
+
+    /// An approval over every entry in the vault (bulk export).
+    #[must_use]
+    pub fn all_entries(operation: GateOperation) -> Self {
+        Self::new(operation).in_scope(ApprovalScope::AllEntries)
+    }
+
+    /// Replaces the entry scope.
+    #[must_use]
+    pub fn in_scope(mut self, scope: ApprovalScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Binds a file whose bytes are re-read after the grant.
+    #[must_use]
+    pub fn subject(
+        mut self,
+        label: &str,
+        kind: SubjectKind,
+        path: impl Into<PathBuf>,
+        bytes: Vec<u8>,
+    ) -> Self {
+        self.subjects.push(ApprovalSubject {
+            label: label.to_owned(),
+            kind,
+            path: path.into(),
+            bytes,
+        });
+        self
+    }
+
+    /// Binds content that only enters the manifest digest and is never re-read
+    /// (an argv list, a config key and its new value).
+    #[must_use]
+    pub fn statement(mut self, label: &str, bytes: Vec<u8>) -> Self {
+        self.statements.push((label.to_owned(), bytes));
+        self
+    }
+
+    /// The entry path shown in the prompt.
+    #[must_use]
+    pub fn path(mut self, path: &str) -> Self {
+        self.path = Some(path.to_owned());
+        self
+    }
+
+    /// The field name shown in the prompt.
+    #[must_use]
+    pub fn field(mut self, field: &str) -> Self {
+        self.field = Some(field.to_owned());
+        self
+    }
+
+    /// The context line shown under the prompt headline.
+    #[must_use]
+    pub fn reason(mut self, reason: &str) -> Self {
+        self.reason = Some(reason.to_owned());
+        self
+    }
+}
+
+/// What a command needs from the gate: one approval, or its refusal.
+///
+/// Commands take `&dyn ValueApproval` instead of building a [`ValueGate`]
+/// themselves, so a test can drive the same code path with an approving or a
+/// refusing seam and the production type stays the only one that reaches the
+/// audit log, the limiter file and the system prompt.
+pub trait ValueApproval {
+    /// Asks for the approval and returns the capability the release site needs.
+    ///
+    /// # Errors
+    /// [`GateError`] for a refusal (`approval_unavailable`, `approval_denied`,
+    /// `approval_busy`, `approval_timeout`, `entry_changed`, …), mapped to the
+    /// design's exit classes by the caller.
+    fn authorize(&self, request: &ApprovalRequest) -> Result<ApprovedCall, GateError>;
+}
+
+/// The production seam: builds the manifest from ciphertext, then runs
+/// `ValueGate::require` (design §5.1).
+pub struct VaultApproval<'a> {
+    store: &'a Store,
+    identity: &'a Identity,
+    gate: ValueGate,
+}
+
+impl<'a> VaultApproval<'a> {
+    /// The gate of `vault` with the production approver, audit sink and limiter.
+    #[must_use]
+    pub fn new(vault: &Path, store: &'a Store, identity: &'a Identity) -> Self {
+        Self {
+            store,
+            identity,
+            gate: build_gate(vault),
+        }
+    }
+
+    /// The same seam over an injected gate. Tests use this with a scripted
+    /// approver; application code has no reason to.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gate(
+        vault: &Path,
+        store: &'a Store,
+        identity: &'a Identity,
+        gate: ValueGate,
+    ) -> Self {
+        let _ = vault;
+        Self {
+            store,
+            identity,
+            gate,
+        }
+    }
+
+    fn manifest(
+        &self,
+        request: &ApprovalRequest,
+    ) -> Result<(Manifest, VaultSource<'_>), GateError> {
+        let mut manifest = Manifest::new(request.operation);
+        let paths = request.scope.paths(self.store, self.identity)?;
+        for path in &paths {
+            // Ciphertext only: nothing is decrypted before the approval.
+            let bytes = self
+                .store
+                .ciphertext(path, self.identity)
+                .map_err(|_| GateError::EntryChanged)?
+                .ok_or(GateError::EntryChanged)?;
+            manifest.expect_bytes(path.as_str(), &bytes);
+        }
+        for subject in &request.subjects {
+            manifest.bind_subject(&subject.label, subject.kind, &subject.bytes);
+        }
+        for (label, bytes) in &request.statements {
+            manifest.bind_statement(label.as_str(), bytes);
+        }
+        if manifest.is_empty() {
+            return Err(GateError::InvalidManifest);
+        }
+        let source = VaultSource {
+            store: Some(self.store),
+            identity: Some(self.identity),
+            scope: request.scope.clone(),
+            subjects: request
+                .subjects
+                .iter()
+                .map(|subject| (subject.label.clone(), subject.path.clone()))
+                .collect(),
+        };
+        Ok((manifest, source))
+    }
+}
+
+impl ValueApproval for VaultApproval<'_> {
+    fn authorize(&self, request: &ApprovalRequest) -> Result<ApprovedCall, GateError> {
+        let (manifest, mut source) = self.manifest(request)?;
+        let requester = symvault_platform::requester::parent_requester().requester();
+        let mut gate_request =
+            GateRequest::new(request.operation, &manifest, &requester, &mut source);
+        if let Some(path) = request.path.as_deref() {
+            gate_request = gate_request.path(path);
+        }
+        if let Some(field) = request.field.as_deref() {
+            gate_request = gate_request.field(field);
+        }
+        if let Some(reason) = request.reason.as_deref() {
+            gate_request = gate_request.reason(reason);
+        }
+        self.gate.require(gate_request)
+    }
+}
+
+/// Re-reads the manifest targets after the grant: ciphertext from the store,
+/// subjects from their files, and the scope's current path set for a bulk
+/// drift check (design §5.6).
+struct VaultSource<'a> {
+    store: Option<&'a Store>,
+    identity: Option<&'a Identity>,
+    scope: ApprovalScope,
+    subjects: Vec<(String, PathBuf)>,
+}
+impl ManifestSource for VaultSource<'_> {
+    fn ciphertext(&mut self, path: &str) -> Option<Vec<u8>> {
+        let store = self.store?;
+        let identity = self.identity?;
+        store.ciphertext(path, identity).ok().flatten()
+    }
+
+    fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
+        let (_, path) = self
+            .subjects
+            .iter()
+            .find(|(candidate, _)| candidate == label)?;
+        fs::read(path).ok()
+    }
+
+    fn paths(&mut self) -> Vec<String> {
+        match (self.store, self.identity) {
+            (Some(store), Some(identity)) => self.scope.paths(store, identity).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// An approval over files only: no entry targets (design §5.6 `config_reveal`).
+///
+/// `config get` may name a config file that is not a vault, so this seam binds
+/// the file's bytes as a `Config` subject and re-reads them after the grant.
+/// The audit log and the limiter still live in `vault` (the file's directory).
+pub struct FileSubjectApproval {
+    gate: ValueGate,
+}
+
+impl FileSubjectApproval {
+    /// The gate of `vault` with the production approver, audit sink and limiter.
+    #[must_use]
+    pub fn new(vault: &Path) -> Self {
+        Self {
+            gate: build_gate(vault),
+        }
+    }
+
+    /// The same seam over an injected gate (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gate(gate: ValueGate) -> Self {
+        Self { gate }
+    }
+}
+
+impl ValueApproval for FileSubjectApproval {
+    fn authorize(&self, request: &ApprovalRequest) -> Result<ApprovedCall, GateError> {
+        let mut manifest = Manifest::new(request.operation);
+        for subject in &request.subjects {
+            manifest.bind_subject(&subject.label, subject.kind, &subject.bytes);
+        }
+        for (label, bytes) in &request.statements {
+            manifest.bind_statement(label.as_str(), bytes);
+        }
+        if manifest.is_empty() {
+            return Err(GateError::InvalidManifest);
+        }
+        let mut source = VaultSource {
+            store: None,
+            identity: None,
+            scope: ApprovalScope::None,
+            subjects: request
+                .subjects
+                .iter()
+                .map(|subject| (subject.label.clone(), subject.path.clone()))
+                .collect(),
+        };
+        let requester = symvault_platform::requester::parent_requester().requester();
+        let mut gate_request =
+            GateRequest::new(request.operation, &manifest, &requester, &mut source);
+        if let Some(path) = request.path.as_deref() {
+            gate_request = gate_request.path(path);
+        }
+        if let Some(field) = request.field.as_deref() {
+            gate_request = gate_request.field(field);
+        }
+        if let Some(reason) = request.reason.as_deref() {
+            gate_request = gate_request.reason(reason);
+        }
+        self.gate.require(gate_request)
+    }
+}
+
+/// The refusal sentence for a gate error (design §5.3 for unavailability).
+///
+/// The path is the vault, never a value, and the unavailability message names
+/// the only supported answer for unattended callers.
+#[must_use]
+pub fn refusal_message(error: GateError, vault: &Path) -> String {
+    match error {
+        GateError::ApprovalUnavailable => format!(
+            "value access on vault \"{}\" needs approval at this Mac (Touch ID or account password). \
+             Unattended callers must use a vault with security.value_approval: off — \
+             see docs/access-approval.md#agent-vault.",
+            vault.display()
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// The CLI error for a gate refusal: printed once with the design's exit class
+/// (§6.6) and the §5.3 sentence for `approval_unavailable`.
+///
+/// Commands return this string; every `finish_*` handler maps the embedded
+/// status, so a refusal exits 5 (or 1/9 for drift and invalid manifests)
+/// instead of the generic 1.
+#[must_use]
+pub fn gate_failure(vault: &Path, error: GateError) -> String {
+    crate::reported(error.exit_status(), &refusal_message(error, vault), None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        AuditSink, LimiterFile, PassphraseTtyApprover, UnavailableApprover, approver, availability,
-        effective_gate, holds_entries, passphrase_env_present,
+        ApprovalRequest, AuditSink, FileSubjectApproval, LimiterFile, PassphraseTtyApprover,
+        UnavailableApprover, ValueApproval, VaultApproval, approver, availability, effective_gate,
+        holds_entries, passphrase_env_present, refusal_message,
     };
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use symvault_core::gate::{
-        ApprovalAvailability, ApprovalDecision, ApprovalStateStore, GateApprover, GateAudit,
-        GateAuditRow, GateClock, GateError, GateOperation, LimiterState, Manifest, ManifestSource,
-        ManifestTarget, PromptText, RefusalClass, RequestId, ValueGate,
+        ApprovalAvailability, ApprovalDecision, ApprovalStateStore, EffectiveGate, GateApprover,
+        GateAudit, GateAuditRow, GateClock, GateError, GateOperation, GatePlatform, LimiterState,
+        Manifest, ManifestSource, ManifestTarget, MemoryApprovalState, NoAudit, PromptText,
+        RefusalClass, RequestId, SealCheck, SubjectKind, ValueGate,
     };
+    use symvault_crypto::Identity;
+    use symvault_store::Store;
 
     fn test_vault() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("temp vault");
@@ -659,5 +1041,149 @@ mod tests {
             .expect("grant through the CLI seams");
         assert_eq!(call.method(), symvault_core::gate::ApprovalMethod::TouchId);
         assert!(vault.join(super::LIMITER_FILE).is_file());
+    }
+
+    // --- S5: the manifest the commands build and the seam they call ---------
+
+    /// A throw-away vault with one entry holding a canary value.
+    fn entry_vault() -> (tempfile::TempDir, Store, Identity) {
+        let dir = tempfile::tempdir().expect("temp vault");
+        std::fs::create_dir_all(dir.path().join("entries")).expect("entries");
+        // A gate-off fixture vault (design §8.1).
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+        )
+        .expect("config");
+        let identity = symvault_crypto::generate_identity();
+        let store = Store::open_lenient(
+            symvault_store::data_safety::test_support_pre_marked(dir.path()),
+            &identity,
+        )
+        .expect("open vault");
+        let mut entry = symvault_store::Entry {
+            path: "github/login".to_owned(),
+            ..symvault_store::Entry::default()
+        };
+        entry.data.insert(
+            "password".to_owned(),
+            serde_json::Value::String("canary-value".to_owned()),
+        );
+        store
+            .write_entry("github/login", &entry, &identity)
+            .expect("write entry");
+        (dir, store, identity)
+    }
+
+    fn off_gate() -> ValueGate {
+        ValueGate::new(
+            EffectiveGate::resolve(
+                Some(symvault_core::config::ValueApproval::Off),
+                None,
+                GatePlatform::current(),
+                SealCheck::Unavailable,
+            ),
+            Arc::new(UnavailableApprover),
+            Arc::new(NoAudit),
+            Arc::new(MemoryApprovalState::new()),
+        )
+    }
+
+    fn required_gate() -> ValueGate {
+        ValueGate::new(
+            EffectiveGate::resolve(
+                Some(symvault_core::config::ValueApproval::Required),
+                None,
+                GatePlatform::current(),
+                SealCheck::Unavailable,
+            ),
+            Arc::new(UnavailableApprover),
+            Arc::new(NoAudit),
+            Arc::new(MemoryApprovalState::new()),
+        )
+    }
+
+    #[test]
+    fn a_gate_off_vault_authorizes_the_entry_named_by_the_manifest() {
+        let (dir, store, identity) = entry_vault();
+        let approval = VaultApproval::with_gate(dir.path(), &store, &identity, off_gate());
+        let request = ApprovalRequest::single(GateOperation::Reveal, "github/login")
+            .path("github/login")
+            .field("password");
+        let call = approval.authorize(&request).expect("off gate authorizes");
+        assert_eq!(call.operation(), GateOperation::Reveal);
+        // The token is the entry's ciphertext, so the release site can prove the
+        // snapshot the person approved is the one it decrypts.
+        assert!(call.version_of("github/login").is_some());
+        assert_eq!(call.method(), symvault_core::gate::ApprovalMethod::None);
+    }
+
+    #[test]
+    fn a_required_gate_refuses_before_anything_is_decrypted() {
+        let (dir, store, identity) = entry_vault();
+        let approval = VaultApproval::with_gate(dir.path(), &store, &identity, required_gate());
+        let request = ApprovalRequest::single(GateOperation::Reveal, "github/login")
+            .path("github/login")
+            .field("password");
+        let error = approval.authorize(&request).expect_err("no method here");
+        assert_eq!(error, GateError::ApprovalUnavailable);
+        assert_eq!(error.exit_status(), 5);
+        // The §5.3 sentence names the vault and the agent-vault way out, never a
+        // value or a field.
+        let message = refusal_message(error, dir.path());
+        assert!(message.contains("needs approval at this Mac"), "{message}");
+        assert!(
+            message.contains("security.value_approval: off"),
+            "{message}"
+        );
+        assert!(!message.contains("canary-value"));
+    }
+
+    #[test]
+    fn a_missing_entry_is_entry_changed_before_a_prompt() {
+        let (dir, store, identity) = entry_vault();
+        let approval = VaultApproval::with_gate(dir.path(), &store, &identity, off_gate());
+        let request = ApprovalRequest::single(GateOperation::Edit, "github/missing");
+        let error = approval.authorize(&request).expect_err("no ciphertext");
+        assert_eq!(error, GateError::EntryChanged);
+        assert_eq!(error.exit_status(), 1);
+    }
+
+    #[test]
+    fn a_manifest_that_binds_nothing_is_refused() {
+        let (dir, store, identity) = entry_vault();
+        let approval = VaultApproval::with_gate(dir.path(), &store, &identity, off_gate());
+        let request = ApprovalRequest::new(GateOperation::Export);
+        assert_eq!(
+            approval.authorize(&request).expect_err("empty"),
+            GateError::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn a_whole_entry_reveal_is_one_approval_over_one_entry() {
+        let (dir, store, identity) = entry_vault();
+        let approval = VaultApproval::with_gate(dir.path(), &store, &identity, off_gate());
+        // `reveal_entry` is a bulk operation; its scope check must compare the
+        // approved set to the same single entry, not to the whole vault.
+        let request = ApprovalRequest::single(GateOperation::RevealEntry, "github/login");
+        let call = approval.authorize(&request).expect("one entry in scope");
+        assert_eq!(call.targets().len(), 1);
+        assert_eq!(call.targets()[0].path(), "github/login");
+    }
+
+    #[test]
+    fn a_config_only_approval_binds_the_file_bytes() {
+        let dir = tempfile::tempdir().expect("temp");
+        let config = dir.path().join("config.yaml");
+        let bytes = b"mcp:\n  perplexity:\n    api_key: canary-key\n".to_vec();
+        std::fs::write(&config, &bytes).expect("config");
+        let approval = FileSubjectApproval::with_gate(off_gate());
+        let request = ApprovalRequest::new(GateOperation::ConfigReveal)
+            .subject("config.yaml", SubjectKind::Config, &config, bytes.clone())
+            .path("config.yaml");
+        let call = approval.authorize(&request).expect("subject-only manifest");
+        assert_eq!(call.operation(), GateOperation::ConfigReveal);
+        assert!(call.targets().is_empty());
     }
 }
