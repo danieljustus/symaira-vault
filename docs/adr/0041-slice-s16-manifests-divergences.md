@@ -1,4 +1,4 @@
-# ADR 0040: V1 slice S16 — per-class manifests, the OAuth flow record and remote URL sanitisation
+# ADR 0041: V1 slice S16 — per-class manifests, the OAuth flow record and remote URL sanitisation
 
 Status: **Accepted** 2026-11-23 (V1 slice S16 of design r9, `design.md` §5.6,
 §5.9.1, §5.12.3 and §10.1 row S16, plus the S16-owned row A8 of
