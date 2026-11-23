@@ -2,14 +2,31 @@
 #![deny(unsafe_code)]
 
 pub mod approval;
+pub mod concealed_clipboard;
 pub mod desktop_commands;
 pub mod get_clipboard;
 pub mod go_exec;
+pub mod presence;
+pub mod requester;
+#[cfg(feature = "approver-test-double")]
+pub mod test_doubles;
 mod text_clipboard;
+pub use concealed_clipboard::{
+    ConcealedPasteboard, PasteboardBackend, PasteboardClear, PasteboardWrite,
+    native_concealed_pasteboard,
+};
+pub use presence::{
+    ApprovalGrant, ApprovalPolicy, ApprovalRefusal, ApprovalRequest, PresenceApprover,
+    native_presence_approver,
+};
+pub use requester::{RequesterIdentity, RequesterVerifier, parent_requester};
 pub use text_clipboard::{
     OwnedClipboardHandle, OwnedTextClipboard, native_command_clipboard, native_text_clipboard,
 };
 mod focus;
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod local_auth;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

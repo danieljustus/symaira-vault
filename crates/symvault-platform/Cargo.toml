@@ -7,6 +7,13 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Scripted platform doubles for the gate tests (design §10.1 row S4). Never
+# enabled in a release build: slice S4 adds the `compile_error!` that makes
+# `cargo build --release --features approver-test-double` fail (design §8.2
+# item 1) and the `approver-test-double-marker` string probe.
+approver-test-double = []
+
 [dependencies]
 serde_json.workspace = true
 base64 = "=0.23.1"

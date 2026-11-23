@@ -220,102 +220,27 @@ pub use crate::os_keyring::OsKeyring as MacOsKeyring;
 /// called in-process so the system prompt names the signed `symvault` binary
 /// (the former JXA bridge made it name `osascript`, #1243). The authenticator
 /// returns only a decision.
+///
+/// The framework binding itself lives in [`crate::local_auth`]; the presence
+/// policies of the value gate are in [`crate::presence`]. This adapter keeps the
+/// historical [`TouchId`] shape (biometrics only, no error code) for the session
+/// and unlock paths that predate the gate.
 #[derive(Default)]
 pub struct MacOsTouchId;
 
-// LocalAuthentication has no safe Rust binding: five documented Objective-C
-// message sends plus the framework link declarations, nothing else.
-#[allow(unsafe_code)]
-mod local_auth {
-    use std::ffi::CString;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    use block2::RcBlock;
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::{class, msg_send};
-
-    #[link(name = "LocalAuthentication", kind = "framework")]
-    unsafe extern "C" {}
-    #[link(name = "Foundation", kind = "framework")]
-    unsafe extern "C" {}
-
-    /// `LAPolicyDeviceOwnerAuthenticationWithBiometrics`: biometrics only, as
-    /// Go asked (no device-password fallback policy).
-    const BIOMETRICS: isize = 1;
-
-    #[derive(Debug, PartialEq, Eq)]
-    pub(super) enum Outcome {
-        Authenticated,
-        Rejected,
-        TimedOut,
-        Unavailable,
-    }
-
-    fn context() -> Retained<AnyObject> {
-        // SAFETY: `+[LAContext new]` returns a retained, initialised object.
-        unsafe { msg_send![class!(LAContext), new] }
-    }
-
-    fn can_evaluate(context: &AnyObject) -> bool {
-        let no_error: *mut *mut AnyObject = std::ptr::null_mut();
-        // SAFETY: `canEvaluatePolicy:error:` accepts a NULL error pointer and
-        // never shows a prompt.
-        let ok: Bool =
-            unsafe { msg_send![context, canEvaluatePolicy: BIOMETRICS, error: no_error] };
-        ok.as_bool()
-    }
-
-    pub(super) fn available() -> bool {
-        autoreleasepool(|_| can_evaluate(&context()))
-    }
-
-    pub(super) fn authenticate(reason: &str, timeout: Duration) -> Outcome {
-        autoreleasepool(|_| {
-            let context = context();
-            if !can_evaluate(&context) {
-                return Outcome::Unavailable;
-            }
-            let reason = CString::new(reason.replace('\0', "")).expect("NUL removed");
-            // SAFETY: `stringWithUTF8String:` copies the NUL-terminated UTF-8
-            // bytes; the returned autoreleased string is retained by objc2.
-            let reason: Retained<AnyObject> =
-                unsafe { msg_send![class!(NSString), stringWithUTF8String: reason.as_ptr()] };
-            let (sender, receiver) = mpsc::sync_channel::<bool>(1);
-            let reply = RcBlock::new(move |success: Bool, _error: *mut AnyObject| {
-                let _ = sender.try_send(success.as_bool());
-            });
-            // SAFETY: the reply block is copied by LocalAuthentication and is
-            // called once on a private queue; this thread only waits.
-            let () = unsafe {
-                msg_send![&*context, evaluatePolicy: BIOMETRICS, localizedReason: &*reason, reply: &*reply]
-            };
-            match receiver.recv_timeout(timeout) {
-                Ok(true) => Outcome::Authenticated,
-                Ok(false) => Outcome::Rejected,
-                Err(_) => {
-                    // Dismisses the prompt; the pending reply then reports
-                    // failure into the dropped channel.
-                    // SAFETY: `invalidate` takes no arguments.
-                    let () = unsafe { msg_send![&*context, invalidate] };
-                    Outcome::TimedOut
-                }
-            }
-        })
-    }
-}
-
 impl TouchId for MacOsTouchId {
     fn is_available(&self) -> bool {
-        local_auth::available()
+        crate::local_auth::can_evaluate(crate::local_auth::POLICY_BIOMETRICS)
     }
 
     fn authenticate(&self, reason: &str, timeout: Duration) -> Result<(), PlatformError> {
-        match local_auth::authenticate(reason, timeout) {
-            local_auth::Outcome::Authenticated => Ok(()),
-            local_auth::Outcome::Unavailable => Err(unavailable("touch id unavailable")),
-            local_auth::Outcome::Rejected | local_auth::Outcome::TimedOut => Err(PlatformError {
+        match crate::local_auth::evaluate(crate::local_auth::POLICY_BIOMETRICS, reason, timeout) {
+            crate::local_auth::PolicyOutcome::Authenticated => Ok(()),
+            crate::local_auth::PolicyOutcome::NotEvaluable => {
+                Err(unavailable("touch id unavailable"))
+            }
+            crate::local_auth::PolicyOutcome::Rejected { .. }
+            | crate::local_auth::PolicyOutcome::TimedOut => Err(PlatformError {
                 kind: PlatformErrorKind::Canceled,
                 message: "touch id authentication was not accepted".to_owned(),
             }),
