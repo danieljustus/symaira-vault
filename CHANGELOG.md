@@ -28,7 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audit row: the text renderer, the clipboard copy, `file get`, `file use`,
   each resolved `run` reference, `edit` and `template generate`. Before only
   `get --print` did, and `get --print --quiet` recorded an exposure that never
-  happened.
+  happened. `get <path> --quiet` releases nothing, so it now also prints no
+  generated TOTP code (it used to write the code to stderr while recording no
+  audit row).
+- The write path treats `pin`, `cvv`, `cvc`, `otp`, `mnemonic`, `seed`,
+  `private`, `credential`, `cookie`, `recovery`, `phrase` and `auth` as
+  sensitive field names in addition to `password`, `token`, `secret`, `key`,
+  `passwd` and `pwd`: an empty value is refused without `--allow-empty`, and the
+  interactive `set` prompt asks for a confirmation.
 
 ### Changed
 - `symvault list` and the MCP listing emit only the ungated metadata allow-list

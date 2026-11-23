@@ -52,6 +52,11 @@ fn command(root: &Path) -> Command {
         .env("SYMVAULT_PASSPHRASE", PASSPHRASE)
         .env("SYMVAULT_ALLOW_ENV_PASSPHRASE", "1")
         .env("SYMVAULT_NO_ENV_WARNING", "1")
+        // `env_clear` drops the caller's guard variables, so the pair has to be
+        // set here: without it the spawned binary starts on the OS keyring and
+        // touches the login keychain for `wrap-key` and `audit-hmac-key`.
+        .env("CI", "1")
+        .env("SYMVAULT_TEST_KEYRING", "memory")
         .current_dir(root);
     command
 }

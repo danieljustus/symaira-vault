@@ -380,7 +380,9 @@ pub fn structural_fields(entry: &Entry) -> BTreeMap<String, serde_json::Value> {
 /// `diagnostics` receives the text-mode TOTP status or warning that Go writes to
 /// stderr. Structured output contains the generated TOTP object and does not
 /// write diagnostics. `show_totp` is false for masked structured output: a
-/// generated code is a value (§7.1 item d).
+/// generated code is a value (§7.1 item d). `quiet` is a non-release path in
+/// every format — the entry, the code and the warning are all suppressed, so a
+/// code can never leave an invocation that writes no exposure-audit row.
 pub fn write_get_at<W: Write, E: Write>(
     output: &mut W,
     diagnostics: &mut E,
@@ -407,14 +409,20 @@ pub fn write_get_at<W: Write, E: Write>(
         },
         GetResult::Entry { path, entry } => match format {
             "text" | "" => {
-                if !quiet {
-                    write_entry_text(
-                        output,
-                        path,
-                        &entry.metadata.updated,
-                        &structural_fields(entry),
-                    )?;
+                // `--quiet` is a non-release path: `emit_get_result` reports
+                // that nothing left the vault and writes no `expose_plaintext`
+                // row, so it must not write the entry *or* a generated code. A
+                // code is a value (§7.1 item d); Go wrote it to stderr even
+                // under `--quiet` (ADR 0038 row 7).
+                if quiet {
+                    return Ok(());
                 }
+                write_entry_text(
+                    output,
+                    path,
+                    &entry.metadata.updated,
+                    &structural_fields(entry),
+                )?;
                 match entry_totp(entry, unix_time, show_totp) {
                     Ok(Some(totp)) => writeln!(
                         diagnostics,
@@ -423,7 +431,6 @@ pub fn write_get_at<W: Write, E: Write>(
                     )
                     .map_err(|error| error.to_string()),
                     Ok(None) => Ok(()),
-                    Err(_error) if quiet => Ok(()),
                     Err(error) => writeln!(
                         diagnostics,
                         "Warning: could not generate TOTP code: {error}"

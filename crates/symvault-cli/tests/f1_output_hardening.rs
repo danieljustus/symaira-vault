@@ -291,6 +291,59 @@ fn text_output_prints_values_but_never_the_totp_seed() {
 }
 
 #[test]
+fn quiet_text_releases_nothing_and_prints_no_totp_code() {
+    let fixture = fixture();
+    let output = fixture.run(&["get", "vault/rich", "--quiet"]);
+    assert!(output.status.success(), "{}", text_of(&output));
+    let text = text_of(&output);
+    assert!(
+        output.stdout.is_empty() && output.stderr.is_empty(),
+        "`get --quiet` must write nothing, got {text:?}"
+    );
+    assert!(
+        !text.contains("TOTP Code: "),
+        "a quiet run must not print a generated code: {text}"
+    );
+    assert_no_canary("get --quiet", &text);
+    // Quiet is a non-release path: nothing was released, so nothing may be
+    // recorded — and a code printed here would have been an unaudited release.
+    assert!(
+        fixture.audit_log().is_none(),
+        "`get --quiet` wrote an exposure row"
+    );
+}
+
+#[test]
+fn widened_sensitive_names_guard_the_empty_value_refusal() {
+    let fixture = fixture();
+    for field in [
+        "pin",
+        "cvv",
+        "otp",
+        "mnemonic",
+        "seed",
+        "recovery_phrase",
+        "auth",
+    ] {
+        let target = format!("vault/simple.{field}");
+        let output = fixture.run(&["set", &target, "--value", ""]);
+        let text = text_of(&output);
+        assert!(
+            !output.status.success(),
+            "{field} accepted an empty value: {text}"
+        );
+        assert!(
+            text.contains("cannot set empty value for sensitive field"),
+            "{field} did not hit the sensitive-name refusal: {text}"
+        );
+    }
+    // A non-sensitive field still accepts an explicit empty value, so the
+    // widened list is a classification and not a blanket refusal.
+    let output = fixture.run(&["set", "vault/simple.display_name", "--value", ""]);
+    assert!(output.status.success(), "{}", text_of(&output));
+}
+
+#[test]
 fn print_reveals_values_and_still_hides_the_totp_seed() {
     let fixture = fixture();
     let output = fixture.run(&["get", "vault/rich", "--json", "--print"]);

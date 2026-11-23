@@ -432,14 +432,30 @@ fn env_for(root: &Path) -> BTreeMap<String, String> {
 
 /// Non-interactive run: no tty, empty stdin.
 fn plain(binary: &Path, root: &Path, args: &[&str]) -> Output {
-    Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .args(args)
         .env_clear()
         .envs(env_for(root))
         .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run binary")
+        .stdin(Stdio::null());
+    isolate_keyring(&mut command, binary);
+    command.output().expect("run binary")
+}
+
+/// Keeps the spawned Rust binary off the login keychain.
+///
+/// `env_clear` drops the caller's `CI`/`SYMVAULT_TEST_KEYRING`, and without
+/// either variable the child starts on the OS keyring: the audit HMAC key
+/// (`audit-hmac-key:<vault>`), the session `wrap-key` and the session cache
+/// then read and write real keychain items. The recorded Go side keeps the env
+/// it was recorded with, so only the Rust binary gets the pair.
+fn isolate_keyring(command: &mut Command, binary: &Path) {
+    if binary == Path::new(BINARY) {
+        command
+            .env("CI", "1")
+            .env("SYMVAULT_TEST_KEYRING", "memory");
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -510,11 +526,18 @@ fn run_scenario(binary: &Path, tag: &str, scenario: &Scenario) -> Run {
         .iter()
         .map(|step| json!({ "delay": step.delay_ms as f64 / 1000.0, "hex": hex(step.bytes) }))
         .collect();
+    let mut env = env_for(root);
+    if binary == Path::new(BINARY) {
+        // The pty driver builds its own child environment from this map, so the
+        // keyring guard has to travel with it (see `isolate_keyring`).
+        env.insert("CI".to_owned(), "1".to_owned());
+        env.insert("SYMVAULT_TEST_KEYRING".to_owned(), "memory".to_owned());
+    }
     let spec = json!({
         "binary": binary,
         "args": scenario.args,
         "cwd": root,
-        "env": env_for(root),
+        "env": env,
         "steps": steps,
         "nudge": scenario.nudge,
         "wait_form": scenario.expect_form,

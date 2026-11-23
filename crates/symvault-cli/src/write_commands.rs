@@ -6,11 +6,40 @@ use symvault_crypto::Identity;
 use symvault_store::{Entry, SecretMetadata, SecretType, Store, StoreError, WriteRecord};
 use symvault_sync::GoTime;
 
+/// Names whose values the write path treats as secret (design §7.1, ADR 0038
+/// row 4).
+///
+/// Go matched `password`, `token`, `secret`, `key`, `passwd` and `pwd` as
+/// substrings; the widened list adds `pin`, `cvv`, `cvc`, `otp`, `mnemonic`,
+/// `seed`, `private`, `credential`, `cookie`, `recovery`, `phrase` and `auth`
+/// as defence in depth for the hidden input prompt, the empty-value refusal and
+/// the add form. The masked output path no longer depends on this list — it
+/// masks every value — so a wrong-but-stricter classification can only hide
+/// more, never reveal one.
 pub fn sensitive_field(field: &str) -> bool {
     let lower = field.to_lowercase();
-    ["password", "token", "secret", "key", "passwd", "pwd"]
-        .iter()
-        .any(|part| lower.contains(part))
+    [
+        "password",
+        "token",
+        "secret",
+        "key",
+        "passwd",
+        "pwd",
+        "pin",
+        "cvv",
+        "cvc",
+        "otp",
+        "mnemonic",
+        "seed",
+        "private",
+        "credential",
+        "cookie",
+        "recovery",
+        "phrase",
+        "auth",
+    ]
+    .iter()
+    .any(|part| lower.contains(part))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,5 +325,57 @@ pub fn delete(root: &Path, identity: &Identity, path: &str) -> Result<(), String
 pub(crate) fn auto_commit(store: &Store, identity: &Identity, path: &str, action: &str) {
     if let Err(error) = symvault_sync::auto_commit_entry(store, identity, path, action) {
         eprintln!("Warning: auto-commit failed: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sensitive_field;
+
+    /// ADR 0038 row 4 (design §7.1): the widened list is the one the write
+    /// path must apply, name by name.
+    #[test]
+    fn the_widened_sensitive_names_are_all_classified() {
+        for name in [
+            "password",
+            "token",
+            "secret",
+            "key",
+            "passwd",
+            "pwd",
+            "pin",
+            "cvv",
+            "cvc",
+            "otp",
+            "mnemonic",
+            "seed",
+            "private",
+            "credential",
+            "cookie",
+            "recovery",
+            "phrase",
+            "auth",
+        ] {
+            assert!(sensitive_field(name), "{name} must be sensitive");
+        }
+    }
+
+    #[test]
+    fn classification_ignores_case_and_reaches_compound_names() {
+        for name in [
+            "PIN",
+            "Recovery_Phrase",
+            "billing.cvv",
+            "private_key_b64_0000",
+            "backup_codes_recovery",
+            "X-AUTH-TOKEN",
+            "otp_seed",
+            "mnemonicWords",
+        ] {
+            assert!(sensitive_field(name), "{name} must be sensitive");
+        }
+        for name in ["username", "url", "notes", "display_name", "expires_at"] {
+            assert!(!sensitive_field(name), "{name} must stay ordinary");
+        }
     }
 }

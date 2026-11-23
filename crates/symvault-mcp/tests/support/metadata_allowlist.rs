@@ -63,9 +63,14 @@ fn project_entry(map: &mut Map<String, Value>) -> usize {
             changed += 1;
         }
     }
+    // The runtime always emits `field_count`, including `0` for an entry that
+    // stores no fields. Go omitted the `fields` array when it was empty, so a
+    // recorded summary without one is an empty-field entry and must project to
+    // `field_count: 0` rather than to no key at all. A recorded `field_count`
+    // (the list summary) is already correct and stays as it is.
+    let mut count = None;
     if let Some(Value::Array(fields)) = map.get_mut("fields") {
-        changed += 1;
-        let count = i64::try_from(fields.len()).unwrap_or(i64::MAX);
+        count = Some(i64::try_from(fields.len()).unwrap_or(i64::MAX));
         for field in fields.iter_mut() {
             let Some(field) = field.as_object_mut() else {
                 continue;
@@ -86,7 +91,14 @@ fn project_entry(map: &mut Map<String, Value>) -> usize {
             );
             changed += 1;
         }
-        map.insert("field_count".to_owned(), Value::from(count));
+    }
+    let count = count
+        .or_else(|| map.get("field_count").and_then(Value::as_i64))
+        .unwrap_or(0);
+    let projected = Value::from(count);
+    if map.get("field_count") != Some(&projected) {
+        map.insert("field_count".to_owned(), projected);
+        changed += 1;
     }
     changed
 }
@@ -115,8 +127,12 @@ mod tests {
     fn nested_json_strings_are_projected_too() {
         let mut recorded =
             serde_json::json!({"content": [{"text": "[{\"path\":\"a\",\"has_value\":false}]"}]});
-        assert_eq!(apply(&mut recorded), 1);
-        assert_eq!(recorded["content"][0]["text"], "[{\"path\":\"a\"}]");
+        assert_eq!(apply(&mut recorded), 2);
+        // `has_value` is gone and the entry gains the always-emitted count.
+        assert_eq!(
+            recorded["content"][0]["text"],
+            "[{\"field_count\":0,\"path\":\"a\"}]"
+        );
     }
 
     #[test]
@@ -146,6 +162,22 @@ mod tests {
             recorded["fields"][1],
             serde_json::json!({"kind": "object", "name": "blob", "revealable": false})
         );
+    }
+
+    #[test]
+    fn a_recorded_entry_without_fields_projects_to_field_count_zero() {
+        // Go omitted the `fields` array for an entry that stores no fields; the
+        // runtime always emits the count, so the projection has to add `0`.
+        let mut recorded = serde_json::json!({
+            "path": "alpha",
+            "type": "login",
+            "usage_hint": "hint",
+            "has_value": false
+        });
+        assert!(apply(&mut recorded) > 0);
+        assert_eq!(recorded["field_count"], 0);
+        assert!(recorded.get("fields").is_none());
+        assert!(recorded.get("has_value").is_none());
     }
 
     #[test]
