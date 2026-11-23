@@ -18,8 +18,13 @@ pub enum GateError {
     EntryChanged,
     /// A subject digest (for example `config.yaml`) changed after the grant.
     ConfigChanged,
-    /// The persisted OAuth request changed between the prompt and the handoff.
+    /// The persisted OAuth request changed between the prompt and the handoff,
+    /// or the handoff names a manifest that was not the approved one.
     OAuthFlowChanged,
+    /// A persisted OAuth flow record is not a valid pending flow: wrong schema,
+    /// another `flow_id`, expired, an unknown key, or a MAC that does not
+    /// verify (design §5.12.3 step 1, exit 9).
+    OAuthFlowInvalid,
     /// The audit row could not be appended; value release is fail-closed.
     AuditUnavailable,
     /// No approval primitive is usable in this process or on this platform.
@@ -58,6 +63,7 @@ impl GateError {
             Self::EntryChanged => "entry_changed",
             Self::ConfigChanged => "config_changed",
             Self::OAuthFlowChanged => "oauth_flow_changed",
+            Self::OAuthFlowInvalid => "oauth_flow_invalid",
             Self::AuditUnavailable => "audit_unavailable",
             Self::ApprovalUnavailable => "approval_unavailable",
             Self::ApprovalBusy => "approval_busy",
@@ -89,7 +95,8 @@ impl GateError {
             | Self::FieldNotRevealable
             | Self::InvalidVersionToken
             | Self::InvalidManifest
-            | Self::OAuthFlowChanged => ExitCode::InvalidInput,
+            | Self::OAuthFlowChanged
+            | Self::OAuthFlowInvalid => ExitCode::InvalidInput,
         }
     }
 
@@ -118,6 +125,9 @@ impl fmt::Display for GateError {
             Self::EntryChanged => "entry changed while approval was pending",
             Self::ConfigChanged => "configuration changed while approval was pending",
             Self::OAuthFlowChanged => "the OAuth request changed while approval was pending",
+            Self::OAuthFlowInvalid => {
+                "the pending OAuth flow is not valid: re-read it and start the authorization again"
+            }
             Self::AuditUnavailable => "the approval audit trail is unavailable",
             Self::ApprovalUnavailable => "approval is unavailable in this process",
             Self::ApprovalBusy => "another approval is pending; retry shortly",
@@ -147,10 +157,11 @@ mod tests {
     use super::GateError;
     use crate::error::ExitCode;
 
-    const ALL: [GateError; 15] = [
+    const ALL: [GateError; 16] = [
         GateError::EntryChanged,
         GateError::ConfigChanged,
         GateError::OAuthFlowChanged,
+        GateError::OAuthFlowInvalid,
         GateError::AuditUnavailable,
         GateError::ApprovalUnavailable,
         GateError::ApprovalBusy,
@@ -218,6 +229,7 @@ mod tests {
             GateError::InvalidVersionToken,
             GateError::InvalidManifest,
             GateError::OAuthFlowChanged,
+            GateError::OAuthFlowInvalid,
         ] {
             assert_eq!(invalid.exit_code(), ExitCode::InvalidInput);
             assert_eq!(invalid.exit_status(), 9);
