@@ -87,7 +87,16 @@ impl GateAudit for AuditSink {
             field: String::new(),
             request_id: row.request.as_str().to_owned(),
             reason: row.refusal.unwrap_or_default().to_owned(),
-            ok: matches!(row.stage, symvault_core::gate::AuditStage::Granted),
+            // `ok` is the row's success column, not "was approved": §6.5 makes
+            // `granted` and `released` the two stages a successful operation
+            // records, and `requested`/`denied` the two it does not. The first
+            // `released` consumer would otherwise log every successful release as
+            // a failure (review-s4-int I1).
+            ok: matches!(
+                row.stage,
+                symvault_core::gate::AuditStage::Granted
+                    | symvault_core::gate::AuditStage::Released
+            ),
             ..symvault_store::audit::LogEntry::default()
         };
         logger
@@ -101,7 +110,14 @@ impl GateAudit for AuditSink {
 /// The lock is taken with `try_lock` and released when this value is dropped, so
 /// the gate can hold it across the prompt: a concurrent operation gets
 /// [`GateError::ApprovalBusy`] without blocking and without a second sheet. The
-/// state is written atomically (0600 temp file in the vault, then a rename).
+/// state is rewritten in place under that lock, ordered write-then-truncate:
+/// new bytes at offset 0, then `set_len` to their length, so a crash leaves the
+/// old tail or a partial prefix — both of which [`LimiterState::load`] reads as
+/// `RecoveredCorrupt` (cooldown, conservative). Truncating first would instead
+/// leave a zero-length file, which loads as a *fresh clean* state and resets the
+/// window and the streak. A temp-file-and-rename replacement is not used because
+/// the lock belongs to this file's inode: after a rename a concurrent operation
+/// would lock the new inode and open a second sheet (review-s4-int M1).
 pub struct LimiterFile {
     vault: PathBuf,
 }
@@ -136,11 +152,17 @@ impl LimiterFile {
 
     fn write_state(&self, file: &mut File, state: &LimiterState) -> Result<(), GateError> {
         let bytes = state.to_bytes();
-        file.set_len(0).map_err(|_| GateError::ApprovalBusy)?;
+        // Write, then truncate to the new length. The reverse order would leave a
+        // zero-length file if the process died in between, and an empty file
+        // loads as a fresh clean state (`LimiterState::load`), silently resetting
+        // the window and the streak; the leftover tail of a shorter file parses
+        // as nothing, which loads as a cooldown (review-s4-int M1).
         use std::io::{Seek, SeekFrom};
         file.seek(SeekFrom::Start(0))
             .map_err(|_| GateError::ApprovalBusy)?;
         file.write_all(&bytes)
+            .map_err(|_| GateError::ApprovalBusy)?;
+        file.set_len(bytes.len() as u64)
             .map_err(|_| GateError::ApprovalBusy)?;
         file.sync_all().map_err(|_| GateError::ApprovalBusy)?;
         Ok(())
@@ -911,6 +933,47 @@ mod tests {
     }
 
     #[test]
+    fn a_shorter_limiter_state_rewrite_leaves_no_stale_tail() {
+        let (_dir, vault) = test_vault();
+        let limiter = LimiterFile::new(&vault);
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut long = LimiterState::new();
+        for step in 0..4 {
+            long.record_prompt(now + Duration::from_secs(step));
+        }
+        long.record_outcome(now, symvault_core::gate::ApprovalOutcome::Denied);
+        let short = LimiterState::new();
+        assert!(
+            short.to_bytes().len() < long.to_bytes().len(),
+            "fixture: the second state must be shorter"
+        );
+
+        let mut file = limiter.open().expect("lock");
+        limiter.write_state(&mut file, &long).expect("long state");
+        assert_eq!(
+            std::fs::metadata(vault.join(super::LIMITER_FILE))
+                .expect("metadata")
+                .len(),
+            long.to_bytes().len() as u64
+        );
+        // Write-then-truncate: the shorter state must not leave the old tail
+        // behind, which would load as `RecoveredCorrupt` instead of the state
+        // that was written (review-s4-int M1).
+        limiter.write_state(&mut file, &short).expect("short state");
+        drop(file);
+
+        let bytes = std::fs::read(vault.join(super::LIMITER_FILE)).expect("state file");
+        assert_eq!(
+            bytes.len(),
+            short.to_bytes().len(),
+            "the old tail is truncated"
+        );
+        let (reloaded, health) = LimiterState::load(&bytes, now);
+        assert_eq!(health, symvault_core::gate::StateHealth::Clean);
+        assert_eq!(reloaded.prompts_in_window(now), 0);
+    }
+
+    #[test]
     fn the_audit_sink_appends_a_value_free_row() {
         assert!(
             crate::is_test_or_ci(),
@@ -940,6 +1003,56 @@ mod tests {
         assert_eq!(row["ok"], false, "a requested row is not a release");
         assert!(row.get("hmac").is_some(), "the row is sealed");
         assert!(!log.contains("password"), "{log}");
+    }
+
+    #[test]
+    fn the_audit_sink_records_a_granted_release_as_ok() {
+        assert!(
+            crate::is_test_or_ci(),
+            "run with CI=1 SYMVAULT_TEST_KEYRING=memory: this test writes an audit log"
+        );
+        let (_dir, vault) = test_vault();
+        let request = RequestId::parse("0123456789abcdef0123456789abcdef").expect("id");
+        let sink = AuditSink::new(&vault);
+        let mut manifest = Manifest::new(GateOperation::Reveal);
+        manifest.expect_bytes("github/login", b"ciphertext");
+        let digest = manifest.digest();
+        let targets = manifest.targets();
+        for stage in [
+            symvault_core::gate::AuditStage::Granted,
+            symvault_core::gate::AuditStage::Released,
+        ] {
+            sink.append(GateAuditRow {
+                operation: GateOperation::Reveal,
+                stage,
+                request: &request,
+                manifest: digest,
+                method: None,
+                refusal: None,
+                targets,
+            })
+            .expect("append to the in-memory audit log");
+        }
+
+        let log = std::fs::read_to_string(vault.join("audit-symvault.log")).expect("log");
+        let rows = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json row"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 2, "{log}");
+        // Both stages of a successful operation are successes: the grant and the
+        // release that followed it (design §6.5, review-s4-int I1).
+        assert_eq!(rows[0]["action"], "approval.reveal.granted");
+        assert_eq!(rows[0]["ok"], true, "a granted row is a success");
+        assert_eq!(rows[1]["action"], "reveal.released");
+        assert_eq!(rows[1]["ok"], true, "a granted release is a success");
+        assert_eq!(rows[1]["path"], "github/login");
+        assert_eq!(rows[1]["req_id"], "0123456789abcdef0123456789abcdef");
+        assert!(rows[1].get("hmac").is_some(), "the row is sealed");
+        assert!(
+            !log.contains("ciphertext"),
+            "no value digest reaches the row"
+        );
     }
 
     #[test]

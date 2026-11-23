@@ -16,10 +16,15 @@ release `compile_error!`, and the `auth_change` fail-closed path. Three of those
 change behaviour the Go oracle recorded, and one is a new judgement call about
 how a non-Go config key is read.
 
-The frozen recordings were **not** re-sealed or regenerated: the Go bytes stay
-pinned, and the tests that compare against them project the Rust side and fail
-when the projection stops changing anything (the pattern ADR 0038 introduced for
-S1).
+The frozen recordings stay pinned except for the three `doctor` cases: the Go
+bytes for every other case are unchanged, and the tests that compare against
+them project the Rust side and fail when the projection stops changing anything
+(the pattern ADR 0038 introduced for S1). `doctor.text`, `doctor.json` and
+`doctor.quiet` were re-sealed with this slice — the gate rows and the FAIL exit
+status are new behaviour, and the re-record also carried the token-projection
+drift that followed S1's retirement of the `#1592` line. The fixture's own note
+(`testdata/port/cli/output-modes.json`) records what changed; this note exists
+because the first version of it said less (review-s4-int M3).
 
 ## Decision
 
@@ -49,4 +54,21 @@ S1).
   `docs/audit-schema.md`), with the reason code in `reason`. §6.5's eventual
   `auth_method.denied` spelling is S11b's schema work.
 - The limiter file `<vault>/.runtime-access.json` (0600, `try_lock`) is created by
-  the first gated operation, never by `doctor` or `status`.
+  the first gated operation, never by `doctor` or `status`. It is rewritten in
+  place under the held lock, write-then-truncate, so a crash mid-write loads as
+  a cooldown rather than as a fresh clean state; a temp-file-and-rename would
+  move the lock to another inode (review-s4-int M1).
+- The audit sink's `ok` column is the operation's success column: `granted` and
+  `released` rows are `ok=true`, `requested` and `denied` rows are `ok=false`
+  (design §6.5, review-s4-int I1).
+- Release guard caveat (review-s4-int M2): the `compile_error!` guards key on
+  `not(debug_assertions)` because it is the only compile-time proxy that
+  reaches a dependency (`cfg(test)` does not propagate). It does not cover a
+  release profile built with debug assertions enabled, so
+  `[profile.release] debug-assertions = true` must not be introduced: §8.2
+  item 2's marker probe on the built artefact and HK1's signing are the
+  authoritative backstop.
+- `config set security.value_approval off` is itself ungated and un-MAC'd in
+  this slice (review-s4-int M8): the `config_downgrade` manifest is S16's and
+  the seal is HK4's, so a downgrade is visible everywhere but not yet approved.
+  Sequenced, not shippable (§10.2).
