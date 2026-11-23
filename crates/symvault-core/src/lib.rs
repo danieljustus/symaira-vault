@@ -9,6 +9,7 @@ pub mod config_overrides;
 mod config_schema;
 pub mod config_typed;
 pub mod error;
+pub mod gate;
 mod go_unicode_print_15;
 pub mod go_yaml;
 pub mod go_yaml_depth;

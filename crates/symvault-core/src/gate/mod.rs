@@ -1,0 +1,56 @@
+//! Pure decision core of the value-approval gate (`security.value_approval`).
+//!
+//! This is slice S2 of the V1 hardening plan: field policy, prompt composition,
+//! version tokens, manifest binding, the approval limiter, the exit/reason
+//! mapping and the JSON shapes of the `access` surface. Nothing here prompts,
+//! reads a Keychain item, decrypts a value or touches the filesystem — slices
+//! S3 and S4 supply the platform prompt, the audit sink and the ciphertext
+//! bytes, and call these functions in the order fixed by design §5.1:
+//!
+//! 1. policy resolution (a deny short-circuits),
+//! 2. approval availability (no entry read),
+//! 3. [`Manifest`] construction and hashing over ciphertext bytes,
+//! 4. [`LimiterState::admit`] plus the exclusive state-file lock,
+//! 5. audit `requested` (fail closed),
+//! 6. the platform prompt composed by [`PromptRequest`],
+//! 7. [`Manifest::verify`] (or `verify_scope`) after the grant,
+//! 8. audit `granted` and [`ApprovedCall`],
+//! 9. release from the hashed bytes and the field checks of [`field::check`].
+//!
+//! The capability type has no public constructor (see [`ApprovedCall`]), so a
+//! value-releasing path that did not receive one cannot fabricate it.
+
+mod approved;
+mod error;
+pub mod field;
+mod json;
+mod limiter;
+mod manifest;
+mod operation;
+mod prompt;
+mod version;
+
+pub use approved::ApprovedCall;
+pub use error::GateError;
+pub use field::{FieldAccess, FieldKind, FieldRefusal, Releasable};
+pub use json::{
+    AccessStatusJson, ApprovalAvailability, ErrorJson, FieldProjectionJson, FieldsJson,
+    HardeningStatus, IDLE_LOCK_NONE, KeychainStatusJson, PassphrasePresence, RotationState,
+    SCHEMA_VERSION, ValueGateState, WriteReceiptJson,
+};
+pub use limiter::{
+    Admission, COOLDOWN, LimiterState, MAX_TRACKED_PROMPTS, NON_APPROVAL_STREAK,
+    PROMPTS_PER_WINDOW, StateHealth, WINDOW,
+};
+pub use manifest::{
+    Manifest, ManifestDigest, ManifestSource, ManifestSubject, ManifestTarget, SubjectKind,
+    TargetExpectation,
+};
+pub use operation::{
+    ApprovalMethod, ApprovalOutcome, AuditStage, GateOperation, REQUEST_ID_HEX_LEN, RequestId,
+};
+pub use prompt::{
+    APP_NAME, MAX_CONTEXT_CHARS, MAX_FIELD_CHARS, MAX_HOST_SUFFIX_CHARS, MAX_NAME_CHARS,
+    MAX_PATH_CHARS, PromptRequest, PromptText, Requester, VERIFIED_TEAM_ID, sanitize_display,
+};
+pub use version::{VERSION_TOKEN_HEX_LEN, VersionToken, sha256_hex, sha256_short};
