@@ -225,7 +225,19 @@ fn unlabelled_stdin_text_stays_an_attachment() {
         "{}",
         text(&promoted.stderr)
     );
-    let stored = text(&run(&sandbox, &["get", "misc/freeform", "--output", "json"], "").stdout);
+    // Masked structured output carries no value (F1); the explicit reveal path
+    // shows the stored attachment.
+    let masked = text(&run(&sandbox, &["get", "misc/freeform", "--output", "json"], "").stdout);
+    assert!(!masked.contains("dXNlciBhIC8gcGFzcyBiCg=="), "{masked}");
+    assert!(masked.contains("\"attachment\":\"***\""), "{masked}");
+    let stored = text(
+        &run(
+            &sandbox,
+            &["get", "misc/freeform", "--output", "json", "--print"],
+            "",
+        )
+        .stdout,
+    );
     // base64("user a / pass b\n")
     assert!(stored.contains("dXNlciBhIC8gcGFzcyBiCg=="), "{stored}");
 }

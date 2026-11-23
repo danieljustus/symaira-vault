@@ -253,6 +253,18 @@ fn get_json(root: &Path, name: &str) -> Option<Value> {
         .then(|| serde_json::from_slice(&output.stdout).unwrap())
 }
 
+/// The explicit reveal path: `--print` keeps every stored value.
+fn get_json_print(root: &Path, name: &str) -> Option<Value> {
+    let output = command(root)
+        .args(["get", name, "--json", "--print"])
+        .output()
+        .unwrap();
+    output
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&output.stdout).unwrap())
+}
+
 fn list_json(root: &Path) -> Value {
     let output = command(root).args(["list", "--json"]).output().unwrap();
     serde_json::from_slice(&output.stdout).unwrap()
@@ -316,20 +328,51 @@ fn fully_filled_form_stores_the_go_shaped_entry() {
     assert!(text.contains("Entry created: e1"), "{text}");
     let entry = get_json(&root, "e1").expect("entry stored");
     let fields = &entry["Fields"];
-    assert_eq!(fields["username"], "alice");
+    // Deny-by-default masking (F1): structured output without `--print` masks
+    // every value, `username`, `url` and `notes` included, and a TOTP object
+    // keeps only its structural parameters.
+    assert_eq!(fields["username"], "***");
     assert_eq!(fields["password"], "***");
-    assert_eq!(fields["url"], "https://x.example");
-    assert_eq!(fields["notes"], "n1\nn2");
-    assert_eq!(fields["totp"]["secret"], TOTP);
-    assert_eq!(fields["totp"]["issuer"], "Iss");
-    assert_eq!(fields["totp"]["account_name"], "acct");
-    let list = list_json(&root);
-    assert_eq!(list[0]["type"], "password");
-    assert_eq!(
-        list[0]["usage_hint"],
-        "Use for authentication. Consider using a password manager or secret injection."
+    assert_eq!(fields["url"], "***");
+    assert_eq!(fields["notes"], "***");
+    assert_eq!(fields["totp"]["digits"], 6);
+    assert_eq!(fields["totp"]["period"], 30);
+    assert!(fields["totp"].get("secret").is_none(), "{fields}");
+    assert!(fields["totp"].get("issuer").is_none(), "{fields}");
+    assert!(fields["totp"].get("account_name").is_none(), "{fields}");
+    // The stored values are still there: `--print` is the reveal path. The TOTP
+    // seed, issuer and account stay hidden in every format (F1 item b); the
+    // generated code is what the text renderer reports.
+    let printed = get_json_print(&root, "e1").expect("entry stored");
+    assert_eq!(printed["Fields"]["username"], "alice");
+    assert_eq!(printed["Fields"]["url"], "https://x.example");
+    assert_eq!(printed["Fields"]["notes"], "n1\nn2");
+    assert_eq!(printed["Fields"]["totp"]["algorithm"], "SHA1");
+    assert_eq!(printed["Fields"]["totp"]["digits"], 6);
+    assert_eq!(printed["Fields"]["totp"]["period"], 30);
+    assert!(printed["Fields"]["totp"].get("secret").is_none());
+    assert!(printed["Fields"]["totp"].get("issuer").is_none());
+    assert!(printed["Fields"]["totp"].get("account_name").is_none());
+    let text = command(&root)
+        .args(["get", "e1"])
+        .output()
+        .expect("text get");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&text.stdout),
+        String::from_utf8_lossy(&text.stderr)
     );
+    assert!(text.contains("TOTP Code: "), "{text}");
+    for forbidden in [TOTP, "Iss", "acct"] {
+        assert!(!text.contains(forbidden), "text get leaked {forbidden}");
+    }
+    // `list` emits only the ungated metadata allow-list.
+    let list = list_json(&root);
+    assert_eq!(list[0]["path"], "e1");
     assert_eq!(list[0]["auto_rotate"], true);
+    for gated in ["type", "usage_hint", "has_value"] {
+        assert!(list[0].get(gated).is_none(), "{gated} must not be ungated");
+    }
 }
 
 #[test]
@@ -364,9 +407,11 @@ fn flags_seed_the_form_and_win_over_form_answers_for_url_notes_and_totp() {
     ];
     let (code, text) = run_form(&root, &args, &keys);
     assert_eq!(code, 0, "{text}");
-    let entry = get_json(&root, "e1").unwrap();
+    let entry = get_json_print(&root, "e1").unwrap();
     // Typing appends to the flag-provided default (the form is pre-filled), the
-    // form answer wins for username, and flags win for url/notes.
+    // form answer wins for username, and flags win for url/notes. The values are
+    // read through the explicit reveal path (F1: masked structured output carries
+    // no value).
     assert_eq!(entry["Fields"]["username"], "flaguserformuser");
     assert_eq!(entry["Fields"]["url"], "https://f.example");
     assert_eq!(entry["Fields"]["notes"], "flagnote");
@@ -388,11 +433,12 @@ fn flag_defaults_type_and_hint_apply_when_the_form_leaves_them_blank() {
     let (code, text) = run_form(&root, &args, &keys);
     assert_eq!(code, 0, "{text}");
     let list = list_json(&root);
-    assert_eq!(list[0]["type"], "ssh_key");
-    assert_eq!(list[0]["usage_hint"], "FLAGHINT");
     assert_eq!(list[0]["auto_rotate"], true);
-    // No password was entered, so the entry has no secret value.
-    assert_ne!(list[0]["has_value"], true);
+    // `type` and `usage_hint` are no longer ungated metadata; `has_value` is
+    // removed everywhere (§5.10, D10).
+    for gated in ["type", "usage_hint", "has_value"] {
+        assert!(list[0].get(gated).is_none(), "{gated} must not be ungated");
+    }
 }
 
 #[test]

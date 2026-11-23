@@ -13,6 +13,7 @@ mod go_unicode_print_15;
 pub mod go_yaml;
 pub mod go_yaml_depth;
 pub mod keychain_status;
+pub mod metadata;
 pub mod password;
 pub mod persistent_quota;
 pub mod platform;

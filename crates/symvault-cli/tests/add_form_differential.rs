@@ -326,6 +326,37 @@ impl Run {
     }
 }
 
+/// Projects a recorded Go `list --json` value onto the ratified ungated
+/// metadata allow-list: `path`, `auto_rotate` and `field_count` survive,
+/// `type`, `usage_hint` and `has_value` do not.
+fn project_recorded_list(value: &Value) -> Value {
+    let Value::Array(entries) = value else {
+        return value.clone();
+    };
+    Value::Array(
+        entries
+            .iter()
+            .map(|entry| {
+                let Some(object) = entry.as_object() else {
+                    return entry.clone();
+                };
+                let mut projected = serde_json::Map::new();
+                projected.insert(
+                    "path".to_owned(),
+                    object.get("path").cloned().unwrap_or(Value::Null),
+                );
+                if object.get("auto_rotate").and_then(Value::as_bool) == Some(true) {
+                    projected.insert("auto_rotate".to_owned(), Value::Bool(true));
+                }
+                if let Some(count) = object.get("field_count") {
+                    projected.insert("field_count".to_owned(), count.clone());
+                }
+                Value::Object(projected)
+            })
+            .collect(),
+    )
+}
+
 /// Describes every compared facet in which `go` and `rust` differ.
 fn differences(go: &Run, rust: &Run) -> Vec<String> {
     let mut out = Vec::new();
@@ -358,10 +389,15 @@ fn differences(go: &Run, rust: &Run) -> Vec<String> {
         format!("{:?}", go.result_lines()),
         format!("{:?}", rust.result_lines()),
     );
+    // ADR-A (V1 S1): the recorded Go `list --json` objects carry `type`,
+    // `usage_hint` and `has_value`. The ratified ungated metadata allow-list
+    // (§5.10, D10) keeps `path`, `auto_rotate` and `field_count`, so the
+    // recorded side is projected onto it before the comparison.
+    let projected_go = project_recorded_list(&go.list);
     facet(
         "list --json",
-        go.list == rust.list,
-        go.list.to_string(),
+        projected_go == rust.list,
+        projected_go.to_string(),
         rust.list.to_string(),
     );
     facet(
@@ -581,6 +617,46 @@ fn add_form_matches_the_go_oracle() {
     );
     assert_eq!(observations.count(), compared);
     println!("add-form differential: {compared} scenarios compared, all equal");
+}
+
+/// Control for the S1 projection: the recorded Go observation must still carry
+/// the gated keys, otherwise the projection is a no-op and the comparison would
+/// silently accept a re-baselined fixture.
+#[test]
+fn recorded_list_projection_is_still_live() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../../testdata/port/cli-observations/add_form_differential.json"
+    ))
+    .expect("recorded add-form observation");
+    let mut projected = 0_usize;
+    let mut visited = 0_usize;
+    fn walk(value: &Value, projected: &mut usize, visited: &mut usize) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| walk(item, projected, visited)),
+            Value::Object(map) => {
+                for value in map.values() {
+                    walk(value, projected, visited);
+                }
+                if let Some(Value::Array(entries)) = map.get("list") {
+                    for entry in entries {
+                        *visited += 1;
+                        let carried = ["has_value", "type", "usage_hint"]
+                            .iter()
+                            .filter(|key| entry.get(**key).is_some())
+                            .count();
+                        *projected += carried;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&recorded, &mut projected, &mut visited);
+    assert!(visited > 0, "no recorded `list` value found");
+    assert!(
+        projected > 0,
+        "the recorded observation no longer carries the gated keys; remove the projection"
+    );
 }
 
 #[test]

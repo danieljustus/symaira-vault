@@ -2,6 +2,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+#[path = "support/metadata_allowlist.rs"]
+mod metadata_allowlist;
 use symvault_mcp::{
     ProtocolHandler, ReadOnlyEntry, ReadOnlyRuntime, ReadOnlyRuntimeConfig, ReadOnlyStore,
     read_only_tool_names, run_stream,
@@ -144,6 +147,7 @@ fn list_entries_matches_source_bound_go_fixture() {
         "0cd184bb0155c46391f31c32bb2a3e9f4c814059acaff4c7f8afddfeb64b689c"
     );
 
+    let mut projected_total = 0_usize;
     for case in fixture.cases {
         let runtime = runtime(&case.name);
         let mut handler = ProtocolHandler::with_tool_call_runtime(
@@ -162,8 +166,15 @@ fn list_entries_matches_source_bound_go_fixture() {
             .map(|line| serde_json::from_str::<Value>(&line).expect("Rust response JSON"))
             .collect::<Vec<_>>();
         let mut expected = case.output;
+        let projected: usize = expected.iter_mut().map(metadata_allowlist::apply).sum();
+        projected_total += projected;
         actual.iter_mut().for_each(normalize);
         expected.iter_mut().for_each(normalize);
         assert_eq!(actual, expected, "case {}", case.name);
     }
+    assert!(
+        projected_total > 0,
+        "the recorded fixture no longer carries a gated metadata key; \
+         remove the projection instead of re-baselining"
+    );
 }

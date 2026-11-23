@@ -341,6 +341,7 @@ impl StoreReadOnlyAdapter {
             updated: entry.metadata.updated,
             version: entry.metadata.version,
             tags: entry.metadata.tags,
+            attachments: entry.secret_metadata.attachments.keys().cloned().collect(),
             classification: entry.classification,
         }
     }

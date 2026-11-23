@@ -134,7 +134,8 @@
     "Normalization rule 11 (encrypted-store): the vault's encrypted store (entries, manifest, identity, lock, search index, .git) is not in the tree diff",
     "Normalization rule 12 (audit-fields): audit-*.log files are recorded as decoded fields (agent, action, path, field, ok, argv_hash length, signed), not bytes",
     "Normalization rule 13 (archive-members): case-declared archive path prefixes: every file below is recorded as decompressed .tar.gz members, sorted by name (Go writes them in map order): name, type, mode, sha256 of normalized content",
-    "Normalization rule 14 (managed-fields): inside archive members the digits of a 'managed_hash: sha256:' line become <HASH> and the stamp of a 'managed_installed_at: \"…\"' line becomes <NOW> (install-time values)"
+    "Normalization rule 14 (managed-fields): inside archive members the digits of a 'managed_hash: sha256:' line become <HASH> and the stamp of a 'managed_installed_at: \"…\"' line becomes <NOW> (install-time values)",
+    "Re-sealed for V1 slice S1 (ADR 0038): `list` objects carry only the ungated metadata allow-list (path, auto_rotate, field_count); `get` without `--print` masks every value and drops the generated TOTP block; every release branch writes one `expose_plaintext` audit row (`get` text, `template generate` without --dry-run), and `get --print --quiet` releases nothing and records nothing. Every other case is the unmodified Go recording."
   ],
   "seeds": [
     {
@@ -2423,7 +2424,7 @@
         "--json"
       ],
       "exit": 0,
-      "stdout": "[{\"path\":\"a/first\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":1},{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n",
+      "stdout": "[{\"path\":\"a/first\",\"field_count\":1},{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -2440,7 +2441,7 @@
         "yaml"
       ],
       "exit": 0,
-      "stdout": "- path: a/first\n  type: password\n  usagehint: Use for authentication. Consider using a password manager or secret injection.\n  autorotate: false\n  hasvalue: true\n  fieldcount: 1\n- path: work/example\n  type: password\n  usagehint: Use for authentication. Consider using a password manager or secret injection.\n  autorotate: false\n  hasvalue: true\n  fieldcount: 4\n- path: work/two\n  type: password\n  usagehint: Use for authentication. Consider using a password manager or secret injection.\n  autorotate: false\n  hasvalue: true\n  fieldcount: 2\n",
+      "stdout": "- path: a/first\n  autorotate: false\n  fieldcount: 1\n- path: work/example\n  autorotate: false\n  fieldcount: 4\n- path: work/two\n  autorotate: false\n  fieldcount: 2\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -2457,7 +2458,7 @@
         "json"
       ],
       "exit": 0,
-      "stdout": "[{\"path\":\"a/first\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":1},{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n",
+      "stdout": "[{\"path\":\"a/first\",\"field_count\":1},{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -2572,7 +2573,24 @@
       "exit": 0,
       "stdout": "Path: work/example\nModified: 2026-10-31 22:21\n\nnotes: a,b\npassword: Val-Alpha-001\nurl: https://example.test\nusername: alice\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "work/example",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "get.json",
@@ -2587,7 +2605,7 @@
         "--json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -2605,7 +2623,7 @@
         "yaml"
       ],
       "exit": 0,
-      "stdout": "fields:\n    notes: a,b\n    password: '***'\n    url: https://example.test\n    username: alice\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
+      "stdout": "fields:\n    notes: '***'\n    password: '***'\n    url: '***'\n    username: '***'\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -2623,7 +2641,7 @@
         "json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -2801,24 +2819,7 @@
       "exit": 0,
       "stdout": "",
       "stderr": "",
-      "tree": [
-        {
-          "path": "home/vault/audit-symvault.log",
-          "change": "added",
-          "kind": "file",
-          "mode": 384,
-          "audit": [
-            {
-              "agent": "",
-              "action": "expose_plaintext",
-              "path": "work/example",
-              "ok": true,
-              "argv_hash_len": 16,
-              "signed": true
-            }
-          ]
-        }
-      ]
+      "tree": []
     },
     {
       "id": "get-field-print.text",
@@ -2981,25 +2982,7 @@
       "exit": 0,
       "stdout": "",
       "stderr": "",
-      "tree": [
-        {
-          "path": "home/vault/audit-symvault.log",
-          "change": "added",
-          "kind": "file",
-          "mode": 384,
-          "audit": [
-            {
-              "agent": "",
-              "action": "expose_plaintext",
-              "path": "work/example",
-              "field": "username",
-              "ok": true,
-              "argv_hash_len": 16,
-              "signed": true
-            }
-          ]
-        }
-      ]
+      "tree": []
     },
     {
       "id": "get-minimal.text",
@@ -3158,24 +3141,7 @@
       "exit": 0,
       "stdout": "",
       "stderr": "",
-      "tree": [
-        {
-          "path": "home/vault/audit-symvault.log",
-          "change": "added",
-          "kind": "file",
-          "mode": 384,
-          "audit": [
-            {
-              "agent": "",
-              "action": "expose_plaintext",
-              "path": "a/first",
-              "ok": true,
-              "argv_hash_len": 16,
-              "signed": true
-            }
-          ]
-        }
-      ]
+      "tree": []
     },
     {
       "id": "get-missing.text",
@@ -3277,7 +3243,24 @@
       "exit": 0,
       "stdout": "Path: a/first\nModified: 2026-10-31 22:21\n\npassword: Val-Alpha-000\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "a/first",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "get-search-path-one.json",
@@ -3363,7 +3346,24 @@
       "exit": 0,
       "stdout": "Path: work/example\nModified: 2026-10-31 22:21\n\nnotes: a,b\npassword: Val-Alpha-001\nurl: https://example.test\nusername: alice\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "work/example",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "get-search-field-case.json",
@@ -3378,7 +3378,7 @@
         "--json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3396,7 +3396,7 @@
         "yaml"
       ],
       "exit": 0,
-      "stdout": "fields:\n    notes: a,b\n    password: '***'\n    url: https://example.test\n    username: alice\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
+      "stdout": "fields:\n    notes: '***'\n    password: '***'\n    url: '***'\n    username: '***'\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3414,7 +3414,7 @@
         "json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3535,7 +3535,24 @@
       "exit": 0,
       "stdout": "Path: work/example\nModified: 2026-10-31 22:21\n\nnotes: a,b\npassword: Val-Alpha-001\nurl: https://example.test\nusername: alice\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "work/example",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "get-search-field-one.json",
@@ -3550,7 +3567,7 @@
         "--json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3568,7 +3585,7 @@
         "yaml"
       ],
       "exit": 0,
-      "stdout": "fields:\n    notes: a,b\n    password: '***'\n    url: https://example.test\n    username: alice\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
+      "stdout": "fields:\n    notes: '***'\n    password: '***'\n    url: '***'\n    username: '***'\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3586,7 +3603,7 @@
         "json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3621,7 +3638,24 @@
       "exit": 0,
       "stdout": "Path: work/example\nModified: 2026-10-31 22:21\n\nnotes: a,b\npassword: Val-Alpha-001\nurl: https://example.test\nusername: alice\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "work/example",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "get-search-field-url.json",
@@ -3636,7 +3670,7 @@
         "--json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3654,7 +3688,7 @@
         "yaml"
       ],
       "exit": 0,
-      "stdout": "fields:\n    notes: a,b\n    password: '***'\n    url: https://example.test\n    username: alice\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
+      "stdout": "fields:\n    notes: '***'\n    password: '***'\n    url: '***'\n    username: '***'\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3672,7 +3706,7 @@
         "json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3707,7 +3741,24 @@
       "exit": 0,
       "stdout": "Path: work/example\nModified: 2026-10-31 22:21\n\nnotes: a,b\npassword: Val-Alpha-001\nurl: https://example.test\nusername: alice\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "work/example",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "get-search-field-comma.json",
@@ -3722,7 +3773,7 @@
         "--json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3740,7 +3791,7 @@
         "yaml"
       ],
       "exit": 0,
-      "stdout": "fields:\n    notes: a,b\n    password: '***'\n    url: https://example.test\n    username: alice\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
+      "stdout": "fields:\n    notes: '***'\n    password: '***'\n    url: '***'\n    username: '***'\ntotp: null\npath: work/example\nmodified: 2026-10-31 22:21\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -3758,7 +3809,7 @@
         "json"
       ],
       "exit": 0,
-      "stdout": "{\"Fields\":{\"notes\":\"a,b\",\"password\":\"***\",\"url\":\"https://example.test\",\"username\":\"alice\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
+      "stdout": "{\"Fields\":{\"notes\":\"***\",\"password\":\"***\",\"url\":\"***\",\"username\":\"***\"},\"TOTP\":null,\"Path\":\"work/example\",\"Modified\":\"2026-10-31 22:21\"}\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": []
     },
@@ -4223,7 +4274,24 @@
       "exit": 0,
       "stdout": "Path: a/first\nModified: 2026-10-31 22:21\n\npassword: Val-Alpha-000\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "a/first",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "get-search-trailing-dot.json",
@@ -4624,24 +4692,7 @@
       "exit": 0,
       "stdout": "",
       "stderr": "",
-      "tree": [
-        {
-          "path": "home/vault/audit-symvault.log",
-          "change": "added",
-          "kind": "file",
-          "mode": 384,
-          "audit": [
-            {
-              "agent": "",
-              "action": "expose_plaintext",
-              "path": "work/example",
-              "ok": true,
-              "argv_hash_len": 16,
-              "signed": true
-            }
-          ]
-        }
-      ]
+      "tree": []
     },
     {
       "id": "get-search-multi-print.text",
@@ -10101,7 +10152,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10129,7 +10180,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10158,7 +10209,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10187,7 +10238,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10215,7 +10266,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10242,7 +10293,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10270,7 +10321,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10299,7 +10350,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10328,7 +10379,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10356,7 +10407,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10383,7 +10434,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"a/first\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":1},{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"a/first\",\"field_count\":1},{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10411,7 +10462,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"a/first\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":1},{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"a/first\",\"field_count\":1},{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10440,7 +10491,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"a/first\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":1},{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"a/first\",\"field_count\":1},{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10469,7 +10520,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"a/first\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":1},{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"a/first\",\"field_count\":1},{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -10497,7 +10548,7 @@
             "--json"
           ],
           "exit": 0,
-          "stdout": "[{\"path\":\"a/first\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":1},{\"path\":\"work/example\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":4},{\"path\":\"work/two\",\"type\":\"password\",\"usage_hint\":\"Use for authentication. Consider using a password manager or secret injection.\",\"has_value\":true,\"field_count\":2}]\n"
+          "stdout": "[{\"path\":\"a/first\",\"field_count\":1},{\"path\":\"work/example\",\"field_count\":4},{\"path\":\"work/two\",\"field_count\":2}]\n"
         }
       ]
     },
@@ -22005,7 +22056,24 @@
       "exit": 0,
       "stdout": "# Generated by Symaira Vault\nexport DB_PASS=Val-Alpha-001\n\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "template-generate-ref.json",
@@ -22025,7 +22093,24 @@
       "exit": 0,
       "stdout": "# Generated by Symaira Vault\nexport DB_PASS=Val-Alpha-001\n\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "template-generate-ref.yaml",
@@ -22047,6 +22132,22 @@
       "stdout": "Template written to: yaml\n",
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        },
         {
           "path": "work/yaml",
           "change": "added",
@@ -22077,6 +22178,22 @@
       "stderr": "SYMVAULT_PASSPHRASE is active — environment passphrases are visible in process listings and crash dumps.\n",
       "tree": [
         {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        },
+        {
           "path": "work/json",
           "change": "added",
           "kind": "file",
@@ -22103,7 +22220,24 @@
       "exit": 0,
       "stdout": "# Generated by Symaira Vault\nexport DB_PASS=Val-Alpha-001\n\n",
       "stderr": "",
-      "tree": []
+      "tree": [
+        {
+          "path": "home/vault/audit-symvault.log",
+          "change": "added",
+          "kind": "file",
+          "mode": 384,
+          "audit": [
+            {
+              "agent": "",
+              "action": "expose_plaintext",
+              "path": "",
+              "ok": true,
+              "argv_hash_len": 16,
+              "signed": true
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "template-generate-missing-type.text",

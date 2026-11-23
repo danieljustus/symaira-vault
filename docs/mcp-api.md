@@ -458,8 +458,9 @@ List all password entries in the vault.
 ```
 
 **Notes**:
-- Returns paths relative to vault root
-- Does not include entry contents
+- Returns paths relative to vault root (an array of strings); with
+  `include_details: true`, an array of `{path, auto_rotate, field_count}`
+- Does not include entry contents, `type`, `usage_hint` or a `has_value` flag
 - Sorted by path
 
 ---
@@ -491,14 +492,17 @@ necessary.
 Metadata is always included. Additional value-selection arguments do not
 change this handler's metadata-only response.
 
-**Response fields**:
+**Response fields** (the ungated metadata allow-list, design §5.10 / D10):
 
-- `path`, `type`, `usage_hint`, `auto_rotate`, `has_value` and `tags`
-- `fields`: field names, `op://` handles, inferred kinds and consumption hints
+- `path`, `field_count`, `auto_rotate`
+- `fields`: field `name`, `kind` (`string`, `totp`, `attachment`, `object`) and
+  `revealable`
 - `meta`: creation time, update time and version
 - `expires_at`: present when the entry defines an expiration
 
-Field values are not included.
+Field values are not included, and neither are value-derived keys: `has_value`
+is gone, and `type`, `usage_hint`, `tags` and the per-field `op://` handle and
+usage hint belong to an approved read (`get_entry_value`).
 
 **Errors**:
 - `not_found`: Entry does not exist
