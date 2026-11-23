@@ -1,5 +1,14 @@
 #![deny(unsafe_code)]
 
+// Design §8.2 item 1: `cargo build --release -p symvault-cli --bin symvault
+// --features approver-test-double` must fail to compile. The feature forwards to
+// the same guard in `symvault-platform`; this copy keeps the guard even for a
+// future dependency graph in which the platform crate is not rebuilt in release.
+#[cfg(all(feature = "approver-test-double", not(debug_assertions)))]
+compile_error!(
+    "feature `approver-test-double` is a test double and must never be enabled in a release build (design §8.2 item 1)"
+);
+
 mod add_commands;
 mod agent_audit_commands;
 mod agent_doctor_commands;
@@ -65,6 +74,7 @@ mod template_commands;
 mod tui;
 mod update_commands;
 mod utility_commands;
+mod value_gate;
 mod vault_commands;
 mod verify_commands;
 mod write_commands;
@@ -3154,6 +3164,14 @@ fn run_doctor(
             let _ = writeln!(io::stderr(), "Error: {} warning(s)", sc.warn);
             return ExitCode::from(7);
         }
+    } else if doctor_commands::score(&results).fail > 0 {
+        // Addendum r9.1 (A9): a failed check is a non-zero process status even
+        // without `--strict`, and warnings alone stay 0. H1 step 7 greps the
+        // `keychain_hardening: ok` row and treats the status as authoritative,
+        // so an exit 0 with a `FAIL` row would be a false success.
+        let sc = doctor_commands::score(&results);
+        let _ = writeln!(io::stderr(), "Error: {} check(s) failed", sc.fail);
+        return ExitCode::from(1);
     }
 
     ExitCode::SUCCESS

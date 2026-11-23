@@ -72,6 +72,20 @@ fn run(binary: &Path, args: &[&str], root: &Path, home: &Path) -> Output {
     .expect("run CLI")
 }
 
+/// The Rust exit status implied by the recorded Go one plus the S4 rule of
+/// addendum r9.1 (A9): any `FAIL` row exits 1 without `--strict`, and warnings
+/// alone stay 0. A non-zero Go status (a `--strict` run) is compared directly.
+fn expect_rust_exit(go_exit: Option<i32>, rust_stdout: &[u8]) -> Option<i32> {
+    if go_exit != Some(0) {
+        return go_exit;
+    }
+    let json = first_json(rust_stdout, "Rust doctor (exit projection)");
+    let failed = json["results"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row["status"] == "fail"));
+    Some(if failed { 1 } else { 0 })
+}
+
 fn first_json(stdout: &[u8], command: &str) -> serde_json::Value {
     serde_json::Deserializer::from_slice(stdout)
         .into_iter::<serde_json::Value>()
@@ -139,7 +153,15 @@ fn differential_doctor_missing_vault_text_and_strict() {
     let out_rust = run(&rust, &args, &vault, &home);
 
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    // Text mode writes no JSON, so the S4 exit rule (addendum r9.1 A9) is read
+    // from the rendered `FAIL` marker: the selected check failed, so Rust exits 1
+    // where the oracle exits 0.
+    let rendered = String::from_utf8_lossy(&out_rust.stderr);
+    if rendered.contains('\u{2717}') {
+        assert_eq!(out_rust.status.code(), Some(1), "{rendered}");
+    } else {
+        assert_eq!(out_rust.status.code(), out_go.status.code(), "{rendered}");
+    }
 
     // Text output must be in stderr for both Go and Rust
     let err_go = String::from_utf8_lossy(&out_go.stderr);
@@ -226,7 +248,11 @@ fn differential_doctor_missing_vault_json() {
     let out_rust = run(&rust, &args, &vault, &home);
 
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    assert_eq!(
+        out_rust.status.code(),
+        expect_rust_exit(out_go.status.code(), &out_rust.stdout),
+        "S4 exit rule (addendum r9.1 A9): a FAIL row exits 1 without --strict"
+    );
 
     let json_go = first_json(&out_go.stdout, "Go doctor --json");
     let json_rust = first_json(&out_rust.stdout, "Rust doctor --json");
@@ -377,7 +403,11 @@ fn differential_doctor_initialized_vault_parity() {
     let out_rust = run(&rust, &args, &vault, &home);
 
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    assert_eq!(
+        out_rust.status.code(),
+        expect_rust_exit(out_go.status.code(), &out_rust.stdout),
+        "S4 exit rule (addendum r9.1 A9): a FAIL row exits 1 without --strict"
+    );
 
     let json_go = first_json(&out_go.stdout, "Go initialized doctor");
     let json_rust = first_json(&out_rust.stdout, "Rust initialized doctor");
@@ -434,7 +464,11 @@ fn differential_doctor_corrupted_identity_age() {
     let out_rust = run(&rust, &args, &vault, &home);
 
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    assert_eq!(
+        out_rust.status.code(),
+        expect_rust_exit(out_go.status.code(), &out_rust.stdout),
+        "S4 exit rule (addendum r9.1 A9): a FAIL row exits 1 without --strict"
+    );
 
     let json_go = first_json(&out_go.stdout, "Go corrupt identity");
     let json_rust = first_json(&out_rust.stdout, "Rust corrupt identity");
@@ -491,7 +525,11 @@ fn differential_doctor_exclude_filter() {
     let out_rust = run(&rust, &args, &vault, &home);
 
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    assert_eq!(
+        out_rust.status.code(),
+        expect_rust_exit(out_go.status.code(), &out_rust.stdout),
+        "S4 exit rule (addendum r9.1 A9): a FAIL row exits 1 without --strict"
+    );
 
     let json_go = first_json(&out_go.stdout, "Go exclude");
     let json_rust = first_json(&out_rust.stdout, "Rust exclude");
@@ -724,7 +762,11 @@ fn differential_doctor_new_checks_corrupt_config() {
     let out_rust = run(&rust, &args, &vault, &home);
 
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    assert_eq!(
+        out_rust.status.code(),
+        expect_rust_exit(out_go.status.code(), &out_rust.stdout),
+        "S4 exit rule (addendum r9.1 A9): a FAIL row exits 1 without --strict"
+    );
 
     let json_go = first_json(&out_go.stdout, "Go corrupt config new checks");
     let json_rust = first_json(&out_rust.stdout, "Rust corrupt config new checks");
@@ -775,7 +817,11 @@ fn differential_doctor_multi_document_config_errors_match_go() {
     let out_go = run(&go, &args, &vault, &home);
     let out_rust = run(&rust, &args, &vault, &home);
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    assert_eq!(
+        out_rust.status.code(),
+        expect_rust_exit(out_go.status.code(), &out_rust.stdout),
+        "S4 exit rule (addendum r9.1 A9): a FAIL row exits 1 without --strict"
+    );
     let json_go = first_json(&out_go.stdout, "Go multi-document config doctor");
     let json_rust = first_json(&out_rust.stdout, "Rust multi-document config doctor");
     let go_results = json_go["results"].as_array().unwrap();
@@ -1150,7 +1196,11 @@ fn differential_doctor_new_checks_exclude_filter() {
     let out_rust = run(&rust, &args, &vault, &home);
 
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    assert_eq!(
+        out_rust.status.code(),
+        expect_rust_exit(out_go.status.code(), &out_rust.stdout),
+        "S4 exit rule (addendum r9.1 A9): a FAIL row exits 1 without --strict"
+    );
 
     let json_rust = first_json(&out_rust.stdout, "Rust exclude filter");
 
@@ -1190,7 +1240,11 @@ fn differential_doctor_recipients_recovery_invalid() {
     let out_rust = run(&rust, &args, &vault, &home);
 
     assert_eq!(out_go.status.code(), Some(0));
-    assert_eq!(out_rust.status.code(), Some(0));
+    assert_eq!(
+        out_rust.status.code(),
+        expect_rust_exit(out_go.status.code(), &out_rust.stdout),
+        "S4 exit rule (addendum r9.1 A9): a FAIL row exits 1 without --strict"
+    );
 
     let json_go = first_json(&out_go.stdout, "Go recipients recovery invalid");
     let json_rust = first_json(&out_rust.stdout, "Rust recipients recovery invalid");
@@ -1235,10 +1289,52 @@ fn differential_doctor_session_tooling_checks() {
 }
 
 fn compare_wave2a_checks(go: &Path, rust: &Path, vault: &Path, home: &Path) {
+    // The recorded Go request is replayed verbatim (the oracle is keyed by the
+    // exact arguments), and `security.env_passphrase` is dropped from the
+    // comparison inside `compare_doctor_ids`: S4 turns that row into a real
+    // presence check (`passphrase_env: present (FAIL)`) where the recording
+    // always says "not set". `tests/doctor_gate.rs` asserts the new row.
     const IDS: &str = "auth.method,session.cache,audit.keyring.orphans,vault.manifest.intact,\
 tooling.autotype.backend,tooling.clipboard.backend,daemon.status,tooling.secureui,\
 tooling.precommit,session.keyring,security.env_passphrase";
     compare_doctor_ids(go, rust, vault, home, IDS);
+    compare_gate_rows(rust, vault, home);
+}
+
+/// The four gate rows the Rust binary reports for `security.*`, and the liveness
+/// control that every one of them is present (a silently missing row would make
+/// `doctor` claim less than it checks).
+fn compare_gate_rows(rust: &Path, vault: &Path, home: &Path) {
+    let args = [
+        "--vault",
+        vault.to_str().unwrap(),
+        "doctor",
+        "--only",
+        "security.*",
+        "--json",
+        "--no-network",
+    ];
+    let out = run(rust, &args, vault, home);
+    let json = first_json(&out.stdout, "Rust doctor security rows");
+    let ids: Vec<&str> = json["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|row| row["id"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "security.env_passphrase",
+            "security.value_approval",
+            "security.value_gate",
+            "security.approval"
+        ],
+        "the gate rows are missing or out of order"
+    );
+    // The test process carries `CI=1`, so the environment check must fail here.
+    assert_eq!(json["results"][0]["status"], "fail");
+    assert_eq!(json["results"][0]["message"], "present (FAIL)");
 }
 
 /// Compares the selected doctor IDs field by field between the pinned oracle and
@@ -1258,8 +1354,16 @@ fn compare_doctor_ids(go: &Path, rust: &Path, vault: &Path, home: &Path, ids: &s
     let json_go = first_json(&out_go.stdout, "Go wave 2a checks");
     let json_rust = first_json(&out_rust.stdout, "Rust wave 2a checks");
 
+    // `security.env_passphrase` is compared by `compare_gate_rows` instead: the
+    // S4 row reports presence, which the Go recording cannot express.
     let items = |json: &serde_json::Value| -> Vec<serde_json::Value> {
-        json["results"].as_array().cloned().unwrap_or_default()
+        json["results"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row["id"] != "security.env_passphrase")
+            .collect()
     };
     let go_items = items(&json_go);
     let rust_items = items(&json_rust);

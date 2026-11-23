@@ -9,6 +9,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use symvault_core::config::ValueApproval;
+use symvault_core::gate::{
+    ApprovalAvailability, ApprovalDecision, ApprovalMethod, EffectiveGate, GateApprover, GateAudit,
+    GateAuditRow, GateError, GatePlatform, MemoryApprovalState, PromptText, RefusalClass,
+    SealCheck, ValueGate,
+};
 use symvault_core::platform::{PlatformError, PlatformErrorKind, TouchId};
 use symvault_core::session::MemoryKeyring;
 use symvault_crypto::generate_identity;
@@ -81,6 +87,106 @@ impl AuthMethodBackend for FakeBackend {
     }
 }
 
+/// What the fixture installs behind `set_auth_method`.
+///
+/// `None` is the S4 production default (no approval route in an MCP process);
+/// every variant refuses before a Keychain or config write.
+#[derive(Clone)]
+enum GateSetup {
+    /// No gate installed: every `auth_change` is `approval_unavailable`.
+    None,
+    /// A vault whose config says `value_approval: off`: no prompt.
+    Off,
+    /// A required vault whose prompt grants, optionally running `between` while
+    /// the sheet is open (a concurrent writer).
+    Grant(Option<Arc<dyn Fn() + Send + Sync>>),
+    /// A required vault whose prompt is denied.
+    Deny,
+}
+
+impl GateSetup {
+    fn gate(&self) -> Option<Arc<ValueGate>> {
+        let (policy, approver): (EffectiveGate, Arc<dyn GateApprover>) = match self {
+            Self::None => return None,
+            Self::Off => (
+                EffectiveGate::resolve(
+                    Some(ValueApproval::Off),
+                    None,
+                    GatePlatform::MacOs,
+                    SealCheck::Unavailable,
+                ),
+                Arc::new(ScriptedApprover::default()),
+            ),
+            Self::Grant(between) => (
+                EffectiveGate::resolve(None, None, GatePlatform::MacOs, SealCheck::Unavailable),
+                Arc::new(ScriptedApprover {
+                    decision: ApprovalDecision::Granted(ApprovalMethod::TouchId),
+                    between: between.clone(),
+                }),
+            ),
+            Self::Deny => (
+                EffectiveGate::resolve(None, None, GatePlatform::MacOs, SealCheck::Unavailable),
+                Arc::new(ScriptedApprover {
+                    decision: ApprovalDecision::Refused(RefusalClass::Denied),
+                    between: None,
+                }),
+            ),
+        };
+        Some(Arc::new(ValueGate::new(
+            policy,
+            approver,
+            Arc::new(GateLog::default()),
+            Arc::new(MemoryApprovalState::new()),
+        )))
+    }
+}
+
+/// A scripted approver: never a real sheet.
+struct ScriptedApprover {
+    decision: ApprovalDecision,
+    between: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for ScriptedApprover {
+    fn default() -> Self {
+        Self {
+            decision: ApprovalDecision::Granted(ApprovalMethod::TouchId),
+            between: None,
+        }
+    }
+}
+
+impl GateApprover for ScriptedApprover {
+    fn availability(&self) -> ApprovalAvailability {
+        ApprovalAvailability::TouchId
+    }
+
+    fn approve(&self, _: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
+        if let Some(between) = &self.between {
+            between();
+        }
+        self.decision
+    }
+}
+
+/// Accepts every row: the gate's fail-closed behaviour is covered in
+/// `symvault-core`.
+#[derive(Default)]
+struct GateLog {
+    rows: Mutex<Vec<String>>,
+}
+
+impl GateAudit for GateLog {
+    fn append(&self, row: GateAuditRow<'_>) -> Result<(), GateError> {
+        self.rows.lock().expect("lock").push(format!(
+            "{}:{}",
+            row.operation.as_str(),
+            row.stage.as_str()
+        ));
+        Ok(())
+    }
+}
+
 struct Fixture {
     root: TempDir,
     handler: ProtocolHandler,
@@ -91,6 +197,15 @@ fn fixture(
     can_manage_config: bool,
     touch_id: Option<Arc<FakeTouchId>>,
     backend: Option<Arc<FakeBackend>>,
+) -> Fixture {
+    fixture_with_gate(can_manage_config, touch_id, backend, GateSetup::None)
+}
+
+fn fixture_with_gate(
+    can_manage_config: bool,
+    touch_id: Option<Arc<FakeTouchId>>,
+    backend: Option<Arc<FakeBackend>>,
+    gate: GateSetup,
 ) -> Fixture {
     let root = tempfile::tempdir().expect("synthetic vault");
     fs::write(
@@ -140,6 +255,9 @@ fn fixture(
     }
     if let Some(backend) = backend {
         runtime = runtime.with_auth_method_backend(backend);
+    }
+    if let Some(gate) = gate.gate() {
+        runtime = runtime.with_value_gate(gate);
     }
     let handler = ProtocolHandler::with_tool_call_runtime("symaira", "1.0.0", Arc::new(runtime));
     Fixture {
@@ -250,31 +368,45 @@ fn argument_errors_are_tool_errors_with_go_texts() {
     assert!(audit_records(&f).is_empty());
 }
 
+/// C-1: every Touch ID spelling is refused over MCP, whatever the host can do,
+/// and nothing is written (design §5.4).
 #[test]
-fn touchid_without_a_store_or_session_matches_go() {
-    let mut f = fixture(true, None, None);
+fn touchid_is_refused_over_mcp() {
+    for method in ["touchid", "touch-id", "BIOMETRIC", "biometrics"] {
+        let mut f = fixture(true, None, None);
+        let responses = call(&mut f, &[("set_auth_method", json!({"method": method}))]);
+        assert_eq!(
+            text_of(&responses[0]),
+            (
+                "Touch ID cannot be enabled over MCP; run 'symvault auth set touchid' in a local terminal",
+                true
+            ),
+            "{method}"
+        );
+        assert!(config_text(&f).contains("authMethod: passphrase"));
+        assert_eq!(
+            audit_records(&f),
+            [(
+                "auth_config_denied".to_owned(),
+                "<config>".to_owned(),
+                false
+            )]
+        );
+    }
+
+    // A store that says Touch ID is available changes nothing: the refusal is
+    // about the channel, not the capability.
+    let backend = Arc::new(FakeBackend {
+        available: true,
+        session: Some(b"hunter2".to_vec()),
+        ..FakeBackend::default()
+    });
+    let mut f = fixture(true, None, Some(backend.clone()));
     let responses = call(&mut f, &[("set_auth_method", json!({"method": "touchid"}))]);
     assert_eq!(
         text_of(&responses[0]),
         (
-            "Touch ID is not available in this Symaira Vault build or on this Mac",
-            true
-        )
-    );
-
-    let backend = Arc::new(FakeBackend {
-        available: true,
-        ..FakeBackend::default()
-    });
-    let mut f = fixture(true, None, Some(backend.clone()));
-    let responses = call(
-        &mut f,
-        &[("set_auth_method", json!({"method": "touch-id"}))],
-    );
-    assert_eq!(
-        text_of(&responses[0]),
-        (
-            "Touch ID setup requires an active Symaira Vault session; run symvault unlock first",
+            "Touch ID cannot be enabled over MCP; run 'symvault auth set touchid' in a local terminal",
             true
         )
     );
@@ -282,82 +414,126 @@ fn touchid_without_a_store_or_session_matches_go() {
     assert!(config_text(&f).contains("authMethod: passphrase"));
 }
 
+/// `auth_change` fails closed: with no approver and no vault, the call refuses
+/// before the Keychain item is cleared and before `config.yaml` is written.
 #[test]
-fn touchid_with_session_and_approved_challenge_saves_item_and_config() {
-    let touch = FakeTouchId::new(true, Ok(()));
-    let backend = Arc::new(FakeBackend {
-        available: true,
-        session: Some(b"hunter2".to_vec()),
-        ..FakeBackend::default()
-    });
-    let mut f = fixture(true, Some(touch.clone()), Some(backend.clone()));
+fn auth_change_without_an_approver_refuses_and_writes_nothing() {
+    let backend = Arc::new(FakeBackend::default());
+    let mut f = fixture(true, None, Some(backend.clone()));
+    fs::write(
+        f.root.path().join("config.yaml"),
+        "authMethod: touchid\nuseTouchID: true\n",
+    )
+    .unwrap();
     let responses = call(
         &mut f,
-        &[
-            ("set_auth_method", json!({"method": "BIOMETRIC"})),
-            ("get_auth_status", json!({})),
-        ],
+        &[("set_auth_method", json!({"method": "passphrase"}))],
     );
-    assert_eq!(
-        text_of(&responses[0]),
-        ("Auth method set to touchid", false)
-    );
-    assert_eq!(
-        *touch.reasons.lock().unwrap(),
-        ["Change Symaira Vault auth method to touchid"]
-    );
-    let saved = backend.saved.lock().unwrap().clone();
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].1, b"hunter2");
-    assert_eq!(backend.cleared.load(Ordering::SeqCst), 0);
-    let config = config_text(&f);
-    assert!(config.contains("authMethod: touchid"), "{config}");
-    assert!(config.contains("useTouchID: true"), "{config}");
-    assert_eq!(
-        audit_records(&f),
-        [("auth_config".to_owned(), "<config>".to_owned(), true)]
-    );
-    // Go mutates its in-memory config, so the status reflects the change.
-    let status: Value = serde_json::from_str(text_of(&responses[1]).0).unwrap();
-    assert_eq!(status["method"], "touchid");
-}
-
-#[test]
-fn rejected_challenge_keeps_config_and_audits_failure() {
-    let touch = FakeTouchId::new(true, Err(PlatformErrorKind::Canceled));
-    let backend = Arc::new(FakeBackend {
-        available: true,
-        session: Some(b"hunter2".to_vec()),
-        ..FakeBackend::default()
-    });
-    let mut f = fixture(true, Some(touch), Some(backend.clone()));
-    let responses = call(&mut f, &[("set_auth_method", json!({"method": "touchid"}))]);
     assert_eq!(
         text_of(&responses[0]),
         (
-            "biometric verification required: biometric verification for auth method change failed: touch id authentication failed",
+            "auth change requires approval for this vault (approval_unavailable); run 'symvault auth set' in a local terminal",
             true
         )
     );
-    assert!(config_text(&f).contains("authMethod: passphrase"));
+    assert_eq!(backend.cleared.load(Ordering::SeqCst), 0);
+    assert!(config_text(&f).contains("authMethod: touchid"));
     assert_eq!(
         audit_records(&f),
         [(
-            "auth_method_biometric_failed".to_owned(),
+            "auth_config_denied".to_owned(),
             "<config>".to_owned(),
             false
         )]
     );
-    // Go saves the unlock item before it challenges and leaves it behind on a
-    // rejection; the port saves only after a successful challenge.
-    assert!(backend.saved.lock().unwrap().is_empty());
+}
+
+/// The same call with a denied prompt: no write, and the denial is charged.
+#[test]
+fn a_denied_auth_change_refuses_and_writes_nothing() {
+    let backend = Arc::new(FakeBackend::default());
+    let mut f = fixture_with_gate(true, None, Some(backend.clone()), GateSetup::Deny);
+    let responses = call(
+        &mut f,
+        &[("set_auth_method", json!({"method": "passphrase"}))],
+    );
+    assert_eq!(
+        text_of(&responses[0]),
+        (
+            "auth change requires approval for this vault (approval_denied); run 'symvault auth set' in a local terminal",
+            true
+        )
+    );
+    assert_eq!(backend.cleared.load(Ordering::SeqCst), 0);
+    assert!(config_text(&f).contains("authMethod: passphrase"));
+}
+
+/// A config edit between the manifest hash and the grant is `config_changed`.
+#[test]
+fn a_concurrent_config_edit_stops_the_auth_change() {
+    let backend = Arc::new(FakeBackend::default());
+    // The path is filled in after the fixture exists; the callback runs while the
+    // sheet is open, which is exactly the window the manifest has to cover.
+    let config_path: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let target = Arc::clone(&config_path);
+    let between: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let path = target.lock().expect("path").clone().expect("path set");
+        fs::write(path, "authMethod: passphrase\nagents: {}\n").expect("concurrent write");
+    });
+    let mut f = fixture_with_gate(
+        true,
+        None,
+        Some(backend.clone()),
+        GateSetup::Grant(Some(between)),
+    );
+    *config_path.lock().expect("path") = Some(f.root.path().join("config.yaml"));
+    let responses = call(
+        &mut f,
+        &[("set_auth_method", json!({"method": "passphrase"}))],
+    );
+    assert_eq!(
+        text_of(&responses[0]),
+        (
+            "auth change requires approval for this vault (config_changed); run 'symvault auth set' in a local terminal",
+            true
+        )
+    );
+    assert_eq!(backend.cleared.load(Ordering::SeqCst), 0);
+}
+
+/// With an approval, the change proceeds exactly as before.
+#[test]
+fn an_approved_auth_change_rewrites_the_config_and_audits_it() {
+    let backend = Arc::new(FakeBackend::default());
+    let mut f = fixture_with_gate(true, None, Some(backend.clone()), GateSetup::Grant(None));
+    fs::write(
+        f.root.path().join("config.yaml"),
+        "authMethod: touchid\nuseTouchID: true\n",
+    )
+    .unwrap();
+    let responses = call(
+        &mut f,
+        &[("set_auth_method", json!({"method": "passphrase"}))],
+    );
+    assert_eq!(
+        text_of(&responses[0]),
+        ("Auth method set to passphrase", false)
+    );
+    assert_eq!(backend.cleared.load(Ordering::SeqCst), 1);
+    let config = config_text(&f);
+    assert!(config.contains("authMethod: passphrase"), "{config}");
+    assert!(config.contains("useTouchID: false"), "{config}");
+    assert_eq!(
+        audit_records(&f),
+        [("auth_config".to_owned(), "<config>".to_owned(), true)]
+    );
 }
 
 #[test]
 fn passphrase_clears_the_item_with_or_without_a_challenger() {
     for touch in [Some(FakeTouchId::new(true, Ok(()))), None] {
         let backend = Arc::new(FakeBackend::default());
-        let mut f = fixture(true, touch.clone(), Some(backend.clone()));
+        let mut f = fixture_with_gate(true, touch.clone(), Some(backend.clone()), GateSetup::Off);
         fs::write(
             f.root.path().join("config.yaml"),
             "authMethod: touchid\nuseTouchID: true\n",
@@ -386,7 +562,7 @@ fn clear_failure_is_a_protocol_error_and_leaves_config_alone() {
         clear_error: Some("keychain locked".into()),
         ..FakeBackend::default()
     });
-    let mut f = fixture(true, None, Some(backend));
+    let mut f = fixture_with_gate(true, None, Some(backend), GateSetup::Off);
     let responses = call(
         &mut f,
         &[("set_auth_method", json!({"method": "passphrase"}))],

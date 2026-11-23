@@ -23,6 +23,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use symvault_core::gate::{
+    GateError, GateOperation, GateRequest, Manifest, ManifestSource, Requester, SubjectKind,
+    ValueGate,
+};
 use symvault_core::policy::{Action, Engine};
 use symvault_core::secret_ref::SecretHandle;
 use symvault_crypto::{Identity, SecretBytes};
@@ -579,6 +583,12 @@ pub struct StoreReadOnlyRuntime {
     auth_backend: Arc<dyn AuthMethodBackend>,
     /// Go `Server.canManageConfig()` for this agent's profile.
     can_manage_config: bool,
+    /// The value gate for operations this server performs itself. Slice S4
+    /// installs the seam and refuses `auth_change` without it: an MCP process
+    /// has no approval route until slice S7 wires the single owner, so the
+    /// default is "no approver" and every auth change fails closed (design §5.4,
+    /// C-1/C-2).
+    value_gate: Option<Arc<ValueGate>>,
     /// The vault directory spelling Go keys sessions and the Touch ID item by.
     vault_dir: String,
     /// Go mutates the in-memory config on `set_auth_method`, so
@@ -597,6 +607,32 @@ fn normalize_auth_method(method: &str) -> Result<&'static str, String> {
             "invalid authMethod {} (valid: passphrase, touchid)",
             symvault_core::go_quote(method)
         )),
+    }
+}
+
+/// The manifest source for a file outside the entry tree (`config.yaml`).
+///
+/// Only the labelled subject is readable; the entry side is empty because an
+/// `auth_change` manifest binds no entry.
+struct ConfigFileSource {
+    path: PathBuf,
+}
+
+impl ManifestSource for ConfigFileSource {
+    fn ciphertext(&mut self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
+        if label == "config.yaml" {
+            fs::read(&self.path).ok()
+        } else {
+            None
+        }
+    }
+
+    fn paths(&mut self) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -691,6 +727,7 @@ impl StoreReadOnlyRuntime {
             challenger: Challenger::unavailable(),
             auth_backend: Arc::new(UnavailableAuthMethodBackend),
             can_manage_config: false,
+            value_gate: None,
             vault_dir,
             auth_method_override: Mutex::new(None),
             auth_status_snapshot,
@@ -774,6 +811,7 @@ impl StoreReadOnlyRuntime {
             challenger: Challenger::unavailable(),
             auth_backend: Arc::new(UnavailableAuthMethodBackend),
             can_manage_config: false,
+            value_gate: None,
             vault_dir,
             auth_method_override: Mutex::new(None),
             auth_status_snapshot,
@@ -793,6 +831,17 @@ impl StoreReadOnlyRuntime {
     #[must_use]
     pub fn with_auth_method_backend(mut self, backend: Arc<dyn AuthMethodBackend>) -> Self {
         self.auth_backend = backend;
+        self
+    }
+
+    /// Installs the value gate that approves an `auth_change` (design §5.4).
+    ///
+    /// Without one every `set_auth_method` call fails closed: slice S4 has no
+    /// approval route inside the MCP process, and slice S7 replaces this with the
+    /// single owner that prompts once per gated operation.
+    #[must_use]
+    pub fn with_value_gate(mut self, gate: Arc<ValueGate>) -> Self {
+        self.value_gate = Some(gate);
         self
     }
 
@@ -2745,6 +2794,55 @@ impl StoreReadOnlyRuntime {
             Err(message) => return Ok(ToolCallResult::error(message)),
         };
 
+        // (C-1) Touch ID is not reachable over MCP: an agent must not be able to
+        // point the vault's unlock authentication at a presence item it cannot
+        // see, and the human route is a local terminal. Refused before any
+        // session, Keychain or config access.
+        if method == "touchid" {
+            self.append_audit("auth_config_denied", "<config>", false);
+            return Ok(ToolCallResult::error(
+                "Touch ID cannot be enabled over MCP; run 'symvault auth set touchid' in a local terminal",
+            ));
+        }
+
+        // `set_auth_method` is the operation `auth_change`, fail closed
+        // (design §5.4, C-1/C-2): without an approval — and this process has no
+        // approval route until S7 installs the single owner — there is no
+        // Keychain write and no config write. The manifest binds the config
+        // bytes shown and the new method, and the gate re-hashes the file after
+        // the grant, so a concurrent edit is `config_changed`.
+        let config_path = self.share_root.join("config.yaml");
+        let config_before = fs::read(&config_path).unwrap_or_default();
+        let mut manifest = Manifest::new(GateOperation::AuthChange);
+        manifest.bind_subject("config.yaml", SubjectKind::Config, &config_before);
+        manifest.bind_statement("method", method.as_bytes());
+        let requester = Requester::AgentProfile {
+            name: self.agent_name.clone(),
+        };
+        let reason = format!("set the authentication method to {method}");
+        let mut source = ConfigFileSource {
+            path: config_path.clone(),
+        };
+        let approved = match self.value_gate.as_ref() {
+            Some(gate) => gate.require(
+                GateRequest::new(
+                    GateOperation::AuthChange,
+                    &manifest,
+                    &requester,
+                    &mut source,
+                )
+                .reason(&reason),
+            ),
+            None => Err(GateError::ApprovalUnavailable),
+        };
+        if let Err(error) = approved {
+            self.append_audit("auth_config_denied", "<config>", false);
+            return Ok(ToolCallResult::error(format!(
+                "auth change requires approval for this vault ({}); run 'symvault auth set' in a local terminal",
+                error.reason()
+            )));
+        }
+
         // Go checks availability and the session, saves the Touch ID item and
         // only then challenges, so a rejected challenge leaves an unverified
         // item behind. The Rust port keeps Go's error order but saves after
@@ -2794,7 +2892,6 @@ impl StoreReadOnlyRuntime {
                 .map_err(|error| format!("clear Touch ID unlock item: {error}"))?;
         }
 
-        let config_path = self.share_root.join("config.yaml");
         let mut config = symvault_core::config::Config::load(&config_path)
             .map_err(|error| format!("load config: {error}"))?;
         if let Err(error) = config.set_auth_method(method) {

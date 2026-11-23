@@ -21,19 +21,29 @@
 //!   "evaluable?", "approved" or "refused with this LAError"; nothing here returns
 //!   a passphrase, an identity or a key.
 //!
-//! [`PresenceApprover`] is the seam slice S4 injects. S4 adds the
-//! `approver-test-double` feature: a release build that enables it must fail to
-//! compile (`compile_error!`), and the release invariant
+//! [`PresenceApprover`] is the seam the value gate uses. The
+//! `approver-test-double` feature (declared in this crate's `Cargo.toml`, with
+//! `compile_error!` in `lib.rs`) turns on the scripted doubles in
+//! [`crate::test_doubles`]: a release build that enables it must fail to
+//! compile, and the release invariant
 //! `cargo build --release --locked -p symvault-cli --features approver-test-double`
-//! must fail (design §8.2 item 1). The feature does not exist here on purpose —
-//! this slice only guarantees that the seam can carry it.
+//! must fail (design §8.2 item 1).
+//!
+//! [`SystemPresenceApprover`] also implements [`GateApprover`], the
+//! core-owned trait [`symvault_core::gate::ValueGate`] calls, so the policy
+//! order below is the one the gate sees; the adapter maps the refusal classes
+//! onto the gate's exit-table classes and keeps the "an unavailable method is
+//! not charged" rule (design §5.5).
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use symvault_core::gate::ApprovalAvailability;
-use symvault_core::gate::{ApprovalMethod, ApprovalOutcome, GateError, PromptText};
+use symvault_core::gate::{
+    ApprovalDecision, ApprovalMethod, ApprovalOutcome, GateApprover, GateError, PromptText,
+    RefusalClass,
+};
 
 /// Prompt timeout used when a caller supplies none (design §6.1, §7.5.2a).
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -245,6 +255,19 @@ pub struct ApprovalRefusal {
     pub failure: Option<ApprovalFailure>,
 }
 
+impl Refusal {
+    /// The gate's refusal class (design §5.5, §6.6).
+    #[must_use]
+    pub const fn class(self) -> RefusalClass {
+        match self {
+            Self::Unavailable => RefusalClass::Unavailable,
+            Self::Denied => RefusalClass::Denied,
+            Self::Cancelled => RefusalClass::Cancelled,
+            Self::Timeout => RefusalClass::Timeout,
+        }
+    }
+}
+
 impl ApprovalRefusal {
     /// The gate error this refusal becomes (design §6.6).
     #[must_use]
@@ -333,6 +356,10 @@ impl<B: PresenceBackend> SystemPresenceApprover<B> {
             BackendFailure::TimedOut => Self::refusal(Refusal::Timeout, method, None),
             BackendFailure::Refused(failure) => {
                 let refusal = match failure.code {
+                    // Our own "LocalAuthentication never ran" sentinel is not a
+                    // human decision: it must not be charged against the
+                    // non-approval streak (see `ApprovalRefusal::outcome`).
+                    0 => Refusal::Unavailable,
                     la_error::USER_CANCEL
                     | la_error::USER_FALLBACK
                     | la_error::SYSTEM_CANCEL
@@ -447,6 +474,30 @@ impl<B: PresenceBackend> PresenceApprover for SystemPresenceApprover<B> {
     }
 }
 
+impl<B: PresenceBackend> GateApprover for SystemPresenceApprover<B> {
+    fn availability(&self) -> ApprovalAvailability {
+        PresenceApprover::availability(self)
+    }
+
+    fn approve(
+        &self,
+        prompt: &PromptText,
+        timeout: Duration,
+        allow_device_password: bool,
+    ) -> ApprovalDecision {
+        let reason = localized_reason(prompt);
+        let request = ApprovalRequest {
+            reason: &reason,
+            timeout,
+            allow_device_password,
+        };
+        match PresenceApprover::approve(self, &request) {
+            Ok(grant) => ApprovalDecision::Granted(grant.method),
+            Err(refusal) => ApprovalDecision::Refused(refusal.refusal.class()),
+        }
+    }
+}
+
 /// A backend for platforms with no LocalAuthentication at all.
 #[derive(Debug, Default)]
 pub struct UnavailablePresence;
@@ -467,6 +518,24 @@ impl PresenceBackend for UnavailablePresence {
 /// route of D7, which slice S5 wires — it is not a LocalAuthentication method).
 #[must_use]
 pub fn native_presence_approver() -> Arc<dyn PresenceApprover> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(SystemPresenceApprover::new(MacOsLocalAuthentication))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(SystemPresenceApprover::new(UnavailablePresence))
+    }
+}
+
+/// The production approver as the core-owned [`GateApprover`] the value gate
+/// calls.
+///
+/// This is [`native_presence_approver`] behind the core trait; a caller that
+/// wants the platform surface (policy order, the refusal codes) can still use the
+/// `PresenceApprover` methods, which this adapter does not change.
+#[must_use]
+pub fn native_gate_approver() -> Arc<dyn GateApprover> {
     #[cfg(target_os = "macos")]
     {
         Arc::new(SystemPresenceApprover::new(MacOsLocalAuthentication))

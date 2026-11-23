@@ -143,6 +143,62 @@ fn template_vault(oracle: &go_oracle::GoOracle, go: &Path) -> (TempDir, PathBuf)
     (root, vault)
 }
 
+/// The gate's refusals over MCP (S4, ADR 0039) replace the recorded Go answers
+/// for exactly these calls; every other byte still has to match the oracle.
+const GO_TOUCHID_UNAVAILABLE: &str = "{\"content\":[{\"text\":\"Touch ID is not available in this Symaira Vault build or on this Mac\",\"type\":\"text\"}],\"isError\":true}";
+const RUST_TOUCHID_REFUSED: &str = "{\"content\":[{\"text\":\"Touch ID cannot be enabled over MCP; run 'symvault auth set touchid' in a local terminal\",\"type\":\"text\"}],\"isError\":true}";
+const GO_AUTH_CHANGED: &str = "{\"content\":[{\"text\":\"Auth method set to passphrase\",\"type\":\"text\"}],\"isError\":false}";
+const RUST_AUTH_NEEDS_APPROVAL: &str = "{\"content\":[{\"text\":\"auth change requires approval for this vault (approval_unavailable); run 'symvault auth set' in a local terminal\",\"type\":\"text\"}],\"isError\":true}";
+
+/// One gated case: the recorded Go answer and the Rust refusal, both as whole
+/// JSON-RPC result bodies.
+struct GatedCase<'a> {
+    name: &'a str,
+    agent: &'a str,
+    input: &'a str,
+    go_fragment: &'a str,
+    rust_fragment: &'a str,
+}
+
+/// Compares one case whose only allowed difference is the gated refusal.
+///
+/// The recorded Go answer must still be in the oracle (a liveness control: if the
+/// fixture stops carrying it, the divergence has to be revisited), the Rust
+/// answer must carry the refusal, and substituting the refusal back into the Rust
+/// stream must reproduce the oracle byte for byte.
+fn compare_gated(go: &Path, rust: &Path, template: &Path, case: &GatedCase<'_>) {
+    let name = case.name;
+    let expected = run_mcp(go, template, "go", case.agent, case.input);
+    let actual = run_mcp(rust, template, "rust", case.agent, case.input);
+    assert_eq!(expected.status, Some(0), "{name}: oracle must exit cleanly");
+    let expected_stdout = String::from_utf8_lossy(&expected.stdout).into_owned();
+    let actual_stdout = String::from_utf8_lossy(&actual.stdout).into_owned();
+    assert!(
+        expected_stdout.contains(case.go_fragment),
+        "{name}: the recording no longer carries {:?}; revisit ADR 0039",
+        case.go_fragment
+    );
+    assert!(
+        actual_stdout.contains(case.rust_fragment),
+        "{name}: the gate did not refuse: {actual_stdout}"
+    );
+    assert!(
+        !actual_stdout.contains(case.go_fragment),
+        "{name}: the Go answer leaked through: {actual_stdout}"
+    );
+    assert_eq!(
+        actual_stdout.replace(case.rust_fragment, case.go_fragment),
+        expected_stdout,
+        "{name}: stdout differs beyond the gated refusal"
+    );
+    assert_eq!(actual.status, expected.status, "{name}: exit status");
+    assert_eq!(
+        auth_keys(&actual.config),
+        auth_keys(&expected.config),
+        "{name}: auth keys in config.yaml"
+    );
+}
+
 fn compare(go: &Path, rust: &Path, template: &Path, name: &str, agent: &str, input: &str) {
     let expected = run_mcp(go, template, "go", agent, input);
     let actual = run_mcp(rust, template, "rust", agent, input);
@@ -252,14 +308,35 @@ fn set_auth_method_and_tools_list_match_the_go_oracle() {
         ),
     ];
     for (name, agent, calls, list_tools) in cases {
-        compare(
-            &go,
-            &rust,
-            &template,
-            name,
-            agent,
-            &frames(&calls, list_tools),
-        );
+        let input = frames(&calls, list_tools);
+        // The three calls whose answer the S4 gate replaces (ADR 0039).
+        match name {
+            "touchid-unavailable" => compare_gated(
+                &go,
+                &rust,
+                &template,
+                &GatedCase {
+                    name,
+                    agent,
+                    input: &input,
+                    go_fragment: GO_TOUCHID_UNAVAILABLE,
+                    rust_fragment: RUST_TOUCHID_REFUSED,
+                },
+            ),
+            "passphrase-without-biometric-store" | "empty-method-is-passphrase" => compare_gated(
+                &go,
+                &rust,
+                &template,
+                &GatedCase {
+                    name,
+                    agent,
+                    input: &input,
+                    go_fragment: GO_AUTH_CHANGED,
+                    rust_fragment: RUST_AUTH_NEEDS_APPROVAL,
+                },
+            ),
+            _ => compare(&go, &rust, &template, name, agent, &input),
+        };
     }
     assert_eq!(oracle.calls(), 8);
 }

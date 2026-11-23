@@ -304,6 +304,11 @@ const ALL_CHECKS: &[CheckDef] = &[
         run: check_session_keyring,
     },
     CheckDef {
+        id: "session.idle_lock",
+        tags: &[],
+        run: check_session_idle_lock,
+    },
+    CheckDef {
         id: "password.strength",
         tags: &["slow"],
         run: check_password_strength,
@@ -317,6 +322,21 @@ const ALL_CHECKS: &[CheckDef] = &[
         id: "security.env_passphrase",
         tags: &[],
         run: check_env_passphrase,
+    },
+    CheckDef {
+        id: "security.value_approval",
+        tags: &[],
+        run: check_value_approval,
+    },
+    CheckDef {
+        id: "security.value_gate",
+        tags: &[],
+        run: check_value_gate,
+    },
+    CheckDef {
+        id: "security.approval",
+        tags: &[],
+        run: check_approval,
     },
 ];
 
@@ -3045,28 +3065,65 @@ fn check_precommit_hooks(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResu
     }
 }
 
-fn check_env_passphrase(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
-    let cfg_path = vault_dir.join("config.yaml");
-    // The pinned oracle reports "not set" for every measured fixture — even when
-    // SYMVAULT_PASSPHRASE is present in the environment — and only warns when a
-    // present config.yaml cannot be loaded. The variable's value is never read.
-    if cfg_path.is_file() && Config::load(&cfg_path).is_err() {
-        return DoctorResult::new(
-            "security.env_passphrase",
-            "Environment passphrase",
-            Status::Warn,
-            "cannot load config to determine env-passphrase guard status",
-            false,
-        );
-    }
+/// `passphrase_env: present (FAIL)` — presence only, never a value
+/// (design §5.11, P-A). A present environment passphrase means the gate's
+/// precondition cannot be claimed, so the row fails and `doctor` exits non-zero.
+fn check_env_passphrase(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    gate_row(symvault_core::gate::status::passphrase_env_row(
+        crate::value_gate::passphrase_env_present(),
+    ))
+}
 
+/// `value_approval: …` — what the vault says, and which platform default applied.
+fn check_value_approval(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    let gate = crate::value_gate::effective_gate(vault_dir);
+    gate_row(symvault_core::gate::status::value_approval_row(
+        gate,
+        crate::value_gate::holds_entries(vault_dir),
+    ))
+}
+
+/// `value_gate: …` — the effective state and whether an explicit `off` could be
+/// authenticated (design §4.3).
+fn check_value_gate(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    gate_row(symvault_core::gate::status::value_gate_row(
+        crate::value_gate::effective_gate(vault_dir),
+    ))
+}
+
+/// `approval: …` — the primitive this process can present, with the weaker
+/// device-password fallback labelled (D2, §5.3).
+fn check_approval(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    let (availability, reason) = crate::value_gate::availability();
+    gate_row(symvault_core::gate::status::approval_row(
+        availability,
+        reason,
+    ))
+}
+
+/// `idle_lock: none (session maximum 8 h)` — decision D8, stated so nobody has
+/// to infer it: a session ends on sleep, screen lock, logout, helper exit or the
+/// 8-hour maximum, and there is no idle timeout.
+fn check_session_idle_lock(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     DoctorResult::new(
-        "security.env_passphrase",
-        "Environment passphrase",
+        "session.idle_lock",
+        "idle_lock",
         Status::Ok,
-        "not set",
+        "none (session maximum 8 h)",
         false,
     )
+}
+
+/// Maps one gate row onto a doctor result.
+fn gate_row(row: symvault_core::gate::GateRow) -> DoctorResult {
+    let status = match row.status {
+        symvault_core::gate::RowStatus::Ok => Status::Ok,
+        symvault_core::gate::RowStatus::Warn => Status::Warn,
+        symvault_core::gate::RowStatus::Fail => Status::Fail,
+    };
+    let mut result = DoctorResult::new(row.id, row.name, status, row.message, false);
+    result.hint = row.hint;
+    result
 }
 
 fn check_session_keyring(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
@@ -3765,9 +3822,13 @@ mod tests {
                 "tooling.secureui",
                 "tooling.precommit",
                 "session.keyring",
+                "session.idle_lock",
                 "password.strength",
                 "password.reuse",
                 "security.env_passphrase",
+                "security.value_approval",
+                "security.value_gate",
+                "security.approval",
             ]
         );
     }
@@ -3825,9 +3886,13 @@ mod tests {
                 "tooling.secureui",
                 "tooling.precommit",
                 "session.keyring",
+                "session.idle_lock",
                 "password.strength",
                 "password.reuse",
                 "security.env_passphrase",
+                "security.value_approval",
+                "security.value_gate",
+                "security.approval",
             ]
         );
     }

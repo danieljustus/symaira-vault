@@ -369,7 +369,15 @@ fn doctor_observation_difference(
     let args = substitute(&expected.args, "__VAULT__", &vault);
     let output = sandbox.run(&args);
     let code = output.status.code().unwrap_or(255);
-    if code != expected.exit_code {
+    // S4 divergence (ADR 0039 row 1, addendum r9.1 A9): without `--strict`,
+    // doctor now exits 1 when any row is FAIL. The recorded Go run exits 0 with
+    // the same FAIL rows, so only that one transition is accepted here; every
+    // other exit difference stays a real effect difference.
+    let accepted_exit = code == expected.exit_code
+        || (expected.exit_code == 0
+            && code == 1
+            && expected.results.iter().any(|row| row.status == "fail"));
+    if !accepted_exit {
         return Some(Difference::effect(format!(
             "doctor exit {code}, Go {}; stderr={:?}",
             expected.exit_code,

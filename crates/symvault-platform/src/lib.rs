@@ -1,6 +1,16 @@
 //! Platform seam crate. Native implementations belong here, not in core.
 #![deny(unsafe_code)]
 
+// Design §8.2 item 1: `cargo build --release -p symvault-cli --bin symvault
+// --features approver-test-double` must fail. The feature compiles scripted
+// approval doubles, which is exactly the property a release build must not
+// have, so it is refused at compile time and not by a runtime switch. A debug
+// build (`cargo test --features approver-test-double`) is unaffected.
+#[cfg(all(feature = "approver-test-double", not(debug_assertions)))]
+compile_error!(
+    "feature `approver-test-double` is a test double and must never be enabled in a release build (design §8.2 item 1)"
+);
+
 pub mod approval;
 pub mod concealed_clipboard;
 pub mod desktop_commands;
@@ -17,7 +27,7 @@ pub use concealed_clipboard::{
 };
 pub use presence::{
     ApprovalGrant, ApprovalPolicy, ApprovalRefusal, ApprovalRequest, PresenceApprover,
-    native_presence_approver,
+    native_gate_approver, native_presence_approver,
 };
 pub use requester::{RequesterIdentity, RequesterVerifier, parent_requester};
 pub use text_clipboard::{

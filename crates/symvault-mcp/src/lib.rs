@@ -14,6 +14,13 @@
 //! `"id": null` is a *present* ID — a four-byte value — not an absent one. That
 //! distinction is what separates a request from a notification.
 
+// Design §8.2 item 3: like the CLI, a release build with the scripted approval
+// doubles must fail to compile.
+#[cfg(all(feature = "approver-test-double", not(debug_assertions)))]
+compile_error!(
+    "feature `approver-test-double` is a test double and must never be enabled in a release build (design §8.2 item 3)"
+);
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 

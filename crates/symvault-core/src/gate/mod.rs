@@ -27,7 +27,10 @@ mod json;
 mod limiter;
 mod manifest;
 mod operation;
+mod policy;
 mod prompt;
+pub mod status;
+mod value;
 mod version;
 
 pub use approved::ApprovedCall;
@@ -49,8 +52,17 @@ pub use manifest::{
 pub use operation::{
     ApprovalMethod, ApprovalOutcome, AuditStage, GateOperation, REQUEST_ID_HEX_LEN, RequestId,
 };
+pub use policy::{EffectiveGate, GateOrigin, GatePlatform, SealCheck};
 pub use prompt::{
     APP_NAME, MAX_CONTEXT_CHARS, MAX_FIELD_CHARS, MAX_HOST_SUFFIX_CHARS, MAX_NAME_CHARS,
     MAX_PATH_CHARS, PromptRequest, PromptText, Requester, VERIFIED_TEAM_ID, sanitize_display,
+};
+pub use status::{
+    APPROVAL_ID, GateRow, PASSPHRASE_ENV_ID, RowStatus, VALUE_APPROVAL_ID, VALUE_GATE_ID,
+};
+pub use value::{
+    ApprovalDecision, ApprovalStateStore, DEFAULT_GATE_TIMEOUT, GateApprover, GateAudit,
+    GateAuditRow, GateClock, GateRequest, MemoryApprovalState, NoAudit, RefusalClass,
+    SystemGateClock, ValueGate,
 };
 pub use version::{VERSION_TOKEN_HEX_LEN, VersionToken, sha256_hex, sha256_short};

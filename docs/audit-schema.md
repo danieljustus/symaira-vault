@@ -172,7 +172,7 @@ following actions are used in the public self-hosted core:
 |--------|-------------|---------------|
 | `auth_failure` | MCP token authentication failed | — (always false) |
 | `auth_config` | Auth method configuration changed | Configured |
-| `auth_config_denied` | Auth config blocked by tier | — (always false) |
+| `auth_config_denied` | Auth config blocked by tier, or refused because an `auth_change` needs an approval this process cannot obtain (MCP: Touch ID is refused outright) | — (always false) |
 | `auth_method_biometric_failed` | Biometric auth method failed | — (always false) |
 | `rotate-passphrase` | Vault passphrase rotated | Rotated |
 | `token_cleanup` | Expired token cleanup job | Cleaned |

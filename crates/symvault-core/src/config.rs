@@ -174,11 +174,108 @@ impl Default for LoggingConfig {
     }
 }
 
-/// Go's `SecurityConfig`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Go's `SecurityConfig`, plus the V1 gate keys.
+///
+/// `value_approval` and `approval_fallback` are `Option`s on purpose (design
+/// §5.2): an absent key stays absent and is never written back by a load/save
+/// roundtrip, because "absent" and "explicitly required" are different states
+/// (absent is `required` on macOS but `off` on Linux, D2/D7).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SecurityConfig {
     pub disable_env_passphrase: bool,
     pub allow_env_passphrase: bool,
+    /// `security.value_approval`: `required | off`; `None` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_approval: Option<ValueApproval>,
+    /// `security.approval_fallback`: `device_password | none | passphrase_tty`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_fallback: Option<ApprovalFallback>,
+}
+
+/// `security.value_approval` (design §5.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueApproval {
+    /// Every value operation needs an approval at this Mac.
+    Required,
+    /// Values are released without an approval; only for an unattended vault.
+    Off,
+}
+
+impl ValueApproval {
+    /// Parses the documented spellings; an unknown word is `None` (the caller
+    /// treats it as absent, which resolves to `required` on macOS).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "required" => Some(Self::Required),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// The spelling the config file uses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// `security.approval_fallback` (design §5.2, D2/D7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalFallback {
+    /// `deviceOwnerAuthentication` when biometrics cannot be evaluated; weaker.
+    DevicePassword,
+    /// No weaker fallback: a Touch ID cancel or an unusable sensor refuses.
+    None,
+    /// The direct CLI prompt on `/dev/tty`; the only method on Linux.
+    PassphraseTty,
+}
+
+impl ApprovalFallback {
+    /// Parses the documented spellings; an unknown word is `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "device_password" => Some(Self::DevicePassword),
+            "none" => Some(Self::None),
+            "passphrase_tty" => Some(Self::PassphraseTty),
+            _ => None,
+        }
+    }
+
+    /// The spelling the config file uses.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DevicePassword => "device_password",
+            Self::None => "none",
+            Self::PassphraseTty => "passphrase_tty",
+        }
+    }
+}
+
+/// A `security.value_approval` or `security.approval_fallback` token that did
+/// not parse. The loader keeps going (design §5.2: "absent or invalid ⇒
+/// required") and records this once so the CLI can warn.
+pub const INVALID_SECURITY_VALUE_WARNING: &str = "security: an unrecognised value was ignored (value_approval accepts required|off, approval_fallback accepts device_password|none|passphrase_tty)";
+
+impl SecurityConfig {
+    /// The configured gate state, if the key is present and valid.
+    #[must_use]
+    pub const fn value_approval(&self) -> Option<ValueApproval> {
+        self.value_approval
+    }
+
+    /// The configured fallback, if the key is present and valid.
+    #[must_use]
+    pub const fn approval_fallback(&self) -> Option<ApprovalFallback> {
+        self.approval_fallback
+    }
 }
 
 /// Go's `CustomPattern` (`scan_patterns`).
@@ -1109,8 +1206,20 @@ impl Config {
         if let Some(v) = root.get(key("logging")).filter(|v| !v.is_null()) {
             config.logging = Some(parse_logging(v)?);
         }
+        let (gate_value_approval, gate_approval_fallback) = parse_gate_keys(bytes, warnings);
         if let Some(v) = root.get(key("security")).filter(|v| !v.is_null()) {
-            config.security = Some(parse_security(v)?);
+            let mut security = parse_security(v)?;
+            security.value_approval = gate_value_approval;
+            security.approval_fallback = gate_approval_fallback;
+            config.security = Some(security);
+        } else if gate_value_approval.is_some() || gate_approval_fallback.is_some() {
+            // A section the Go tree dropped entirely (for example a `security`
+            // mapping written only with V1 keys) still carries the gate state.
+            config.security = Some(SecurityConfig {
+                value_approval: gate_value_approval,
+                approval_fallback: gate_approval_fallback,
+                ..SecurityConfig::default()
+            });
         }
         if let Some(v) = scalar(root, "scan_patterns") {
             config.scan_patterns = parse_scan_patterns(v)?;
@@ -2446,6 +2555,61 @@ fn parse_security(value: &serde_yaml_ng::Value) -> Result<SecurityConfig, Config
     Ok(out)
 }
 
+/// Reads the V1 gate keys straight from the first document.
+///
+/// `security.value_approval` and `security.approval_fallback` are **not** fields
+/// of the Go `Config` (they are new in V1), so the Go decode model
+/// (`config_typed`, and therefore the typed tree `parse_security` reads) does not
+/// carry them, and teaching that model two fields would change the Go
+/// `config set` decode errors it reproduces. They are read here from the same
+/// text with a plain document parse instead. Consequence, stated plainly: a
+/// `<<` merge or an alias that supplies these two keys is not honoured (they
+/// were never merge targets in Go either); the keys themselves are read
+/// case-sensitively, like every other config key.
+///
+/// An unrecognised value is ignored like an absent key and warned about once
+/// (design §5.2: "absent or invalid ⇒ required" on macOS).
+fn parse_gate_keys(
+    bytes: &[u8],
+    warnings: &mut Vec<String>,
+) -> (Option<ValueApproval>, Option<ApprovalFallback>) {
+    let Ok(document) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(bytes) else {
+        return (None, None);
+    };
+    let Some(security) = document
+        .as_mapping()
+        .and_then(|root| root.get(key("security")))
+        .and_then(serde_yaml_ng::Value::as_mapping)
+    else {
+        return (None, None);
+    };
+    let mut value_approval = None;
+    let mut approval_fallback = None;
+    let mut unrecognised = false;
+    if let Some(value) = security.get(key("value_approval")) {
+        match value {
+            serde_yaml_ng::Value::Null => {}
+            other => match other.as_str().and_then(ValueApproval::parse) {
+                Some(parsed) => value_approval = Some(parsed),
+                None => unrecognised = true,
+            },
+        }
+    }
+    if let Some(value) = security.get(key("approval_fallback")) {
+        match value {
+            serde_yaml_ng::Value::Null => {}
+            other => match other.as_str().and_then(ApprovalFallback::parse) {
+                Some(parsed) => approval_fallback = Some(parsed),
+                None => unrecognised = true,
+            },
+        }
+    }
+    if unrecognised && !warnings.iter().any(|w| w == INVALID_SECURITY_VALUE_WARNING) {
+        warnings.push(INVALID_SECURITY_VALUE_WARNING.to_owned());
+    }
+    (value_approval, approval_fallback)
+}
+
 /// Go's `[]CustomPattern`: a `null` list is nil, a `null` entry the zero
 /// pattern.
 fn parse_scan_patterns(value: &serde_yaml_ng::Value) -> Result<Vec<ScanPattern>, ConfigError> {
@@ -3148,7 +3312,14 @@ fn write_logging(out: &mut String, v: &LoggingConfig) -> Result<(), ConfigError>
     Ok(())
 }
 fn write_security(out: &mut String, v: &SecurityConfig) {
-    if !v.disable_env_passphrase && !v.allow_env_passphrase {
+    // An absent gate key stays absent: the file is only rewritten for a key it
+    // already carried, so a load/save roundtrip cannot turn "absent" (which is
+    // `off` on Linux, D7) into an explicit `required`.
+    if !v.disable_env_passphrase
+        && !v.allow_env_passphrase
+        && v.value_approval.is_none()
+        && v.approval_fallback.is_none()
+    {
         out.push_str("security: {}\n");
         return;
     }
@@ -3158,6 +3329,12 @@ fn write_security(out: &mut String, v: &SecurityConfig) {
     }
     if v.allow_env_passphrase {
         out.push_str("    allow_env_passphrase: true\n");
+    }
+    if let Some(value) = v.value_approval {
+        out.push_str(&format!("    value_approval: {}\n", value.as_str()));
+    }
+    if let Some(fallback) = v.approval_fallback {
+        out.push_str(&format!("    approval_fallback: {}\n", fallback.as_str()));
     }
 }
 fn write_scan_patterns(out: &mut String, patterns: &[ScanPattern]) -> Result<(), ConfigError> {
@@ -3262,6 +3439,107 @@ mod tests {
         Config::load_from_bytes(source.as_bytes())
             .expect_err(source)
             .to_string()
+    }
+
+    #[test]
+    fn the_gate_keys_are_tri_state_and_absent_stays_absent() {
+        // Absent: no `security` write at all (an absent key is `required` on
+        // macOS but `off` on Linux, so a roundtrip must not invent one).
+        let config = load("");
+        assert!(config.security.is_none());
+        let rendered = String::from_utf8(config.to_yaml_bytes().expect("render")).expect("utf-8");
+        assert!(!rendered.contains("security"), "{rendered}");
+
+        // Present as an empty mapping: still no gate key.
+        let empty = load("security: {}\n");
+        let security = empty.security.as_ref().expect("security section");
+        assert_eq!(security.value_approval(), None);
+        assert_eq!(security.approval_fallback(), None);
+        let rendered = String::from_utf8(empty.to_yaml_bytes().expect("render")).expect("utf-8");
+        assert!(rendered.contains("security: {}"), "{rendered}");
+
+        // Present and explicit: parsed and written back, never with a default.
+        for (source, expected) in [
+            (
+                "security:\n  value_approval: required\n",
+                ValueApproval::Required,
+            ),
+            ("security:\n  value_approval: off\n", ValueApproval::Off),
+            ("security:\n  value_approval: OFF\n", ValueApproval::Off),
+        ] {
+            let config = load(source);
+            assert_eq!(
+                config.security.as_ref().expect("security").value_approval(),
+                Some(expected)
+            );
+            let rendered =
+                String::from_utf8(config.to_yaml_bytes().expect("render")).expect("utf-8");
+            assert!(
+                rendered.contains(&format!("value_approval: {}\n", expected.as_str())),
+                "{source} -> {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_fallback_spelling_round_trips() {
+        for (token, expected) in [
+            ("device_password", ApprovalFallback::DevicePassword),
+            ("none", ApprovalFallback::None),
+            ("passphrase_tty", ApprovalFallback::PassphraseTty),
+        ] {
+            let source = format!("security:\n  approval_fallback: {token}\n");
+            let config = load(&source);
+            assert_eq!(
+                config
+                    .security
+                    .as_ref()
+                    .expect("security")
+                    .approval_fallback(),
+                Some(expected)
+            );
+            let rendered =
+                String::from_utf8(config.to_yaml_bytes().expect("render")).expect("utf-8");
+            assert!(
+                rendered.contains(&format!("approval_fallback: {token}\n")),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrecognised_gate_value_is_ignored_with_a_warning_not_a_load_error() {
+        let (config, warnings) = Config::load_from_bytes_with_warnings(
+            b"security:\n  value_approval: maybe\n  approval_fallback: osascript\n",
+        )
+        .expect("an invalid gate value is not a load error");
+        let security = config.security.as_ref().expect("security section");
+        assert_eq!(security.value_approval(), None, "treated as absent");
+        assert_eq!(security.approval_fallback(), None, "treated as absent");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning == INVALID_SECURITY_VALUE_WARNING),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn the_gate_keys_coexist_with_the_env_passphrase_flags() {
+        let config = load(
+            "security:\n  disable_env_passphrase: true\n  allow_env_passphrase: false\n  value_approval: off\n",
+        );
+        let security = config.security.as_ref().expect("security");
+        assert!(security.disable_env_passphrase);
+        assert!(!security.allow_env_passphrase);
+        assert_eq!(security.value_approval(), Some(ValueApproval::Off));
+        let rendered = String::from_utf8(config.to_yaml_bytes().expect("render")).expect("utf-8");
+        assert!(
+            rendered
+                .contains("security:\n    disable_env_passphrase: true\n    value_approval: off\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("approval_fallback"), "{rendered}");
     }
 
     #[test]
