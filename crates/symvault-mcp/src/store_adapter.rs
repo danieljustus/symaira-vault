@@ -24,8 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 use symvault_core::gate::{
-    GateError, GateOperation, GateRequest, Manifest, ManifestSource, Requester, SubjectKind,
-    ValueGate,
+    GateError, GateOperation, GateRequest, ManifestSource, Requester, ValueGate,
 };
 use symvault_core::policy::{Action, Engine};
 use symvault_core::secret_ref::SecretHandle;
@@ -2813,9 +2812,26 @@ impl StoreReadOnlyRuntime {
         // the grant, so a concurrent edit is `config_changed`.
         let config_path = self.share_root.join("config.yaml");
         let config_before = fs::read(&config_path).unwrap_or_default();
-        let mut manifest = Manifest::new(GateOperation::AuthChange);
-        manifest.bind_subject("config.yaml", SubjectKind::Config, &config_before);
-        manifest.bind_statement("method", method.as_bytes());
+        // The S16 builder fixes the shape: the `config.yaml` bytes are the
+        // compare-and-set subject and the change records key, old value and new
+        // value, so a hand edit between the prompt and the write is
+        // `config_changed` (design §5.6).
+        let previous_method = symvault_core::config::Config::load(&config_path)
+            .ok()
+            .map(|config| config.effective_auth_method().as_str());
+        let Ok(manifest) = symvault_core::gate::auth_change(
+            &config_before,
+            &symvault_core::gate::ConfigChange {
+                key: "authMethod",
+                old: previous_method,
+                new: Some(method),
+            },
+        ) else {
+            self.append_audit("auth_config_denied", "<config>", false);
+            return Ok(ToolCallResult::error(
+                "the config file cannot be bound for this auth change; run 'symvault auth set' in a local terminal",
+            ));
+        };
         let requester = Requester::AgentProfile {
             name: self.agent_name.clone(),
         };

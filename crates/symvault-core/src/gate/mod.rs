@@ -26,6 +26,8 @@ pub mod field;
 mod json;
 mod limiter;
 mod manifest;
+pub mod manifests;
+mod oauth_flow;
 mod operation;
 mod policy;
 mod prompt;
@@ -48,6 +50,16 @@ pub use limiter::{
 pub use manifest::{
     Manifest, ManifestDigest, ManifestSource, ManifestSubject, ManifestTarget, SubjectKind,
     TargetExpectation,
+};
+pub use manifests::{
+    AccessGrant, CHANGE_STATEMENT, CONFIG_SUBJECT, ConfigChange, GrantSubject,
+    OAUTH_REQUEST_STATEMENT, OAUTH_SUBJECT, OAuthGrant, PURGE_ITEM_STATEMENT, access_grant,
+    auth_change, commit_check, config_downgrade, hardening_purge, oauth_grant, template_render,
+};
+pub use oauth_flow::{
+    CODE_CHALLENGE_METHOD, CodeChallengeMethod, FLOW_ID_HEX_LEN, FlowId, GateMacKey,
+    OAUTH_APPROVAL_DOMAIN, OAUTH_PENDING_DOMAIN, OAUTH_PENDING_SCHEMA, OAuthPendingRecord,
+    OAuthRequest, VerifiedFlow, VerifiedGrantHandoff, handoff_mac,
 };
 pub use operation::{
     ApprovalMethod, ApprovalOutcome, AuditStage, GateOperation, REQUEST_ID_HEX_LEN, RequestId,

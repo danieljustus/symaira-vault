@@ -23,6 +23,7 @@ pub mod offline;
 pub mod pairing;
 pub mod recipients;
 pub mod reconcile;
+pub mod remote_url;
 pub mod safeio;
 pub mod template;
 pub mod winner;

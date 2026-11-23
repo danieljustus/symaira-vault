@@ -1,14 +1,22 @@
-//! Read-only remote configuration reporting.
+//! Remote configuration: `remote init` writes one remote, `remote status`
+//! reports it.
 //!
 //! `remote status` only inspects the vault repository and the user's legacy
 //! config file.  It deliberately does not unlock the vault or contact a
 //! remote, matching the Go command's read-only behavior.
+//!
+//! Slice S16 adds the URL sanitiser (design §5.9.1, addendum r9.1 A8): a
+//! remote URL that stores a password in its userinfo is refused on write
+//! (`remote init`) and reported on read (`remote status`), whose rendering
+//! masks the password. The check lives in `symvault_sync::remote_url` so the
+//! pre-push scan and `doctor` (S15) ask the same question.
 
 use std::{env, io::Write, path::Path};
 
 use serde::Serialize;
 use symvault_core::config::{Config, GitConfig};
 use symvault_sync::GitRepository;
+use symvault_sync::remote_url::{mask_password, userinfo_refusal};
 
 const REMOTE_NAME: &str = "origin";
 
@@ -46,13 +54,26 @@ pub(crate) fn init(
                 "remote {name:?} already exists. Remove it first to reconfigure."
             ));
         }
+        // Even in this error the stored URL is rendered masked: the message
+        // goes to a terminal and into transcripts, and an existing remote may
+        // be exactly the password-bearing one this slice refuses to create.
         return Err(format!(
-            "remote {name:?} already exists with URL {existing_url}. Remove it first to reconfigure."
+            "remote {name:?} already exists with URL {}. Remove it first to reconfigure.",
+            mask_password(&existing_url)
         ));
     }
 
+    // A URL-shaped target that stores a password is refused before any git
+    // write (addendum r9.1 A8); the scp-like form is caught on the constructed
+    // URL, because `alice:secret@host:path` is a user name until it is parsed.
+    if let Some(refusal) = userinfo_refusal(target) {
+        return Err(refusal);
+    }
     let (user, host, repository_path) = parse_ssh_target(target, custom_path)?;
     let remote_url = build_ssh_url(&user, &host, &repository_path);
+    if let Some(refusal) = userinfo_refusal(&remote_url) {
+        return Err(refusal);
+    }
     repository
         .add_remote(name, &remote_url)
         .map_err(|error| format!("cannot add remote: {error}"))?;
@@ -247,21 +268,36 @@ pub(crate) fn status(
         if matches!(format, "text" | "") && url.as_deref().is_none_or(str::is_empty) {
             return write_unconfigured(format, &mut std::io::sink(), stderr);
         }
-        return Ok(());
+        // A stored password is a refusal, not a line `--quiet` may swallow.
+        return match url.as_deref().and_then(userinfo_refusal) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        };
     }
 
     match url {
         None => write_unconfigured(format, stdout, stderr),
         Some(url) if url.is_empty() => write_unconfigured(format, stdout, stderr),
         Some(url) => {
+            // The rendering masks any password (S0-7: Go masked it, the port
+            // did not), and the refusal is what makes the leak actionable
+            // instead of invisible.
+            let refusal = userinfo_refusal(&url);
+            let masked = mask_password(&url);
             let auto_push = load_auto_push(home);
             match format {
-                "text" | "" => write_text(stdout, url.as_str(), auto_push),
-                "json" => write_json(stdout, &url, auto_push),
-                "yaml" => write_yaml(stdout, &url, auto_push),
-                other => Err(format!(
-                    "unknown output format: {other:?} (valid: text, json, yaml)"
-                )),
+                "text" | "" => write_text(stdout, masked.as_ref(), auto_push)?,
+                "json" => write_json(stdout, masked.as_ref(), auto_push)?,
+                "yaml" => write_yaml(stdout, masked.as_ref(), auto_push)?,
+                other => {
+                    return Err(format!(
+                        "unknown output format: {other:?} (valid: text, json, yaml)"
+                    ));
+                }
+            }
+            match refusal {
+                Some(refusal) => Err(refusal),
+                None => Ok(()),
             }
         }
     }

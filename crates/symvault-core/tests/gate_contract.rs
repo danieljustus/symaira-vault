@@ -258,10 +258,11 @@ fn the_write_receipt_reports_the_verified_version_and_request() {
 
 #[test]
 fn every_gate_refusal_maps_to_the_frozen_exit_table() {
-    let table: [(GateError, u8, &str); 15] = [
+    let table: [(GateError, u8, &str); 16] = [
         (GateError::EntryChanged, 1, "entry_changed"),
         (GateError::ConfigChanged, 1, "config_changed"),
         (GateError::OAuthFlowChanged, 9, "oauth_flow_changed"),
+        (GateError::OAuthFlowInvalid, 9, "oauth_flow_invalid"),
         (GateError::AuditUnavailable, 1, "audit_unavailable"),
         (GateError::ApprovalUnavailable, 5, "approval_unavailable"),
         (GateError::ApprovalBusy, 5, "approval_busy"),
