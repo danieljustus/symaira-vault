@@ -231,6 +231,9 @@ pub struct ReadOnlyEntry {
     pub updated: String,
     pub version: i64,
     pub tags: Vec<String>,
+    /// Field names the entry records as attachments. Structural only: the
+    /// metadata projection uses it to report `kind: attachment`.
+    pub attachments: std::collections::BTreeSet<String>,
     pub classification: i32,
 }
 
@@ -1581,30 +1584,22 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         let summaries = entries
             .into_iter()
             .map(|entry| {
+                // The ungated metadata allow-list (§5.10, D10): path,
+                // `field_count` and `auto_rotate`. The stored `type`, the
+                // `usage_hint` and `has_value` are values or value-derived and
+                // are not part of an ungated projection.
                 let mut summary = Map::new();
                 summary.insert(
                     "path".into(),
                     Value::String(crate::render::sanitize_for_mcp(&entry.path)),
                 );
-                if !entry.secret_type.is_empty() {
-                    summary.insert("type".into(), Value::String(entry.secret_type));
-                }
-                if !entry.usage_hint.is_empty() {
-                    summary.insert(
-                        "usage_hint".into(),
-                        Value::String(crate::render::sanitize_for_mcp(&entry.usage_hint)),
-                    );
-                }
                 if entry.auto_rotate {
                     summary.insert("auto_rotate".into(), Value::Bool(true));
                 }
-                if !entry.fields.is_empty() {
-                    summary.insert("has_value".into(), Value::Bool(true));
-                    summary.insert(
-                        "field_count".into(),
-                        Value::from(i64::try_from(entry.fields.len()).unwrap_or(i64::MAX)),
-                    );
-                }
+                summary.insert(
+                    "field_count".into(),
+                    Value::from(i64::try_from(entry.fields.len()).unwrap_or(i64::MAX)),
+                );
                 Value::Object(summary)
             })
             .collect();
@@ -1840,23 +1835,16 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         else {
             return Ok(ToolCallResult::error(format!("entry not found: {path}")));
         };
-        let usage_hint = crate::render::embed_as_data(
-            "usage_hint",
-            &crate::render::sanitize_for_mcp(&entry.usage_hint),
-        )
-        .map_err(|error| format!("embed usage hint: {error}"))?;
         let fields = entry
             .fields
             .iter()
             .map(|(name, value)| {
+                let kind =
+                    symvault_core::metadata::field_kind(value, entry.attachments.contains(name));
                 let mut field = Map::new();
-                field.insert(
-                    "handle".into(),
-                    Value::String(format!("op://{path}/{name}")),
-                );
-                field.insert("kind".into(), Value::String(infer_field_kind(value)));
                 field.insert("name".into(), Value::String(name.clone()));
-                field.insert("usage".into(), usage_for(path, name));
+                field.insert("kind".into(), Value::String(kind.as_str().to_owned()));
+                field.insert("revealable".into(), Value::Bool(kind.revealable()));
                 Value::Object(field)
             })
             .collect::<Vec<_>>();
@@ -1870,30 +1858,18 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             Value::String(go_seconds_timestamp(&entry.updated)),
         );
         meta.insert("version".into(), Value::from(entry.version));
+        // The ungated metadata allow-list (§5.10, D10). `has_value`, `tags`,
+        // `type`, `usage_hint` and the per-field `handle`/`usage` hints are not
+        // structural metadata: an ungated read does not emit them.
         let mut result = Map::new();
         result.insert("auto_rotate".into(), Value::Bool(entry.auto_rotate));
+        result.insert(
+            "field_count".into(),
+            Value::from(i64::try_from(entry.fields.len()).unwrap_or(i64::MAX)),
+        );
         result.insert("fields".into(), Value::Array(fields));
-        result.insert("has_value".into(), Value::Bool(!entry.fields.is_empty()));
         result.insert("meta".into(), Value::Object(meta));
         result.insert("path".into(), Value::String(path.into()));
-        result.insert(
-            "tags".into(),
-            Value::Array(
-                entry
-                    .tags
-                    .iter()
-                    .map(|tag| {
-                        crate::render::embed_as_data("tag", &crate::render::sanitize_for_mcp(tag))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| format!("embed tag: {error}"))?
-                    .into_iter()
-                    .map(Value::String)
-                    .collect(),
-            ),
-        );
-        result.insert("type".into(), Value::String(entry.secret_type));
-        result.insert("usage_hint".into(), Value::String(usage_hint));
         if let Some(expires_at) = entry.expires_at {
             result.insert("expires_at".into(), Value::String(expires_at));
         }
@@ -2094,27 +2070,6 @@ pub(crate) fn required_string<'a>(
             "argument \"{name}\" is not a string"
         ))),
     }
-}
-
-fn infer_field_kind(value: &Value) -> String {
-    match value {
-        Value::String(_) => "string",
-        Value::Number(_) => "number",
-        Value::Bool(_) => "boolean",
-        Value::Object(map)
-            if map.get("type") == Some(&Value::String("totp".into()))
-                && map
-                    .get("secret")
-                    .and_then(Value::as_str)
-                    .is_some_and(|secret| !secret.is_empty()) =>
-        {
-            "totp"
-        }
-        Value::Object(_) => "object",
-        Value::Null => "null",
-        Value::Array(_) => "[]serde_json::Value",
-    }
-    .into()
 }
 
 fn usage_for(path: &str, field: &str) -> Value {

@@ -7,6 +7,9 @@ use symvault_mcp::{
     ReadOnlyUnavailableTool, run_stream,
 };
 
+#[path = "support/metadata_allowlist.rs"]
+mod metadata_allowlist;
+
 #[derive(Debug, Deserialize)]
 struct Fixture {
     schema_version: u32,
@@ -269,6 +272,12 @@ fn initialized_go_fixture_matches_injected_read_only_runtime() {
         .map(|line| serde_json::from_str(line).expect("Rust emits JSON responses"))
         .collect::<Vec<Value>>();
     let mut expected = case.output.clone();
+    let projected: usize = expected.iter_mut().map(metadata_allowlist::apply).sum();
+    assert!(
+        projected > 0,
+        "the recorded fixture no longer carries a gated metadata key; \
+         remove the projection instead of re-baselining"
+    );
     let actual_markers = actual.iter_mut().map(normalize_value).collect::<Vec<_>>();
     let expected_markers = expected.iter_mut().map(normalize_value).collect::<Vec<_>>();
     assert_eq!(actual_markers, expected_markers, "marker counts");

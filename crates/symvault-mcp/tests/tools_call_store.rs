@@ -13,6 +13,9 @@ use symvault_mcp::{
 use symvault_store::{Entry, EntryMetadata, SecretMetadata, Store};
 use tempfile::tempdir;
 
+#[path = "support/metadata_allowlist.rs"]
+mod metadata_allowlist;
+
 #[derive(Debug, Deserialize)]
 struct Fixture {
     oracle: Oracle,
@@ -597,6 +600,12 @@ fn actual_encrypted_store_matches_go_initialized_fixture() {
         .collect::<Vec<Value>>();
     let mut actual = actual;
     let mut expected = case.output.clone();
+    let projected: usize = expected.iter_mut().map(metadata_allowlist::apply).sum();
+    assert!(
+        projected > 0,
+        "the recorded fixture no longer carries a gated metadata key; \
+         remove the projection instead of re-baselining"
+    );
     // The real Go CLI reports the requested path, retaining Windows short
     // names and Unix aliases. Store I/O keeps its separate canonical root.
     let actual_root = root.path().to_path_buf();

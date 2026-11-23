@@ -388,6 +388,51 @@ fn exit_code(output: &Output) -> i32 {
     output.status.code().unwrap_or(-1)
 }
 
+/// ADR 0038 row 1: the recorded Go `list --json` follow-up carries `has_value`
+/// (and, on other seeds, `type`/`usage_hint`); the ratified ungated metadata
+/// allow-list keeps `path`, `auto_rotate` and `field_count`. Returns the
+/// projected text when the recording still carries a gated key, so a fixture
+/// that stops doing so fails the control instead of re-baselining silently.
+fn project_recorded_list(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let entries = value.as_array()?;
+    let mut changed = false;
+    let mut projected = Vec::new();
+    for entry in entries {
+        let object = entry.as_object()?;
+        if ["has_value", "type", "usage_hint"]
+            .iter()
+            .any(|key| object.contains_key(*key))
+        {
+            changed = true;
+        }
+        // Built as text: `serde_json::Map` sorts keys, and the recorded (and
+        // native) order is `path`, `auto_rotate`, `field_count`.
+        let mut item = format!(
+            "{{\"path\":{}}}",
+            serde_json::to_string(object.get("path")?).expect("encode path")
+        );
+        if object
+            .get("auto_rotate")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            item.insert_str(item.len() - 1, ",\"auto_rotate\":true");
+        }
+        if let Some(count) = object.get("field_count") {
+            item.insert_str(
+                item.len() - 1,
+                &format!(
+                    ",\"field_count\":{}",
+                    serde_json::to_string(count).expect("encode field_count")
+                ),
+            );
+        }
+        projected.push(item);
+    }
+    changed.then(|| format!("[{}]\n", projected.join(",")))
+}
+
 fn run_case(binary: &str, case: &Case) -> Vec<String> {
     let mut problems = Vec::new();
     let sandbox = Sandbox::new();
@@ -434,9 +479,14 @@ fn run_case(binary: &str, case: &Case) -> Vec<String> {
                 exit_code(&output)
             ));
         }
+        let want = if post.argv.first().map(String::as_str) == Some("list") {
+            project_recorded_list(&post.stdout).unwrap_or_else(|| post.stdout.clone())
+        } else {
+            post.stdout.clone()
+        };
         compare_bytes(
             &format!("{label} stdout"),
-            post.stdout.as_bytes(),
+            want.as_bytes(),
             &post_stdout,
             &mut problems,
         );
@@ -499,6 +549,24 @@ fn import_command_matches_frozen_go_oracle() {
         failures.len(),
         executed,
         failures.join("\n")
+    );
+}
+
+/// Control for the S1 projection above: the frozen recording must still carry a
+/// gated metadata key on at least one `list --json` follow-up.
+#[test]
+fn recorded_list_projection_is_still_live_for_import_cases() {
+    let fixture = load_fixture();
+    let projected = fixture
+        .cases
+        .iter()
+        .flat_map(|case| case.post.iter())
+        .filter(|post| post.argv.first().map(String::as_str) == Some("list"))
+        .filter(|post| project_recorded_list(&post.stdout).is_some())
+        .count();
+    assert!(
+        projected > 0,
+        "the recorded import cases no longer carry a gated list key; remove the projection"
     );
 }
 

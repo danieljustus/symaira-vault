@@ -743,8 +743,12 @@ fn without_touch_id_warning(stderr: &str) -> String {
         .collect()
 }
 
-fn compare(session: &Session, cases: &[Case], budget_seconds: u64) {
+/// Returns the number of cases whose native run wrote an exposure audit row,
+/// so a caller can require that the declared divergence was exercised.
+#[must_use]
+fn compare(session: &Session, cases: &[Case], budget_seconds: u64) -> usize {
     let mut failures = Vec::new();
+    let mut audit_rows = 0_usize;
     for batch in cases.chunks(4) {
         let results: Vec<_> = thread::scope(|scope| {
             batch
@@ -780,6 +784,17 @@ fn compare(session: &Session, cases: &[Case], budget_seconds: u64) {
                     run.out.stderr = without_touch_id_warning(&run.out.stderr);
                 }
             }
+            // ADR 0038 row 5: a branch that releases a plaintext value writes
+            // one `expose_plaintext` audit row, so the native run leaves
+            // `audit-symvault.log` in the vault where Go leaves nothing. The
+            // file is not compared; the case counts how often the divergence
+            // is still exercised, and Go must never produce it.
+            // Go writes the file on its own audit paths (rotate-passphrase), so
+            // it is dropped from both sides and only the native side counts.
+            go_run.files.remove("audit-symvault.log");
+            if rust_run.files.remove("audit-symvault.log").is_some() {
+                audit_rows += 1;
+            }
             if go_run != rust_run {
                 failures.push(format!(
                     "{}\n  go:   {go_run:?}\n  rust: {rust_run:?}",
@@ -808,6 +823,7 @@ fn compare(session: &Session, cases: &[Case], budget_seconds: u64) {
         failures.join("\n")
     );
     assert!(session.obs.count() > cases.len(), "every case replayed");
+    audit_rows
 }
 
 #[test]
@@ -916,7 +932,11 @@ fn zero_key_heal_matches_the_go_oracle() {
             .stdin(format!("{wrong_len}\nanother long passphrase\nanother long passphrase\n").as_bytes())
             .healed(false),
     ];
-    compare(&session, &cases, 120);
+    let released = compare(&session, &cases, 120);
+    assert!(
+        released > 0,
+        "no case released a plaintext value, so the audit-row divergence is untested"
+    );
 }
 
 /// `fsutil.AtomicWriteFile` is `CreateTemp` + `Chmod(perm)`: under a umask that
@@ -1081,7 +1101,7 @@ fn oversized_identity_headers_fail_like_go_and_fast() {
     ];
     // The `age` crate needs minutes for a header of this size; the budget is
     // the proof that it is never asked.
-    compare(&session, &cases, 30);
+    let _ = compare(&session, &cases, 30);
 }
 
 fn manifest_case(name: &str, manifest: Manifest, args: &[&'static str]) -> Case {
@@ -1126,7 +1146,7 @@ fn open_rebuilds_a_missing_or_incomplete_manifest_like_go() {
             &["list"],
         ),
     ];
-    compare(&session, &cases, 60);
+    let _ = compare(&session, &cases, 60);
 }
 
 #[test]
@@ -1151,7 +1171,7 @@ fn touch_id_skipped_warning_matches_the_go_oracle() {
         ),
         case("list with Touch ID configured", &["list"]),
     ];
-    compare(&session, &cases, 60);
+    let _ = compare(&session, &cases, 60);
 
     // Where there is no GUI session (a headless runner, an SSH login) the
     // non-interactive path must say why Touch ID was skipped; that branch is

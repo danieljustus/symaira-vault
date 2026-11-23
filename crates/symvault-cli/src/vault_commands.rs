@@ -4,7 +4,6 @@
 //! functions accept an already-unlocked identity so callers can reuse the
 //! same session boundary for every command without duplicating key handling.
 
-use serde_json::Value;
 use std::{collections::BTreeMap, io::Write, path::Path};
 
 #[cfg(test)]
@@ -23,17 +22,17 @@ use symvault_store::{Entry, Store};
 use symvault_sync::safeio;
 
 /// Metadata emitted by `list --output json`.
+///
+/// Only the ungated structural keys of the design's metadata allow-list
+/// (§5.10, D10): the path, whether the entry rotates, and how many value fields
+/// it holds. The stored `type`, the `usage_hint` and `has_value` are not
+/// structural metadata — a caller that needs them goes through an approved
+/// read.
 #[derive(Debug, Serialize, Eq, PartialEq)]
 pub struct ListEntryInfo {
     pub path: String,
-    #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
-    pub secret_type: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub usage_hint: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_rotate: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub has_value: bool,
     #[serde(skip_serializing_if = "is_zero")]
     pub field_count: usize,
 }
@@ -156,40 +155,21 @@ pub fn list(root: &Path, identity: &Identity, prefix: &str) -> Result<Vec<ListEn
         .filter(|path| prefix.is_empty() || path.starts_with(prefix))
         .map(|path| {
             let info = match reader.get(&path) {
-                Ok(entry) => {
-                    let has_value = has_value(&entry);
-                    let field_count = entry.data.len();
-                    ListEntryInfo {
-                        path,
-                        secret_type: entry.secret_metadata.secret_type,
-                        usage_hint: entry.secret_metadata.usage_hint,
-                        auto_rotate: entry.secret_metadata.auto_rotate,
-                        has_value,
-                        field_count,
-                    }
-                }
+                Ok(entry) => ListEntryInfo {
+                    path,
+                    auto_rotate: entry.secret_metadata.auto_rotate,
+                    field_count: entry.data.len(),
+                },
                 Err(error) if error.is_resource_failure() => return Err(error.to_string()),
                 Err(_) => ListEntryInfo {
                     path,
-                    secret_type: String::new(),
-                    usage_hint: String::new(),
                     auto_rotate: false,
-                    has_value: false,
                     field_count: 0,
                 },
             };
             Ok(info)
         })
         .collect()
-}
-
-fn has_value(entry: &Entry) -> bool {
-    ["password", "secret"].into_iter().any(|field| {
-        entry
-            .data
-            .get(field)
-            .is_some_and(|value| !value.expose_secret().is_null())
-    })
 }
 
 /// Why `get` could not resolve a query to one entry or field.
@@ -333,17 +313,14 @@ pub fn write_list<W: Write>(
         }
         "yaml" => {
             // yaml.v3 marshals the struct with lower-cased field names and no
-            // omitempty, so every field is present.
+            // omitempty, so every ungated field is present.
             let node = Node::Seq(
                 entries
                     .iter()
                     .map(|entry| {
                         Node::Map(vec![
                             ("path".to_owned(), Node::Str(entry.path.clone())),
-                            ("type".to_owned(), Node::Str(entry.secret_type.clone())),
-                            ("usagehint".to_owned(), Node::Str(entry.usage_hint.clone())),
                             ("autorotate".to_owned(), Node::Bool(entry.auto_rotate)),
-                            ("hasvalue".to_owned(), Node::Bool(entry.has_value)),
                             (
                                 "fieldcount".to_owned(),
                                 Node::Int(i64::try_from(entry.field_count).unwrap_or(i64::MAX)),
@@ -376,14 +353,36 @@ pub fn write_get<W: Write>(
         .map_err(|error| error.to_string())?
         .as_secs() as i64;
     let mut diagnostics = io::sink();
-    write_get_at(output, &mut diagnostics, result, format, quiet, now)
+    write_get_at(output, &mut diagnostics, result, format, quiet, now, true)
+}
+
+/// The fields as `get` may render them: a TOTP object is replaced by its
+/// structural parameters (`digits`, `period`, `algorithm`). The seed, the issuer
+/// and the account are values and never leave the vault through `get`, in any
+/// output format (§7.1 item b).
+pub fn structural_fields(entry: &Entry) -> BTreeMap<String, serde_json::Value> {
+    entry
+        .data
+        .iter()
+        .map(|(name, value)| {
+            // Release site: the text and structured renderers read the value
+            // through the structural projection only.
+            let value = value.expose_secret();
+            let value = symvault_core::metadata::totp_structure(value)
+                .map_or_else(|| value.clone(), serde_json::Value::Object);
+            (name.clone(), value)
+        })
+        .collect()
 }
 
 /// Writes get output at a fixed Unix timestamp for deterministic contract tests.
 ///
 /// `diagnostics` receives the text-mode TOTP status or warning that Go writes to
 /// stderr. Structured output contains the generated TOTP object and does not
-/// write diagnostics.
+/// write diagnostics. `show_totp` is false for masked structured output: a
+/// generated code is a value (§7.1 item d). `quiet` is a non-release path in
+/// every format — the entry, the code and the warning are all suppressed, so a
+/// code can never leave an invocation that writes no exposure-audit row.
 pub fn write_get_at<W: Write, E: Write>(
     output: &mut W,
     diagnostics: &mut E,
@@ -391,6 +390,7 @@ pub fn write_get_at<W: Write, E: Write>(
     format: &str,
     quiet: bool,
     unix_time: i64,
+    show_totp: bool,
 ) -> Result<(), String> {
     match result {
         GetResult::Field { value, .. } => match format {
@@ -409,10 +409,21 @@ pub fn write_get_at<W: Write, E: Write>(
         },
         GetResult::Entry { path, entry } => match format {
             "text" | "" => {
-                if !quiet {
-                    write_entry_text(output, path, entry)?;
+                // `--quiet` is a non-release path: `emit_get_result` reports
+                // that nothing left the vault and writes no `expose_plaintext`
+                // row, so it must not write the entry *or* a generated code. A
+                // code is a value (§7.1 item d); Go wrote it to stderr even
+                // under `--quiet` (ADR 0038 row 7).
+                if quiet {
+                    return Ok(());
                 }
-                match entry_totp(entry, unix_time) {
+                write_entry_text(
+                    output,
+                    path,
+                    &entry.metadata.updated,
+                    &structural_fields(entry),
+                )?;
+                match entry_totp(entry, unix_time, show_totp) {
                     Ok(Some(totp)) => writeln!(
                         diagnostics,
                         "TOTP Code: {} (expires in {}s)",
@@ -420,7 +431,6 @@ pub fn write_get_at<W: Write, E: Write>(
                     )
                     .map_err(|error| error.to_string()),
                     Ok(None) => Ok(()),
-                    Err(_error) if quiet => Ok(()),
                     Err(error) => writeln!(
                         diagnostics,
                         "Warning: could not generate TOTP code: {error}"
@@ -432,15 +442,10 @@ pub fn write_get_at<W: Write, E: Write>(
                 if quiet {
                     return Ok(());
                 }
-                // Release site: `get --output json` writes every field.
-                let fields: BTreeMap<String, Value> = entry
-                    .data
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.expose_secret().clone()))
-                    .collect();
+                let fields = structural_fields(entry);
                 let value = GetEntryOutput {
                     fields: &fields,
-                    totp: entry_totp(entry, unix_time).ok().flatten(),
+                    totp: entry_totp(entry, unix_time, show_totp).ok().flatten(),
                     path,
                     modified: modified_text(&entry.metadata.updated),
                 };
@@ -451,7 +456,7 @@ pub fn write_get_at<W: Write, E: Write>(
                 if quiet {
                     return Ok(());
                 }
-                let totp = match entry_totp(entry, unix_time).ok().flatten() {
+                let totp = match entry_totp(entry, unix_time, show_totp).ok().flatten() {
                     Some(totp) => Node::Map(vec![
                         ("code".to_owned(), Node::Str(totp.code)),
                         ("period".to_owned(), Node::Int(totp.period)),
@@ -463,12 +468,9 @@ pub fn write_get_at<W: Write, E: Write>(
                     (
                         "fields".to_owned(),
                         Node::Map(
-                            entry
-                                .data
+                            structural_fields(entry)
                                 .iter()
-                                .map(|(name, value)| {
-                                    (name.clone(), Node::from_json(value.expose_secret()))
-                                })
+                                .map(|(name, value)| (name.clone(), Node::from_json(value)))
                                 .collect(),
                         ),
                     ),
@@ -490,7 +492,7 @@ pub fn write_get_at<W: Write, E: Write>(
     }
 }
 
-fn entry_totp(entry: &Entry, unix_time: i64) -> Result<Option<TotpOutput>, String> {
+fn entry_totp(entry: &Entry, unix_time: i64, show: bool) -> Result<Option<TotpOutput>, String> {
     let Some(serde_json::Value::Object(totp)) =
         entry.data.get("totp").map(|value| value.expose_secret())
     else {
@@ -499,7 +501,7 @@ fn entry_totp(entry: &Entry, unix_time: i64) -> Result<Option<TotpOutput>, Strin
     let Some(secret) = totp.get("secret").and_then(serde_json::Value::as_str) else {
         return Ok(None);
     };
-    if secret.is_empty() {
+    if secret.is_empty() || !show {
         return Ok(None);
     }
     let algorithm = totp
@@ -543,18 +545,17 @@ fn modified_text(value: &str) -> String {
         .map_or_else(|| value.to_owned(), |prefix| prefix.replace('T', " "))
 }
 
-fn write_entry_text<W: Write>(output: &mut W, path: &str, entry: &Entry) -> Result<(), String> {
+fn write_entry_text<W: Write>(
+    output: &mut W,
+    path: &str,
+    modified: &str,
+    fields: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
     writeln!(output, "Path: {path}").map_err(|e| e.to_string())?;
-    writeln!(
-        output,
-        "Modified: {}",
-        modified_text(&entry.metadata.updated)
-    )
-    .map_err(|e| e.to_string())?;
+    writeln!(output, "Modified: {}", modified_text(modified)).map_err(|e| e.to_string())?;
     writeln!(output).map_err(|e| e.to_string())?;
-    for (field, value) in &entry.data {
-        writeln!(output, "{field}: {}", value_text(value.expose_secret()))
-            .map_err(|e| e.to_string())?;
+    for (field, value) in fields {
+        writeln!(output, "{field}: {}", value_text(value)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

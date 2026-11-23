@@ -61,7 +61,6 @@ fn initialize_round_trip_and_read_only_commands() {
     let entries = vault_commands::list(&root, &identity, "work/").expect("list");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "work/github");
-    assert!(entries[0].has_value);
     assert_eq!(entries[0].field_count, 2);
 
     let mut output = Cursor::new(Vec::new());
@@ -72,8 +71,20 @@ fn initialize_round_trip_and_read_only_commands() {
     vault_commands::write_list(&mut output, &entries, "json", false).expect("json list");
     let json: serde_json::Value = serde_json::from_slice(&output.into_inner()).expect("json");
     assert_eq!(json[0]["path"], "work/github");
-    assert_eq!(json[0]["type"], "login");
     assert_eq!(json[0]["field_count"], 2);
+    // The ungated allow-list only: no `type`, no `usage_hint`, no `has_value`.
+    assert_eq!(
+        json[0]
+            .as_object()
+            .expect("object")
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["path", "field_count"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    );
 
     let mut output = Cursor::new(Vec::new());
     vault_commands::write_list(&mut output, &entries, "text", true).expect("quiet list");
@@ -161,8 +172,16 @@ fn get_totp_matches_go_fixed_clock_json_and_text_contract() {
 
     let mut json = Vec::new();
     let mut diagnostics = Vec::new();
-    vault_commands::write_get_at(&mut json, &mut diagnostics, &result, "json", false, 59)
-        .expect("JSON get");
+    vault_commands::write_get_at(
+        &mut json,
+        &mut diagnostics,
+        &result,
+        "json",
+        false,
+        59,
+        true,
+    )
+    .expect("JSON get");
     assert!(diagnostics.is_empty());
     let json: serde_json::Value = serde_json::from_slice(&json).expect("get JSON");
     assert_eq!(json["TOTP"]["code"], "94287082");
@@ -171,8 +190,16 @@ fn get_totp_matches_go_fixed_clock_json_and_text_contract() {
 
     let mut text = Vec::new();
     let mut diagnostics = Vec::new();
-    vault_commands::write_get_at(&mut text, &mut diagnostics, &result, "text", false, 59)
-        .expect("text get");
+    vault_commands::write_get_at(
+        &mut text,
+        &mut diagnostics,
+        &result,
+        "text",
+        false,
+        59,
+        true,
+    )
+    .expect("text get");
     assert!(
         String::from_utf8(text)
             .unwrap()
@@ -195,8 +222,16 @@ fn get_totp_invalid_secret_warns_only_in_text_mode() {
     };
     let mut text = Vec::new();
     let mut diagnostics = Vec::new();
-    vault_commands::write_get_at(&mut text, &mut diagnostics, &result, "text", false, 59)
-        .expect("invalid TOTP still renders entry");
+    vault_commands::write_get_at(
+        &mut text,
+        &mut diagnostics,
+        &result,
+        "text",
+        false,
+        59,
+        true,
+    )
+    .expect("invalid TOTP still renders entry");
     assert!(
         String::from_utf8(text)
             .unwrap()
@@ -209,8 +244,16 @@ fn get_totp_invalid_secret_warns_only_in_text_mode() {
 
     let mut json = Vec::new();
     let mut diagnostics = Vec::new();
-    vault_commands::write_get_at(&mut json, &mut diagnostics, &result, "json", false, 59)
-        .expect("invalid TOTP JSON");
+    vault_commands::write_get_at(
+        &mut json,
+        &mut diagnostics,
+        &result,
+        "json",
+        false,
+        59,
+        true,
+    )
+    .expect("invalid TOTP JSON");
     let json: serde_json::Value = serde_json::from_slice(&json).expect("get JSON");
     assert!(json["TOTP"].is_null());
     assert!(diagnostics.is_empty());

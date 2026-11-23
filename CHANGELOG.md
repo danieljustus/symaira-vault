@@ -16,7 +16,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `symvault get` masks every value in structured output (`--json`,
+  `--output json|yaml`) unless `--print` is given: `username`, `url`, `notes`,
+  `pin`, `cvv`, `otp`, mnemonics, key material, arrays and objects were printed
+  before. A TOTP object now renders as its `algorithm`, `digits` and `period`
+  only — the seed, the issuer and the account never appear, in any output
+  format, and a generated code is no longer part of structured output without
+  `--print`.
+- Every command that releases a plaintext value writes an `expose_plaintext`
+  audit row: the text renderer, the clipboard copy, `file get`, `file use`,
+  each resolved `run` reference, `edit` and `template generate`. Before only
+  `get --print` did, and `get --print --quiet` recorded an exposure that never
+  happened. `get <path> --quiet` releases nothing, so it now also prints no
+  generated TOTP code (it used to write the code to stderr while recording no
+  audit row).
+- The write path treats `pin`, `cvv`, `cvc`, `otp`, `mnemonic`, `seed`,
+  `private`, `credential`, `cookie`, `recovery`, `phrase` and `auth` as
+  sensitive field names in addition to `password`, `token`, `secret`, `key`,
+  `passwd` and `pwd`: an empty value is refused without `--allow-empty`, and the
+  interactive `set` prompt asks for a confirmation.
+
 ### Changed
+- `symvault list` and the MCP listing emit only the ungated metadata allow-list
+  (`path`, `auto_rotate`, `field_count`); `type`, `usage_hint` and the
+  value-derived `has_value` are gone, and so are `has_value`, `tags`, `type`,
+  `usage_hint` and the per-field `op://` handle and usage hint in
+  `get_entry`/`get_entry_metadata`. Field names, kinds and `revealable` stay.
+  See `docs/adr/0038-slice-s1-output-hardening-divergences.md`.
 - macOS app: new interface on the shared Symaira workspace (CoreKit
   `SymairaTheme` 0.23.0, pin raised from 0.20.0). The sidebar has Overview,
   Entries and Import (⌘1 to ⌘3); entries are a sortable table with a detail

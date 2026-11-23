@@ -2676,7 +2676,31 @@ fn set_totp_flags_parity_matches_go() {
     let go_val: serde_json::Value = serde_json::from_slice(&go_json.stdout).unwrap();
     let rust_val: serde_json::Value = serde_json::from_slice(&rust_json.stdout).unwrap();
     assert_eq!(go_val["Fields"]["password"], rust_val["Fields"]["password"]);
-    assert_eq!(go_val["Fields"]["totp"], rust_val["Fields"]["totp"]);
+    // ADR 0038 row 3: Go prints the whole stored TOTP object (seed, issuer,
+    // account); the native renderer emits only the structural parameters, in
+    // every format. The stored object is still the Go-shaped one.
+    let go_totp = go_val["Fields"]["totp"]
+        .as_object()
+        .expect("Go totp object");
+    assert_eq!(go_totp["secret"], secret);
+    assert_eq!(go_totp["issuer"], "SymairaCorp");
+    assert_eq!(go_totp["account_name"], "alice@corp.test");
+    let rust_totp = rust_val["Fields"]["totp"]
+        .as_object()
+        .expect("native structural totp");
+    assert_eq!(
+        rust_totp.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["algorithm", "digits", "period"]
+    );
+    assert_eq!(rust_totp["digits"], 6);
+    assert_eq!(rust_totp["period"], 30);
+    assert_eq!(rust_totp["algorithm"], "SHA1");
+    assert!(
+        !rust_json
+            .stdout
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes())
+    );
     assert_eq!(go_val["TOTP"]["period"], rust_val["TOTP"]["period"]);
     // Each process evaluates the live code independently; a 30-second boundary
     // can make different valid codes even when both implementations match.

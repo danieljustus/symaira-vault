@@ -41,6 +41,7 @@ mod import_commands;
 mod import_review_commands;
 mod intake_commands;
 mod manpage_commands;
+mod masking;
 mod mcp_commands;
 mod migrate_kdf_commands;
 mod path_migration_commands;
@@ -1594,6 +1595,8 @@ fn run_cli() -> ExitCode {
                 if !cli.quiet {
                     println!("Entry updated: {name}");
                 }
+                // The editor held every value of the entry (F1 item e).
+                emit_exposure_audit(&vault, &name, "");
                 Ok::<(), String>(())
             })();
             finish_vault_result_doubled_exit3(result)
@@ -1832,7 +1835,14 @@ fn run_cli() -> ExitCode {
                 let reader = store.read_session(&identity);
                 let environment =
                     run_commands::build_secret_environment(&env, &env_file, |reference| {
-                        run_commands::resolve_secret_ref_in_session(&reader, reference)
+                        let resolved =
+                            run_commands::resolve_secret_ref_in_session(&reader, reference);
+                        if resolved.is_ok() {
+                            // The child process receives this value (F1 item e):
+                            // the reference names the entry and its field.
+                            emit_exposure_audit(&root, reference, "");
+                        }
+                        resolved
                     })?;
                 let timeout = timeout
                     .as_deref()
@@ -2793,6 +2803,10 @@ fn run_cli() -> ExitCode {
                     &vault, &identity, &kind, &name, &prefix, &refs, dry_run,
                 )
                 .map_err(|error| reported(1, &error, None))?;
+                // The rendered template carries the referenced values (F1 item e).
+                if !dry_run {
+                    emit_exposure_audit(&vault, "", "");
+                }
                 if let Some(path) = output {
                     symvault_sync::safeio::write_atomic(Path::new(&path), &rendered).map_err(
                         |error| reported(1, &format!("write output file: {error}"), None),
@@ -3672,6 +3686,8 @@ fn run_file(
                     },
                 )
                 .map_err(report_file_error)?;
+                // The attachment left as a plaintext file (F1 item e).
+                emit_exposure_audit(&vault, &result.path, &result.field);
                 if !quiet {
                     println!(
                         "Exported {}#{} to {} ({} bytes)",
@@ -3694,6 +3710,8 @@ fn run_file(
                     .map(session_commands::parse_ttl_override)
                     .transpose()?
                     .flatten();
+                // Kept for the exposure-audit row: `UseOptions` consumes them.
+                let (audit_path, audit_field) = (query.clone(), field.clone().unwrap_or_default());
                 let result = file_commands::use_attachment(
                     &vault,
                     &identity,
@@ -3715,6 +3733,8 @@ fn run_file(
                     }
                     other => other.map_err(report_file_error)?,
                 };
+                // The attachment was materialised for the child command (F1 item e).
+                emit_exposure_audit(&vault, &audit_path, &audit_field);
                 if !result.timed_out {
                     print!("{}", result.stdout);
                     eprint!("{}", result.stderr);
@@ -3942,15 +3962,13 @@ fn run_get(
             Ok(result) => result,
             Err(error) => return Err(report_get_error(error)),
         };
-        if print {
-            let (path, field) = match &result {
-                vault_commands::GetResult::Entry { path, .. } => (path.as_str(), ""),
-                vault_commands::GetResult::Field { path, field, .. } => {
-                    (path.as_str(), field.as_str())
-                }
-            };
-            emit_exposure_audit(&vault, path, field);
-        }
+        // Exposure audit (F1 item e): every branch that lets a plaintext value
+        // out of the vault records it, not only `--print`. Masked structured
+        // output and `--quiet` release nothing and record nothing.
+        let (audit_path, audit_field) = match &result {
+            vault_commands::GetResult::Entry { path, .. } => (path.clone(), String::new()),
+            vault_commands::GetResult::Field { path, field, .. } => (path.clone(), field.clone()),
+        };
         let format = if json { "json" } else { output };
         let clipboard = symvault_platform::get_clipboard::native_get_clipboard();
         let clock = symvault_platform::get_clipboard::RealClock::with_termination_signals();
@@ -3959,7 +3977,7 @@ fn run_get(
             clipboard: &clipboard,
             clock: &clock,
         };
-        emit_get_result(
+        let exposed = emit_get_result(
             &vault,
             result,
             format,
@@ -3970,7 +3988,11 @@ fn run_get(
             // Not `.lock()`: the guard is not `Send`, and the clipboard flow
             // writes diagnostics from its own thread.
             &mut io::stderr(),
-        )
+        )?;
+        if exposed {
+            emit_exposure_audit(&vault, &audit_path, &audit_field);
+        }
+        Ok(())
     })();
     finish_vault_result_doubled_exit3(result)
 }
@@ -4063,8 +4085,9 @@ struct GetEnvironment<'a> {
     clock: &'a dyn symvault_platform::get_clipboard::Clock,
 }
 
-/// The output half of `run_get`: copy a field to the clipboard when Go would,
-/// otherwise print (masked for structured output without `--print`).
+/// The output half of `get`: copy a field to the clipboard when Go would,
+/// otherwise print (masked for structured output without `--print`). Returns
+/// whether a plaintext value left the vault on stdout, stderr or the clipboard.
 #[allow(clippy::too_many_arguments)]
 fn emit_get_result(
     vault: &Path,
@@ -4075,11 +4098,11 @@ fn emit_get_result(
     environment: &GetEnvironment<'_>,
     stdout: &mut dyn Write,
     stderr: &mut (dyn Write + Send),
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if let vault_commands::GetResult::Field { value, .. } = &result
         && copy_get_field_to_clipboard(vault, format, print, value, environment, stderr)?
     {
-        return Ok(());
+        return Ok(true);
     }
     if let vault_commands::GetResult::Field { value, .. } = &result
         && matches!(format, "text" | "")
@@ -4087,11 +4110,16 @@ fn emit_get_result(
         if !quiet {
             writeln!(stdout, "{}", run_commands::format_go_value(value))
                 .map_err(|error| error.to_string())?;
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
-    let result = if format != "text" && !format.is_empty() && !print {
-        mask_sensitive(result)
+    let masked = format != "text" && !format.is_empty() && !print;
+    if masked && quiet {
+        return Ok(false);
+    }
+    let result = if masked {
+        masking::mask_get_result(result)
     } else {
         result
     };
@@ -4102,7 +4130,18 @@ fn emit_get_result(
     // `&mut dyn Write` is `Sized` and implements `Write`, which the generic
     // writer parameters need.
     let (mut out, mut diagnostics) = (stdout, stderr);
-    vault_commands::write_get_at(&mut out, &mut diagnostics, &result, format, quiet, now)
+    vault_commands::write_get_at(
+        &mut out,
+        &mut diagnostics,
+        &result,
+        format,
+        quiet,
+        now,
+        // A generated TOTP code is a value: masked structured output carries no
+        // code, `--print` and the text renderer do.
+        !masked,
+    )?;
+    Ok(!masked && !quiet)
 }
 
 /// Go's default `get <path.field>` on a terminal: copy to the clipboard, count
@@ -4147,32 +4186,6 @@ fn copy_get_field_to_clipboard(
     )
     .map_err(|error| error.to_string())?;
     Ok(true)
-}
-
-/// Replaces sensitive field values with `***` so structured output reveals
-/// them only on an explicit `--print` (issue #1106).
-fn mask_sensitive(result: vault_commands::GetResult) -> vault_commands::GetResult {
-    let masked = || serde_json::Value::String("***".to_owned());
-    match result {
-        vault_commands::GetResult::Field { path, field, .. }
-            if write_commands::sensitive_field(&field) =>
-        {
-            vault_commands::GetResult::Field {
-                path,
-                field,
-                value: masked(),
-            }
-        }
-        vault_commands::GetResult::Entry { path, mut entry } => {
-            for (name, value) in entry.data.iter_mut() {
-                if write_commands::sensitive_field(name) {
-                    *value.expose_secret_mut() = masked();
-                }
-            }
-            vault_commands::GetResult::Entry { path, entry }
-        }
-        other => other,
-    }
 }
 
 fn run_find(
@@ -6444,45 +6457,6 @@ mod expand_vault_path_tests {
     }
 }
 
-#[cfg(test)]
-mod mask_sensitive_tests {
-    use super::*;
-
-    #[test]
-    fn structured_get_masks_sensitive_fields() {
-        let entry = symvault_store::Entry {
-            data: symvault_store::EntryData::from([
-                ("username".to_owned(), serde_json::json!("alice")),
-                ("password".to_owned(), serde_json::json!("s3cret")),
-                ("api_token".to_owned(), serde_json::json!("t0k")),
-            ]),
-            ..Default::default()
-        };
-        let vault_commands::GetResult::Entry { entry, .. } =
-            mask_sensitive(vault_commands::GetResult::Entry {
-                path: "p".to_owned(),
-                entry: Box::new(entry),
-            })
-        else {
-            panic!("entry expected")
-        };
-        assert_eq!(entry.data["username"], "alice");
-        assert_eq!(entry.data["password"], "***");
-        assert_eq!(entry.data["api_token"], "***");
-
-        let vault_commands::GetResult::Field { value, .. } =
-            mask_sensitive(vault_commands::GetResult::Field {
-                path: "p".to_owned(),
-                field: "password".to_owned(),
-                value: serde_json::json!("s3cret"),
-            })
-        else {
-            panic!("field expected")
-        };
-        assert_eq!(value, "***");
-    }
-}
-
 /// `symvault get <path.field>` clipboard wiring: config -> route -> seconds ->
 /// copy, with a fake clipboard, a virtual clock and no terminal.
 #[cfg(test)]
@@ -6597,7 +6571,8 @@ mod get_clipboard_wiring_tests {
             &environment,
             &mut stdout,
             &mut stderr,
-        );
+        )
+        .map(|_exposed| ());
         Outcome {
             result,
             stdout: String::from_utf8(stdout).unwrap(),

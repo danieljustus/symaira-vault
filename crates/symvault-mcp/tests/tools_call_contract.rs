@@ -161,12 +161,17 @@ fn initialized_call_authorizes_then_dispatches_read_only_tools() {
     let whoami: Value = serde_json::from_str(&output[2]).unwrap();
     assert_eq!(whoami["result"]["content"][0]["type"], "text");
     let metadata: Value = serde_json::from_str(&output[4]).unwrap();
-    assert!(
-        metadata["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("op://github/password")
-    );
+    let metadata = metadata["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The ungated metadata projection carries names, kinds and revealability —
+    // no value, no length, no digest and no `op://` handle (§5.10, D10).
+    assert!(metadata.contains(r#""name":"password""#), "{metadata}");
+    assert!(metadata.contains(r#""kind":"string""#), "{metadata}");
+    assert!(metadata.contains(r#""revealable":true"#), "{metadata}");
+    assert!(!metadata.contains("op://"), "{metadata}");
+    assert!(!metadata.contains("has_value"), "{metadata}");
     assert_eq!(
         *runtime.authorized.lock().unwrap(),
         vec![

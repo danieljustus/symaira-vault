@@ -320,6 +320,16 @@ const LEAN_TOOL_SET: &[&str] = &[
     "symaira_audit_self",
 ];
 
+/// Drops `include_value` from a `get_entry` schema for profiles that hide the
+/// value tools.
+///
+/// The embedded catalog is the Go registry byte for byte, including the stale
+/// `include_value` description ("returns the full entry with secret values"),
+/// because descriptions and schemas are part of the TOOLHASH-001 registry hash
+/// (`crate::toolhash`). No dispatch path honours the flag — every `get_entry`
+/// route resolves to `get_entry_metadata` — so the text cannot make a call
+/// return a value. ADR 0038 ("Deferred") owns correcting the wording with a new
+/// registry anchor when S7 reworks the value tools.
 fn without_include_value(mut schema: Value) -> Value {
     if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.remove("include_value");

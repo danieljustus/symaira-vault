@@ -42,6 +42,11 @@ impl Sandbox {
             .env("TEMP", &home)
             .env("SYMVAULT_ALLOW_ENV_PASSPHRASE", "1")
             .env("SYMVAULT_PASSPHRASE", "synthetic-test-passphrase")
+            // `env_clear` drops the caller's guard variables; without the pair
+            // the child starts on the OS keyring and reads and writes
+            // `audit-hmac-key:<vault>` and `wrap-key` in the login keychain.
+            .env("CI", "1")
+            .env("SYMVAULT_TEST_KEYRING", "memory")
             .stdin(Stdio::null());
         if let Some(system) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", system);
