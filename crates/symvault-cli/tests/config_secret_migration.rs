@@ -1127,6 +1127,9 @@ fn reserved_prefix_is_refused_by_the_user_writers() {
 // Review S18-C1: the journal is untrusted input.
 // ---------------------------------------------------------------------------
 
+/// One hostile rewrite of a journal document, applied to a JSON copy.
+type JournalMutation = Box<dyn Fn(&mut serde_json::Value)>;
+
 /// S18-C1: every field of the journal is validated before any mutation, so a
 /// forged journal — from a restored archive or a compromised vault directory —
 /// cannot name files outside the vault as plaintext input, nor entries the
@@ -1136,7 +1139,7 @@ fn s18_c1_a_forged_journal_never_mutates() {
     // Each case starts from the same interrupted state — a fresh plaintext
     // vault, killed at G3, with the copy and the entries on disk — and rewrites
     // exactly one field of its journal.
-    let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+    let cases: Vec<(&str, JournalMutation)> = vec![
         (
             "absolute plaintext source",
             Box::new(|journal| journal["plaintext_source"] = "/etc/passwd".into()),

@@ -1359,7 +1359,8 @@ mod tests {
                 mutate: |journal| {
                     journal.phase = Phase::Verified;
                     journal.plaintext_source = SOURCE_PRE_MIGRATION.to_owned();
-                    journal.new_hash = Some(NEW_HASH.to_ascii_uppercase());
+                    // A real hex letter, so upper case is actually distinguishable.
+                    journal.new_hash = Some(format!("{}A", &NEW_HASH[..63]));
                 },
             },
             Case {
@@ -1486,19 +1487,18 @@ mod tests {
 
     #[test]
     fn sequence_nested_secrets_are_leaves() {
-        let document = b"\
-mcp:\n\
-  providers:\n\
-    - name: first\n\
-      api_key: p-first\n\
-    - name: second\n\
-      api_key: p-second\n\
-  api_keys:\n\
-    - p-plain-one\n\
-    - p-plain-two\n\
-  base_urls:\n\
-    - https://one.example.invalid\n\
-";
+        let document = br#"mcp:
+  providers:
+    - name: first
+      api_key: p-first
+    - name: second
+      api_key: p-second
+  secret:
+    - p-plain-one
+    - p-plain-two
+  base_urls:
+    - https://one.example.invalid
+"#;
         let leaves = secret_leaves(document).expect("parses");
         let keys: Vec<&str> = leaves.iter().map(|leaf| leaf.key.as_str()).collect();
         assert_eq!(
@@ -1506,8 +1506,8 @@ mcp:\n\
             vec![
                 "mcp.providers.0.api_key",
                 "mcp.providers.1.api_key",
-                "mcp.api_keys.0",
-                "mcp.api_keys.1",
+                "mcp.secret.0",
+                "mcp.secret.1",
             ],
             "a sequence of mappings and a sequence of values are both traversed"
         );
