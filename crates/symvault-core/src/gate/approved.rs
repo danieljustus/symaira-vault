@@ -28,10 +28,10 @@
 
 use std::time::SystemTime;
 
-use super::{
-    GateOperation, ManifestDigest, ManifestTarget, VersionToken,
-    operation::{ApprovalMethod, RequestId},
-};
+use super::error::GateError;
+use super::operation::{ApprovalMethod, AuditStage, RequestId};
+use super::value::{GateAudit, GateAuditRow};
+use super::{GateOperation, ManifestDigest, ManifestTarget, VersionToken};
 
 /// Proof that one operation was approved for one manifest snapshot.
 #[derive(Debug)]
@@ -119,6 +119,28 @@ impl ApprovedCall {
     #[must_use]
     pub fn age(&self, now: SystemTime) -> Option<std::time::Duration> {
         now.duration_since(self.granted_at).ok()
+    }
+
+    /// Appends the one `released` row of this call (design §6.5).
+    ///
+    /// This is the single place the release row is built, so every release site
+    /// — CLI, MCP, TUI — writes the same operation, request id, manifest digest
+    /// and target list that were shown and re-hashed. It is fail-closed: the
+    /// caller must not produce the plaintext when this returns an error.
+    ///
+    /// # Errors
+    ///
+    /// [`GateError::AuditUnavailable`] when the sink cannot append the row.
+    pub fn record_release(&self, audit: &dyn GateAudit) -> Result<(), GateError> {
+        audit.append(GateAuditRow {
+            operation: self.operation,
+            stage: AuditStage::Released,
+            request: &self.request,
+            manifest: self.digest,
+            method: Some(self.method),
+            refusal: None,
+            targets: &self.targets,
+        })
     }
 }
 

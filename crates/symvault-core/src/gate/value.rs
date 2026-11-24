@@ -239,6 +239,7 @@ pub struct GateRequest<'a> {
     path: Option<&'a str>,
     field: Option<&'a str>,
     reason: Option<&'a str>,
+    notes: Vec<&'a str>,
 }
 
 impl<'a> GateRequest<'a> {
@@ -257,6 +258,7 @@ impl<'a> GateRequest<'a> {
             path: None,
             field: None,
             reason: None,
+            notes: Vec::new(),
         }
     }
 
@@ -278,6 +280,14 @@ impl<'a> GateRequest<'a> {
     #[must_use]
     pub fn reason(mut self, reason: &'a str) -> Self {
         self.reason = Some(reason);
+        self
+    }
+
+    /// One further prompt line — the sanitised argv, the entries a `run` will
+    /// read (design §5.6).
+    #[must_use]
+    pub fn note(mut self, note: &'a str) -> Self {
+        self.notes.push(note);
         self
     }
 }
@@ -400,6 +410,9 @@ impl ValueGate {
         if let Some(reason) = request.reason {
             composer = composer.context(reason);
         }
+        for note in request.notes {
+            composer = composer.note(note);
+        }
         let prompt = composer.compose()?;
 
         // (4)–(8) under the exclusive limiter lock, which is held across the
@@ -492,6 +505,21 @@ impl ValueGate {
 
         outcome?;
         approved.ok_or(GateError::ApprovalBusy)
+    }
+
+    /// Appends the fail-closed `released` row for a call this gate issued.
+    ///
+    /// Design §6.5: a value release is fail-closed at `requested`, `granted`
+    /// **and** `released` — a release site must call this before it produces the
+    /// plaintext and must not produce it when this returns an error. The row
+    /// shares the operation's `req_id`, so the trail can tell
+    /// granted-then-crashed from released.
+    ///
+    /// # Errors
+    ///
+    /// [`GateError::AuditUnavailable`] when the row cannot be appended.
+    pub fn release(&self, call: &ApprovedCall) -> Result<(), GateError> {
+        call.record_release(self.audit.as_ref())
     }
 }
 
@@ -906,6 +934,88 @@ mod tests {
             .expect_err("granted row failed");
         assert_eq!(error, GateError::AuditUnavailable);
         assert_eq!(approver.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_release_row_follows_the_grant_and_shares_its_request_id() {
+        let audit = std::sync::Arc::new(RecordingAudit::default());
+        let state = std::sync::Arc::new(MemoryApprovalState::new());
+        let (gate, _) = gate(
+            None,
+            ScriptedApprover::new(
+                ApprovalAvailability::TouchId,
+                vec![ApprovalDecision::Granted(ApprovalMethod::TouchId)],
+            ),
+            audit.clone(),
+            state,
+        );
+        let manifest = manifest();
+        let mut vault = Vault::new();
+        let requester = requester();
+        let call = gate
+            .require(
+                GateRequest::new(GateOperation::Reveal, &manifest, &requester, &mut vault)
+                    .path(ENTRY)
+                    .field("password"),
+            )
+            .expect("granted");
+        // The `released` row carries the call's own request id and manifest
+        // digest, so the trail can tell granted-then-crashed from released
+        // (design §6.5).
+        gate.release(&call).expect("released row");
+        let rows = audit.rows.lock().expect("lock").clone();
+        assert_eq!(
+            rows,
+            [
+                (GateOperation::Reveal, "requested", None, None),
+                (
+                    GateOperation::Reveal,
+                    "granted",
+                    None,
+                    Some(ApprovalMethod::TouchId)
+                ),
+                (
+                    GateOperation::Reveal,
+                    "released",
+                    None,
+                    Some(ApprovalMethod::TouchId)
+                ),
+            ]
+        );
+        assert_eq!(call.request().as_str().len(), 32);
+    }
+
+    #[test]
+    fn a_failing_release_row_is_fail_closed() {
+        let audit = std::sync::Arc::new(RecordingAudit::default());
+        let state = std::sync::Arc::new(MemoryApprovalState::new());
+        let (gate, _) = gate(
+            None,
+            ScriptedApprover::new(
+                ApprovalAvailability::TouchId,
+                vec![ApprovalDecision::Granted(ApprovalMethod::TouchId)],
+            ),
+            audit.clone(),
+            state,
+        );
+        let manifest = manifest();
+        let mut vault = Vault::new();
+        let requester = requester();
+        let call = gate
+            .require(
+                GateRequest::new(GateOperation::Reveal, &manifest, &requester, &mut vault)
+                    .path(ENTRY)
+                    .field("password"),
+            )
+            .expect("granted");
+        // `requested` and `granted` landed; only the third, fail-closed stage
+        // fails. The release site must not produce the plaintext.
+        audit.fail_from.store(2, Ordering::SeqCst);
+        let error = gate.release(&call).expect_err("released row");
+        assert_eq!(error, GateError::AuditUnavailable);
+        assert_eq!(error.reason(), "audit_unavailable");
+        assert_eq!(error.exit_status(), 1);
+        assert_eq!(audit.rows.lock().expect("lock").len(), 2);
     }
 
     #[test]

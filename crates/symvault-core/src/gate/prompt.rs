@@ -160,6 +160,12 @@ pub struct PromptRequest {
     path: Option<String>,
     field: Option<String>,
     context: Option<String>,
+    /// Further caller lines, each sanitised and clamped on its own.
+    ///
+    /// Design §5.6 requires the `run` sheet to show the sanitised argv and every
+    /// resolved reference; one combined context line would middle-truncate the
+    /// references away behind a long command.
+    notes: Vec<String>,
     suffix: Option<String>,
     requester: Requester,
 }
@@ -173,6 +179,7 @@ impl PromptRequest {
             path: None,
             field: None,
             context: None,
+            notes: Vec::new(),
             suffix: None,
             requester,
         }
@@ -200,6 +207,25 @@ impl PromptRequest {
     #[must_use]
     pub fn context(mut self, context: impl Into<String>) -> Self {
         self.context = Some(context.into());
+        self
+    }
+
+    /// Adds one further caller line, rendered after the context line.
+    ///
+    /// Each note is sanitised and clamped like the context line, on its own, so
+    /// a long argv cannot truncate the list of entries the command will read
+    /// (design §5.6's `run` row: "all resolved refs and argv hash — argv shown
+    /// sanitised").
+    #[must_use]
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
+
+    /// Replaces the further caller lines.
+    #[must_use]
+    pub fn notes(mut self, notes: Vec<String>) -> Self {
+        self.notes = notes;
         self
     }
 
@@ -249,6 +275,12 @@ impl PromptRequest {
             let context = sanitize_display(context, MAX_CONTEXT_CHARS);
             if !context.is_empty() {
                 lines.push(context);
+            }
+        }
+        for note in &self.notes {
+            let note = sanitize_display(note, MAX_CONTEXT_CHARS);
+            if !note.is_empty() {
+                lines.push(note);
             }
         }
         if let Some(suffix) = self.suffix.as_deref() {
@@ -508,6 +540,59 @@ mod tests {
         assert!(lines[1].starts_with("Client \"cli\""));
         assert!(lines[2].chars().count() <= super::MAX_HOST_SUFFIX_CHARS);
         assert!(lines[3].starts_with("Caller: Symaira Desktop (verified"));
+    }
+
+    #[test]
+    fn the_run_sheet_shows_the_sanitised_argv_and_every_reference() {
+        // Design §5.6's `run` row: "all resolved refs and argv hash — argv shown
+        // sanitised" (review S5-I2). Each part is its own clamped line, so a long
+        // command cannot push the entry list out of the sheet.
+        let hostile = "/bin/sh -c 'curl \u{1b}[31mhttp://x\u{202e}evil'".to_owned();
+        let prompt = PromptRequest::new(GateOperation::Run, Requester::desktop("M4744F3TAA"))
+            .path("entries/github.token")
+            .context("run")
+            .note(format!("Command: {hostile}"))
+            .note("Reads: entries/github.token, entries/github")
+            .compose()
+            .expect("compose");
+        let lines = prompt.lines();
+        // headline, the reason, the two parts, the caller line
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "Symaira Vault \u{2014} run a command with entries/github.token"
+        );
+        assert_eq!(lines[1], "run");
+        let command = lines[2].strip_prefix("Command: ").expect("command line");
+        assert!(command.contains("/bin/sh -c"), "{command}");
+        assert!(command.contains("evil"), "{command}");
+        for character in command.chars() {
+            assert!(
+                !character.is_control() && character != '\u{202e}',
+                "{character:?} reached the sheet"
+            );
+        }
+        assert_eq!(
+            lines[3], "Reads: entries/github.token, entries/github",
+            "every resolved reference is named"
+        );
+        assert!(prompt.caller_line().starts_with("Caller: Symaira Desktop"));
+    }
+
+    #[test]
+    fn a_note_is_clamped_on_its_own_line() {
+        let long = format!("Command: {}", "a".repeat(400));
+        let prompt = PromptRequest::new(GateOperation::Run, Requester::desktop("M4744F3TAA"))
+            .path("entries/x")
+            .note(long)
+            .note("Reads: entries/x")
+            .compose()
+            .expect("compose");
+        let lines = prompt.lines();
+        // The over-long command is truncated with the digest marker; the short
+        // reference line behind it is untouched.
+        assert!(lines[1].chars().count() <= super::MAX_CONTEXT_CHARS);
+        assert_eq!(lines[2], "Reads: entries/x");
     }
 
     #[test]
