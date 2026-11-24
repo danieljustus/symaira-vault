@@ -78,6 +78,70 @@ mcp:
 | `sessionMaxLifetime` | `8h` | Absolute maximum lifetime of an OS keyring session |
 | `authMethod` | `passphrase` | Unlock method: `passphrase` or macOS `touchid` |
 
+## Config secrets live in the vault, not in config.yaml
+
+A secret-bearing `config.yaml` value — any leaf whose name matches
+`api_key|apikey|token|password|passphrase|secret|credential|webhook|private_key`
+(`base_url`, `rate_limit_per_min` and `allow_private` are configuration, not
+secrets) — belongs in the vault. The **first command of any kind** moves it
+there: `symvault list`, a `get`, an MCP server start, an agent's first call.
+
+After the migration `config.yaml` holds a reference instead of the value:
+
+```yaml
+mcp:
+  perplexity:
+    api_key: symvault://_config/perplexity/api_key#credential
+    base_url: https://api.perplexity.ai
+```
+
+The value lives in the entry `_config/<provider>/<leaf>` in the field
+`credential`, byte-identical to what the document carried. `_config/` is
+reserved: `set` and `import` refuse it, and `.gitignore` plus the
+credential-path deny-list keep it out of Git and out of backups.
+
+The migration is idempotent and journaled in `.config-secret-migration.json`
+(`0600`). It keeps the plaintext document as `config.yaml.pre-migration`
+(`0600`) until the rewrite is verified, one further resolve succeeds and the
+pre-push scan is clean; only then is the copy deleted. A crash at any point is
+resumed by the next command — the journal is the authority, the config is the
+evidence — and a failure during verification rolls the whole migration back,
+restoring the document and deleting only the entries the journal named. The
+manual form and the report:
+
+```bash
+symvault config migrate-secrets           # key names and phases, never a value
+symvault config migrate-secrets --json
+```
+
+A migration that needs an operator — the document was edited while the journal
+was open, or an entry the journal named already holds a different value — writes
+nothing, deletes nothing, and exits `9` with `config_migration_conflict` or
+`config_secret_conflict`. `symvault doctor` reports the same state as a
+`config_secrets` FAIL row. A locked vault simply defers the migration: the
+startup rule never raises an approval prompt on its own.
+
+Reading a secret back:
+
+```bash
+symvault config get mcp.perplexity.api_key            # prints the reference
+symvault config get mcp.perplexity.api_key --reveal   # one config_reveal approval, then the value
+symvault config list                                  # references as-is, `***` for any plaintext secret
+```
+
+`config list` never resolves a reference and has no reveal mode. An unresolvable
+reference is `config_reference_unresolved` (exit `1`) — never an empty value. A
+reference is resolved only behind that one `config_reveal` approval, whatever the
+key is called: a hand-written `symvault://` value under a non-secret key name is
+not a way around the gate. The same resolver runs in every consumer (the MCP
+`perplexity_*` tools release the entry under the `third_party_send` approval
+they already ask for).
+
+`config get`, `config set`, `config list` and `config validate` follow the
+normal vault selection: `--vault`, then `SYMVAULT_VAULT`, then the profile, and
+only without any of those `$HOME/.symvault/config.yaml`. A selected vault is
+read on its own; the default config file is not consulted at all.
+
 ## Agent Profile Options
 
 | Option | Description |
