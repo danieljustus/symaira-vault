@@ -1,0 +1,1374 @@
+#![deny(unsafe_code)]
+
+//! Automatic config-secret migration (design §5.9.2, §5.9.2a; slice S18).
+//!
+//! The rules run at the start of every command, before the command resolves its
+//! configuration, before the value gate and before any approval session:
+//!
+//! 1. a journal whose phase is not terminal resumes that phase (§5.9.2a table);
+//! 2. a terminal journal is evidence-checked, removed, and the rules re-run in
+//!    the same startup, so a crash between the phase write and the journal
+//!    removal never blocks a retry (rule 1b);
+//! 3. without a journal, a `config.yaml` that carries a plaintext secret-bearing
+//!    value starts G0.
+//!
+//! The journal is the authority and `config.yaml` is evidence. Every mutation
+//! is ordered so that at least one plaintext copy of each secret exists at every
+//! crash point (T-K10): the pre-migration copy is written before the config is
+//! renamed, and deleted only after verification, a clean pre-push scan and one
+//! further resolve.
+//!
+//! The identity is taken from the session cache or the allow-listed environment
+//! passphrase — never from Touch ID, a TTY prompt or a GUI sheet: a startup
+//! hook must not raise a system dialog. A locked vault therefore defers the
+//! migration to the next command that can unlock without asking; the plaintext
+//! config keeps working in the meantime (a plaintext value needs no resolution)
+//! and `doctor` reports the pending state.
+
+use std::{fs, io::Write, path::Path};
+
+use symvault_core::config_secrets::{
+    self, CONFIG_FILE, Decision, JOURNAL_FILE, Journal, JournalEntry, PRE_MIGRATION_FILE, Phase,
+    REFERENCE_UNRESOLVED, SECRET_CONFLICT, SOURCE_CONFIG,
+};
+use symvault_store::{Entry, Store, StoreError};
+use zeroize::Zeroizing;
+
+/// The marker file [`crash_point`] writes for the test that kills it.
+const CRASH_MARKER: &str = ".config-secret-crash-point";
+/// Exit code of a migration conflict (design §5.9.2: exit 9).
+const CONFLICT_EXIT: u8 = 9;
+/// Exit code of a configuration that cannot be read or parsed.
+const CONFIG_EXIT: u8 = 6;
+
+/// A migration refusal with the exit code it reports.
+#[derive(Debug)]
+pub(crate) struct MigrationError {
+    pub(crate) code: u8,
+    pub(crate) message: String,
+}
+
+impl MigrationError {
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            code: CONFLICT_EXIT,
+            message: message.into(),
+        }
+    }
+
+    fn config(message: impl Into<String>) -> Self {
+        Self {
+            code: CONFIG_EXIT,
+            message: message.into(),
+        }
+    }
+
+    fn general(message: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            message: message.into(),
+        }
+    }
+}
+
+/// What a startup run did, for `doctor` and the evidence file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Report {
+    /// Keys this run moved into the vault.
+    pub(crate) migrated: Vec<String>,
+    /// The journal phase the vault is left in, when a journal exists.
+    pub(crate) phase: Option<Phase>,
+    /// Why nothing ran, when nothing ran.
+    pub(crate) deferred: Option<&'static str>,
+    /// A terminal journal removed at rule 1b.
+    pub(crate) terminal_journal_removed: bool,
+}
+
+/// The state `doctor` reports without running anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Inspection {
+    /// No config, no journal: nothing to report.
+    Clear,
+    /// A plaintext secret is still in `config.yaml`.
+    PendingPlaintext(Vec<String>),
+    /// A journal is open in this phase.
+    Pending(Phase),
+    /// Verification finished, the plaintext copy is still on disk.
+    PreMigrationCopyPresent,
+    /// The journal and the config disagree; nothing is written or deleted.
+    Conflict(String),
+}
+
+impl Inspection {
+    /// One line for `doctor`; names keys, never values.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Clear => "none".to_owned(),
+            Self::PendingPlaintext(keys) => {
+                format!("{} plaintext key(s) pending", keys.len())
+            }
+            Self::Pending(phase) => format!("journal phase {phase}"),
+            Self::PreMigrationCopyPresent => {
+                format!("{PRE_MIGRATION_FILE} present (0600)")
+            }
+            Self::Conflict(cause) => format!("conflict: {cause}"),
+        }
+    }
+
+    /// Whether `doctor` must fail.
+    pub(crate) fn is_failure(&self) -> bool {
+        matches!(self, Self::Conflict(_))
+    }
+}
+
+/// Runs the startup rules for the vault the command addresses.
+///
+/// A vault that cannot be resolved (no `--vault`, a broken default profile) has
+/// nothing to migrate; a hook must never turn that into a command failure.
+pub(crate) fn startup(
+    explicit: Option<&Path>,
+    profile: Option<&str>,
+) -> Result<(), MigrationError> {
+    // Quiet: the command's own resolution is the load Go records, so this
+    // earlier policy read must not repeat a loader warning.
+    let Ok(vault) = crate::resolve_vault_quiet(explicit, profile) else {
+        return Ok(());
+    };
+    run(&vault).map(|_| ())
+}
+
+/// Runs the startup rules against one vault directory.
+pub(crate) fn run(vault: &Path) -> Result<Report, MigrationError> {
+    let mut report = Report::default();
+    // A crash marker is a test artefact; a later command removes it so the
+    // throwaway vault (and any Git working tree) stays clean.
+    if std::env::var_os("SYMVAULT_TEST_CRASH_AT").is_none() {
+        let _ = fs::remove_file(vault.join(CRASH_MARKER));
+    }
+    // Rule 1b removes a terminal journal and re-evaluates; one re-entry is
+    // enough because the removal is the only side effect of that pass.
+    for pass in 0..2 {
+        // The journal first: it decides whether an unreadable document is a
+        // deferral (the command owns the failure) or a conflict (the evidence
+        // check cannot be performed).
+        let journal = read_journal(vault)?;
+        let config_path = vault.join(CONFIG_FILE);
+        let bytes = match read_optional(&config_path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(report),
+            Err(_error) if journal.is_none() => {
+                report.deferred = Some("config.yaml cannot be read (the command reports it)");
+                return Ok(report);
+            }
+            Err(error) => {
+                return Err(MigrationError::conflict(format!(
+                    "config secret migration conflict ({}): cannot read {CONFIG_FILE}: {error}",
+                    config_secrets::MIGRATION_CONFLICT
+                )));
+            }
+        };
+        let hash = config_secrets::sha256_hex(&bytes);
+        let candidates = match config_secrets::plaintext_candidates(&bytes) {
+            Ok(candidates) => candidates,
+            // A document the classifier cannot read is the command's own
+            // failure to report (`config list` refuses it too); without a
+            // journal there is nothing the migration could safely do. With a
+            // journal the evidence check is mandatory, so it is a conflict.
+            Err(_cause) if journal.is_none() => {
+                report.deferred = Some("config.yaml does not parse (the command reports it)");
+                return Ok(report);
+            }
+            Err(cause) => {
+                return Err(MigrationError::conflict(format!(
+                    "config secret migration conflict ({}): cannot analyse {CONFIG_FILE}: {cause}",
+                    config_secrets::MIGRATION_CONFLICT
+                )));
+            }
+        };
+        let pre_migration_present = vault.join(PRE_MIGRATION_FILE).is_file();
+
+        // The `complete` evidence needs the vault open; evaluate it only then.
+        let mut terminal_evidence_ok = false;
+        if journal.as_ref().is_some_and(|j| j.phase == Phase::Complete) {
+            let Some(vault_session) = open_vault(vault)? else {
+                report.deferred = Some(
+                    "vault locked (a terminal journal is checked on the next unlocked command)",
+                );
+                return Ok(report);
+            };
+            terminal_evidence_ok = references_resolve(&vault_session, &bytes, journal.as_ref())?;
+        }
+
+        let decision = config_secrets::decide(config_secrets::State {
+            journal: journal.as_ref(),
+            config_hash: Some(&hash),
+            plaintext_present: !candidates.is_empty(),
+            pre_migration_present,
+            terminal_evidence_ok,
+        });
+        report.phase = journal.as_ref().map(|journal| journal.phase);
+
+        match decision {
+            Decision::Idle => return Ok(report),
+            Decision::Conflict(conflict) => {
+                return Err(MigrationError::conflict(format!(
+                    "config secret migration conflict ({}): {}; nothing was written or deleted, run 'symvault doctor'",
+                    conflict.reason(),
+                    conflict_cause(conflict, journal.as_ref())
+                )));
+            }
+            Decision::RemoveTerminalJournal => {
+                if pass > 0 {
+                    // The re-evaluation must never loop: a journal that comes
+                    // back after removal means somebody is writing one.
+                    return Err(MigrationError::conflict(format!(
+                        "config secret migration conflict ({}): the terminal journal reappeared after removal",
+                        config_secrets::MIGRATION_CONFLICT
+                    )));
+                }
+                report.terminal_journal_removed = true;
+                remove_file(&vault.join(JOURNAL_FILE))?;
+                continue;
+            }
+            Decision::Start => {
+                let Some(vault_session) = open_vault_for(vault, true)? else {
+                    report.deferred = Some(
+                        "vault locked (config secrets stay plaintext until a command can unlock)",
+                    );
+                    return Ok(report);
+                };
+                let mut journal = Journal::journaled(hash.clone());
+                migrate(
+                    &vault_session,
+                    vault,
+                    &bytes,
+                    candidates,
+                    &mut journal,
+                    &mut report,
+                )?;
+                return Ok(report);
+            }
+            Decision::ResumeFromG2
+            | Decision::ResumeFromG3
+            | Decision::ResumeFromG4
+            | Decision::ResumeFromG4NoRollback
+            | Decision::ResumeFromG6 => {
+                let Some(vault_session) = open_vault_for(vault, true)? else {
+                    report.deferred = Some(
+                        "vault locked (the pending journal resumes on the next unlocked command)",
+                    );
+                    return Ok(report);
+                };
+                let journal = journal.expect("a resume decision implies a journal");
+                resume(&vault_session, vault, decision, journal, &mut report)?;
+                return Ok(report);
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn conflict_cause(conflict: config_secrets::Conflict, journal: Option<&Journal>) -> String {
+    match conflict {
+        config_secrets::Conflict::ConfigEdited => {
+            let keys = journal
+                .map(|journal| {
+                    journal
+                        .references()
+                        .into_iter()
+                        .map(|(key, _, _)| key)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            format!(
+                "{CONFIG_FILE} matches neither the journaled old nor the new document (keys: {})",
+                keys.join(", ")
+            )
+        }
+        config_secrets::Conflict::TerminalEvidenceMismatch => {
+            "a completed migration no longer resolves from the journal".to_owned()
+        }
+        config_secrets::Conflict::RolledBackEvidenceMismatch => {
+            format!(
+                "a rolled-back migration left {CONFIG_FILE} different from the journaled document"
+            )
+        }
+        config_secrets::Conflict::RollbackUnavailable => format!(
+            "the migration was interrupted after the rewrite and {PRE_MIGRATION_FILE} is missing"
+        ),
+    }
+}
+
+/// G0 preflight: the migration's own artefacts must be private.
+///
+/// The design's "0600 check" (G0) is enforced where it matters — on the journal,
+/// the plaintext copy and the staged rewrite — rather than by refusing a user
+/// document whose mode the operator chose. `safeio::write_atomic` writes 0600;
+/// re-reading the mode catches a platform or umask that would widen it, before
+/// the file can hold anything worth protecting.
+#[cfg(unix)]
+fn ensure_private(path: &Path, label: &str) -> Result<(), MigrationError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .map_err(|error| MigrationError::general(format!("cannot inspect {label}: {error}")))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(MigrationError::conflict(format!(
+            "{label} was created with mode {mode:o}; the migration needs 0600 and refuses to continue"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private(_path: &Path, _label: &str) -> Result<(), MigrationError> {
+    Ok(())
+}
+
+fn read_journal(vault: &Path) -> Result<Option<Journal>, MigrationError> {
+    let bytes = match fs::read(vault.join(JOURNAL_FILE)) {
+        Ok(bytes) => Some(bytes),
+        // A vault path that is not a directory (a regular file the operator
+        // passed as `--vault`) has no journal: the command reports its own
+        // error, exactly as it did before this slice.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            None
+        }
+        Err(error) => {
+            return Err(MigrationError::conflict(format!(
+                "cannot read {JOURNAL_FILE}: {error}"
+            )));
+        }
+    };
+    match bytes {
+        Some(bytes) => Journal::from_json(&bytes).map(Some).map_err(|cause| {
+            MigrationError::conflict(format!("config secret migration conflict: {cause}"))
+        }),
+        None => Ok(None),
+    }
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    symvault_sync::safeio::write_atomic(path, bytes).map_err(|error| error.to_string())
+}
+
+fn remove_file(path: &Path) -> Result<(), MigrationError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(MigrationError::general(format!(
+            "cannot remove {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn write_journal(vault: &Path, journal: &Journal) -> Result<(), MigrationError> {
+    let rendered = journal
+        .to_json()
+        .map_err(|cause| MigrationError::general(format!("cannot render the journal: {cause}")))?;
+    write_private(&vault.join(JOURNAL_FILE), rendered.as_bytes()).map_err(|error| {
+        MigrationError::general(format!("cannot write {JOURNAL_FILE}: {error}"))
+    })?;
+    ensure_private(&vault.join(JOURNAL_FILE), JOURNAL_FILE)
+}
+
+/// An open vault and the identity the store was opened with.
+struct VaultSession {
+    store: Store,
+    identity: symvault_crypto::Identity,
+}
+
+/// Opens the vault with an identity that needs no prompt.
+///
+/// `require_identity` distinguishes "cannot migrate anything" from "nothing to
+/// migrate into": without `identity.age` there is no vault to write to, and the
+/// rules leave the plaintext config alone (there is no encrypted store whose
+/// value could replace it).
+fn open_vault_for(
+    vault: &Path,
+    _require_identity: bool,
+) -> Result<Option<VaultSession>, MigrationError> {
+    if !vault.join("identity.age").is_file() {
+        return Ok(None);
+    }
+    let Some(identity) = promptless_identity(vault) else {
+        return Ok(None);
+    };
+    let store = Store::open_with_legacy_migration(vault, &identity)
+        .map_err(|error| MigrationError::general(format!("cannot open the vault: {error}")))?;
+    Ok(Some(VaultSession { store, identity }))
+}
+
+/// [`open_vault_for`] for the callers that already decided a store is required.
+fn open_vault(vault: &Path) -> Result<Option<VaultSession>, MigrationError> {
+    open_vault_for(vault, true)
+}
+
+/// The session-cache identity, else the allow-listed environment passphrase.
+///
+/// Deliberately no Touch ID, no TTY read and no GUI sheet: the hook runs before
+/// every command, and an upgrade must never greet the user with a dialog.
+fn promptless_identity(vault: &Path) -> Option<symvault_crypto::Identity> {
+    let vault_string = vault.to_str()?;
+    let runtime = crate::runtime_session_manager();
+    if let Ok(cached) = runtime.manager.load_identity(vault_string, false)
+        && let Ok(text) = std::str::from_utf8(&cached)
+        && let Ok(identity) = symvault_crypto::parse_identity(text.trim())
+    {
+        return Some(identity);
+    }
+    let config_bytes = fs::read(vault.join(CONFIG_FILE)).ok()?;
+    let passphrase =
+        crate::session_input::unlock_passphrase_noninteractive(&config_bytes, false).ok()?;
+    let data = fs::read(vault.join("identity.age")).ok()?;
+    crate::identity_error::open_identity(vault, &data, passphrase.as_bytes()).ok()
+}
+
+/// `config migrate-secrets` (design §5.9.2): run the rules now and report.
+///
+/// The command is the explicit form of the startup rule and has no gate: the
+/// migration must run before any approval exists, and it prints key names and
+/// phases only — never a value.
+pub(crate) fn command(vault: &Path, json: bool, quiet: bool) -> Result<(), (u8, String)> {
+    let report = run(vault).map_err(|error| (error.code, error.message))?;
+    if quiet {
+        return Ok(());
+    }
+    let mut out = String::new();
+    if json {
+        let report_json = serde_json::json!({
+            "migrated": report.migrated,
+            "phase": report.phase.map(Phase::as_str),
+            "deferred": report.deferred,
+            "terminal_journal_removed": report.terminal_journal_removed,
+        });
+        out.push_str(&report_json.to_string());
+        out.push('\n');
+    } else {
+        for key in &report.migrated {
+            out.push_str(&format!("migrated: {key}\n"));
+        }
+        match report.phase {
+            Some(phase) => out.push_str(&format!("phase: {phase}\n")),
+            None => out.push_str("phase: none\n"),
+        }
+        if let Some(reason) = report.deferred {
+            out.push_str(&format!("deferred: {reason}\n"));
+        }
+        if report.terminal_journal_removed {
+            out.push_str("terminal journal: removed after its evidence check\n");
+        }
+    }
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(out.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| (1, format!("cannot write the report: {error}")))
+}
+
+/// G0–G6 for a config that still holds plaintext secrets.
+fn migrate(
+    session: &VaultSession,
+    vault: &Path,
+    original: &[u8],
+    candidates: Vec<config_secrets::Candidate>,
+    journal: &mut Journal,
+    report: &mut Report,
+) -> Result<(), MigrationError> {
+    crate::config_secret_migration::crash_point(vault, "after_g0");
+    // G1: the journal first, so a crash in G2 is attributable.
+    write_journal(vault, journal)?;
+    crate::config_secret_migration::crash_point(vault, "after_g1");
+    create_entries(session, vault, journal, &candidates)?;
+    journal.phase = Phase::EntriesCreated;
+    write_journal(vault, journal)?;
+    crate::config_secret_migration::crash_point(vault, "after_g2");
+    // A G3 failure after the copy is kept rolls back through G7 (T-K8: the
+    // injected G3 failure deletes only the journaled entries and restores the
+    // plaintext document).
+    if let Err(cause) = rewrite_config(session, vault, journal, original, &candidates) {
+        return rollback(session, vault, journal, cause);
+    }
+    verify(session, vault, journal, report)?;
+    cleanup(session, vault, journal, report)?;
+    Ok(())
+}
+
+/// The resume half of §5.9.2a.
+fn resume(
+    session: &VaultSession,
+    vault: &Path,
+    decision: Decision,
+    mut journal: Journal,
+    report: &mut Report,
+) -> Result<(), MigrationError> {
+    report.phase = Some(journal.phase);
+    if matches!(
+        decision,
+        Decision::ResumeFromG2
+            | Decision::ResumeFromG3
+            | Decision::ResumeFromG4
+            | Decision::ResumeFromG4NoRollback
+    ) {
+        // The plaintext document the journal points at is the byte-exact
+        // source; after G3 that is the pre-migration copy.
+        let source_path = vault.join(&journal.plaintext_source);
+        let source = read_optional(&source_path).map_err(|error| {
+            MigrationError::conflict(format!("cannot read {}: {error}", journal.plaintext_source))
+        })?;
+        let Some(source) = source else {
+            return Err(MigrationError::conflict(format!(
+                "config secret migration conflict ({}): {} is missing",
+                config_secrets::MIGRATION_CONFLICT,
+                journal.plaintext_source
+            )));
+        };
+        let candidates = config_secrets::plaintext_candidates(&source).map_err(|cause| {
+            MigrationError::conflict(format!(
+                "config secret migration conflict ({}): {}",
+                config_secrets::MIGRATION_CONFLICT,
+                cause
+            ))
+        })?;
+        if decision == Decision::ResumeFromG2 {
+            create_entries(session, vault, &mut journal, &candidates)?;
+            // G2 of the resumed run is finished: record the phase the resume
+            // table names (ADR 0047 row 12), so a kill inside the following G3
+            // is attributable to G3 rather than looking like a killed G1.
+            journal.phase = Phase::EntriesCreated;
+            write_journal(vault, &journal)?;
+        }
+        if matches!(decision, Decision::ResumeFromG2 | Decision::ResumeFromG3) {
+            rewrite_config(session, vault, &mut journal, &source, &candidates)?;
+        }
+    }
+    if decision != Decision::ResumeFromG6 {
+        verify(session, vault, &mut journal, report)?;
+    }
+    cleanup(session, vault, &journal, report)?;
+    Ok(())
+}
+
+/// G2: create every entry before the config changes (design §5.9.2).
+///
+/// Each `write_new_entry` takes the vault's cross-process write lock for its own
+/// atomic create, so the journal bookkeeping stays outside it: taking the lock
+/// here as well would nest it (the manifest update inside `write_new_entry`
+/// acquires the same lock) and stall until the 30 s acquisition deadline.
+fn create_entries(
+    session: &VaultSession,
+    vault: &Path,
+    journal: &mut Journal,
+    candidates: &[config_secrets::Candidate],
+) -> Result<(), MigrationError> {
+    for candidate in candidates {
+        // A resumed run re-reads the journal: an entry this journal already
+        // recorded as created is not written again.
+        if journal
+            .entry_for(&candidate.key)
+            .is_some_and(|entry| entry.created && entry.path == candidate.path)
+        {
+            continue;
+        }
+        match existing_field_value(
+            &session.store,
+            &session.identity,
+            &candidate.path,
+            candidate.field,
+        ) {
+            Ok(Some(existing)) => {
+                if existing != candidate.value.as_str() {
+                    return Err(conflict_for(candidate));
+                }
+                // Byte-identical and already present: G2 skips the write, but
+                // the journal still records the key so the rewrite and the
+                // verification cover it. `preexisting` keeps a later rollback
+                // from deleting somebody else's entry.
+                record_entry(
+                    vault,
+                    journal,
+                    &candidate.key,
+                    candidate.path.as_str(),
+                    candidate.field,
+                    true,
+                    true,
+                )?;
+            }
+            Ok(None) => {
+                // Record the path before the write, so a partial G2 is always
+                // attributable (design §5.9.2 G2).
+                record_entry(
+                    vault,
+                    journal,
+                    &candidate.key,
+                    candidate.path.as_str(),
+                    candidate.field,
+                    false,
+                    false,
+                )?;
+                let mut entry = Entry::default();
+                entry.data.insert(
+                    candidate.field.to_owned(),
+                    serde_json::Value::String(candidate.value.to_string()),
+                );
+                if let Err(error) =
+                    session
+                        .store
+                        .write_new_entry(&candidate.path, &entry, &session.identity)
+                {
+                    // A concurrent writer may have created the entry between the
+                    // read and the write: an identical value is adopted (it is
+                    // then somebody else's to keep), a different one is the
+                    // documented conflict.
+                    match existing_field_value(
+                        &session.store,
+                        &session.identity,
+                        &candidate.path,
+                        candidate.field,
+                    ) {
+                        Ok(Some(existing)) if existing == candidate.value.as_str() => {
+                            record_entry(
+                                vault,
+                                journal,
+                                &candidate.key,
+                                candidate.path.as_str(),
+                                candidate.field,
+                                true,
+                                true,
+                            )?;
+                            continue;
+                        }
+                        Ok(Some(_)) => return Err(conflict_for(candidate)),
+                        _ => {
+                            return Err(MigrationError::general(format!(
+                                "cannot write {}: {error}",
+                                candidate.path
+                            )));
+                        }
+                    }
+                }
+                // A kill here leaves an entry the journal still calls "possibly
+                // absent": the resume must treat it as its own pre-existing
+                // value rather than writing it again.
+                crash_point(vault, "after_entry_write");
+                if let Some(record) = journal
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.key == candidate.key)
+                {
+                    record.created = true;
+                }
+                write_journal(vault, journal)?;
+                crash_point(vault, "after_entry");
+            }
+            Err(error) => {
+                return Err(MigrationError::general(format!(
+                    "cannot read {}: {error}",
+                    candidate.path
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The documented refusal for an entry that already holds another value.
+fn conflict_for(candidate: &config_secrets::Candidate) -> MigrationError {
+    MigrationError::conflict(format!(
+        "config secret conflict ({SECRET_CONFLICT}): {} already holds a different value for {}; nothing was overwritten",
+        candidate.key, candidate.path
+    ))
+}
+
+/// Records one key in the journal and persists it before the caller acts.
+fn record_entry(
+    vault: &Path,
+    journal: &mut Journal,
+    key: &str,
+    path: &str,
+    field: &str,
+    created: bool,
+    preexisting: bool,
+) -> Result<(), MigrationError> {
+    journal.entries.retain(|entry| entry.key != key);
+    journal.entries.push(JournalEntry {
+        key: key.to_owned(),
+        path: path.to_owned(),
+        field: field.to_owned(),
+        created,
+        preexisting,
+    });
+    write_journal(vault, journal)
+}
+
+/// The stored string of one field, or `None` when the entry or field is absent.
+fn existing_field_value(
+    store: &Store,
+    identity: &symvault_crypto::Identity,
+    path: &str,
+    field: &str,
+) -> Result<Option<String>, StoreError> {
+    match store.get(path, identity) {
+        Ok(entry) => Ok(entry
+            .data
+            .get(field)
+            .map(|value| match value.expose_secret() {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })),
+        Err(StoreError::EntryNotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// G3: keep the plaintext copy, rewrite every value to its reference, rename.
+fn rewrite_config(
+    _session: &VaultSession,
+    vault: &Path,
+    journal: &mut Journal,
+    original: &[u8],
+    candidates: &[config_secrets::Candidate],
+) -> Result<(), MigrationError> {
+    let config_path = vault.join(CONFIG_FILE);
+    // A stale staging file from a crash during the previous rename is removed
+    // before this run stages its own, so the vault never accumulates them.
+    remove_stale_staging(vault);
+    let replacements: Vec<(String, String)> = candidates
+        .iter()
+        .map(|candidate| (candidate.key.clone(), candidate.reference()))
+        .collect();
+    let borrowed: Vec<(&str, &str)> = replacements
+        .iter()
+        .map(|(key, reference)| (key.as_str(), reference.as_str()))
+        .collect();
+    let rewritten = config_secrets::rewrite_values(original, &borrowed).map_err(|cause| {
+        MigrationError::config(format!("cannot rewrite {CONFIG_FILE}: {cause}"))
+    })?;
+    let rewritten = canonical_config_bytes(&rewritten)?;
+
+    // 1. The plaintext copy, 0600, before anything of the original is lost.
+    write_private(&vault.join(PRE_MIGRATION_FILE), original).map_err(|error| {
+        MigrationError::general(format!("cannot write {PRE_MIGRATION_FILE}: {error}"))
+    })?;
+    ensure_private(&vault.join(PRE_MIGRATION_FILE), PRE_MIGRATION_FILE)?;
+
+    // 2. Record the rewritten document's hash and the copy as the plaintext
+    // source *before* the rename. A kill between the rename and the phase write
+    // then leaves a `config.yaml` whose hash the journal already names, so the
+    // resume decides by hash (§5.9.2a, T-K10) instead of reporting an edit that
+    // never happened. The phase stays `entries_created` until the rename.
+    journal.new_hash = Some(config_secrets::sha256_hex(&rewritten));
+    journal.plaintext_source = PRE_MIGRATION_FILE.to_owned();
+    mark_entries_created(journal);
+    write_journal(vault, journal)?;
+    if fail_point("g3") {
+        return Err(MigrationError::general(
+            "injected failure at G3 (SYMVAULT_TEST_FAIL_AT)",
+        ));
+    }
+
+    // 3. Stage the new document beside the config, fsync, then rename.
+    let staged = vault.join(format!(".{CONFIG_FILE}.tmp-{}", std::process::id()));
+    write_private(&staged, &rewritten)
+        .map_err(|error| MigrationError::general(format!("cannot write {CONFIG_FILE}: {error}")))?;
+    ensure_private(&staged, "the staged config")?;
+    fs::rename(&staged, &config_path).map_err(|error| {
+        let _ = fs::remove_file(&staged);
+        MigrationError::general(format!("cannot replace {CONFIG_FILE}: {error}"))
+    })?;
+
+    // The rename is the one non-atomic step of G3: a kill here leaves the new
+    // document on disk under the old phase, which is exactly the state the
+    // recorded hash makes resumable.
+    crash_point(vault, "after_rename");
+    journal.phase = Phase::ConfigRewritten;
+    write_journal(vault, journal)?;
+    crash_point(vault, "after_g3");
+    Ok(())
+}
+
+/// Records a resumed G2's keys in the journal so a later rollback knows them.
+fn mark_entries_created(journal: &mut Journal) {
+    for entry in &mut journal.entries {
+        entry.created = true;
+    }
+}
+
+fn remove_stale_staging(vault: &Path) {
+    let prefix = format!(".{CONFIG_FILE}.tmp-");
+    let Ok(entries) = fs::read_dir(vault) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(&prefix) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The canonical two-space form `config set` writes, with a final newline.
+fn canonical_config_bytes(bytes: &[u8]) -> Result<Vec<u8>, MigrationError> {
+    let source = std::str::from_utf8(bytes)
+        .map_err(|_| MigrationError::config(format!("{CONFIG_FILE} is not valid UTF-8")))?;
+    let mut rendered = crate::config::canonical_config_text(source);
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Ok(rendered.into_bytes())
+}
+
+/// G4/G5: the config parses, every reference resolves, the values match, the
+/// document validates. A failure rolls back (G7) through the pre-migration copy.
+fn verify(
+    session: &VaultSession,
+    vault: &Path,
+    journal: &mut Journal,
+    report: &mut Report,
+) -> Result<(), MigrationError> {
+    let config_path = vault.join(CONFIG_FILE);
+    let bytes = read_optional(&config_path)
+        .map_err(|error| MigrationError::config(format!("cannot read {CONFIG_FILE}: {error}")))?
+        .ok_or_else(|| {
+            MigrationError::config(format!("{CONFIG_FILE} is missing after the rewrite"))
+        })?;
+    let source_path = vault.join(&journal.plaintext_source);
+    let source = read_optional(&source_path).ok().flatten();
+    if fail_point("g4") {
+        return rollback(
+            session,
+            vault,
+            journal,
+            MigrationError::config("injected failure at G4 (SYMVAULT_TEST_FAIL_AT)"),
+        );
+    }
+    let result = verify_inner(session, vault, &bytes, source.as_deref(), journal);
+    match result {
+        Ok(()) => {
+            journal.phase = Phase::Verified;
+            write_journal(vault, journal)?;
+            report.phase = Some(Phase::Verified);
+            report.migrated = journal
+                .entries
+                .iter()
+                .map(|entry| entry.key.clone())
+                .collect();
+            crash_point(vault, "after_g4");
+            Ok(())
+        }
+        Err(cause) => rollback(session, vault, journal, cause),
+    }
+}
+
+fn verify_inner(
+    session: &VaultSession,
+    vault: &Path,
+    bytes: &[u8],
+    source: Option<&[u8]>,
+    journal: &Journal,
+) -> Result<(), MigrationError> {
+    // (a) the document parses and validates.
+    let config = symvault_core::config::Config::load_from_bytes(bytes).map_err(|error| {
+        MigrationError::config(format!(
+            "{CONFIG_FILE} does not load after the rewrite: {error}"
+        ))
+    })?;
+    let violations = config.validate();
+    if !violations.is_empty() {
+        return Err(MigrationError::config(format!(
+            "{CONFIG_FILE} is invalid after the rewrite: {}",
+            violations.join("; ")
+        )));
+    }
+    // (b) every journaled key holds its reference.
+    let expected: Vec<(String, String)> = journal
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.key.clone(),
+                config_secrets::reference_for(&entry.path, &entry.field),
+            )
+        })
+        .collect();
+    for (key, reference) in &expected {
+        let stored = lookup_scalar(bytes, key)?;
+        if &stored != reference {
+            return Err(MigrationError::config(format!(
+                "{CONFIG_FILE} does not hold the reference for {key} after the rewrite"
+            )));
+        }
+    }
+    // (c) every reference resolves, and each resolved value is byte-identical
+    // to what the plaintext document carried. Nothing is printed.
+    if let Some(source) = source {
+        let plaintext = config_secrets::plaintext_candidates(source).map_err(|cause| {
+            MigrationError::config(format!("the plaintext source cannot be re-read: {cause}"))
+        })?;
+        for candidate in plaintext {
+            let entry = journal.entry_for(&candidate.key).ok_or_else(|| {
+                MigrationError::config(format!(
+                    "the journal does not cover {} after the rewrite",
+                    candidate.key
+                ))
+            })?;
+            if entry.path != candidate.path {
+                return Err(MigrationError::config(format!(
+                    "the journal records a different entry for {}",
+                    candidate.key
+                )));
+            }
+            let resolved =
+                existing_field_value(&session.store, &session.identity, &entry.path, &entry.field)
+                    .map_err(|error| {
+                        MigrationError::config(format!(
+                            "{} does not resolve ({REFERENCE_UNRESOLVED}): {error}",
+                            entry.path
+                        ))
+                    })?;
+            let Some(resolved) = resolved else {
+                return Err(MigrationError::config(format!(
+                    "{} does not resolve ({REFERENCE_UNRESOLVED})",
+                    entry.path
+                )));
+            };
+            if resolved != *candidate.value {
+                return Err(MigrationError::config(format!(
+                    "{} resolves to a different value than {CONFIG_FILE} carried",
+                    entry.path
+                )));
+            }
+        }
+    } else {
+        // No plaintext source to compare against: resolution alone is the
+        // evidence, and a reference that resolves to nothing must not pass.
+        for entry in &journal.entries {
+            if existing_field_value(&session.store, &session.identity, &entry.path, &entry.field)
+                .map_err(|error| {
+                    MigrationError::config(format!(
+                        "{} does not resolve ({REFERENCE_UNRESOLVED}): {error}",
+                        entry.path
+                    ))
+                })?
+                .is_none()
+            {
+                return Err(MigrationError::config(format!(
+                    "{} does not resolve ({REFERENCE_UNRESOLVED})",
+                    entry.path
+                )));
+            }
+        }
+    }
+    let _ = vault;
+    Ok(())
+}
+
+/// G7: restore the plaintext config, delete only the journaled entries, journal
+/// `rolled_back`, then remove the journal once the restore is verified.
+fn rollback(
+    session: &VaultSession,
+    vault: &Path,
+    journal: &mut Journal,
+    cause: MigrationError,
+) -> Result<(), MigrationError> {
+    let copy = read_optional(&vault.join(PRE_MIGRATION_FILE))
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            MigrationError::conflict(format!(
+                "config secret rollback unavailable ({}): {} is missing and {} was rewritten; entries are kept",
+                config_secrets::ROLLBACK_UNAVAILABLE, PRE_MIGRATION_FILE, CONFIG_FILE
+            ))
+        })?;
+    write_private(&vault.join(CONFIG_FILE), &copy).map_err(|error| {
+        MigrationError::general(format!("cannot restore {CONFIG_FILE}: {error}"))
+    })?;
+    let restored = read_optional(&vault.join(CONFIG_FILE))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if config_secrets::sha256_hex(&restored) != journal.old_hash {
+        return Err(MigrationError::conflict(format!(
+            "config secret rollback unavailable ({}): the restored document does not match the journal",
+            config_secrets::ROLLBACK_UNAVAILABLE
+        )));
+    }
+    // Only the entries this migration owns are deleted; anything else is
+    // someone else's data (a pre-existing byte-identical entry, in particular,
+    // keeps its value).
+    for entry in journal.entries.iter().filter(|entry| !entry.preexisting) {
+        match session
+            .store
+            .delete_entry_with_identity(&entry.path, &session.identity)
+        {
+            Ok(()) | Err(StoreError::EntryNotFound(_)) => {}
+            Err(error) => {
+                return Err(MigrationError::general(format!(
+                    "cannot delete {} during rollback: {error}",
+                    entry.path
+                )));
+            }
+        }
+    }
+    let _ = fs::remove_file(vault.join(PRE_MIGRATION_FILE));
+    journal.phase = Phase::RolledBack;
+    journal.plaintext_source = SOURCE_CONFIG.to_owned();
+    write_journal(vault, journal)?;
+    // T-K10 (rereview7 M2): a kill here leaves the terminal journal on disk, so
+    // the next startup exercises rule 1b for `rolled_back`.
+    crash_point(vault, "after_rolled_back_phase");
+    // The restore is verified; the journal has served its purpose.
+    remove_file(&vault.join(JOURNAL_FILE))?;
+    Err(MigrationError {
+        code: 1,
+        message: format!(
+            "config secret migration failed and was rolled back: {}",
+            cause.message
+        ),
+    })
+}
+
+/// G6: the pre-push scan and one further resolve, then delete the copy and
+/// close the journal. Until then `doctor` reports the copy.
+fn cleanup(
+    session: &VaultSession,
+    vault: &Path,
+    journal: &Journal,
+    report: &mut Report,
+) -> Result<(), MigrationError> {
+    if !pre_push_scan_clear(vault) {
+        // The copy stays; the next startup retries. Nothing is lost and nothing
+        // is published.
+        return Ok(());
+    }
+    let config_path = vault.join(CONFIG_FILE);
+    let bytes = read_optional(&config_path)
+        .map_err(|error| MigrationError::config(format!("cannot read {CONFIG_FILE}: {error}")))?
+        .unwrap_or_default();
+    if !references_resolve(session, &bytes, Some(journal))? {
+        return Ok(());
+    }
+    remove_file(&vault.join(PRE_MIGRATION_FILE))?;
+    let mut journal = journal.clone();
+    journal.phase = Phase::Complete;
+    write_journal(vault, &journal)?;
+    report.phase = Some(Phase::Complete);
+    report.migrated = journal
+        .entries
+        .iter()
+        .map(|entry| entry.key.clone())
+        .collect();
+    // T-K10 (M2): a kill here leaves the terminal `complete` journal, which the
+    // next startup evidence-checks and removes (rule 1b).
+    crash_point(vault, "after_complete_phase");
+    Ok(())
+}
+
+/// Whether the outgoing state of the vault carries a plaintext deny-list path.
+///
+/// The scan is the §5.9.1 rule applied to cleanup: a staged deny-list path that
+/// could carry a plaintext value, or a tracked pre-migration copy or journal,
+/// means the plaintext copy must stay until the operator has dealt with it. The
+/// rewritten `config.yaml` is exempt: at this point it holds `symvault://`
+/// references only, and §5.9.1 says a reference is not a secret.
+fn pre_push_scan_clear(vault: &Path) -> bool {
+    if !vault.join(".git").exists() {
+        return true;
+    }
+    let Ok(repository) = symvault_sync::GitRepository::open(vault) else {
+        return false;
+    };
+    match repository.staged_denied_paths() {
+        Ok(paths) => {
+            if paths
+                .iter()
+                .any(|path| path != CONFIG_FILE && symvault_sync::gitpolicy::is_denied(path))
+            {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    match repository.tracked_paths() {
+        Ok(paths) => !paths
+            .iter()
+            .any(|path| path == PRE_MIGRATION_FILE || path == JOURNAL_FILE),
+        Err(_) => false,
+    }
+}
+
+/// Whether every journaled reference in `bytes` resolves to a stored value.
+fn references_resolve(
+    session: &VaultSession,
+    bytes: &[u8],
+    journal: Option<&Journal>,
+) -> Result<bool, MigrationError> {
+    let Some(journal) = journal else {
+        return Ok(true);
+    };
+    if symvault_core::config::Config::load_from_bytes(bytes).is_err() {
+        return Ok(false);
+    }
+    for entry in &journal.entries {
+        let expected = config_secrets::reference_for(&entry.path, &entry.field);
+        match lookup_scalar(bytes, &entry.key) {
+            Ok(stored) if stored == expected => {}
+            _ => return Ok(false),
+        }
+        let resolved =
+            existing_field_value(&session.store, &session.identity, &entry.path, &entry.field)
+                .map_err(|error| {
+                    MigrationError::general(format!("cannot read {}: {error}", entry.path))
+                })?;
+        if resolved.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Reads one dotted scalar out of a config document, exactly as `config get`
+/// resolves it (without the Go-formatting branches).
+fn lookup_scalar(bytes: &[u8], key: &str) -> Result<String, MigrationError> {
+    let source = std::str::from_utf8(bytes)
+        .map_err(|_| MigrationError::config(format!("{CONFIG_FILE} is not valid UTF-8")))?;
+    let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(source)
+        .map_err(|error| MigrationError::config(format!("{CONFIG_FILE}: {error}")))?;
+    let mut current = &value;
+    for part in key.split('.') {
+        current = current
+            .get(part)
+            .ok_or_else(|| MigrationError::config(format!("{CONFIG_FILE} has no key {key}")))?;
+    }
+    match current {
+        serde_yaml_ng::Value::String(text) => Ok(text.clone()),
+        other => Ok(other.as_str().unwrap_or_default().to_owned()),
+    }
+}
+
+/// Why a reference could not be resolved.
+pub(crate) enum ResolveError {
+    /// The vault cannot be opened without an approval; the caller reports the
+    /// locked class (exit 4) instead of pretending the reference is broken.
+    Locked(String),
+    /// The reference itself does not resolve (`config_reference_unresolved`).
+    Unresolved(String),
+}
+
+/// Resolves one `symvault://` reference against the vault.
+///
+/// The value is returned only to the caller that already holds an approval; an
+/// unresolvable reference is `config_reference_unresolved`, never an empty value.
+pub(crate) fn resolve_reference(
+    vault: &Path,
+    reference: &str,
+) -> Result<Zeroizing<String>, ResolveError> {
+    let parsed = config_secrets::ConfigSecretRef::parse(reference)
+        .map_err(|error| ResolveError::Unresolved(format!("{REFERENCE_UNRESOLVED}: {error}")))?;
+    let unresolved =
+        |detail: String| ResolveError::Unresolved(format!("{REFERENCE_UNRESOLVED}: {detail}"));
+    let identity = promptless_identity(vault).ok_or_else(|| {
+        ResolveError::Locked(
+            "vault locked: run 'symvault unlock' first or enable Touch ID with 'symvault auth set touchid'".to_owned(),
+        )
+    })?;
+    let store = Store::open_with_legacy_migration(vault, &identity)
+        .map_err(|error| unresolved(format!("cannot open the vault: {error}")))?;
+    let entry = store
+        .get(&parsed.path, &identity)
+        .map_err(|error| unresolved(format!("{}: {error}", parsed.path)))?;
+    let value = entry
+        .data
+        .get(&parsed.field)
+        .map(|value| match value.expose_secret() {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| unresolved(format!("{} has no field {}", parsed.path, parsed.field)))?;
+    Ok(Zeroizing::new(value))
+}
+
+/// The state `doctor` prints (design §5.11); read-only, no value, no write.
+pub(crate) fn inspect(vault: &Path) -> Inspection {
+    let config_path = vault.join(CONFIG_FILE);
+    let journal = match read_journal(vault) {
+        Ok(journal) => journal,
+        Err(error) => return Inspection::Conflict(error.message),
+    };
+    let config = match read_optional(&config_path) {
+        Ok(config) => config,
+        Err(error) => return Inspection::Conflict(format!("cannot read {CONFIG_FILE}: {error}")),
+    };
+    let Some(config) = config else {
+        return Inspection::Clear;
+    };
+    let hash = config_secrets::sha256_hex(&config);
+    let keys = config_secrets::plaintext_keys(&config).unwrap_or_default();
+    let pre_migration_present = vault.join(PRE_MIGRATION_FILE).is_file();
+    match config_secrets::decide(config_secrets::State {
+        journal: journal.as_ref(),
+        config_hash: Some(&hash),
+        plaintext_present: !keys.is_empty(),
+        pre_migration_present,
+        // `doctor` never opens the vault to prove the references resolve; the
+        // evidence check is the startup hook's, and a `complete` journal is
+        // reported as a leftover rather than as a failure here.
+        terminal_evidence_ok: true,
+    }) {
+        Decision::Idle | Decision::RemoveTerminalJournal => {
+            if pre_migration_present {
+                Inspection::PreMigrationCopyPresent
+            } else {
+                Inspection::Clear
+            }
+        }
+        Decision::Start => Inspection::PendingPlaintext(keys),
+        Decision::ResumeFromG2
+        | Decision::ResumeFromG3
+        | Decision::ResumeFromG4
+        | Decision::ResumeFromG4NoRollback
+        | Decision::ResumeFromG6 => Inspection::Pending(
+            journal
+                .map(|journal| journal.phase)
+                .unwrap_or(Phase::Journaled),
+        ),
+        Decision::Conflict(conflict) => Inspection::Conflict(format!(
+            "{}: {}",
+            conflict.reason(),
+            journal
+                .as_ref()
+                .map(|journal| conflict_cause(conflict, Some(journal)))
+                .unwrap_or_else(|| conflict_cause(conflict, None))
+        )),
+    }
+}
+
+/// Whether a test asked for an injected failure at `step` (debug builds only).
+///
+/// `SYMVAULT_TEST_FAIL_AT=g3|g4` makes the named step fail exactly as a real
+/// error would, so the G7 rollback path is exercised by the production code
+/// rather than by a test-only branch. A release build compiles the hook away.
+pub(crate) fn fail_point(step: &str) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("SYMVAULT_TEST_FAIL_AT").ok().as_deref() == Some(step)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = step;
+        false
+    }
+}
+
+/// Halts the process at a named step so a test can `kill -9` it.
+///
+/// Debug builds only, and only when `SYMVAULT_TEST_CRASH_AT` names the step:
+/// the marker file tells the test which step was reached, and the process then
+/// waits to be killed. A release build compiles the whole hook away.
+pub(crate) fn crash_point(vault: &Path, step: &str) {
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var("SYMVAULT_TEST_CRASH_AT").ok().as_deref() != Some(step) {
+            return;
+        }
+        let marker = vault.join(CRASH_MARKER);
+        let mut file = match fs::File::create(&marker) {
+            Ok(file) => file,
+            Err(_) => return,
+        };
+        let _ = file.write_all(step.as_bytes());
+        let _ = file.sync_all();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = (vault, step);
+    }
+}
+
+/// Builds an approval request for a config reveal of `config.yaml`.
+pub(crate) fn reveal_request(
+    label: &str,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> crate::value_gate::ApprovalRequest {
+    crate::value_gate::ApprovalRequest::new(symvault_core::gate::GateOperation::ConfigReveal)
+        .subject(
+            "config.yaml",
+            symvault_core::gate::SubjectKind::Config,
+            path,
+            bytes,
+        )
+        .path(label)
+        .reason("config get")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspection_describes_without_values() {
+        assert_eq!(Inspection::Clear.describe(), "none");
+        assert!(!Inspection::Clear.is_failure());
+        assert_eq!(
+            Inspection::Pending(Phase::ConfigRewritten).describe(),
+            "journal phase config_rewritten"
+        );
+        assert!(Inspection::Conflict("config_migration_conflict".to_owned()).is_failure());
+    }
+
+    #[test]
+    fn stale_staging_files_are_removed() {
+        let root = std::env::temp_dir().join(format!(
+            "symvault-s18-staging-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        fs::create_dir_all(&root).expect("create root");
+        let stale = root.join(".config.yaml.tmp-999999");
+        fs::write(&stale, b"stale").expect("write stale stage");
+        let keep = root.join("config.yaml");
+        fs::write(&keep, b"a: 1\n").expect("write config");
+        remove_stale_staging(&root);
+        assert!(!stale.exists());
+        assert!(keep.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lookup_reads_a_dotted_scalar() {
+        let bytes =
+            b"mcp:\n  perplexity:\n    api_key: symvault://_config/perplexity/api_key#credential\n";
+        assert_eq!(
+            lookup_scalar(bytes, "mcp.perplexity.api_key").expect("value"),
+            "symvault://_config/perplexity/api_key#credential"
+        );
+        assert!(lookup_scalar(bytes, "mcp.missing").is_err());
+    }
+}

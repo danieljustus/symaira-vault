@@ -4159,11 +4159,51 @@ impl StoreReadOnlyRuntime {
 
     /// `resolvePerplexityAPIKey`: config first, then the `perplexity` entry,
     /// read only from the bytes the approved `third_party_send` call bound.
+    ///
+    /// A config value that is a `symvault://` reference names an entry the plan
+    /// bound as a subject, so the value is released under the same approval
+    /// (design §5.9.2: the resolver is mandatory in every consumer).
     fn resolve_perplexity_api_key(&self, call: &ApprovedCall) -> Result<String, String> {
         if let Some(config) = &self.perplexity
             && !config.api_key.is_empty()
         {
-            return Ok(config.api_key.clone());
+            if !symvault_core::config_secrets::is_reference(&config.api_key) {
+                return Ok(config.api_key.clone());
+            }
+            let reference = symvault_core::config_secrets::ConfigSecretRef::parse(&config.api_key)
+                .map_err(|error| {
+                    format!(
+                        "{}: mcp.perplexity.api_key: {error}",
+                        symvault_core::config_secrets::REFERENCE_UNRESOLVED
+                    )
+                })?;
+            let entry = self
+                .inner
+                .store()
+                .release(call, &reference.path)
+                .map_err(|error| {
+                    format!(
+                        "{}: {}: {error}",
+                        symvault_core::config_secrets::REFERENCE_UNRESOLVED,
+                        reference.path
+                    )
+                })?
+                .ok_or_else(|| {
+                    format!(
+                        "{}: {}",
+                        symvault_core::config_secrets::REFERENCE_UNRESOLVED,
+                        reference.path
+                    )
+                })?;
+            return match entry.fields.get(&reference.field) {
+                Some(Value::String(value)) if !value.is_empty() => Ok(value.clone()),
+                _ => Err(format!(
+                    "{}: {} has no field {}",
+                    symvault_core::config_secrets::REFERENCE_UNRESOLVED,
+                    reference.path,
+                    reference.field
+                )),
+            };
         }
         let missing = || {
             format!(
@@ -5041,7 +5081,10 @@ impl StoreReadOnlyRuntime {
             "perplexity_search" | "perplexity_ask" => {
                 // The credential is `mcp.perplexity.api_key` in config.yaml or
                 // a vault entry; the config bytes are the subject that is
-                // shown and re-read after the grant.
+                // shown and re-read after the grant. Since S18 the config holds
+                // a `symvault://` reference instead of the value, and the entry
+                // it names is bound here so the resolver can release it under
+                // this very approval.
                 let config_path = self.share_root.join("config.yaml");
                 let bytes = fs::read(&config_path).unwrap_or_default();
                 if !bytes.is_empty() {
@@ -5051,12 +5094,27 @@ impl StoreReadOnlyRuntime {
                         &bytes,
                     );
                 }
+                let mut config_reference: Option<String> = None;
+                if let Some(configured) = self
+                    .perplexity
+                    .as_ref()
+                    .map(|config| config.api_key.as_str())
+                    .filter(|api_key| symvault_core::config_secrets::is_reference(api_key))
+                    && let Ok(reference) =
+                        symvault_core::config_secrets::ConfigSecretRef::parse(configured)
+                    && let Ok(Some(key_bytes)) = self.inner.store().ciphertext(&reference.path)
+                {
+                    manifest.expect_bytes(reference.path.as_str(), &key_bytes);
+                    path = Some(reference.path.clone());
+                    config_reference = Some(reference.path);
+                }
                 // The credential may live in the `perplexity` entry instead of
                 // the config; bind it too so the release can read it.
-                if let Ok(Some(key_bytes)) = self
-                    .inner
-                    .store()
-                    .ciphertext(crate::perplexity::API_KEY_ENTRY)
+                if config_reference.is_none()
+                    && let Ok(Some(key_bytes)) = self
+                        .inner
+                        .store()
+                        .ciphertext(crate::perplexity::API_KEY_ENTRY)
                 {
                     manifest.expect_bytes(crate::perplexity::API_KEY_ENTRY, &key_bytes);
                     // The send phrase's path: the credential entry when one

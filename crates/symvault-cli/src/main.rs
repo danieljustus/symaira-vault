@@ -34,6 +34,7 @@ mod completion_protocol;
 mod config;
 #[cfg(test)]
 mod config_override_tests;
+mod config_secret_migration;
 mod daemon_commands;
 mod deprecated_stubs;
 mod device;
@@ -1190,6 +1191,14 @@ enum ConfigCommand {
         key: String,
         #[arg(long)]
         file: Option<String>,
+        // Hidden: the Go-recorded `config get --help`, manpage and completion
+        // artefacts have no reveal flag, and a reference is not a secret —
+        // printing it needs no approval. Resolving one is a value read and
+        // needs the `config_reveal` approval this flag requests (design
+        // §5.9.2).
+        #[arg(long, hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+            default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool)]
+        reveal: bool,
     },
     /// Set a value using dotted path notation.
     Set {
@@ -1204,6 +1213,15 @@ enum ConfigCommand {
     List {
         #[arg(long)]
         file: Option<String>,
+    },
+    /// Move every secret-bearing `config.yaml` value into the vault (design
+    /// §5.9.2). Hidden: the Go command tree has no such command, so the frozen
+    /// help, manpage and completion artefacts stay byte-identical; the
+    /// migration also runs automatically on the first command of any kind.
+    #[command(name = "migrate-secrets", hide = true)]
+    MigrateSecrets {
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool)]
+        json: bool,
     },
 }
 
@@ -1470,6 +1488,31 @@ fn run_cli() -> ExitCode {
 
     session_input::set_quiet(cli.quiet);
     session_input::set_no_pipe_warning(cli._no_pipe_warning);
+
+    // Design §5.9.2: the config-secret rules run on the first command of any
+    // kind, before the command resolves its configuration and before the value
+    // gate or any approval session is asked for. A conflict is exit 9 and
+    // writes nothing; a locked vault defers the migration to the next command
+    // that can unlock without prompting.
+    //
+    // Two commands are exempt because they own the same work themselves:
+    // `doctor` inspects the migration state and reports a conflict as a FAIL row
+    // (design §5.11; addendum A9 makes that row authoritative for its exit
+    // code), and `config migrate-secrets` is the explicit form of this rule.
+    let owns_migration = matches!(
+        cli.command,
+        Some(Command::Doctor { .. })
+            | Some(Command::Config {
+                command: ConfigCommand::MigrateSecrets { .. }
+            })
+    );
+    if !owns_migration
+        && let Err(error) =
+            config_secret_migration::startup(cli.vault.as_deref(), cli._profile.as_deref())
+    {
+        let _ = writeln!(io::stderr(), "Error: {}", error.message);
+        return ExitCode::from(error.code);
+    }
 
     match cli.command {
         Some(Command::Ui {
@@ -3088,7 +3131,14 @@ fn run_cli() -> ExitCode {
         Some(Command::Config {
             command: ConfigCommand::Validate { path, fix },
         }) => {
-            let path = match config::resolve_path(path) {
+            let vault = match selected_vault(cli.vault.as_deref(), cli._profile.as_deref()) {
+                Ok(vault) => vault,
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "Error: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let path = match config::resolve_path(path, vault.as_deref()) {
                 Ok(path) => path,
                 Err(error) => {
                     let _ = writeln!(io::stderr(), "Error: {error}");
@@ -3112,20 +3162,48 @@ fn run_cli() -> ExitCode {
                 }
             }
         }
+        Some(Command::Config {
+            command: ConfigCommand::MigrateSecrets { json },
+        }) => {
+            // Design §5.9.2: the explicit form of the first-command rule. Key
+            // names and phases only; never a value.
+            let vault = match resolve_vault(cli.vault.as_deref(), cli._profile.as_deref()) {
+                Ok(vault) => vault,
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "Error: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let json = json || cli.json || cli.output.as_deref() == Some("json");
+            match config_secret_migration::command(&vault, json, cli.quiet) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    let _ = writeln!(io::stderr(), "Error: {message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
         Some(Command::Config { command }) => {
+            let vault = match selected_vault(cli.vault.as_deref(), cli._profile.as_deref()) {
+                Ok(vault) => vault,
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "Error: {error}");
+                    return ExitCode::from(1);
+                }
+            };
             let (path, operation) = match command {
-                ConfigCommand::Get { key, file } => {
-                    let path = match config::resolve_path(file.map(Into::into)) {
+                ConfigCommand::Get { key, file, reveal } => {
+                    let path = match config::resolve_path(file.map(Into::into), vault.as_deref()) {
                         Ok(path) => path,
                         Err(error) => {
                             let _ = writeln!(io::stderr(), "Error: {error}");
                             return ExitCode::from(1);
                         }
                     };
-                    (path, ConfigOperation::Get { key })
+                    (path, ConfigOperation::Get { key, reveal })
                 }
                 ConfigCommand::List { file } => {
-                    let path = match config::resolve_path(file.map(Into::into)) {
+                    let path = match config::resolve_path(file.map(Into::into), vault.as_deref()) {
                         Ok(path) => path,
                         Err(error) => {
                             let _ = writeln!(io::stderr(), "Error: {error}");
@@ -3135,7 +3213,7 @@ fn run_cli() -> ExitCode {
                     (path, ConfigOperation::List)
                 }
                 ConfigCommand::Set { key, value, file } => {
-                    let path = match config::resolve_path(file.map(Into::into)) {
+                    let path = match config::resolve_path(file.map(Into::into), vault.as_deref()) {
                         Ok(path) => path,
                         Err(error) => {
                             let _ = writeln!(io::stderr(), "Error: {error}");
@@ -3145,9 +3223,10 @@ fn run_cli() -> ExitCode {
                     (path, ConfigOperation::Set { key, value })
                 }
                 ConfigCommand::Validate { .. } => unreachable!("handled by the arm above"),
+                ConfigCommand::MigrateSecrets { .. } => unreachable!("handled by its own arm"),
             };
             let result = match operation {
-                ConfigOperation::Get { key } => {
+                ConfigOperation::Get { key, reveal } => {
                     let gate_dir = path
                         .parent()
                         .filter(|parent| !parent.as_os_str().is_empty())
@@ -3162,6 +3241,7 @@ fn run_cli() -> ExitCode {
                             cli.output.as_deref().unwrap_or("text")
                         },
                         cli.quiet,
+                        reveal,
                         &approval,
                     )
                 }
@@ -3173,6 +3253,16 @@ fn run_cli() -> ExitCode {
                 Err(config::ConfigFailure::Plain(error)) => {
                     let _ = writeln!(io::stderr(), "Error: {error}");
                     ExitCode::from(6)
+                }
+                Err(config::ConfigFailure::Reference(error)) => {
+                    // Design §5.9.2: an unresolvable `symvault://` reference is
+                    // exit 1, never an empty value.
+                    let _ = writeln!(io::stderr(), "Error: {error}");
+                    ExitCode::from(1)
+                }
+                Err(config::ConfigFailure::Locked(error)) => {
+                    let _ = writeln!(io::stderr(), "Error: {error}");
+                    ExitCode::from(4)
                 }
                 Err(config::ConfigFailure::Gate(error)) => {
                     // The sentence and the exit class were already written.
@@ -6613,6 +6703,55 @@ fn resolve_vault(explicit: Option<&Path>, profile: Option<&str>) -> Result<PathB
     )
 }
 
+/// [`resolve_vault`] that never emits a loader warning.
+///
+/// The S18 startup hook resolves the vault before the command does; Go prints a
+/// loader warning once per load it performs *for the operator*, so this earlier
+/// policy read must be silent or the recorded warning count doubles.
+pub(crate) fn resolve_vault_quiet(
+    explicit: Option<&Path>,
+    profile: Option<&str>,
+) -> Result<PathBuf, String> {
+    resolve_vault_with(
+        explicit,
+        profile,
+        |path| Config::load_quiet(path).map_err(|error| error.to_string()),
+        false,
+    )
+}
+
+/// The vault a command addresses when one is *explicitly* selected.
+///
+/// Precedence is §5.7's: `--vault` > `SYMVAULT_VAULT` > `--profile` /
+/// `SYMVAULT_PROFILE`. `None` means "nothing selected": `config` keeps reading
+/// `$HOME/.symvault/config.yaml` exactly as Go does. The first two sources are
+/// expanded without touching the default config file, so `--vault` never reads
+/// `$HOME/.symvault/config.yaml` (design addendum r9.1 A10, T-K14); only a
+/// profile selection has to read it, because the profile table lives there.
+pub(crate) fn selected_vault(
+    explicit: Option<&Path>,
+    profile: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(path) = explicit {
+        return expand_vault_path(path).map(Some);
+    }
+    match std::env::var("SYMVAULT_VAULT") {
+        Ok(value) if !value.trim().is_empty() => {
+            return expand_vault_path(Path::new(value.trim())).map(Some);
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("vault path must be UTF-8".to_owned());
+        }
+    }
+    let profile_requested = profile.is_some_and(|value| !value.trim().is_empty())
+        || std::env::var("SYMVAULT_PROFILE").is_ok_and(|value| !value.trim().is_empty());
+    if profile_requested {
+        return resolve_vault(explicit, profile).map(Some);
+    }
+    Ok(None)
+}
+
 /// [`resolve_vault`] with the config loader (and so the wording of its error) chosen
 /// by the caller; the agent-mode gate words it the way Go does. With
 /// `strict_profile_env` a `SYMVAULT_PROFILE` that is not UTF-8 is a profile request
@@ -6815,7 +6954,7 @@ fn is_test_or_ci() -> bool {
 }
 
 enum ConfigOperation {
-    Get { key: String },
+    Get { key: String, reveal: bool },
     List,
     Set { key: String, value: String },
 }

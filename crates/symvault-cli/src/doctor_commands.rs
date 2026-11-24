@@ -199,6 +199,13 @@ const ALL_CHECKS: &[CheckDef] = &[
         tags: &[],
         run: check_conflict_copies,
     },
+    // S18 (design §5.9.2/§5.11): the config-secret migration state. Silent on a
+    // clean vault so the frozen recordings keep their bytes.
+    CheckDef {
+        id: "config.secrets",
+        tags: &[],
+        run: check_config_secrets,
+    },
     CheckDef {
         id: "git.remote.userinfo",
         tags: &[],
@@ -861,6 +868,41 @@ fn check_conflict_copies(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResul
         )
         .omit_when_ok(),
     }
+}
+
+/// `config_secrets`: the §5.9.2 migration state (design §5.11).
+///
+/// Names keys, never values. A pending migration is a WARN (the next command
+/// retries and the plaintext config still works); a conflict is a FAIL, because
+/// only an operator can resolve it.
+fn check_config_secrets(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    let inspection = crate::config_secret_migration::inspect(vault_dir);
+    if inspection.is_failure() {
+        return DoctorResult::new(
+            "config.secrets",
+            "config_secrets",
+            Status::Fail,
+            inspection.describe(),
+            false,
+        )
+        .with_hint(
+            "resolve the journal/config disagreement by hand; nothing was written or deleted",
+        )
+        .omit_when_ok();
+    }
+    let pending = !matches!(
+        inspection,
+        crate::config_secret_migration::Inspection::Clear
+    );
+    DoctorResult::new(
+        "config.secrets",
+        "config_secrets",
+        if pending { Status::Warn } else { Status::Ok },
+        inspection.describe(),
+        false,
+    )
+    .with_hint("run any vault command to resume; `config get --reveal` resolves a reference")
+    .omit_when_ok()
 }
 
 /// `git_remote_userinfo: present (FAIL)` (addendum r9.1 A8; S0-7).

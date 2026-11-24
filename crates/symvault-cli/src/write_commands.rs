@@ -258,6 +258,15 @@ fn write_fields(
     replace: bool,
     action: &str,
 ) -> Result<(), String> {
+    // Design §5.9.2: `_config/` is reserved for the migrated config secrets.
+    // A user write there could silently replace the value `config.yaml`
+    // resolves, so every user-facing writer (`set`, `create`, `import`) refuses
+    // it here, at the one choke point, before the vault is opened.
+    if symvault_core::config_secrets::is_reserved_entry_path(path) {
+        return Err(format!(
+            "cannot write entry {path:?}: the \"_config/\" prefix is reserved for config secrets"
+        ));
+    }
     validate_field_lengths(&data, raw_lengths)?;
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| error.to_string())?;
