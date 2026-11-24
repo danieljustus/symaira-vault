@@ -77,7 +77,7 @@ instrumentation the plan displaced moved to the released path.
 | `store_adapter::tests::api_review_policy_default_deny_and_explicit_run_allow` | accounting + deference | the `API_REVIEW_READS` counter measures the released read (`ReadOnlyStore::release` / `release_list` increment it, one per entry decrypt) instead of the pre-gate `get` it used to count; a call whose manifest the plan cannot bind defers to the handler |
 | `store_adapter::tests::api_review_entry_policy_matches_corrected_go_observations` | accounting + deference | same counter relocation; error-path cases keep Go's texts through deferral |
 | `store_adapter::tests::protocol_context_cancels_actual_encrypted_api_request` | accounting | the cancelled encrypted request releases exactly one entry read, counted at the released site |
-| `store_adapter::tests::biometry_diagnostics_carry_the_tool_name_like_go` | **intended** (row 6, §5.4 step 4) | renamed `biometry_challenge_is_suppressed_for_the_gated_api_tool_and_deny_is_kept`: the gate's prompt is the challenge, so all three Touch ID states authorize without consulting the seam; the Go challenge texts stay pinned by the **non-gated** counterpart in T-M8; a policy deny keeps its zero-prompt veto |
+| `store_adapter::tests::biometry_diagnostics_carry_the_tool_name_like_go` | **intended** (row 6, §5.4 step 4) | renamed `biometry_challenge_is_suppressed_for_the_gated_api_tool_and_deny_is_kept`: the gate's prompt is the challenge, so all three Touch ID states authorize without consulting the seam; the **non-gated** counterpart in T-M8 still pins that the challenge is consulted and the call fails closed, but it asserts `is_error` plus the seam consultation rather than Go's exact diagnostic strings — those are not reproduced by this port (diagnostic-coverage divergence, not a weakened decision); a policy deny keeps its zero-prompt veto |
 | `store_adapter::tests::execute_with_secret_resolves_op_refs_overlays_env_and_masks_outputs` | intended (row 2) | the handler reads only through `ValueRelease`; the test exercises the production dispatch (`authorize` + `call`) over a gate-off vault instead of calling the handler without a capability — the masking and overlay assertions are unchanged |
 | `anomaly_dispatch::canary_access_is_critical_and_only_the_first_alert_is_audited` | **intended** (row 3, §5.4 step 7) | the canary trigger is an approved read now: the gate-off fixture's remembered `copy_to_clipboard` of the honey pot replaces the ungated `get_entry` (which records `canary: unknown` and decrypts nothing); off-hours + canary still fire on one call and only `alerts[0]` is audited |
 | `anomaly_dispatch::canary_flag_off_is_the_negative_control` | intended (row 3) | the released read is still taken; the false flag raises nothing |
@@ -120,7 +120,7 @@ approver-test-double (never the real OS sheet) and the guard pair
 | T-M5 | `tm5_the_tool_listing_contains_no_access_or_reveal_names` | `tools/list` and the registry hash carry no `access*`/`reveal*` names |
 | T-M6 | `tm6_approve_share_needs_the_access_grant_and_requesting_grants_nothing` | `approve_share` needs the `access_grant` approval; `request_share` alone grants nothing |
 | T-M7 | `tm7_an_unavailable_approval_route_leaves_no_auth_mutation` | an unavailable approval route fails `auth_change` closed: no keychain item, no config write; the full matrix stays in `tests/authguard_set_auth_method.rs` |
-| T-M8 | `tm8_require_biometry_is_suppressed_for_gated_tools_and_kept_for_others` | `require_biometry` never challenges a gated call; policy deny still denies with zero prompts; a non-gated tool keeps its challenge |
+| T-M8 | `tm8_require_biometry_is_suppressed_for_gated_tools_and_kept_for_others` | `require_biometry` never challenges a gated call; policy deny still denies with zero prompts; a non-gated tool keeps its challenge and fails closed — `is_error` plus the seam consultation, **not** Go's exact recorded diagnostic texts (the old `r19_diagnostics_tests` string comparison is not reproduced; see the per-red-test row) |
 | T-M9 | `tm9_list_and_metadata_projections_have_no_value_derived_keys` | absence of `has_value` and of any key outside the §5.10 allow-list on every metadata projection |
 | T-M10 | `tm10_the_locked_server_lists_the_same_tools_and_refuses_every_value_call` | the `--allow-locked` server keeps the lean listing (`find_entries`, no `list_entries`), every value tool answers `-32603 vault locked` with no plaintext and zero prompts (no runtime exists); the flagless locked exit is pinned by `tools_call_contract` |
 | (§5.4 step 7) | `the_canary_is_evaluated_only_after_the_approval` | a denied call records `canary: unknown` with no decrypt and no anomaly; an ungated metadata read of the honey pot stays silent; an approved reveal raises exactly one critical row |
@@ -145,8 +145,13 @@ credential (path, field, token), per call):
   and are pinned by the credential target instead.
 * `perplexity_*`: the `config.yaml` bytes as the live subject, the
   `perplexity` credential entry's ciphertext as a version-token target, and
-  a `request` statement of `POST {base_url}/chat/completions` with the
-  runtime's configured base URL or the production default.
+  a `request` statement of `POST {base_url}/chat/completions` whose host is
+  resolved from those same approved bytes (the injected transport seam fills
+  only a target the file leaves empty; production never sets one). The
+  credential is read the same way: `mcp.perplexity.api_key` is parsed from the
+  approved bytes on every call, never from a startup snapshot, and a
+  config-backed send records its own fail-closed `released` row because no
+  entry read does (review S7-int4 I2).
 
 Drift refusals are pinned for every subject class: template
 (`template_drift_between_approval_and_send_is_refused`), Perplexity config
