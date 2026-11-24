@@ -62,13 +62,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after a crash at every step, keeps the plaintext copy
   (`config.yaml.pre-migration`, 0600) until the rewrite is verified and the
   pre-push scan is clean, rolls back a failed verification, and never prints a
-  value. `config list` prints references as-is and `***` for a plaintext secret;
+  value. `config list` prints references as-is and `***` for a plaintext secret,
+  including a secret nested in a sequence (`providers[0].api_key`), through the
+  same traversal the migration uses;
   `config get <secret key>` prints the reference and resolves only with the new
   hidden `--reveal` flag (one `config_reveal` approval); an unresolvable
   reference is `config_reference_unresolved` (exit 1). `config get/set/list/
   validate` now honour `--vault`/`SYMVAULT_VAULT`/`--profile` instead of always
   reading `$HOME/.symvault/config.yaml`, and `symvault config migrate-secrets`
-  runs the migration explicitly. `symvault doctor` reports the migration state.
+  runs the migration explicitly. `symvault doctor` reports the migration state,
+  including a migration journal that does not match `config.yaml`, a journal
+  without a document, and a legacy `config.yaml` that is still in the vault's
+  Git history (rotate those values; history is not rewritten). A legacy vault
+  that tracks `config.yaml` is untracked before the plaintext copy is deleted.
   See `docs/configuration.md#config-secrets-live-in-the-vault-not-in-configyaml`
   and `docs/adr/0047-slice-s18-config-secret-migration.md`.
 - `symvault sync --push` prints `Warning: push blocked: …` on stderr when the
