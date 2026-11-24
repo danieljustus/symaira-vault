@@ -25,7 +25,14 @@
 //!   (exit 1) with empty stdout;
 //! * **T-K14** (addendum r9.1 A10) — `config` honours `--vault` before and after
 //!   the subcommand and never reads `$HOME/.symvault/config.yaml` when another
-//!   vault is selected.
+//!   vault is selected;
+//! * **the review-S18 findings** — S18-C1 (a forged journal never mutates),
+//!   S18-C2 (a tampered rollback copy never replaces the config), S18-C3
+//!   (sequence-nested secrets are masked, migrated and resolved),
+//!   S18-I1 (a kill after the entry write keeps rollback ownership),
+//!   S18-I2 (a journal without `config.yaml` is a conflict),
+//!   S18-I3 (a legacy tracked `config.yaml` is untracked, history reported),
+//!   S18-I4 (`config_rewritten` without the copy reaches resolution-only G4).
 //!
 //! Every vault is a throwaway directory under the test temp root; the child is
 //! always spawned with `env_clear()` plus the guard pair (`CI=1`,
@@ -185,6 +192,15 @@ impl Fixture {
         serde_json::from_slice(&bytes).ok()
     }
 
+    fn journal_bytes(&self) -> Option<Vec<u8>> {
+        fs::read(self.vault.join(JOURNAL)).ok()
+    }
+
+    fn write_journal(&self, journal: &serde_json::Value) {
+        let rendered = serde_json::to_vec_pretty(journal).expect("render journal");
+        fs::write(self.vault.join(JOURNAL), rendered).expect("write journal");
+    }
+
     fn journal_phase(&self) -> Option<String> {
         self.journal()
             .and_then(|journal| journal["phase"].as_str().map(str::to_owned))
@@ -192,6 +208,10 @@ impl Fixture {
 
     fn copy_present(&self) -> bool {
         self.vault.join(COPY).is_file()
+    }
+
+    fn copy_bytes(&self) -> Vec<u8> {
+        fs::read(self.vault.join(COPY)).expect("pre-migration copy")
     }
 
     fn entry_value(&self, path: &str, field: &str) -> Option<String> {
@@ -227,6 +247,42 @@ impl Fixture {
         let _ = child.kill();
         let _ = child.wait();
         panic!("the crash marker never appeared: {}", self.vault.display());
+    }
+
+    /// Kills a fresh `list` at `step` and returns the phase it left behind.
+    fn kill_startup_at(&self, step: &str) -> Option<String> {
+        let mut child = self.spawn_with(&["list"], &[("SYMVAULT_TEST_CRASH_AT", step)]);
+        assert_eq!(self.kill_at(&mut child), step);
+        self.journal_phase()
+    }
+
+    /// Runs `git` inside the vault directory.
+    fn git(&self, args: &[&str]) -> Output {
+        Command::new("/usr/bin/git")
+            .args([
+                "-c",
+                "user.name=Sym Vault Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(&self.vault)
+            .output()
+            .expect("run git")
+    }
+
+    fn tracked(&self) -> Vec<String> {
+        let out = self.git(&["ls-files"]);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        stdout_of(&out)
+            .lines()
+            .map(str::to_owned)
+            .filter(|line| !line.is_empty())
+            .collect()
     }
 }
 
@@ -278,6 +334,17 @@ fn write_field(vault: &Path, identity: &Identity, path: &str, field: &str, value
     store
         .write_new_entry(path, &entry, identity)
         .expect("write entry");
+}
+
+fn delete_entry(vault: &Path, identity: &Identity, path: &str) {
+    let store = Store::open(
+        symvault_store::data_safety::test_support_pre_marked(vault),
+        identity,
+    )
+    .expect("open vault");
+    store
+        .delete_entry_with_identity(path, identity)
+        .expect("delete entry");
 }
 
 fn stdout_of(output: &Output) -> String {
@@ -1047,5 +1114,704 @@ fn reserved_prefix_is_refused_by_the_user_writers() {
     assert_eq!(
         fixture.entry_value("_config/perplexity/api_key", "credential"),
         None
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review S18-C1: the journal is untrusted input.
+// ---------------------------------------------------------------------------
+
+/// S18-C1: every field of the journal is validated before any mutation, so a
+/// forged journal — from a restored archive or a compromised vault directory —
+/// cannot name files outside the vault as plaintext input, nor entries the
+/// config does not own, nor entries for deletion.
+#[test]
+fn s18_c1_a_forged_journal_never_mutates() {
+    // Each case starts from the same interrupted state — a fresh plaintext
+    // vault, killed at G3, with the copy and the entries on disk — and rewrites
+    // exactly one field of its journal.
+    let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
+        (
+            "absolute plaintext source",
+            Box::new(|journal| journal["plaintext_source"] = "/etc/passwd".into()),
+        ),
+        (
+            "traversing plaintext source",
+            Box::new(|journal| journal["plaintext_source"] = "../../config.yaml".into()),
+        ),
+        (
+            "rollback copy named by a non-rewritten phase",
+            Box::new(|journal| {
+                journal["plaintext_source"] = COPY.into();
+                journal["phase"] = "journaled".into();
+            }),
+        ),
+        (
+            "old_hash that is not a digest",
+            Box::new(|journal| journal["old_hash"] = "not-a-hash".into()),
+        ),
+        (
+            "entry path that leaves the vault",
+            Box::new(|journal| journal["entries"][0]["path"] = "_config/../../identity.age".into()),
+        ),
+        (
+            "entry path the key does not derive",
+            Box::new(|journal| journal["entries"][0]["path"] = "_config/somebody/else".into()),
+        ),
+        (
+            "foreign entry path",
+            Box::new(|journal| journal["entries"][0]["path"] = "identity.age".into()),
+        ),
+        (
+            "field other than credential",
+            Box::new(|journal| journal["entries"][0]["field"] = "password".into()),
+        ),
+        (
+            "key the config does not carry",
+            Box::new(|journal| {
+                journal["entries"][0]["key"] = "mcp.other.api_key".into();
+                journal["entries"][0]["path"] = "_config/other/api_key".into();
+            }),
+        ),
+        (
+            "duplicate key",
+            Box::new(|journal| {
+                let first = journal["entries"][0].clone();
+                journal["entries"]
+                    .as_array_mut()
+                    .expect("entries")
+                    .push(first);
+            }),
+        ),
+        (
+            "rewritten phase without entries",
+            Box::new(|journal| journal["entries"] = serde_json::json!([])),
+        ),
+        (
+            "completed phase without new_hash",
+            Box::new(|journal| {
+                journal["phase"] = "complete".into();
+                journal["new_hash"] = serde_json::Value::Null;
+            }),
+        ),
+    ];
+    for (label, mutate) in cases {
+        // Rebuild the interrupted state: a fresh plaintext vault, killed at G3.
+        let fixture = Fixture::with_plaintext_secrets("forged-case");
+        assert_eq!(
+            fixture.kill_startup_at("after_g3").as_deref(),
+            Some("config_rewritten"),
+            "{label}"
+        );
+        let config_before = fixture.config_bytes();
+        let copy_before = fixture.copy_bytes();
+        let entries_before = (
+            fixture.entry_value("_config/perplexity/api_key", "credential"),
+            fixture.entry_value("_config/acme/token", "credential"),
+        );
+        let mut journal = fixture.journal().expect("journal");
+        mutate(&mut journal);
+        fixture.write_journal(&journal);
+        let hostile_bytes = fixture.journal_bytes().expect("journal bytes");
+
+        let out = fixture.run(&["list"]);
+        assert_eq!(out.status.code(), Some(9), "{label}: {}", stderr_of(&out));
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains("config_migration_conflict")
+                || stderr.contains("config secret migration conflict"),
+            "{label}: {stderr}"
+        );
+        assert!(!stderr.contains(API_KEY), "{label}: {stderr}");
+        assert!(!stdout_of(&out).contains(API_KEY), "{label}");
+
+        assert_eq!(fixture.config_bytes(), config_before, "{label}");
+        assert_eq!(fixture.copy_bytes(), copy_before, "{label}");
+        assert_eq!(
+            (
+                fixture.entry_value("_config/perplexity/api_key", "credential"),
+                fixture.entry_value("_config/acme/token", "credential"),
+            ),
+            entries_before,
+            "{label}: the entries must be untouched"
+        );
+        assert_eq!(
+            fixture.journal_bytes().expect("journal bytes"),
+            hostile_bytes,
+            "{label}: the journal must not be rewritten"
+        );
+
+        // `doctor` reports the same state as a FAIL row.
+        let doctor = fixture.run(&[
+            "doctor",
+            "--no-network",
+            "--only",
+            "config.secrets",
+            "--json",
+        ]);
+        assert_eq!(
+            doctor.status.code(),
+            Some(1),
+            "{label}: {}",
+            stderr_of(&doctor)
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&stdout_of(&doctor)).expect("doctor json");
+        assert_eq!(report["results"][0]["status"], "fail", "{label}");
+    }
+
+    // The control: an untouched journal of the same shape resumes and completes,
+    // so the refusals above were the forged fields and not a wedged vault.
+    let fixture = Fixture::with_plaintext_secrets("forged-control");
+    assert_eq!(
+        fixture.kill_startup_at("after_g3").as_deref(),
+        Some("config_rewritten")
+    );
+    let resumed = fixture.run(&["list"]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    assert_eq!(
+        fixture.entry_value("_config/perplexity/api_key", "credential"),
+        Some(API_KEY.to_owned())
+    );
+    assert!(!fixture.copy_present());
+}
+
+/// S18-C1: the journal and the rollback copy are read through their fixed names
+/// and refused when they are not regular files, so a symlink cannot point the
+/// migration at another file.
+#[test]
+#[cfg(unix)]
+fn s18_c1_a_symlinked_journal_or_copy_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::with_plaintext_secrets("symlinked-artifacts");
+    assert_eq!(
+        fixture.kill_startup_at("after_g3").as_deref(),
+        Some("config_rewritten")
+    );
+    let config_before = fixture.config_bytes();
+    let journal_path = fixture.vault.join(JOURNAL);
+
+    // A journal that is a symlink to a copy of itself.
+    let real_journal = fixture.vault.join("journal.real");
+    fs::rename(&journal_path, &real_journal).expect("move journal");
+    symlink(&real_journal, &journal_path).expect("symlink journal");
+    let out = fixture.run(&["list"]);
+    assert_eq!(out.status.code(), Some(9), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("not a regular file"),
+        "the journal symlink must be named: {stderr}"
+    );
+    assert_eq!(fixture.config_bytes(), config_before, "nothing was written");
+    fs::remove_file(&journal_path).expect("remove symlink");
+    fs::rename(&real_journal, &journal_path).expect("restore journal");
+
+    // A rollback copy that is a symlink, even to the exact content.
+    let copy_path = fixture.vault.join(COPY);
+    let copy_bytes = fixture.copy_bytes();
+    let elsewhere = fixture.root.join("elsewhere-copy");
+    fs::write(&elsewhere, &copy_bytes).expect("write elsewhere");
+    fs::remove_file(&copy_path).expect("remove copy");
+    symlink(&elsewhere, &copy_path).expect("symlink copy");
+    let out = fixture.run(&["list"]);
+    assert_eq!(out.status.code(), Some(9), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("not a regular file"),
+        "the copy symlink must be named: {}",
+        stderr_of(&out)
+    );
+    assert_eq!(fixture.config_bytes(), config_before, "nothing was written");
+    assert!(
+        fixture.vault.join(JOURNAL).symlink_metadata().is_ok(),
+        "the journal is kept"
+    );
+
+    // Restored, the resume works: the refusals were the symlinks, and no entry
+    // was deleted. (The store itself refuses to open a vault holding a symlinked
+    // artefact, so the entries are read only after the copy is restored.)
+    fs::remove_file(&copy_path).expect("remove symlink");
+    fs::write(&copy_path, &copy_bytes).expect("restore copy");
+    assert_eq!(
+        fixture.entry_value("_config/perplexity/api_key", "credential"),
+        Some(API_KEY.to_owned()),
+        "the entries are kept"
+    );
+    let resumed = fixture.run(&["list"]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    assert!(!fixture.copy_present());
+    assert_eq!(fixture.plaintext_copies(API_KEY), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Review S18-C2: the rollback copy is verified before it replaces the config.
+// ---------------------------------------------------------------------------
+
+/// S18-C2: a tampered rollback copy must not overwrite the reference-only
+/// document. The hash is checked *before* any write, so nothing changes.
+#[test]
+fn s18_c2_a_tampered_rollback_copy_leaves_everything_unchanged() {
+    let fixture = Fixture::with_plaintext_secrets("tampered-copy");
+    let plaintext_before = fixture.config_bytes();
+    assert_eq!(
+        fixture.kill_startup_at("after_g3").as_deref(),
+        Some("config_rewritten")
+    );
+    let rewritten_before = fixture.config_bytes();
+    assert!(!String::from_utf8_lossy(&rewritten_before).contains(API_KEY));
+
+    // Still parses, still holds the plaintext, but is not the recorded document.
+    let mut tampered = plaintext_before.clone();
+    tampered.extend_from_slice(b"# tampered after G3\n");
+    fs::write(fixture.vault.join(COPY), &tampered).expect("tamper copy");
+    let journal_before = fixture.journal_bytes().expect("journal");
+
+    let out = fixture.run_with(&["list"], &[("SYMVAULT_TEST_FAIL_AT", "g4")]);
+    assert_eq!(out.status.code(), Some(9), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("config_secret_rollback_unavailable"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fixture.config_bytes(),
+        rewritten_before,
+        "the reference-only document must not be replaced"
+    );
+    assert_eq!(
+        fixture.copy_bytes(),
+        tampered,
+        "the tampered copy is left for the operator"
+    );
+    assert_eq!(
+        fixture.journal_bytes().expect("journal"),
+        journal_before,
+        "the journal is unchanged"
+    );
+    assert_eq!(
+        fixture.entry_value("_config/perplexity/api_key", "credential"),
+        Some(API_KEY.to_owned()),
+        "no entry may be deleted when the rollback is refused"
+    );
+
+    // Restored, the same injected failure rolls back byte-identically: the
+    // refusal above was the copy's hash, not a broken rollback.
+    fs::write(fixture.vault.join(COPY), &plaintext_before).expect("restore copy");
+    let rolled_back = fixture.run_with(&["list"], &[("SYMVAULT_TEST_FAIL_AT", "g4")]);
+    assert_eq!(
+        rolled_back.status.code(),
+        Some(1),
+        "{}",
+        stderr_of(&rolled_back)
+    );
+    assert!(
+        stderr_of(&rolled_back).contains("rolled back"),
+        "{}",
+        stderr_of(&rolled_back)
+    );
+    assert_eq!(fixture.config_bytes(), plaintext_before);
+    assert!(!fixture.copy_present());
+    assert!(fixture.journal().is_none());
+    assert_eq!(
+        fixture.entry_value("_config/perplexity/api_key", "credential"),
+        None
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review S18-C3: one sequence-aware classifier for every consumer.
+// ---------------------------------------------------------------------------
+
+/// S18-C3: a secret nested in a sequence is masked by `config list`, moved by
+/// the migration and resolved afterwards — one traversal, no consumer that can
+/// see what another cannot.
+#[test]
+fn s18_c3_sequence_nested_secrets_are_masked_and_migrated() {
+    const FIRST: &str = "p-sequence-first-0003";
+    const SECOND: &str = "p-sequence-second-0004";
+    const LIST_ONE: &str = "p-list-value-0005";
+    const LIST_TWO: &str = "p-list-value-0006";
+
+    let fixture = Fixture::new("sequences");
+    fixture.append_config(&format!(
+        "mcp:\n  providers:\n    - name: first\n      api_key: {FIRST}\n    - name: second\n      api_key: {SECOND}\n  rotation:\n    secret:\n      - {LIST_ONE}\n      - {LIST_TWO}\n"
+    ));
+
+    // Locked: the document stays plaintext and `config list` must mask every
+    // secret-bearing leaf, including the ones inside sequences.
+    let locked = fixture.run_locked(&["config", "list"]);
+    assert_eq!(locked.status.code(), Some(0), "{}", stderr_of(&locked));
+    let listed = stdout_of(&locked);
+    for secret in [FIRST, SECOND, LIST_ONE, LIST_TWO] {
+        assert!(
+            !listed.contains(secret),
+            "config list leaked a sequence-nested value: {listed}"
+        );
+    }
+    assert_eq!(
+        listed.matches("***").count(),
+        4,
+        "every sequence-nested secret is masked once: {listed}"
+    );
+    assert!(
+        listed.contains("- name: first"),
+        "the non-secret leaf survives: {listed}"
+    );
+
+    // The migration moves the same leaves, and the values stay byte-identical.
+    let migrated = fixture.run(&["list"]);
+    assert_eq!(migrated.status.code(), Some(0), "{}", stderr_of(&migrated));
+    assert_no_values("sequence migration", &migrated);
+    let config = fixture.config_text();
+    assert!(
+        config.contains("api_key: symvault://_config/providers/0/api_key#credential"),
+        "{config}"
+    );
+    assert!(
+        config.contains("api_key: symvault://_config/providers/1/api_key#credential"),
+        "{config}"
+    );
+    assert!(
+        config.contains("- symvault://_config/rotation/secret/0#credential"),
+        "{config}"
+    );
+    assert!(
+        config.contains("- symvault://_config/rotation/secret/1#credential"),
+        "{config}"
+    );
+    assert_eq!(
+        fixture.entry_value("_config/providers/0/api_key", "credential"),
+        Some(FIRST.to_owned())
+    );
+    assert_eq!(
+        fixture.entry_value("_config/providers/1/api_key", "credential"),
+        Some(SECOND.to_owned())
+    );
+    assert_eq!(
+        fixture.entry_value("_config/rotation/secret/0", "credential"),
+        Some(LIST_ONE.to_owned())
+    );
+    assert_eq!(
+        fixture.entry_value("_config/rotation/secret/1", "credential"),
+        Some(LIST_TWO.to_owned())
+    );
+
+    // `config list` now prints the references and no value.
+    let after = fixture.run(&["config", "list"]);
+    assert_eq!(after.status.code(), Some(0), "{}", stderr_of(&after));
+    let text = stdout_of(&after);
+    for secret in [FIRST, SECOND, LIST_ONE, LIST_TWO] {
+        assert!(!text.contains(secret), "config list leaked: {text}");
+    }
+    assert!(
+        text.contains("symvault://_config/providers/0/api_key#credential"),
+        "{text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review S18-I1: ownership survives a crash after the entry write.
+// ---------------------------------------------------------------------------
+
+/// S18-I1: a kill after the entry write must not turn the migration's own entry
+/// into a "preexisting" one. The later rollback deletes what this run created
+/// and keeps the entry that really was there before.
+#[test]
+fn s18_i1_a_kill_after_the_entry_write_keeps_rollback_ownership() {
+    let fixture = Fixture::with_plaintext_secrets("ownership");
+    let identity = identity(&fixture.vault);
+    // A byte-identical entry that really is somebody else's: G2 adopts it as
+    // `preexisting`, and a rollback must keep it.
+    write_field(
+        &fixture.vault,
+        &identity,
+        "_config/acme/token",
+        "credential",
+        ACME_TOKEN,
+    );
+    let before = fixture.config_bytes();
+
+    assert_eq!(
+        fixture.kill_startup_at("after_entry_write").as_deref(),
+        Some("journaled")
+    );
+    // The journal names `_config/perplexity/api_key` without `preexisting`: the
+    // write happened, the bookkeeping did not.
+    let journal = fixture.journal().expect("journal");
+    let entry = journal["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["key"] == "mcp.perplexity.api_key")
+        .expect("the written key is journaled");
+    assert_eq!(entry["created"], false, "{journal}");
+    assert_eq!(entry["preexisting"], false, "{journal}");
+    assert_eq!(
+        fixture.entry_value("_config/perplexity/api_key", "credential"),
+        Some(API_KEY.to_owned()),
+        "the entry write landed before the crash point"
+    );
+
+    // Resume, then fail at G4: the rollback deletes only what this run owns.
+    let out = fixture.run_with(&["list"], &[("SYMVAULT_TEST_FAIL_AT", "g4")]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("rolled back"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        fixture.entry_value("_config/perplexity/api_key", "credential"),
+        None,
+        "the migration's own entry must be deleted by the rollback"
+    );
+    assert_eq!(
+        fixture.entry_value("_config/acme/token", "credential"),
+        Some(ACME_TOKEN.to_owned()),
+        "an entry that was there before must survive the rollback"
+    );
+    assert_eq!(fixture.config_bytes(), before, "the plaintext is restored");
+    assert!(!fixture.copy_present());
+    assert!(fixture.journal().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Review S18-I2: a journal without its evidence is a conflict.
+// ---------------------------------------------------------------------------
+
+/// S18-I2: a pending journal plus a missing `config.yaml` is never "clear". The
+/// startup reports a conflict, writes nothing, and `doctor` fails.
+#[test]
+fn s18_i2_a_pending_journal_without_config_is_a_conflict() {
+    // (kill step, phase, whether the pre-migration copy exists in that state)
+    let cases = [
+        ("after_g1", "journaled", false),
+        ("after_g2", "entries_created", false),
+        ("after_g3", "config_rewritten", true),
+        ("after_g4", "verified", true),
+        ("after_complete_phase", "complete", false),
+    ];
+    for (step, phase, copy) in cases {
+        let fixture = Fixture::with_plaintext_secrets(&format!("no-config-{step}"));
+        assert_eq!(
+            fixture.kill_startup_at(step).as_deref(),
+            Some(phase),
+            "{step}"
+        );
+        let journal_before = fixture.journal_bytes().expect("journal");
+        let copy_before = fixture.copy_present().then(|| fixture.copy_bytes());
+        assert_eq!(copy_before.is_some(), copy, "{step}");
+        fs::remove_file(fixture.config_path()).expect("remove the document");
+
+        let out = fixture.run(&["list"]);
+        assert_eq!(out.status.code(), Some(9), "{step}: {}", stderr_of(&out));
+        let stderr = stderr_of(&out);
+        assert!(
+            stderr.contains("config_migration_conflict"),
+            "{step}: {stderr}"
+        );
+        assert!(
+            stderr.contains("config.yaml is missing"),
+            "{step}: {stderr}"
+        );
+        assert!(
+            !fixture.config_path().exists(),
+            "{step}: nothing was written"
+        );
+        assert_eq!(
+            fixture.journal_bytes().expect("journal"),
+            journal_before,
+            "{step}: the journal is kept for recovery"
+        );
+        assert_eq!(
+            fixture.copy_present().then(|| fixture.copy_bytes()),
+            copy_before,
+            "{step}: the copy is kept for recovery"
+        );
+
+        let doctor = fixture.run(&[
+            "doctor",
+            "--no-network",
+            "--only",
+            "config.secrets",
+            "--json",
+        ]);
+        assert_eq!(
+            doctor.status.code(),
+            Some(1),
+            "{step}: {}",
+            stderr_of(&doctor)
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&stdout_of(&doctor)).expect("doctor json");
+        assert_eq!(report["results"][0]["status"], "fail", "{step}: {report}");
+        assert!(
+            report["results"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("config.yaml is missing")),
+            "{step}: {report}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review S18-I3: a legacy tracked config.yaml is untracked, history reported.
+// ---------------------------------------------------------------------------
+
+/// S18-I3: a legacy vault that tracks `config.yaml` is untracked by the
+/// migration (through the sync layer's `git rm --cached` flow), so the copy is
+/// only deleted once the index no longer publishes the document. `doctor` then
+/// reports the plaintext that remains in history, with remediation, and the
+/// migration never rewrites history.
+#[test]
+fn s18_i3_a_legacy_tracked_config_is_untracked_and_history_reported() {
+    let fixture = Fixture::with_plaintext_secrets("tracked-config");
+    let init = fixture.git(&["init", "-q"]);
+    assert!(init.status.success(), "{}", stderr_of(&init));
+    // A legacy vault predates the ignore rules: `config.yaml` is in the index
+    // even though `init` writes a `.gitignore` that lists it.
+    let force = fixture.git(&["add", "-f", "config.yaml", "identity.age"]);
+    assert!(force.status.success(), "{}", stderr_of(&force));
+    let add = fixture.git(&["add", "-A"]);
+    assert!(add.status.success(), "{}", stderr_of(&add));
+    let commit = fixture.git(&["commit", "-q", "-m", "legacy vault"]);
+    assert!(commit.status.success(), "{}", stderr_of(&commit));
+    assert!(
+        fixture.tracked().iter().any(|path| path == "config.yaml"),
+        "the legacy state is a tracked plaintext config: {:?}",
+        fixture.tracked()
+    );
+
+    let migrated = fixture.run(&["list"]);
+    assert_eq!(migrated.status.code(), Some(0), "{}", stderr_of(&migrated));
+    assert_no_values("tracked-config migration", &migrated);
+
+    let tracked = fixture.tracked();
+    for path in ["config.yaml", COPY, JOURNAL] {
+        assert!(
+            !tracked.iter().any(|entry| entry == path),
+            "{path} must be untracked after the migration: {tracked:?}"
+        );
+    }
+    // The worktree file is kept, with references only, and the copy is gone
+    // because the index no longer publishes it.
+    assert_eq!(
+        fixture.config_text().matches("symvault://").count(),
+        2,
+        "{}",
+        fixture.config_text()
+    );
+    assert!(!fixture.copy_present(), "the copy is cleaned up");
+    let staged = fixture.git(&["diff", "--cached", "--name-only"]);
+    assert!(
+        stdout_of(&staged).trim().is_empty(),
+        "the untrack commit must leave nothing staged: {}",
+        stdout_of(&staged)
+    );
+
+    // History still holds the old plaintext: `doctor` names it and says what to
+    // do, and nothing rewrote history.
+    let log = fixture.git(&["log", "--all", "--format=%H", "--name-only"]);
+    assert!(
+        stdout_of(&log).contains("config.yaml"),
+        "the legacy commit is still in history: {}",
+        stdout_of(&log)
+    );
+    let doctor = fixture.run(&[
+        "doctor",
+        "--no-network",
+        "--only",
+        "config.secrets",
+        "--json",
+    ]);
+    assert_eq!(doctor.status.code(), Some(0), "{}", stderr_of(&doctor));
+    let report: serde_json::Value = serde_json::from_str(&stdout_of(&doctor)).expect("doctor json");
+    let row = &report["results"][0];
+    assert_ne!(row["status"], "fail", "{report}");
+    assert!(
+        row["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("history")),
+        "doctor must report the history exposure: {report}"
+    );
+    assert!(!stdout_of(&doctor).contains(API_KEY), "{report}");
+
+    // S15's allow-list keeps the file out of later commits.
+    fs::write(fixture.config_path(), fixture.config_bytes()).expect("touch config");
+    let add_again = fixture.git(&["add", "-A"]);
+    assert!(add_again.status.success(), "{}", stderr_of(&add_again));
+    let staged = fixture.git(&["diff", "--cached", "--name-only"]);
+    assert!(
+        !stdout_of(&staged).contains("config.yaml"),
+        "config.yaml must not be stageable again: {}",
+        stdout_of(&staged)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review S18-I4: G4 without the rollback copy is reachable.
+// ---------------------------------------------------------------------------
+
+/// S18-I4: `config_rewritten` without the pre-migration copy is the documented
+/// G4-without-rollback row (design.md:441). Verification passes ⇒ the migration
+/// completes; a reference that no longer resolves ⇒
+/// `config_secret_rollback_unavailable`, entries kept, no write.
+#[test]
+fn s18_i4_resume_without_the_rollback_copy_completes_or_reports_unavailable() {
+    // (a) All references resolve: resolution alone is the evidence.
+    let fixture = Fixture::with_plaintext_secrets("no-copy-complete");
+    assert_eq!(
+        fixture.kill_startup_at("after_g3").as_deref(),
+        Some("config_rewritten")
+    );
+    fs::remove_file(fixture.vault.join(COPY)).expect("remove the copy");
+    let resumed = fixture.run(&["list"]);
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    assert_no_values("no-copy resume", &resumed);
+    assert_eq!(fixture.journal_phase().as_deref(), Some("complete"));
+    assert_eq!(
+        fixture.entry_value("_config/perplexity/api_key", "credential"),
+        Some(API_KEY.to_owned())
+    );
+    let settled = fixture.run(&["list"]);
+    assert_eq!(settled.status.code(), Some(0), "{}", stderr_of(&settled));
+    assert!(
+        fixture.journal().is_none(),
+        "the terminal journal is removed"
+    );
+
+    // (b) A reference that no longer resolves: no rollback is possible, so the
+    // conflict is the documented reason code and nothing is deleted.
+    let fixture = Fixture::with_plaintext_secrets("no-copy-conflict");
+    assert_eq!(
+        fixture.kill_startup_at("after_g3").as_deref(),
+        Some("config_rewritten")
+    );
+    fs::remove_file(fixture.vault.join(COPY)).expect("remove the copy");
+    let rewritten = fixture.config_bytes();
+    let identity = identity(&fixture.vault);
+    delete_entry(&fixture.vault, &identity, "_config/perplexity/api_key");
+
+    let out = fixture.run(&["list"]);
+    assert_eq!(out.status.code(), Some(9), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("config_secret_rollback_unavailable"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fixture.config_bytes(),
+        rewritten,
+        "the reference-only document must not be replaced"
+    );
+    assert_eq!(
+        fixture.entry_value("_config/acme/token", "credential"),
+        Some(ACME_TOKEN.to_owned()),
+        "the other entry is kept"
+    );
+    assert_eq!(
+        fixture.journal_phase().as_deref(),
+        Some("config_rewritten"),
+        "the journal stays for the operator"
     );
 }

@@ -166,45 +166,17 @@ pub fn list(path: &Path, quiet: bool) -> Result<(), ConfigFailure> {
 /// which is a refusal rather than a raw print: `config list` never prints a
 /// value.
 ///
-/// The classifier is `symvault_core::config::leaf_is_secret_bearing`, the same
-/// one the backup switch and the migration use.
+/// The leaf set is `symvault_core::config_secrets::disclosing_keys`, the same
+/// sequence-aware traversal the migration rewrites and the backup classifier
+/// reads (review S18-C3). A secret nested in a sequence — a list of provider
+/// objects, or a list of values under a secret-bearing key — can therefore
+/// never be masked by one consumer and printed by another.
 fn mask_secret_values(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    use serde_yaml_ng::Value;
     use yaml_edit::path::YamlPath;
-
-    fn collect(value: &Value, prefix: &str, out: &mut Vec<String>) {
-        let Value::Mapping(mapping) = value else {
-            return;
-        };
-        for (key, child) in mapping {
-            let Some(key) = key.as_str() else {
-                continue;
-            };
-            let path = if prefix.is_empty() {
-                key.to_owned()
-            } else {
-                format!("{prefix}.{key}")
-            };
-            if symvault_core::config::leaf_is_secret_bearing(key) {
-                // A reference is printed verbatim; only a plaintext value is a
-                // disclosure — whatever scalar type carries it.
-                let reference = child
-                    .as_str()
-                    .is_some_and(symvault_core::config_secrets::is_reference);
-                if !reference && !child.is_mapping() && !child.is_sequence() && !child.is_null() {
-                    out.push(path.clone());
-                }
-            }
-            collect(child, &path, out);
-        }
-    }
 
     let source =
         std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
-    let document: Value = serde_yaml_ng::from_str(source)
-        .map_err(|error| format!("the document does not parse: {error}"))?;
-    let mut paths = Vec::new();
-    collect(&document, "", &mut paths);
+    let paths = symvault_core::config_secrets::disclosing_keys(bytes)?;
     if paths.is_empty() {
         return Ok(None);
     }

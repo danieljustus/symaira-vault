@@ -29,7 +29,7 @@ use std::{fs, io::Write, path::Path};
 
 use symvault_core::config_secrets::{
     self, CONFIG_FILE, Decision, JOURNAL_FILE, Journal, JournalEntry, PRE_MIGRATION_FILE, Phase,
-    REFERENCE_UNRESOLVED, SECRET_CONFLICT, SOURCE_CONFIG,
+    REFERENCE_UNRESOLVED, SECRET_CONFLICT, SOURCE_CONFIG, SOURCE_PRE_MIGRATION,
 };
 use symvault_store::{Entry, Store, StoreError};
 use zeroize::Zeroizing;
@@ -82,6 +82,8 @@ pub(crate) struct Report {
     pub(crate) deferred: Option<&'static str>,
     /// A terminal journal removed at rule 1b.
     pub(crate) terminal_journal_removed: bool,
+    /// Paths the migration took out of the Git index (legacy tracked state).
+    pub(crate) untracked: Vec<String>,
 }
 
 /// The state `doctor` reports without running anything.
@@ -97,6 +99,9 @@ pub(crate) enum Inspection {
     PreMigrationCopyPresent,
     /// The journal and the config disagree; nothing is written or deleted.
     Conflict(String),
+    /// The migration is settled, but the vault's Git history still contains a
+    /// legacy plaintext `config.yaml` (review S18-I3).
+    HistoryPlaintext(Vec<String>),
 }
 
 impl Inspection {
@@ -112,6 +117,10 @@ impl Inspection {
                 format!("{PRE_MIGRATION_FILE} present (0600)")
             }
             Self::Conflict(cause) => format!("conflict: {cause}"),
+            Self::HistoryPlaintext(paths) => format!(
+                "Git history still holds the pre-migration {}; rotate the migrated secrets and remove the path from history deliberately (this migration never rewrites history)",
+                paths.join(", ")
+            ),
         }
     }
 
@@ -155,7 +164,21 @@ pub(crate) fn run(vault: &Path) -> Result<Report, MigrationError> {
         let config_path = vault.join(CONFIG_FILE);
         let bytes = match read_optional(&config_path) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return Ok(report),
+            Ok(None) => {
+                // Rule (1): the journal is the authority and `config.yaml` is
+                // evidence. With a journal but no document, the evidence the
+                // resume must check is gone, so the state is a conflict and
+                // nothing is written or deleted (review S18-I2). Only "no
+                // journal and no document" is genuinely nothing to do.
+                if let Some(journal) = journal.as_ref() {
+                    return Err(MigrationError::conflict(format!(
+                        "config secret migration conflict ({}): {JOURNAL_FILE} records phase {} but {CONFIG_FILE} is missing; nothing was written or deleted",
+                        config_secrets::MIGRATION_CONFLICT,
+                        journal.phase
+                    )));
+                }
+                return Ok(report);
+            }
             Err(_error) if journal.is_none() => {
                 report.deferred = Some("config.yaml cannot be read (the command reports it)");
                 return Ok(report);
@@ -185,7 +208,12 @@ pub(crate) fn run(vault: &Path) -> Result<Report, MigrationError> {
                 )));
             }
         };
-        let pre_migration_present = vault.join(PRE_MIGRATION_FILE).is_file();
+        // A symlinked or non-regular rollback copy is refused rather than read:
+        // `is_file()` would follow the link (review S18-C1/C2).
+        let pre_migration_present = matches!(
+            artifact_state(&vault.join(PRE_MIGRATION_FILE), PRE_MIGRATION_FILE)?,
+            Artifact::File
+        );
 
         // The `complete` evidence needs the vault open; evaluate it only then.
         let mut terminal_evidence_ok = false;
@@ -207,6 +235,20 @@ pub(crate) fn run(vault: &Path) -> Result<Report, MigrationError> {
             terminal_evidence_ok,
         });
         report.phase = journal.as_ref().map(|journal| journal.phase);
+
+        // C1: a journal that survives `validate` must still describe *this*
+        // document before any resume, rollback or terminal removal runs. A
+        // journal whose keys the config does not carry cannot name entries this
+        // vault owns, so it is a conflict with no mutation.
+        if let Some(journal) = journal.as_ref()
+            && !matches!(decision, Decision::Idle | Decision::Conflict(_))
+            && let Err(cause) = config_secrets::check_journal_binding(journal, &bytes)
+        {
+            return Err(MigrationError::conflict(format!(
+                "config secret migration conflict ({}): {cause}; nothing was written or deleted",
+                config_secrets::MIGRATION_CONFLICT
+            )));
+        }
 
         match decision {
             Decision::Idle => return Ok(report),
@@ -328,30 +370,88 @@ fn ensure_private(_path: &Path, _label: &str) -> Result<(), MigrationError> {
 }
 
 fn read_journal(vault: &Path) -> Result<Option<Journal>, MigrationError> {
-    let bytes = match fs::read(vault.join(JOURNAL_FILE)) {
-        Ok(bytes) => Some(bytes),
-        // A vault path that is not a directory (a regular file the operator
-        // passed as `--vault`) has no journal: the command reports its own
-        // error, exactly as it did before this slice.
+    let path = vault.join(JOURNAL_FILE);
+    // The journal drives reads, writes and deletes: a symlink here would let the
+    // document be read from outside the vault (review S18-C1).
+    match artifact_state(&path, JOURNAL_FILE)? {
+        Artifact::Absent => return Ok(None),
+        Artifact::File => {}
+    }
+    let bytes = fs::read(&path).map_err(|error| {
+        MigrationError::conflict(format!("cannot read {JOURNAL_FILE}: {error}"))
+    })?;
+    Journal::from_json(&bytes).map(Some).map_err(|cause| {
+        MigrationError::conflict(format!("config secret migration conflict: {cause}"))
+    })
+}
+
+/// What one fixed migration artefact name is on disk.
+enum Artifact {
+    Absent,
+    /// A regular file the migration may read.
+    File,
+}
+
+/// Classifies one of the migration's fixed artefact names without following a
+/// symlink.
+///
+/// The names are constants ([`CONFIG_FILE`], [`PRE_MIGRATION_FILE`],
+/// [`JOURNAL_FILE`]), so the path is always inside the vault; this check refuses
+/// the remaining escape, a symlink that points the *name* elsewhere.
+fn artifact_state(path: &Path, label: &str) -> Result<Artifact, MigrationError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(Artifact::File),
+        Ok(metadata) => Err(MigrationError::conflict(format!(
+            "config secret migration conflict ({}): {label} is not a regular file ({}); the migration refuses to follow it",
+            config_secrets::MIGRATION_CONFLICT,
+            if metadata.file_type().is_symlink() {
+                "a symlink"
+            } else if metadata.is_dir() {
+                "a directory"
+            } else {
+                "a special file"
+            }
+        ))),
         Err(error)
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            None
+            // A vault path that is a regular file (an operator mistake such as
+            // `--vault ./config.yaml`) has no artefacts: the command reports its
+            // own error, exactly as it did before this slice (ADR 0047 row 20).
+            Ok(Artifact::Absent)
         }
-        Err(error) => {
-            return Err(MigrationError::conflict(format!(
-                "cannot read {JOURNAL_FILE}: {error}"
-            )));
-        }
-    };
-    match bytes {
-        Some(bytes) => Journal::from_json(&bytes).map(Some).map_err(|cause| {
-            MigrationError::conflict(format!("config secret migration conflict: {cause}"))
-        }),
-        None => Ok(None),
+        Err(error) => Err(MigrationError::conflict(format!(
+            "cannot inspect {label}: {error}"
+        ))),
+    }
+}
+
+/// Reads the journal's plaintext source: one of the two fixed names, checked to
+/// be a regular file.
+fn read_plaintext_source(vault: &Path, source: &str) -> Result<Option<Vec<u8>>, MigrationError> {
+    let name = plaintext_source_name(source)?;
+    if matches!(artifact_state(&vault.join(name), name)?, Artifact::Absent) {
+        return Ok(None);
+    }
+    read_optional(&vault.join(name))
+        .map_err(|error| MigrationError::conflict(format!("cannot read {name}: {error}")))
+}
+
+/// The fixed file a journal's `plaintext_source` names.
+///
+/// [`Journal::validate`] already refuses anything else; mapping the name through
+/// a constant keeps the join itself free of journal-controlled text.
+fn plaintext_source_name(source: &str) -> Result<&'static str, MigrationError> {
+    match source {
+        SOURCE_CONFIG => Ok(CONFIG_FILE),
+        SOURCE_PRE_MIGRATION => Ok(PRE_MIGRATION_FILE),
+        other => Err(MigrationError::conflict(format!(
+            "config secret migration conflict ({}): the journal names {other:?} as its plaintext source",
+            config_secrets::MIGRATION_CONFLICT
+        ))),
     }
 }
 
@@ -379,6 +479,12 @@ fn remove_file(path: &Path) -> Result<(), MigrationError> {
 }
 
 fn write_journal(vault: &Path, journal: &Journal) -> Result<(), MigrationError> {
+    // A journal this process would refuse to read back must never reach disk:
+    // the sanity of the document is part of the same contract the reader
+    // enforces (review S18-C1).
+    journal.validate().map_err(|cause| {
+        MigrationError::general(format!("cannot record the migration journal: {cause}"))
+    })?;
     let rendered = journal
         .to_json()
         .map_err(|cause| MigrationError::general(format!("cannot render the journal: {cause}")))?;
@@ -457,6 +563,7 @@ pub(crate) fn command(vault: &Path, json: bool, quiet: bool) -> Result<(), (u8, 
             "phase": report.phase.map(Phase::as_str),
             "deferred": report.deferred,
             "terminal_journal_removed": report.terminal_journal_removed,
+            "untracked": report.untracked,
         });
         out.push_str(&report_json.to_string());
         out.push('\n');
@@ -473,6 +580,9 @@ pub(crate) fn command(vault: &Path, json: bool, quiet: bool) -> Result<(), (u8, 
         }
         if report.terminal_journal_removed {
             out.push_str("terminal journal: removed after its evidence check\n");
+        }
+        for path in &report.untracked {
+            out.push_str(&format!("untracked: {path}\n"));
         }
     }
     let mut stdout = std::io::stdout().lock();
@@ -519,19 +629,17 @@ fn resume(
     report: &mut Report,
 ) -> Result<(), MigrationError> {
     report.phase = Some(journal.phase);
+    // `config_rewritten` without the copy is the documented G4-without-rollback
+    // row (§5.9.2a; design.md:441): there is no plaintext left to compare
+    // against, so resolution alone is the evidence and a failure is
+    // `config_secret_rollback_unavailable` (review S18-I4).
     if matches!(
         decision,
-        Decision::ResumeFromG2
-            | Decision::ResumeFromG3
-            | Decision::ResumeFromG4
-            | Decision::ResumeFromG4NoRollback
+        Decision::ResumeFromG2 | Decision::ResumeFromG3 | Decision::ResumeFromG4
     ) {
         // The plaintext document the journal points at is the byte-exact
         // source; after G3 that is the pre-migration copy.
-        let source_path = vault.join(&journal.plaintext_source);
-        let source = read_optional(&source_path).map_err(|error| {
-            MigrationError::conflict(format!("cannot read {}: {error}", journal.plaintext_source))
-        })?;
+        let source = read_plaintext_source(vault, &journal.plaintext_source)?;
         let Some(source) = source else {
             return Err(MigrationError::conflict(format!(
                 "config secret migration conflict ({}): {} is missing",
@@ -598,8 +706,15 @@ fn create_entries(
                 }
                 // Byte-identical and already present: G2 skips the write, but
                 // the journal still records the key so the rewrite and the
-                // verification cover it. `preexisting` keeps a later rollback
-                // from deleting somebody else's entry.
+                // verification cover it. Whether the migration *owns* the entry
+                // decides what a later rollback may delete (review S18-I1): a
+                // journal that already names this path without `preexisting`
+                // recorded it before the write, so a crash between the write and
+                // the bookkeeping must not turn the entry into somebody else's
+                // data and leave it behind on rollback.
+                let owned = journal
+                    .entry_for(&candidate.key)
+                    .is_some_and(|entry| entry.path == candidate.path && !entry.preexisting);
                 record_entry(
                     vault,
                     journal,
@@ -607,7 +722,7 @@ fn create_entries(
                     candidate.path.as_str(),
                     candidate.field,
                     true,
-                    true,
+                    !owned,
                 )?;
             }
             Ok(None) => {
@@ -851,8 +966,12 @@ fn verify(
         .ok_or_else(|| {
             MigrationError::config(format!("{CONFIG_FILE} is missing after the rewrite"))
         })?;
-    let source_path = vault.join(&journal.plaintext_source);
-    let source = read_optional(&source_path).ok().flatten();
+    // The plaintext source, when the phase still has one. A missing source is
+    // the documented G4-without-rollback path (`source: None` ⇒ resolution is
+    // the only evidence).
+    let source = read_plaintext_source(vault, &journal.plaintext_source)
+        .ok()
+        .flatten();
     if fail_point("g4") {
         return rollback(
             session,
@@ -990,15 +1109,38 @@ fn rollback(
     journal: &mut Journal,
     cause: MigrationError,
 ) -> Result<(), MigrationError> {
-    let copy = read_optional(&vault.join(PRE_MIGRATION_FILE))
-        .ok()
-        .flatten()
+    let copy_path = vault.join(PRE_MIGRATION_FILE);
+    // The copy is verified *before* anything is replaced (review S18-C2): a
+    // corrupted, replaced or symlinked copy must leave the reference-only
+    // document and every entry untouched, not overwrite them and report a
+    // conflict afterwards.
+    if matches!(
+        artifact_state(&copy_path, PRE_MIGRATION_FILE)?,
+        Artifact::Absent
+    ) {
+        return Err(MigrationError::conflict(format!(
+            "config secret rollback unavailable ({}): {} is missing and {} was rewritten; entries are kept",
+            config_secrets::ROLLBACK_UNAVAILABLE,
+            PRE_MIGRATION_FILE,
+            CONFIG_FILE
+        )));
+    }
+    let copy = read_optional(&copy_path)
+        .map_err(|error| {
+            MigrationError::general(format!("cannot read {PRE_MIGRATION_FILE}: {error}"))
+        })?
         .ok_or_else(|| {
             MigrationError::conflict(format!(
                 "config secret rollback unavailable ({}): {} is missing and {} was rewritten; entries are kept",
                 config_secrets::ROLLBACK_UNAVAILABLE, PRE_MIGRATION_FILE, CONFIG_FILE
             ))
         })?;
+    if config_secrets::sha256_hex(&copy) != journal.old_hash {
+        return Err(MigrationError::conflict(format!(
+            "config secret rollback unavailable ({}): {PRE_MIGRATION_FILE} is not the document the journal recorded; nothing was written or deleted",
+            config_secrets::ROLLBACK_UNAVAILABLE
+        )));
+    }
     write_private(&vault.join(CONFIG_FILE), &copy).map_err(|error| {
         MigrationError::general(format!("cannot restore {CONFIG_FILE}: {error}"))
     })?;
@@ -1055,6 +1197,14 @@ fn cleanup(
     journal: &Journal,
     report: &mut Report,
 ) -> Result<(), MigrationError> {
+    // A legacy tracked `config.yaml` is untracked first (review S18-I3): the
+    // copy may only be deleted once the index no longer publishes it. A failure
+    // keeps the copy and retries on the next startup (`verified` resumes at G6).
+    if untrack_legacy_paths(vault, report).is_err() {
+        report.deferred =
+            Some("the tracked config.yaml could not be untracked (the pre-migration copy stays)");
+        return Ok(());
+    }
     if !pre_push_scan_clear(vault) {
         // The copy stays; the next startup retries. Nothing is lost and nothing
         // is published.
@@ -1086,10 +1236,13 @@ fn cleanup(
 /// Whether the outgoing state of the vault carries a plaintext deny-list path.
 ///
 /// The scan is the §5.9.1 rule applied to cleanup: a staged deny-list path that
-/// could carry a plaintext value, or a tracked pre-migration copy or journal,
-/// means the plaintext copy must stay until the operator has dealt with it. The
-/// rewritten `config.yaml` is exempt: at this point it holds `symvault://`
-/// references only, and §5.9.1 says a reference is not a secret.
+/// could carry a plaintext value, or a tracked pre-migration copy, journal or
+/// `config.yaml`, means the plaintext copy must stay until the operator has
+/// dealt with it. The rewritten `config.yaml` is exempt from the *staged* rule:
+/// at this point it holds `symvault://` references only, and §5.9.1 says a
+/// reference is not a secret. A *tracked* `config.yaml` is not exempt (review
+/// S18-I3): the index would keep publishing the document, and its earlier
+/// revisions still hold the plaintext.
 fn pre_push_scan_clear(vault: &Path) -> bool {
     if !vault.join(".git").exists() {
         return true;
@@ -1111,9 +1264,51 @@ fn pre_push_scan_clear(vault: &Path) -> bool {
     match repository.tracked_paths() {
         Ok(paths) => !paths
             .iter()
-            .any(|path| path == PRE_MIGRATION_FILE || path == JOURNAL_FILE),
+            .any(|path| path == PRE_MIGRATION_FILE || path == JOURNAL_FILE || path == CONFIG_FILE),
         Err(_) => false,
     }
+}
+
+/// Removes a legacy tracked `config.yaml` (and the migration's own artefacts)
+/// from the index, keeping the worktree file.
+///
+/// `symvault sync migrate-config` is the explicit form of this cleanup; the
+/// migration needs the same effect before it may delete the pre-migration copy,
+/// because "the copy is gone" must not coexist with an index that still
+/// publishes the plaintext document (review S18-I3). It runs through the same
+/// sync-layer call (`GitRepository::migrate_config`: `git rm --cached` for every
+/// deny-listed tracked path, one commit, the files stay on disk). History is
+/// never rewritten: `doctor` reports the earlier plaintext as a rotation task.
+fn untrack_legacy_paths(vault: &Path, report: &mut Report) -> Result<(), MigrationError> {
+    if !vault.join(".git").exists() {
+        return Ok(());
+    }
+    let repository = symvault_sync::GitRepository::open(vault).map_err(|error| {
+        MigrationError::general(format!("cannot open the vault repository: {error}"))
+    })?;
+    let tracked = repository
+        .tracked_paths()
+        .map_err(|error| MigrationError::general(format!("cannot list tracked paths: {error}")))?;
+    let ours =
+        |path: &String| path == CONFIG_FILE || path == PRE_MIGRATION_FILE || path == JOURNAL_FILE;
+    if !tracked.iter().any(ours) {
+        return Ok(());
+    }
+    let migrated = repository.migrate_config().map_err(|error| {
+        MigrationError::general(format!(
+            "cannot untrack the pre-migration config with 'symvault sync migrate-config': {error}"
+        ))
+    })?;
+    let still_tracked = repository
+        .tracked_paths()
+        .map_err(|error| MigrationError::general(format!("cannot list tracked paths: {error}")))?;
+    if still_tracked.iter().any(ours) {
+        return Err(MigrationError::general(
+            "the pre-migration config is still tracked after the untrack commit".to_owned(),
+        ));
+    }
+    report.untracked = migrated.untracked;
+    Ok(())
 }
 
 /// Whether every journaled reference in `bytes` resolves to a stored value.
@@ -1148,17 +1343,17 @@ fn references_resolve(
 
 /// Reads one dotted scalar out of a config document, exactly as `config get`
 /// resolves it (without the Go-formatting branches).
+///
+/// The traversal is `config_secrets::lookup_dotted`, so a sequence element the
+/// migration rewrote (`mcp.providers.0.api_key`) is read back at the same path
+/// the masker and the rewriter used.
 fn lookup_scalar(bytes: &[u8], key: &str) -> Result<String, MigrationError> {
     let source = std::str::from_utf8(bytes)
         .map_err(|_| MigrationError::config(format!("{CONFIG_FILE} is not valid UTF-8")))?;
     let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(source)
         .map_err(|error| MigrationError::config(format!("{CONFIG_FILE}: {error}")))?;
-    let mut current = &value;
-    for part in key.split('.') {
-        current = current
-            .get(part)
-            .ok_or_else(|| MigrationError::config(format!("{CONFIG_FILE} has no key {key}")))?;
-    }
+    let current = config_secrets::lookup_dotted(&value, key)
+        .ok_or_else(|| MigrationError::config(format!("{CONFIG_FILE} has no key {key}")))?;
     match current {
         serde_yaml_ng::Value::String(text) => Ok(text.clone()),
         other => Ok(other.as_str().unwrap_or_default().to_owned()),
@@ -1217,15 +1412,31 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
     };
     let config = match read_optional(&config_path) {
         Ok(config) => config,
+        // A document that exists but cannot be read is never "clear": with a
+        // journal it is the missing evidence of S18-I2, without one the command
+        // that reads it owns the failure and the row stays a conflict here.
         Err(error) => return Inspection::Conflict(format!("cannot read {CONFIG_FILE}: {error}")),
     };
     let Some(config) = config else {
-        return Inspection::Clear;
+        // No document but a journal is *not* clear (review S18-I2): the resume
+        // cannot check its evidence, so `doctor` must name the conflict instead
+        // of reporting a settled migration.
+        return match journal {
+            Some(journal) => Inspection::Conflict(format!(
+                "{}: {JOURNAL_FILE} records phase {} but {CONFIG_FILE} is missing",
+                config_secrets::MIGRATION_CONFLICT,
+                journal.phase
+            )),
+            None => Inspection::Clear,
+        };
     };
     let hash = config_secrets::sha256_hex(&config);
     let keys = config_secrets::plaintext_keys(&config).unwrap_or_default();
-    let pre_migration_present = vault.join(PRE_MIGRATION_FILE).is_file();
-    match config_secrets::decide(config_secrets::State {
+    let pre_migration_present = matches!(
+        artifact_state(&vault.join(PRE_MIGRATION_FILE), PRE_MIGRATION_FILE),
+        Ok(Artifact::File)
+    );
+    let inspection = match config_secrets::decide(config_secrets::State {
         journal: journal.as_ref(),
         config_hash: Some(&hash),
         plaintext_present: !keys.is_empty(),
@@ -1249,6 +1460,7 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
         | Decision::ResumeFromG4NoRollback
         | Decision::ResumeFromG6 => Inspection::Pending(
             journal
+                .as_ref()
                 .map(|journal| journal.phase)
                 .unwrap_or(Phase::Journaled),
         ),
@@ -1260,7 +1472,44 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
                 .map(|journal| conflict_cause(conflict, Some(journal)))
                 .unwrap_or_else(|| conflict_cause(conflict, None))
         )),
+    };
+    // `doctor` must agree with the startup hook: a journal whose keys the
+    // document does not carry is a conflict there, so it is a FAIL row here and
+    // not a pending state (review S18-C1).
+    if let Some(journal) = journal.as_ref()
+        && !matches!(inspection, Inspection::Conflict(_))
+        && let Err(cause) = config_secrets::check_journal_binding(journal, &config)
+    {
+        return Inspection::Conflict(format!("{}: {cause}", config_secrets::MIGRATION_CONFLICT));
     }
+    // A settled migration can still leave the old plaintext in the vault's Git
+    // history (review S18-I3); that is a warning with remediation, not a
+    // failure, and the migration never rewrites history itself.
+    if matches!(
+        inspection,
+        Inspection::Clear | Inspection::PreMigrationCopyPresent
+    ) && let Some(paths) = history_plaintext(vault)
+    {
+        return Inspection::HistoryPlaintext(paths);
+    }
+    inspection
+}
+
+/// The S18 paths a vault's Git history still contains, when it is a repository.
+fn history_plaintext(vault: &Path) -> Option<Vec<String>> {
+    if !vault.join(".git").exists() {
+        return None;
+    }
+    let repository = symvault_sync::GitRepository::open(vault).ok()?;
+    let hits = repository.history_denied_paths(200).ok()?;
+    let mut paths: Vec<String> = hits
+        .into_iter()
+        .map(|hit| hit.path)
+        .filter(|path| path == CONFIG_FILE || path == PRE_MIGRATION_FILE || path == JOURNAL_FILE)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    (!paths.is_empty()).then_some(paths)
 }
 
 /// Whether a test asked for an injected failure at `step` (debug builds only).
