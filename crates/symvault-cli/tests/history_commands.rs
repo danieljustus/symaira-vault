@@ -30,19 +30,24 @@ fn git_log_matches_go_text_and_path_filter_contract() {
     let (_guard, root) = temporary_root();
     fs::create_dir_all(&root).expect("root");
     let repo = GitRepository::init(&root).expect("git init");
-    fs::write(root.join("vault.txt"), b"one").expect("first file");
+    // The fixture vault is Rust-created: no pre-migration backup is needed.
+    symvault_store::data_safety::test_support_pre_marked(&root);
+    // S15 stages by allow-list, so the fixture commits vault content
+    // (`entries/**`) instead of arbitrary root files.
+    fs::create_dir_all(root.join("entries")).expect("entries");
+    fs::write(root.join("entries/vault.age"), b"one").expect("first file");
     repo.commit(CommitOptions {
         message: "first".to_owned(),
         ..CommitOptions::default()
     })
     .expect("first commit");
-    fs::write(root.join("other.txt"), b"other").expect("second file");
+    fs::write(root.join("entries/other.age"), b"other").expect("second file");
     repo.commit(CommitOptions {
         message: "other".to_owned(),
         ..CommitOptions::default()
     })
     .expect("other commit");
-    fs::write(root.join("vault.txt"), b"two").expect("third file");
+    fs::write(root.join("entries/vault.age"), b"two").expect("third file");
     repo.commit(CommitOptions {
         message: "second".to_owned(),
         ..CommitOptions::default()
@@ -55,11 +60,11 @@ fn git_log_matches_go_text_and_path_filter_contract() {
     assert_eq!(all[1].message, "other");
     assert_eq!(all[2].message, "first");
 
-    let vault = history_commands::log(&root, Some("vault.txt"), 0).expect("path history");
+    let vault = history_commands::log(&root, Some("entries/vault.age"), 0).expect("path history");
     assert_eq!(vault.len(), 2);
     assert_eq!(vault[0].message, "second");
     assert_eq!(vault[1].message, "first");
-    assert!(history_commands::log(&root, Some("../vault.txt"), 0).is_err());
+    assert!(history_commands::log(&root, Some("../entries/vault.age"), 0).is_err());
 
     let mut output = Cursor::new(Vec::new());
     history_commands::write_log(&mut output, &vault, false).expect("render history");

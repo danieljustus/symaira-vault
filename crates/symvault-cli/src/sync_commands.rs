@@ -14,6 +14,63 @@ use symvault_sync::{GitRepository, NETWORK_MESSAGE};
 
 const REMOTE_NAME: &str = "origin";
 
+/// `symvault sync migrate-config` (design §5.9.1; addendum r9.1 A1).
+///
+/// A legacy vault may track deny-list paths — most often `config.yaml`. The
+/// migration removes them from the index in one commit and keeps the working
+/// file byte-identical on disk. History is not rewritten: the paths the
+/// repository already published stay in it, which is why the command ends with
+/// the rotation advice and `doctor` lists the commits.
+pub(crate) fn migrate_config(
+    root: &Path,
+    quiet: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<(), String> {
+    let repo = GitRepository::open(root).map_err(|error| error.to_string())?;
+    let report = repo
+        .migrate_config()
+        .map_err(|error| format!("migrate config: {error}"))?;
+    if report.untracked.is_empty() {
+        if !quiet {
+            writeln!(stdout, "No tracked credential-path files.")
+                .map_err(|error| error.to_string())?;
+        }
+        return Ok(());
+    }
+    if !quiet {
+        for path in &report.untracked {
+            writeln!(stdout, "Untracked: {path} (file kept)").map_err(|error| error.to_string())?;
+        }
+        if let Some(commit) = &report.commit {
+            let short = &commit.hash[..commit.hash.len().min(9)];
+            writeln!(stdout, "Commit: {short} {}", commit.message)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    // Legacy history remediation (design §5.9.1): untracking stops future
+    // commits, it does not remove what the repository already published. Name
+    // the exposure by count and point at the rotation, never at a value.
+    match repo.history_denied_paths(500) {
+        Ok(hits) if !hits.is_empty() => {
+            if !quiet {
+                writeln!(
+                    stderr,
+                    "Warning: {} commit(s) still carry credential-path files; rotate the exposed values and see 'symvault doctor'",
+                    hits.len()
+                )
+                .map_err(|error| error.to_string())?;
+            }
+        }
+        Err(error) if !quiet => {
+            writeln!(stderr, "Warning: could not inspect history: {error}")
+                .map_err(|error| error.to_string())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Runs `sync`, pulling first and optionally pushing after a successful pull.
 ///
 /// Quiet mode suppresses both normal output and warnings, matching the Go CLI.
@@ -73,6 +130,13 @@ pub(crate) fn sync(
                 writeln!(stdout, "Pushed to remote").map_err(|error| error.to_string())?;
             } else {
                 writeln!(stdout, "Push skipped or failed").map_err(|error| error.to_string())?;
+                // The pre-push scan refuses with a value-free sentence (design
+                // §5.9.1): print it, otherwise a blocked push looks like a
+                // transient transport failure.
+                if let Some(error) = push.error.as_deref() {
+                    writeln!(stderr, "Warning: {error}")
+                        .map_err(|write_error| write_error.to_string())?;
+                }
             }
         }
     }
@@ -103,12 +167,17 @@ fn write_conflict_warnings(root: &Path, stderr: &mut impl Write) -> Result<(), S
 }
 
 fn conflict_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    // Addendum r9.1 A4: conflict copies live below `.quarantine/`, never in the
+    // tree root, so the sync report scans that directory (recursively — the
+    // quarantine mirrors the vault layout).
     let mut files = Vec::new();
-    scan_conflict_dir(root, Path::new(""), &mut files)?;
-    let entries = root.join("entries");
-    if entries.is_dir() {
-        scan_conflict_dir(&entries, Path::new("entries"), &mut files)?;
-    }
+    let quarantine = root.join(symvault_sync::gitpolicy::QUARANTINE_DIR);
+    scan_conflict_dir(
+        &quarantine,
+        Path::new(symvault_sync::gitpolicy::QUARANTINE_DIR),
+        &mut files,
+    )?;
+    files.sort();
     Ok(files)
 }
 
@@ -125,16 +194,22 @@ fn scan_conflict_dir(root: &Path, prefix: &Path, files: &mut Vec<PathBuf>) -> Re
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if !file_type.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            // Match Go's containsConflict exactly. Its config branch slices
-            // 14 bytes but compares against the 15-byte "config.conflict"
-            // literal, so config conflict copies are intentionally omitted
-            // from the warning scan even though they are preserved on disk.
-            if name.starts_with(".conflict") && name.len() > 11 {
-                files.push(prefix.join(name.as_ref()));
-            }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let relative = prefix.join(name.as_ref());
+        if file_type.is_dir() {
+            scan_conflict_dir(&entry.path(), &relative, files)?;
+            continue;
+        }
+        // Go's `containsConflict` slices 14 bytes but compares against the
+        // 15-byte `config.conflict` literal, so it never reports a config
+        // conflict copy although it preserves one. The recorded Go output has
+        // no such line and S15 does not invent one: `doctor`'s
+        // `conflict_copies` row reports every copy, config included.
+        if symvault_sync::gitpolicy::is_conflict_copy_name(&name)
+            && !name.starts_with("config.conflict")
+        {
+            files.push(relative);
         }
     }
     files.sort();

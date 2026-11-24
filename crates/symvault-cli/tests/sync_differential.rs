@@ -62,6 +62,12 @@ fn assert_same(go: &Output, rust: &Output, case: &str) {
     assert_eq!(rust.stderr, go.stderr, "{case}: stderr differs");
 }
 
+/// A preserved local copy lives below `.quarantine/` (addendum r9.1 A4), never
+/// in the tree root where the recorded Go run left it.
+fn quarantined_conflict(vault: &Path, name: &str) -> PathBuf {
+    vault.join(".quarantine").join(name)
+}
+
 fn sync_args(vault: &Path, push: bool, force: bool) -> Vec<String> {
     let mut args = vec![
         "--vault".to_owned(),
@@ -285,7 +291,9 @@ fn force_sync_preserves_dirty_config_like_go() {
         &vault,
         &["config", "user.email", "symvault-test@example.invalid"],
     );
-    git(&vault, &["add", ".gitignore", "config.yaml"]);
+    // The generated .gitignore lists config.yaml (S15 deny-list), so the
+    // fixture stages it explicitly.
+    git(&vault, &["add", "-f", ".gitignore", "config.yaml"]);
     git(&vault, &["commit", "--quiet", "-m", "base"]);
     fs::create_dir_all(&bare).expect("force bare parent");
     git(&bare, &["init", "--bare", "--quiet"]);
@@ -323,7 +331,7 @@ fn force_sync_preserves_dirty_config_like_go() {
     let mut remote_config = base_config.clone();
     remote_config.extend_from_slice(b"remote_marker: remote\n");
     fs::write(remote_work.join("config.yaml"), remote_config).expect("remote config");
-    git(&remote_work, &["add", "config.yaml"]);
+    git(&remote_work, &["add", "-f", "config.yaml"]);
     git(&remote_work, &["commit", "--quiet", "-m", "remote-config"]);
     git(&remote_work, &["push", "--quiet", "origin", "HEAD"]);
 
@@ -362,11 +370,18 @@ fn force_sync_preserves_dirty_config_like_go() {
                 .path()
         )
         .unwrap(),
-        fs::read(rust_vault.join("config.conflict-test-device.yaml"))
-            .expect("Rust conflict config")
+        fs::read(quarantined_conflict(
+            &rust_vault,
+            "config.conflict-test-device.yaml"
+        ))
+        .expect("Rust conflict config")
     );
     assert_eq!(
-        fs::read(rust_vault.join("config.conflict-test-device.yaml")).expect("Rust local config"),
+        fs::read(quarantined_conflict(
+            &rust_vault,
+            "config.conflict-test-device.yaml"
+        ))
+        .expect("Rust local config"),
         {
             let mut expected = base_config.clone();
             expected.extend_from_slice(b"local_marker: local\n");

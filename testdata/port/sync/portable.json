@@ -95,7 +95,7 @@
       "expected": {
         "commit_author": "Fixture",
         "commit_message": "fixture commit",
-        "gitignore_sha256": "2b50a7082245c81c8540ee494fcd8062821cabdc7707c1add8cbf7d4a34c824e",
+        "gitignore_sha256": "d334418b717ff31603ec50310162fc37938cc4305e5aaf6dacd85f9149b5d048",
         "status": ""
       }
     },

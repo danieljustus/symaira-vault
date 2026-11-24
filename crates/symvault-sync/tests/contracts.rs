@@ -54,7 +54,10 @@ fn git_lifecycle_matches_local_bare_remote_contract() {
     let repo = GitRepository::init(&local).unwrap();
     repo.add_remote("origin", remote.to_str().unwrap()).unwrap();
     fs::write(local.join("identity.age"), b"private").unwrap();
-    fs::write(local.join("secret.age"), b"one").unwrap();
+    // An allow-listed member (S15: staging is by allow-list, so a bare
+    // `secret.age` in the root is not something a vault commit carries).
+    fs::create_dir_all(local.join("entries")).unwrap();
+    fs::write(local.join("entries/secret.age"), b"one").unwrap();
     // A fixture the Rust build created itself: no pre-migration backup needed.
     symvault_store::data_safety::mark_created(&local).unwrap();
     let c = repo
@@ -81,7 +84,7 @@ fn git_lifecycle_matches_local_bare_remote_contract() {
         t.path(),
         &["clone", remote.to_str().unwrap(), other.to_str().unwrap()],
     );
-    fs::write(other.join("secret.age"), b"two").unwrap();
+    fs::write(other.join("entries/secret.age"), b"two").unwrap();
     git(&other, &["config", "user.name", "Other"]);
     git(&other, &["config", "user.email", "other@example.com"]);
     git(&other, &["add", "--all"]);
@@ -89,7 +92,7 @@ fn git_lifecycle_matches_local_bare_remote_contract() {
     git(&other, &["push", "origin", "HEAD"]);
     let pull = repo.pull("origin");
     assert!(pull.success, "pull failed: {pull:?}");
-    assert_eq!(fs::read(local.join("secret.age")).unwrap(), b"two");
+    assert_eq!(fs::read(local.join("entries/secret.age")).unwrap(), b"two");
 }
 
 #[test]

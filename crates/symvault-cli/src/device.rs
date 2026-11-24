@@ -1037,6 +1037,10 @@ fn sync_directory(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Commits the device flow's allow-listed changes (`identity.age`, `entries/**`,
+/// `manifest.age`, `versions/**`, `templates/**`). S15 removed the unscoped
+/// staging (addendum r9.1 A2, S0-1d): a device session file, `config.yaml` or a
+/// conflict copy can no longer ride along on this commit.
 fn auto_commit_and_push(vault: &Path, message: &str) {
     if let Ok(repo) = GitRepository::open(vault) {
         if let Err(e) = repo.commit(CommitOptions {
