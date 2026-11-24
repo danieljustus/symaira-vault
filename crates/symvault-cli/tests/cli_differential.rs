@@ -1079,7 +1079,11 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
     // the vault up with the Rust writer (allow-listed by construction); the Go
     // restore of that archive below still proves cross-compatibility in the
     // direction Go supports.
-    let rust_roundtrip_base = temporary_root("rust-backup-roundtrip");
+    //
+    // The archive lives under `home`, not a new temporary root: the recorded Go
+    // oracle keys its requests by the root index, so one extra root would shift
+    // every later `<ROOT:n>` and break the replay.
+    let rust_roundtrip_base = home.join("rust-roundtrip-backup");
     let rust_backup_for_restore = run(
         &rust_binary,
         &[
@@ -1193,7 +1197,6 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
     fs::remove_dir_all(rust_restore_root).expect("cleanup Rust restore vault");
     fs::remove_dir_all(go_restore_root).expect("cleanup Go restore vault");
     fs::remove_file(archive).expect("cleanup backup archive");
-    fs::remove_file(rust_roundtrip).expect("cleanup Rust roundtrip archive");
 }
 
 #[test]
