@@ -9,6 +9,7 @@ compile_error!(
     "feature `approver-test-double` is a test double and must never be enabled in a release build (design §8.2 item 1)"
 );
 
+mod access_commands;
 mod add_commands;
 mod agent_audit_commands;
 mod agent_doctor_commands;
@@ -1453,6 +1454,15 @@ fn run_cli() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    // The hidden `access` group (§6, §10.1 S8) is not part of the clap tree: it
+    // parses its own arguments so every refusal is the §6.6 JSON envelope on
+    // stdout with an empty stderr, and the frozen help/completion/man artifacts
+    // keep naming no `access` command. Intercepted before cobra emulation, which
+    // would otherwise report "unknown command".
+    if let Some(code) = access_commands::intercept(&args) {
+        return code;
     }
 
     if let Some(code) = cobra_usage::check(&args, Cli::command()) {
@@ -6592,7 +6602,7 @@ fn print_error_bytes_like_go(message: &[u8]) {
     }
 }
 
-fn require_initialized(vault: &Path) -> Result<(), String> {
+pub(crate) fn require_initialized(vault: &Path) -> Result<(), String> {
     if vault.join("identity.age").is_file() && vault.join("config.yaml").is_file() {
         Ok(())
     } else {
@@ -6604,7 +6614,10 @@ fn parse_vault_flag(value: &str) -> Result<PathBuf, std::convert::Infallible> {
     Ok(PathBuf::from(value))
 }
 
-fn resolve_vault(explicit: Option<&Path>, profile: Option<&str>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_vault(
+    explicit: Option<&Path>,
+    profile: Option<&str>,
+) -> Result<PathBuf, String> {
     resolve_vault_with(
         explicit,
         profile,
