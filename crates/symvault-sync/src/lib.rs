@@ -29,7 +29,7 @@ pub mod safeio;
 pub mod template;
 pub mod winner;
 
-pub use archive::{ArchiveEntry, ArchiveError, backup, restore};
+pub use archive::{ArchiveEntry, ArchiveError, RestoreOutcome, backup, restore, restore_skipping};
 pub use autocommit::auto_commit_entry;
 pub use device_sessions::{DeviceSession, DeviceSessionError, DeviceSessionStore};
 pub use devices::{Device, DeviceError, DeviceList, DeviceRegistry};

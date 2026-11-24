@@ -661,11 +661,43 @@ fn scan_entry_limit<R: Read>(reader: R, max_file: u64, max_total: u64) -> Result
 /// writable regular file is rewritten in place instead, as Go does); and an
 /// archive with more than `MAX_ARCHIVE_ENTRIES` members is rejected up front
 /// (the header-only pre-pass never inflates a member that extraction rejects).
+///
+/// # Errors
+/// The archive's error text, as Go words it.
 pub fn restore(
     input: impl AsRef<Path>,
     destination: impl AsRef<Path>,
     overwrite: bool,
 ) -> Result<Vec<ArchiveEntry>, ArchiveError> {
+    restore_skipping(input, destination, overwrite, |_| false).map(|outcome| outcome.written)
+}
+
+/// What one restore extracted, and what it left alone (design §5.9.1, slice
+/// S17: an archived `config.yaml` or token store is written only on request).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RestoreOutcome {
+    /// The members written, sorted by path.
+    pub written: Vec<ArchiveEntry>,
+    /// The members the caller's policy skipped, in archive order.
+    pub skipped: Vec<String>,
+}
+
+/// Restore with a member policy.
+///
+/// `skip` is asked once per member with the sanitised vault-relative path; a
+/// skipped member is drained from the stream without touching the destination,
+/// so the archive is read to its end and every other member is extracted
+/// exactly as [`restore`] does. Nothing else about the extraction changes: the
+/// limits, the path checks, the mode handling and the error wording are shared.
+///
+/// # Errors
+/// [`restore`]'s errors, unchanged.
+pub fn restore_skipping(
+    input: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    overwrite: bool,
+    mut skip: impl FnMut(&str) -> bool,
+) -> Result<RestoreOutcome, ArchiveError> {
     let dest = destination.as_ref();
     go_safe_mkdir_all(dest, 0o700).map_err(|(path, reason)| {
         restore_error(format!(
@@ -703,6 +735,7 @@ pub fn restore(
         ))
     };
     let mut result = Vec::new();
+    let mut skipped = Vec::new();
     let mut total = 0u64;
     loop {
         // `tar.Reader.Next`: header errors (including those of GNU/PAX
@@ -732,6 +765,10 @@ pub fn restore(
         let is_dir = kind == b'5';
 
         if is_dir {
+            if skip(&clean) {
+                skipped.push(clean);
+                continue;
+            }
             if header_mode < 0 {
                 return Err(restore_error(format!(
                     "invalid negative mode in archive: {name}"
@@ -770,6 +807,18 @@ pub fn restore(
             )));
         }
         total += size;
+        if skip(&clean) {
+            // Drained, not written: the destination keeps whatever it has.
+            let mut sink = io::sink();
+            let copied = copy_and_hash((&mut archive).take(size), &mut sink).map_err(|error| {
+                restore_error(format!("write file: {}", go_stream_error(&error, &failure)))
+            })?;
+            if copied.0 != size {
+                return Err(restore_error("write file: unexpected EOF"));
+            }
+            skipped.push(clean);
+            continue;
+        }
         if let Some(parent) = target.parent() {
             go_safe_mkdir_all(parent, 0o700).map_err(|(path, reason)| {
                 restore_error(format!(
@@ -877,7 +926,10 @@ pub fn restore(
         });
     }
     result.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(result)
+    Ok(RestoreOutcome {
+        written: result,
+        skipped,
+    })
 }
 
 /// The opened handle is still the regular file `lstat` saw (not swapped for a

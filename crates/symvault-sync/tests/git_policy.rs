@@ -458,6 +458,66 @@ fn the_pre_push_scan_refuses_userinfo_staged_and_outgoing_paths() {
     assert!(error.contains("deny-list"), "{error}");
 }
 
+/// T-K7 (design §5.9.1, slice S17): the pre-push scan blocks every plaintext
+/// config artefact a legacy vault can carry — the pre-migration copy, a hand-made
+/// `*.bak` and the migration journal — and does not treat a `symvault://`
+/// reference as a secret.
+#[test]
+fn the_pre_push_scan_blocks_every_plaintext_config_artefact() {
+    let remotes = tempfile::Builder::new()
+        .prefix("symvault-s17-remotes-")
+        .tempdir()
+        .expect("remote parent");
+    let remote = bare_remote(remotes.path(), "t-k7.git");
+    for (case, relative) in [
+        ("pre-migration", "config.yaml.pre-migration"),
+        ("config-backup", "config.yaml.bak"),
+        ("migration-journal", ".config-secret-migration.json"),
+    ] {
+        let vault = Vault::new(&format!("t-k7-{case}"));
+        vault
+            .repo
+            .add_remote("origin", remote.to_str().expect("remote path"))
+            .expect("add remote");
+        vault.write(relative, b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n");
+
+        // A staged artefact is refused by name, without a value.
+        git(vault.path(), &["add", "-f", relative]);
+        let staged = vault.repo.push("origin");
+        assert!(!staged.success, "{case}: {staged:?}");
+        let error = staged.error.expect("staged refusal");
+        assert!(error.contains(relative), "{case}: {error}");
+        assert!(!error.contains("p-not-a-real-key"), "{case}: {error}");
+        git(vault.path(), &["restore", "--staged", relative]);
+
+        // The same artefact in an outgoing commit is blocked as well.
+        git(vault.path(), &["add", "-f", relative]);
+        git(vault.path(), &["commit", "--quiet", "-m", "legacy artefact"]);
+        let outgoing = vault.repo.push("origin");
+        assert!(!outgoing.success, "{case}: {outgoing:?}");
+        let error = outgoing.error.expect("outgoing refusal");
+        assert!(error.contains(relative), "{case}: {error}");
+    }
+
+    // A reference-only config is configuration, not a secret: a staged
+    // `config.yaml` is still a deny-list path, but nothing reports a value and
+    // the pull scan does not refuse it.
+    let reference = Vault::new("t-k7-reference");
+    reference.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_key: symvault://_config/perplexity/api_key#credential\n",
+    );
+    let keys = symvault_sync::gitpolicy::secret_bearing_config_keys(
+        &fs::read(reference.path().join("config.yaml")).unwrap(),
+    )
+    .expect("analysable config");
+    assert!(keys.is_empty(), "{keys:?}");
+    assert!(!symvault_sync::gitpolicy::refuses_incoming_change(
+        "config.yaml",
+        !keys.is_empty()
+    ));
+}
+
 /// §5.9.1: the history report names the commit, the path and the key, and the
 /// same hit blocks an outgoing push. Values never appear.
 #[test]

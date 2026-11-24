@@ -435,6 +435,20 @@ enum Command {
         archive: OsString,
         #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "exclude_git")]
         exclude_git: bool,
+        /// Add `config.yaml` to the archive (design §5.9.1). Hidden: the Go
+        /// command tree, the help output and the generated man pages are frozen
+        /// byte-for-byte, so the V1 opt-in switches stay out of `--help` and are
+        /// documented in `docs/troubleshooting.md`.
+        #[arg(long = "include-config", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "include_config")]
+        include_config: bool,
+        /// Add the agent token stores to the archive (design §5.9.1). Hidden for
+        /// the same reason as `--include-config`.
+        #[arg(long = "include-agent-tokens", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "include_agent_tokens")]
+        include_agent_tokens: bool,
+        /// Add both classes and admit plaintext secret values (design §5.9.1).
+        /// Hidden for the same reason as `--include-config`.
+        #[arg(long = "include-secrets", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "include_secrets")]
+        include_secrets: bool,
     },
     /// Restore a vault from a backup archive.
     Restore {
@@ -442,6 +456,14 @@ enum Command {
         // file or directory` for an empty archive argument.
         #[arg(value_name = "ARCHIVE_PATH")]
         archive: OsString,
+        /// Write an archived `config.yaml` over the local one (design §5.9.1).
+        /// Hidden for the same reason as `backup --include-config`.
+        #[arg(long = "with-config", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "with_config")]
+        with_config: bool,
+        /// Write archived agent token stores over the local ones (design
+        /// §5.9.1). Hidden for the same reason as `backup --include-config`.
+        #[arg(long = "with-agent-tokens", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "with_agent_tokens")]
+        with_agent_tokens: bool,
     },
     /// Add or export binary file attachments.
     File {
@@ -1762,17 +1784,33 @@ fn run_cli() -> ExitCode {
         Some(Command::Backup {
             archive,
             exclude_git,
+            include_config,
+            include_agent_tokens,
+            include_secrets,
         }) => run_backup(
             cli.vault.as_deref(),
             cli._profile.as_deref(),
             Path::new(&archive),
             exclude_git,
+            backup_commands::BackupOptions {
+                include_config,
+                include_agent_tokens,
+                include_secrets,
+            },
             cli.quiet,
         ),
-        Some(Command::Restore { archive }) => run_restore(
+        Some(Command::Restore {
+            archive,
+            with_config,
+            with_agent_tokens,
+        }) => run_restore(
             cli.vault.as_deref(),
             cli._profile.as_deref(),
             Path::new(&archive),
+            backup_commands::RestoreOptions {
+                with_config,
+                with_agent_tokens,
+            },
             cli.quiet,
         ),
         Some(Command::File { command }) => run_file(
@@ -5186,14 +5224,22 @@ fn run_backup(
     profile: Option<&str>,
     archive: &Path,
     exclude_git: bool,
+    options: backup_commands::BackupOptions,
     quiet: bool,
 ) -> ExitCode {
     let result = (|| {
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
-        let archive = backup_commands::backup(&vault, archive, exclude_git)?;
+        // With no opt-in switch this is exactly the Go surface — one archive,
+        // one stdout line, no manifest — and the warning list is empty.
+        let report = backup_commands::backup_configured(&vault, archive, exclude_git, options)?;
+        // The warning names keys and files, never a value, and `--quiet` does
+        // not suppress it: the archive carries unencrypted local state.
+        for line in report.warnings() {
+            eprintln!("{line}");
+        }
         if !quiet {
-            println!("Backup created: {}", archive.display());
+            println!("Backup created: {}", report.archive.path.display());
         }
         Ok::<(), String>(())
     })();
@@ -5204,6 +5250,7 @@ fn run_restore(
     explicit_vault: Option<&Path>,
     profile: Option<&str>,
     archive: &Path,
+    options: backup_commands::RestoreOptions,
     quiet: bool,
 ) -> ExitCode {
     let result = (|| {
@@ -5214,7 +5261,11 @@ fn run_restore(
             symvault_store::data_safety::ensure_marker(&vault)
                 .map_err(|error| error.to_string())?;
         }
-        backup_commands::restore(&vault, archive)?;
+        let skipped = backup_commands::restore_with(&vault, archive, options)?;
+        // A member the policy kept out of the tree is reported, never silent.
+        for line in backup_commands::restore_warnings(&skipped) {
+            eprintln!("{line}");
+        }
         require_initialized(&vault)?;
         if !quiet {
             println!("Vault restored to: {}", vault.display());

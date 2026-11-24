@@ -184,6 +184,36 @@ pub fn is_denied(relative: &str) -> bool {
     deny_class(relative).is_some()
 }
 
+/// Whether a vault-relative path is the vault's own config document.
+///
+/// The **root** document only: `backup --include-config` admits it and
+/// `restore --with-config` writes it (design §5.9.1, slice S17), so both read
+/// this function instead of spelling the name again. A `config.yaml` in a
+/// subdirectory is not the vault's configuration; the deny-list still classifies
+/// it as [`DenyClass::Config`], so it can never be staged, pushed or backed up.
+#[must_use]
+pub fn is_config_document(relative: &str) -> bool {
+    let (path, _) = normalise(relative);
+    path == "config.yaml"
+}
+
+/// Whether a vault-relative path is an agent token store: `mcp-token`,
+/// `mcp-token.*`, `mcp-tokens.json` or `mcp-tokens/**` at the vault root.
+///
+/// These are the members `backup --include-agent-tokens` adds and
+/// `restore --with-agent-tokens` writes (design §5.9.1, slice S17). A `*.token`
+/// file stays excluded: the design admits `mcp-token*`, not every token-shaped
+/// name.
+#[must_use]
+pub fn is_agent_token_store(relative: &str) -> bool {
+    let (path, _) = normalise(relative);
+    path == "mcp-token"
+        || path.starts_with("mcp-token.")
+        || path == "mcp-tokens.json"
+        || path == "mcp-tokens"
+        || path.starts_with("mcp-tokens/")
+}
+
 /// Whether a base name is a conflict copy (`*.conflict` or `*.conflict-<device>`).
 ///
 /// The marker is the extension of the shadowed file, exactly as
@@ -364,10 +394,48 @@ pub fn secret_bearing_config_keys(bytes: &[u8]) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DENY_GITIGNORE_LINES, DenyClass, deny_class, is_commit_allowed, is_conflict_copy_name,
-        is_denied, quarantine_relative, refuses_incoming_change, secret_bearing_config_keys,
-        strip_quarantine,
+        DENY_GITIGNORE_LINES, DenyClass, deny_class, is_agent_token_store, is_commit_allowed,
+        is_config_document, is_conflict_copy_name, is_denied, quarantine_relative,
+        refuses_incoming_change, secret_bearing_config_keys, strip_quarantine,
     };
+
+    /// The two classes a backup can add opt-in (slice S17) must be the deny-list
+    /// classes, or the archive and the push refusal would disagree about what a
+    /// config document or a token store is.
+    #[test]
+    fn the_opt_in_classes_agree_with_the_deny_list() {
+        for path in ["config.yaml", "./config.yaml", ".\\config.yaml"] {
+            assert!(is_config_document(path), "{path}");
+            assert_eq!(deny_class(path), Some(DenyClass::Config), "{path}");
+        }
+        // A nested config is not the vault's document but is still denied.
+        assert!(!is_config_document("nested/config.yaml"));
+        assert_eq!(
+            deny_class("nested/config.yaml"),
+            Some(DenyClass::Config)
+        );
+        // The pre-migration copy holds plaintext for as long as it exists and is
+        // never an opt-in member.
+        assert!(!is_config_document("config.yaml.pre-migration"));
+        assert_eq!(
+            deny_class("config.yaml.pre-migration"),
+            Some(DenyClass::ConfigPreMigration)
+        );
+
+        for path in [
+            "mcp-token",
+            "mcp-token.work",
+            "mcp-tokens.json",
+            "mcp-tokens",
+            "mcp-tokens/secondary.json",
+        ] {
+            assert!(is_agent_token_store(path), "{path}");
+            assert_eq!(deny_class(path), Some(DenyClass::Token), "{path}");
+        }
+        for path in ["api.token", "entries/a.age", "identity.age", "tokens.json"] {
+            assert!(!is_agent_token_store(path), "{path}");
+        }
+    }
 
     #[test]
     fn every_gitignore_deny_line_is_classified_as_denied() {

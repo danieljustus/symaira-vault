@@ -15,18 +15,170 @@ use std::{
 };
 use tar::{Builder, EntryType, Header};
 
-/// Which vault paths an archive may contain (design §5.9.1, D11).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BackupMembers {
+/// Which vault paths an archive may contain (design §5.9.1, D11; slice S17).
+///
+/// The default is the vault's own encrypted content only. Two classes of
+/// unencrypted local state can be added deliberately: the vault's config
+/// document and the agent token stores. Both are opt-in switches on `backup`
+/// that print a warning, and both are also what `restore` refuses to write
+/// without its matching `--with-*` flag.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BackupMembers {
     /// Every regular file under the vault root, as Go's `admin.CreateBackup`
     /// walks it. The pre-mutation data-safety copy uses this: a rollback must
     /// be able to restore `config.yaml` and everything else it replaced.
-    All,
-    /// The documented allow-list only: `identity.age`, `entries/**`,
-    /// the store manifest and `versions/**`, `templates/**`. No `config.yaml`,
-    /// no `mcp-token*`/`mcp-tokens.json`, no runtime state, no locks, no logs,
-    /// no `.git/`.
-    DefaultAllowList,
+    everything: bool,
+    /// `config.yaml` (opt-in `backup --include-config`).
+    config: bool,
+    /// The agent token stores `mcp-token*`, `mcp-tokens.json`, `mcp-tokens/**`
+    /// (opt-in `backup --include-agent-tokens`).
+    agent_tokens: bool,
+}
+
+/// The class names an archive manifest records (design §5.9.1). Stable strings:
+/// tests, `doctor`-style reporting and the manifest file use them verbatim.
+pub const CLASS_VAULT: &str = "vault";
+pub const CLASS_CONFIG: &str = "config";
+pub const CLASS_AGENT_TOKENS: &str = "agent-tokens";
+
+impl BackupMembers {
+    /// Every regular file under the vault root (the data-safety rollback copy).
+    #[must_use]
+    pub const fn everything() -> Self {
+        Self {
+            everything: true,
+            config: false,
+            agent_tokens: false,
+        }
+    }
+
+    /// The documented default: the allow-list below, nothing else.
+    #[must_use]
+    pub const fn default_allow_list() -> Self {
+        Self {
+            everything: false,
+            config: false,
+            agent_tokens: false,
+        }
+    }
+
+    /// Adds the vault's config document (`backup --include-config`).
+    #[must_use]
+    pub const fn with_config(mut self, include: bool) -> Self {
+        self.config = include;
+        self
+    }
+
+    /// Adds the agent token stores (`backup --include-agent-tokens`).
+    #[must_use]
+    pub const fn with_agent_tokens(mut self, include: bool) -> Self {
+        self.agent_tokens = include;
+        self
+    }
+
+    /// Whether the config document class was requested.
+    #[must_use]
+    pub const fn includes_config(self) -> bool {
+        self.config
+    }
+
+    /// Whether the agent token class was requested.
+    #[must_use]
+    pub const fn includes_agent_tokens(self) -> bool {
+        self.agent_tokens
+    }
+
+    /// Whether this rule writes an archive manifest: exactly when a class beyond
+    /// the default was requested, so a default archive's observable side effects
+    /// stay those Go produced.
+    #[must_use]
+    pub const fn wants_manifest(self) -> bool {
+        !self.everything && (self.config || self.agent_tokens)
+    }
+
+    /// Whether a vault-relative path is a member of this archive.
+    #[must_use]
+    pub fn is_member(self, relative: &Path) -> bool {
+        if self.everything || is_default_backup_member(relative) {
+            return true;
+        }
+        let text = relative_text(relative);
+        (self.config && crate::gitpolicy::is_config_document(&text))
+            || (self.agent_tokens && crate::gitpolicy::is_agent_token_store(&text))
+    }
+
+    /// Whether a directory may contain members. The default rule cannot descend
+    /// into a directory outside the allow-list (its first component names the
+    /// member), but `mcp-tokens/` is a subtree of the token class.
+    #[must_use]
+    pub fn descends(self, relative: &Path) -> bool {
+        if self.everything || is_default_backup_member(relative) {
+            return true;
+        }
+        let text = relative_text(relative);
+        self.agent_tokens && (text == "mcp-tokens" || text.starts_with("mcp-tokens/"))
+    }
+}
+
+/// A vault-relative path as the policy spells it: forward slashes, no `./`.
+fn relative_text(relative: &Path) -> String {
+    relative
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_owned()
+}
+
+/// What one archive carries (design §5.9.1; slice S17).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BackupArchive {
+    /// The archive path, after the `.tar.gz` suffix was added.
+    pub path: PathBuf,
+    /// The manifest of included classes, when an opt-in class was requested.
+    pub manifest: Option<PathBuf>,
+    /// The classes the archive actually carries, in the fixed order
+    /// [`CLASS_VAULT`], [`CLASS_CONFIG`], [`CLASS_AGENT_TOKENS`].
+    pub classes: Vec<&'static str>,
+    /// The members written, in walk order (directories included).
+    pub members: Vec<String>,
+}
+
+impl BackupArchive {
+    /// The members of one class, in walk order.
+    #[must_use]
+    pub fn members_of_class(&self, class: &str) -> Vec<&str> {
+        self.members
+            .iter()
+            .map(String::as_str)
+            .filter(|member| member_class(member) == class)
+            .collect()
+    }
+}
+
+/// The class a member path belongs to.
+#[must_use]
+pub fn member_class(member: &str) -> &'static str {
+    if crate::gitpolicy::is_config_document(member) {
+        CLASS_CONFIG
+    } else if crate::gitpolicy::is_agent_token_store(member) {
+        CLASS_AGENT_TOKENS
+    } else {
+        CLASS_VAULT
+    }
+}
+
+/// The class list of one archive, in the documented order. The vault class is
+/// always named: the archive is a vault archive even when it holds no entry.
+#[must_use]
+pub fn classes_of(members: &[String]) -> Vec<&'static str> {
+    let mut classes = vec![CLASS_VAULT];
+    for class in [CLASS_CONFIG, CLASS_AGENT_TOKENS] {
+        if members.iter().any(|member| member_class(member) == class) {
+            classes.push(class);
+        }
+    }
+    classes
 }
 
 /// The default backup member rule (design §5.9.1).
@@ -55,19 +207,44 @@ pub fn is_default_backup_member(relative: &Path) -> bool {
 /// # Errors
 /// Go's error text.
 pub fn backup(root: &Path, destination: &Path, exclude_git: bool) -> Result<PathBuf, String> {
+    backup_with(root, destination, exclude_git, BackupMembers::default_allow_list())
+        .map(|archive| archive.path)
+        .map_err(|error| format!("backup failed: {error}"))
+}
+
+/// `backup` with an explicit member rule, and the manifest of the classes the
+/// archive carries (design §5.9.1, slice S17).
+///
+/// The manifest beside the archive exists only when a class beyond the default
+/// was requested ([`BackupMembers::wants_manifest`]); a default backup writes
+/// the archive and nothing else, exactly as before.
+///
+/// # Errors
+/// Go's error text, without the `backup failed: ` prefix.
+pub fn backup_with(
+    root: &Path,
+    destination: &Path,
+    exclude_git: bool,
+    members: BackupMembers,
+) -> Result<BackupArchive, String> {
     let mut destination = destination.as_os_str().to_owned();
     if !destination.as_encoded_bytes().ends_with(b".tar.gz") {
         destination.push(".tar.gz");
     }
-    let destination = PathBuf::from(destination);
-    create_backup_with(
-        root,
-        &destination,
-        exclude_git,
-        BackupMembers::DefaultAllowList,
-    )
-    .map_err(|error| format!("backup failed: {error}"))?;
-    Ok(destination)
+    let path = PathBuf::from(destination);
+    let written = create_backup_collecting(root, &path, exclude_git, members)?;
+    let classes = classes_of(&written);
+    let manifest = if members.wants_manifest() {
+        Some(write_manifest(&path, &classes, &written)?)
+    } else {
+        None
+    };
+    Ok(BackupArchive {
+        path,
+        manifest,
+        classes,
+        members: written,
+    })
 }
 
 /// The writer under the tar builder. After `closed` is set, writes are
@@ -167,7 +344,7 @@ fn make_private_dir(path: &Path) -> io::Result<()> {
 }
 
 pub fn create_backup(vault: &Path, archive_path: &Path, exclude_git: bool) -> Result<(), String> {
-    create_backup_with(vault, archive_path, exclude_git, BackupMembers::All)
+    create_backup_with(vault, archive_path, exclude_git, BackupMembers::everything())
 }
 
 /// The writer with an explicit member rule.
@@ -177,6 +354,17 @@ pub fn create_backup_with(
     exclude_git: bool,
     members: BackupMembers,
 ) -> Result<(), String> {
+    create_backup_collecting(vault, archive_path, exclude_git, members).map(|_| ())
+}
+
+/// The writer with an explicit member rule, returning the members it wrote in
+/// walk order (the archive manifest of slice S17).
+fn create_backup_collecting(
+    vault: &Path,
+    archive_path: &Path,
+    exclude_git: bool,
+    members: BackupMembers,
+) -> Result<Vec<String>, String> {
     go_mkdir_all(&go_dir(archive_path)).map_err(|(path, reason)| {
         format!(
             "create backup directory: mkdir {}: {reason}",
@@ -212,6 +400,7 @@ pub fn create_backup_with(
     });
     // filepath.Walk reports a symlinked root as a symlink, which the callback
     // skips: the archive is then empty. A missing root fails the initial lstat.
+    let mut written = Vec::new();
     let walked = match fs::symlink_metadata(vault) {
         Err(error) => Err(format!(
             "lstat {}: {}",
@@ -219,7 +408,14 @@ pub fn create_backup_with(
             archive::go_reason(&error)
         )),
         Ok(meta) if meta.file_type().is_symlink() => Ok(()),
-        Ok(_) => walk(vault, vault, exclude_git, members, &mut builder),
+        Ok(_) => walk(
+            vault,
+            vault,
+            exclude_git,
+            members,
+            &mut builder,
+            &mut written,
+        ),
     };
     // Go's deferred closers: the footer only when no entry is left unfinished,
     // then the gzip trailer; their errors are not reported.
@@ -231,7 +427,7 @@ pub fn create_backup_with(
     if let Some(gzip) = gzip.borrow_mut().take() {
         let _ = gzip.finish();
     }
-    walked
+    walked.map(|()| written)
 }
 
 /// `filepath.Walk` over `dir`: sorted names, pre-order, symlinks neither
@@ -243,6 +439,7 @@ fn walk(
     exclude_git: bool,
     members: BackupMembers,
     builder: &mut Builder<Gate>,
+    written: &mut Vec<String>,
 ) -> Result<(), String> {
     let open_error =
         |error: &io::Error| format!("open {}: {}", dir.display(), archive::go_reason(error));
@@ -261,26 +458,80 @@ fn walk(
         }
         let relative = path.strip_prefix(root).unwrap_or(&path);
         let excluded = exclude_git && relative.as_os_str().as_encoded_bytes().starts_with(b".git");
-        let member = match members {
-            BackupMembers::All => true,
-            BackupMembers::DefaultAllowList => is_default_backup_member(relative),
-        };
-        if !excluded && member {
+        if !excluded && members.is_member(relative) {
             append_member(builder, &path, relative, &meta)?;
+            written.push(relative_text(relative));
         }
-        if meta.is_dir() {
-            // A directory outside the allow-list cannot contain a member (its
-            // first component is the member name), so it is not descended into.
-            let descend = match members {
-                BackupMembers::All => true,
-                BackupMembers::DefaultAllowList => is_default_backup_member(relative),
-            };
-            if descend {
-                walk(root, &path, exclude_git, members, builder)?;
-            }
+        if meta.is_dir() && members.descends(relative) {
+            walk(root, &path, exclude_git, members, builder, written)?;
         }
     }
     Ok(())
+}
+
+/// The manifest path that belongs to an archive: `<archive>.manifest.json`
+/// (design §5.9.1: the extra members are named in the manifest).
+#[must_use]
+pub fn manifest_path(archive: &Path) -> PathBuf {
+    let mut name = archive.as_os_str().to_owned();
+    name.push(".manifest.json");
+    PathBuf::from(name)
+}
+
+/// Writes the archive manifest: the classes the archive carries and every member
+/// path, 0600, beside the archive.
+///
+/// Paths and class names only — never a value, a length or a digest.
+fn write_manifest(
+    archive: &Path,
+    classes: &[&'static str],
+    members: &[String],
+) -> Result<PathBuf, String> {
+    let path = manifest_path(archive);
+    let name = archive.file_name().map_or_else(
+        || archive.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let document = serde_json::json!({
+        "schema_version": 1,
+        "archive": name,
+        "classes": classes,
+        "members": members,
+    });
+    let bytes = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&document)
+            .map_err(|error| format!("write manifest: {error}"))?
+    );
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|error| {
+        format!(
+            "write manifest: open {}: {}",
+            path.display(),
+            archive::go_reason(&error)
+        )
+    })?;
+    file.write_all(bytes.as_bytes()).map_err(|error| {
+        format!(
+            "write manifest: write {}: {}",
+            path.display(),
+            archive::go_reason(&error)
+        )
+    })?;
+    file.sync_all().map_err(|error| {
+        format!(
+            "write manifest: sync {}: {}",
+            path.display(),
+            archive::go_reason(&error)
+        )
+    })?;
+    Ok(path)
 }
 
 fn append_member(
