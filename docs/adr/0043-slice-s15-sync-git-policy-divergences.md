@@ -1,4 +1,4 @@
-# ADR 0042: V1 slice S15 — sync and Git policy (allow-list staging, credential-path deny-list, quarantine, pre-push scan)
+# ADR 0043: V1 slice S15 — sync and Git policy (allow-list staging, credential-path deny-list, quarantine, pre-push scan)
 
 Status: **Proposed** 2026-11-24. V1 slice S15 of design r9: `design.md` §5.9.1
 and §10.1 row S15, plus the S15-owned rows of `design-addendum-r9.1.md`
