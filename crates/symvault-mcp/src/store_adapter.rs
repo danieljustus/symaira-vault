@@ -44,6 +44,25 @@ mod go_unicode_15;
 
 pub type SharedAuditLogger = Arc<Mutex<symvault_store::audit::Logger>>;
 
+/// The audit sink of one synthetic vault (test harnesses only).
+///
+/// A gate-off release still records its fail-closed `released` row (design
+/// §6.5, ADR 0042 row 19), so a harness that expects a value out of a gate-off
+/// vault owns a real log — and a release with no appendable log fails closed
+/// instead of producing the value.
+#[cfg(test)]
+pub(crate) fn test_audit(root: &Path) -> SharedAuditLogger {
+    Arc::new(Mutex::new(
+        symvault_store::audit::open_with_keyring(
+            "store-adapter-test",
+            root,
+            &symvault_core::session::MemoryKeyring::new(),
+            symvault_store::audit::RotationConfig::default(),
+        )
+        .expect("synthetic audit logger"),
+    ))
+}
+
 fn runtime_vault_dir(root: &Path) -> String {
     let directory = root.to_string_lossy();
     directory.into_owned()
@@ -290,8 +309,9 @@ pub struct StoreReadOnlyAdapter {
     identity: Identity,
     /// The gate whose fail-closed `released` rows this adapter's value reads
     /// record (design §6.5). The owning runtime installs it once it has built
-    /// the gate; a capability carrying `ApprovalMethod::None` (a gate-off
-    /// vault) audits nothing, so the row is skipped.
+    /// the gate. Every value release needs the row, whether the capability came
+    /// from a sheet or from `ApprovalMethod::None` (ADR 0042 row 19): an
+    /// unattended vault still has to show which values left it.
     release_gate: Mutex<Option<Arc<ValueGate>>>,
 }
 
@@ -321,19 +341,18 @@ impl StoreReadOnlyAdapter {
     }
 
     /// The fail-closed `released` row of one value read (design §6.5): no row,
-    /// no plaintext. A gate-off capability audits nothing, and an adapter
-    /// without a gate (a runtime that was never given one) has no sink to
-    /// fail against.
-    fn record_release(&self, call: &ApprovedCall) -> Result<(), String> {
-        if call.method() == symvault_core::gate::ApprovalMethod::None {
-            return Ok(());
-        }
+    /// no plaintext — with the gate `required` and with it `off` (ADR 0042 row
+    /// 19). An adapter without a gate has no sink to fail against and therefore
+    /// releases nothing (review S7-int4 I1).
+    pub(crate) fn record_release(&self, call: &ApprovedCall) -> Result<(), String> {
         let slot = self
             .release_gate
             .lock()
             .map_err(|_| "audit unavailable: release gate lock poisoned".to_owned())?;
         let Some(gate) = slot.as_ref() else {
-            return Ok(());
+            return Err(
+                "audit unavailable: no release sink is installed for this runtime".to_owned(),
+            );
         };
         gate.release(call)
             .map_err(|error| format!("audit unavailable: {}", error.reason()))
@@ -1131,8 +1150,10 @@ impl StoreReadOnlyRuntime {
         self
     }
 
-    /// Supplies `mcp.perplexity` (API key, base URL, rate limit). Tests may
-    /// also set `allow_private`, which Go's config loader never does.
+    /// Supplies the Perplexity **transport** configuration (base URL, rate
+    /// limit). Tests may also set `allow_private`, which Go's config loader
+    /// never does. The API key is not accepted here: it is parsed from the
+    /// approved `config.yaml` bytes on every call (review S7-int4 I2).
     #[must_use]
     pub fn with_perplexity_config(
         mut self,
@@ -1367,18 +1388,12 @@ impl StoreReadOnlyRuntime {
         arguments: &Value,
         release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
-        let call = match release.require("run_command") {
-            Ok(call) => call,
-            Err(result) => return Ok(result),
-        };
-        let adapter = self.inner.store();
-        // One bounded read session for the whole call: every reference this
-        // command resolves shares one read allowance, as the pre-gate
-        // `ReadSession` thread did (design §5.5).
-        let reader = adapter.read_session();
         let Some(executor) = &self.command_executor else {
             return Err("run_command has no configured command executor".into());
         };
+        // Design §5.4 / review S7-int4 M1: the argument-shape refusals precede
+        // the capability, so a malformed call answers with Go's text and audit
+        // row and never reaches a prompt.
         if arguments
             .get("working_dir")
             .is_some_and(|value| !value.is_null() && !value.is_string())
@@ -1460,6 +1475,17 @@ impl StoreReadOnlyRuntime {
                 denied.join(", ")
             )));
         }
+        // Every argument the handler refuses for its shape is answered above,
+        // before the capability (design §5.4, review S7-int4 M1).
+        let call = match release.require("run_command") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
+        let adapter = self.inner.store();
+        // One bounded read session for the whole call: every reference this
+        // command resolves shares one read allowance, as the pre-gate
+        // `ReadSession` thread did (design §5.5).
+        let reader = adapter.read_session();
         let mut resolved_paths = BTreeMap::new();
         for (name, reference) in &env_refs {
             let candidate_path = extract_path_from_secret_ref(reference);
@@ -1710,14 +1736,6 @@ impl StoreReadOnlyRuntime {
         arguments: &Value,
         release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
-        let call = match release.require("execute_with_secret") {
-            Ok(call) => call,
-            Err(result) => return Ok(result),
-        };
-        let adapter = self.inner.store();
-        // One bounded read session for the whole call (design §5.5): every
-        // `secret_refs` entry resolves under one shared read allowance.
-        let reader = adapter.read_session();
         let Some(executor) = &self.command_executor else {
             return Err("execute_with_secret has no configured command executor".into());
         };
@@ -1770,6 +1788,9 @@ impl StoreReadOnlyRuntime {
                 return Ok(ToolCallResult::error(error));
             }
         };
+        // Design §5.4 / review S7-int4 M1: a missing or malformed reference
+        // list is the handler's own refusal, answered before the capability so
+        // it never reaches a prompt.
         let Some(refs_value) = arguments.get("secret_refs") else {
             self.append_audit(
                 "execute_with_secret",
@@ -1780,6 +1801,43 @@ impl StoreReadOnlyRuntime {
                 "missing required argument \"secret_refs\"",
             ));
         };
+        if let Some(refs) = arguments
+            .get("secret_refs")
+            .filter(|value| !value.is_null())
+        {
+            let Some(items) = refs.as_array() else {
+                self.append_audit(
+                    "execute_with_secret",
+                    "<invalid:secret_refs-not-array>",
+                    false,
+                );
+                return Ok(ToolCallResult::error(
+                    "argument \"secret_refs\" must be an array",
+                ));
+            };
+            for (index, item) in items.iter().enumerate() {
+                let Some(reference) = item.as_str() else {
+                    self.append_audit("execute_with_secret", "<invalid:secret_ref-type>", false);
+                    return Ok(ToolCallResult::error(format!(
+                        "secret_refs[{index}] must be a string"
+                    )));
+                };
+                if let Err(error) = parse_op_ref(reference) {
+                    self.append_audit("execute_with_secret", reference, false);
+                    return Ok(ToolCallResult::error(format!(
+                        "invalid secret ref {reference:?}: {error}"
+                    )));
+                }
+            }
+        }
+        let call = match release.require("execute_with_secret") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
+        let adapter = self.inner.store();
+        // One bounded read session for the whole call (design §5.5): every
+        // `secret_refs` entry resolves under one shared read allowance.
+        let reader = adapter.read_session();
         let mut environment = BTreeMap::new();
         let mut secret_values = BTreeMap::new();
         let mut secret_refs = Vec::new();
@@ -4157,13 +4215,51 @@ impl StoreReadOnlyRuntime {
         Ok(ToolCallResult::text("{\"success\": true}"))
     }
 
-    /// `resolvePerplexityAPIKey`: config first, then the `perplexity` entry,
-    /// read only from the bytes the approved `third_party_send` call bound.
-    fn resolve_perplexity_api_key(&self, call: &ApprovedCall) -> Result<String, String> {
-        if let Some(config) = &self.perplexity
-            && !config.api_key.is_empty()
+    /// The `config.yaml` bytes of this vault as they are now: the same bytes the
+    /// value gate binds as its subject and re-reads after the grant, and the
+    /// only source of the Perplexity credential and host (review S7-int4 I2).
+    fn perplexity_config_bytes(&self) -> Option<Vec<u8>> {
+        fs::read(self.share_root.join("config.yaml")).ok()
+    }
+
+    /// The Perplexity transport for these exact config bytes: the file's values
+    /// win, and the injected seam fills only what the file leaves empty — a
+    /// test's loopback target and its private-target allowance, never a
+    /// credential.
+    fn perplexity_config_from(&self, bytes: &[u8]) -> crate::perplexity::PerplexityRuntimeConfig {
+        let mut effective =
+            crate::perplexity::load_perplexity_config_bytes(bytes).unwrap_or_default();
+        if let Some(seam) = self.perplexity.as_ref() {
+            if effective.base_url.is_empty() {
+                effective.base_url.clone_from(&seam.base_url);
+            }
+            if effective.rate_limit_per_min <= 0 {
+                effective.rate_limit_per_min = seam.rate_limit_per_min;
+            }
+            effective.allow_private = seam.allow_private;
+        }
+        effective
+    }
+
+    /// The effective Perplexity transport of one call, read after the grant from
+    /// the bytes the gate verified.
+    fn effective_perplexity_config(&self) -> crate::perplexity::PerplexityRuntimeConfig {
+        self.perplexity_config_from(&self.perplexity_config_bytes().unwrap_or_default())
+    }
+
+    /// `resolvePerplexityAPIKey`: the config key from the approved `config.yaml`
+    /// bytes first, then the `perplexity` entry, read only from the bytes the
+    /// approved `third_party_send` call bound (design §5.6, review S7-int4 I2).
+    fn resolve_perplexity_api_key(
+        &self,
+        call: &ApprovedCall,
+    ) -> Result<PerplexityCredential, String> {
+        if let Some(key) = self
+            .perplexity_config_bytes()
+            .as_deref()
+            .and_then(crate::perplexity::api_key_from_config_bytes)
         {
-            return Ok(config.api_key.clone());
+            return Ok(PerplexityCredential::Config(key));
         }
         let missing = || {
             format!(
@@ -4182,7 +4278,7 @@ impl StoreReadOnlyRuntime {
             if let Some(Value::String(value)) = entry.fields.get(key)
                 && !value.is_empty()
             {
-                return Ok(value.clone());
+                return Ok(PerplexityCredential::Entry(value.clone()));
             }
         }
         Err(format!(
@@ -4197,21 +4293,22 @@ impl StoreReadOnlyRuntime {
         messages: &[(&str, &str)],
         context: &crate::RequestContext,
     ) -> Result<crate::perplexity::ChatResponse, String> {
-        let config = self.perplexity.as_ref();
-        let base_url = config
-            .map(|config| config.base_url.as_str())
-            .filter(|base_url| !base_url.is_empty())
-            .unwrap_or(crate::perplexity::DEFAULT_BASE_URL);
-        let allow_private = config.is_some_and(|config| config.allow_private);
-        let rate_limit = config
-            .map(|config| config.rate_limit_per_min)
-            .filter(|limit| *limit > 0)
-            .unwrap_or(crate::perplexity::DEFAULT_RATE_LIMIT);
+        let config = self.effective_perplexity_config();
+        let base_url = if config.base_url.is_empty() {
+            crate::perplexity::DEFAULT_BASE_URL
+        } else {
+            config.base_url.as_str()
+        };
+        let rate_limit = if config.rate_limit_per_min > 0 {
+            config.rate_limit_per_min
+        } else {
+            crate::perplexity::DEFAULT_RATE_LIMIT
+        };
         crate::perplexity::call_chat(
             api_key,
             base_url,
             messages,
-            allow_private,
+            config.allow_private,
             rate_limit,
             &self.api_transport_options,
             context,
@@ -4224,11 +4321,8 @@ impl StoreReadOnlyRuntime {
         context: &crate::RequestContext,
         release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
-        let call = match release.require("perplexity_search") {
-            Ok(call) => call,
-            Err(result) => return Ok(result),
-        };
-        context.check()?;
+        // Design §5.4 / review S7-int4 M1: a malformed call answers with Go's
+        // text and audit row before the capability, so it never prompts.
         let query = match crate::call::required_string(arguments, "query") {
             Ok(query) => query,
             Err(result) => {
@@ -4236,8 +4330,24 @@ impl StoreReadOnlyRuntime {
                 return Ok(result);
             }
         };
+        let call = match release.require("perplexity_search") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
+        context.check()?;
         let api_key = match self.resolve_perplexity_api_key(call) {
-            Ok(key) => key,
+            Ok(credential) => {
+                if matches!(&credential, PerplexityCredential::Config(_)) {
+                    // A config-backed key is released by this send, not by an
+                    // entry read: record the fail-closed `released` row before
+                    // the credential leaves (design §6.5, review S7-int4 I2).
+                    if let Err(error) = self.inner.store().record_release(call) {
+                        self.append_audit("perplexity_search", "<audit-unavailable>", false);
+                        return Ok(ToolCallResult::error(error));
+                    }
+                }
+                credential
+            }
             Err(error) => {
                 self.append_audit("perplexity_search", "<api-key-error>", false);
                 return Ok(ToolCallResult::error(error));
@@ -4247,7 +4357,7 @@ impl StoreReadOnlyRuntime {
             ("system", crate::perplexity::SEARCH_SYSTEM_PROMPT),
             ("user", query),
         ];
-        let response = match self.perplexity_chat(&api_key, &messages, context) {
+        let response = match self.perplexity_chat(api_key.key(), &messages, context) {
             Ok(response) => response,
             Err(error) => {
                 self.append_audit(
@@ -4299,11 +4409,8 @@ impl StoreReadOnlyRuntime {
         context: &crate::RequestContext,
         release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
-        let call = match release.require("perplexity_ask") {
-            Ok(call) => call,
-            Err(result) => return Ok(result),
-        };
-        context.check()?;
+        // Design §5.4 / review S7-int4 M1: a malformed call answers with Go's
+        // text and audit row before the capability, so it never prompts.
         let question = match crate::call::required_string(arguments, "question") {
             Ok(question) => question,
             Err(result) => {
@@ -4311,8 +4418,24 @@ impl StoreReadOnlyRuntime {
                 return Ok(result);
             }
         };
+        let call = match release.require("perplexity_ask") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
+        context.check()?;
         let api_key = match self.resolve_perplexity_api_key(call) {
-            Ok(key) => key,
+            Ok(credential) => {
+                if matches!(&credential, PerplexityCredential::Config(_)) {
+                    // A config-backed key is released by this send, not by an
+                    // entry read: record the fail-closed `released` row before
+                    // the credential leaves (design §6.5, review S7-int4 I2).
+                    if let Err(error) = self.inner.store().record_release(call) {
+                        self.append_audit("perplexity_ask", "<audit-unavailable>", false);
+                        return Ok(ToolCallResult::error(error));
+                    }
+                }
+                credential
+            }
             Err(error) => {
                 self.append_audit("perplexity_ask", "<api-key-error>", false);
                 return Ok(ToolCallResult::error(error));
@@ -4339,7 +4462,7 @@ impl StoreReadOnlyRuntime {
             )
         };
         let messages = [("system", system_prompt), ("user", user_message.as_str())];
-        let response = match self.perplexity_chat(&api_key, &messages, context) {
+        let response = match self.perplexity_chat(api_key.key(), &messages, context) {
             Ok(response) => response,
             Err(error) => {
                 self.append_audit(
@@ -4808,6 +4931,29 @@ impl CanaryObservation {
     }
 }
 
+/// Where one Perplexity send's API key came from (design §6.5, review S7-int4
+/// I2).
+///
+/// An entry-backed key is released through `Store::release`, which already
+/// appends the fail-closed `released` row before it decrypts. A config-backed
+/// key has no entry release to audit, so the send must record its own row
+/// before the credential leaves the process.
+enum PerplexityCredential {
+    /// `mcp.perplexity.api_key` from the approved `config.yaml` bytes.
+    Config(String),
+    /// The `credential`/`token`/`password`/`api_key` field of the `perplexity`
+    /// entry, released from the approved version.
+    Entry(String),
+}
+
+impl PerplexityCredential {
+    fn key(&self) -> &str {
+        match self {
+            Self::Config(key) | Self::Entry(key) => key,
+        }
+    }
+}
+
 impl StoreReadOnlyRuntime {
     /// The adapter's side of the single owner (design §5.4).
     ///
@@ -4872,15 +5018,26 @@ impl StoreReadOnlyRuntime {
         // grants one entry, so its post-grant check re-enumerates exactly that
         // entry.
         let mut scope_paths: Vec<String> = Vec::new();
+        // The prompt's further caller lines: the sanitised argv and the resolved
+        // references of a `run` (design §5.6, review S7-int4 I3).
+        let mut notes: Vec<String> = Vec::new();
         let reason;
         match name {
             "run_command" | "execute_with_secret" => {
+                // Design §5.4: argument validation precedes the gate, so a call
+                // the handler would refuse for its shape never reaches a prompt
+                // (review S7-int4 M1). The handler repeats the same refusal with
+                // Go's text and audit row.
+                let Some(command) = run_command_arguments(name, arguments) else {
+                    return Ok(None);
+                };
                 // Every reference binds in the handler's own resolver form
                 // (design §5.6): a dotted `env`/`files` reference hashes both
                 // `PATH.FIELD` and `PATH` candidates, and an `op://` reference
                 // hashes the `entry.field` form the handler resolves. The argv
                 // enters the digest.
                 let refs = command_resolver_refs(name, arguments);
+                let mut bound: Vec<String> = Vec::new();
                 for reference in &refs {
                     for candidate in secret_ref_candidates(reference) {
                         if let Ok(Some(bytes)) = self.inner.store().ciphertext(&candidate) {
@@ -4893,21 +5050,16 @@ impl StoreReadOnlyRuntime {
                                 path = Some(candidate.clone());
                             }
                             manifest.expect_bytes(key.as_str(), &bytes);
+                            if !bound.contains(&candidate) {
+                                bound.push(candidate);
+                            }
                         }
                     }
                 }
-                let command = arguments
-                    .get("command")
-                    .and_then(Value::as_array)
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .unwrap_or_default();
-                manifest.bind_statement("argv", command.as_bytes());
+                // The argv binds losslessly: a length-prefixed encoding, so
+                // `["a b"]` and `["a", "b"]` never share a digest (review
+                // S7-int4 I3).
+                manifest.bind_statement("argv", &encode_argv(&command));
                 if path.is_none() {
                     // A run whose references resolve to no entry (missing
                     // entries, literal-only secrets) still approves the argv:
@@ -4917,12 +5069,39 @@ impl StoreReadOnlyRuntime {
                     // answer a run nothing binds for.
                     path = Some(
                         command
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or("command")
-                            .to_owned(),
+                            .first()
+                            .filter(|part| !part.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| "command".to_owned()),
                     );
                 }
+                // Design §5.6, `run` row: the argv is shown sanitised and every
+                // resolved reference is named, so the person approves the
+                // command they can see over the entries it will read (review
+                // S7-int4 I3). Each line is clamped on its own by the prompt, so
+                // a long command cannot push the entries away.
+                notes.push(format!(
+                    "Command: {}",
+                    command
+                        .iter()
+                        .map(|part| symvault_core::gate::sanitize_display(
+                            part,
+                            symvault_core::gate::MAX_PATH_CHARS
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ));
+                notes.push(format!(
+                    "Reads: {}",
+                    bound
+                        .iter()
+                        .map(|target| symvault_core::gate::sanitize_display(
+                            target,
+                            symvault_core::gate::MAX_PATH_CHARS
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
                 reason = format!(
                     "run {} with {} vault reference(s)",
                     if name == "run_command" {
@@ -4955,6 +5134,28 @@ impl StoreReadOnlyRuntime {
                 else {
                     return Ok(None);
                 };
+                // Design §5.4: the handler's template and endpoint validation
+                // precedes the gate (review S7-int4 M1). A call the handler
+                // would refuse for a malformed template, endpoint, method or
+                // route never reaches a prompt; the handler repeats the refusal
+                // with Go's text and audit row. Only the pure checks run here —
+                // target resolution needs DNS and stays in the handler.
+                if validate_api_template_definition(&definition).is_err() {
+                    return Ok(None);
+                }
+                let Ok(endpoint) = normalize_api_endpoint(endpoint) else {
+                    return Ok(None);
+                };
+                let runtime_template = ApiTemplate {
+                    base_url: definition.base_url.clone(),
+                    allowed_endpoints: definition.allowed_endpoints.clone(),
+                    allowed_methods: definition.allowed_methods.clone(),
+                    default_headers: definition.default_headers.clone(),
+                    allow_private: definition.allow_private,
+                };
+                if broker::precheck_api_route(&runtime_template, &method, &endpoint).is_err() {
+                    return Ok(None);
+                }
                 // The template file is a live subject (§5.6): it is re-read
                 // and compared after the grant, so the request the handler
                 // sends is the one the person saw — a template that changed
@@ -5039,9 +5240,22 @@ impl StoreReadOnlyRuntime {
                 reason = format!("prepare a payment of {currency} {amount} to {merchant}");
             }
             "perplexity_search" | "perplexity_ask" => {
+                // Design §5.4: a malformed call is the handler's refusal, not a
+                // prompt (review S7-int4 M1). The handler answers Go's
+                // `missing string argument` text and `<invalid>` audit row.
+                let required = if name == "perplexity_search" {
+                    "query"
+                } else {
+                    "question"
+                };
+                if !arguments.get(required).is_some_and(Value::is_string) {
+                    return Ok(None);
+                }
                 // The credential is `mcp.perplexity.api_key` in config.yaml or
                 // a vault entry; the config bytes are the subject that is
-                // shown and re-read after the grant.
+                // shown and re-read after the grant. The host comes from those
+                // same bytes (review S7-int4 I2), so a config edit after server
+                // startup cannot bind one host and send to another.
                 let config_path = self.share_root.join("config.yaml");
                 let bytes = fs::read(&config_path).unwrap_or_default();
                 if !bytes.is_empty() {
@@ -5073,14 +5287,16 @@ impl StoreReadOnlyRuntime {
                     return Ok(None);
                 }
                 // The fully resolved send (§5.6): the host and the method
-                // exactly as the handler sends them — the runtime's own
-                // Perplexity configuration or the production default.
-                let base_url = self
-                    .perplexity
-                    .as_ref()
-                    .map(|config| config.base_url.as_str())
-                    .filter(|base_url| !base_url.is_empty())
-                    .unwrap_or(crate::perplexity::DEFAULT_BASE_URL);
+                // exactly as the handler sends them, resolved from the same
+                // config bytes the manifest bound — the runtime seam only
+                // fills a transport value the file leaves empty (a test's
+                // loopback target), never a credential.
+                let effective = self.perplexity_config_from(&bytes);
+                let base_url = if effective.base_url.is_empty() {
+                    crate::perplexity::DEFAULT_BASE_URL
+                } else {
+                    effective.base_url.as_str()
+                };
                 manifest.bind_statement(
                     "request",
                     format!("POST {base_url}/chat/completions").as_bytes(),
@@ -5137,6 +5353,9 @@ impl StoreReadOnlyRuntime {
             GateRequest::new(operation, &manifest, &requester, &mut source).reason(&reason);
         if let Some(path) = path.as_deref() {
             request = request.path(path);
+        }
+        for note in &notes {
+            request = request.note(note);
         }
         self.value_gate
             .require(request)
@@ -5271,6 +5490,52 @@ fn secret_ref_candidates(reference: &str) -> Vec<String> {
     candidates.sort();
     candidates.dedup();
     candidates
+}
+
+/// The lossless argv encoding of a `run` approval (design §5.6, review S7-int4
+/// I3): every argument is written as its byte length, a `:`, and its bytes.
+///
+/// Joining the arguments with a separator is not injective — `["a b"]` and
+/// `["a", "b"]` produce the same statement — so two different commands could
+/// share a manifest digest. With the length prefix the boundaries are part of
+/// the hashed bytes and the encoding can be decoded unambiguously.
+fn encode_argv(command: &[String]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for part in command {
+        bytes.extend_from_slice(format!("{}:", part.len()).as_bytes());
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    bytes
+}
+
+/// The argv of a `run` tool, or `None` when the handler's own argument
+/// validation would refuse the call (design §5.4: argument validation precedes
+/// the gate, review S7-int4 M1).
+///
+/// A malformed call never reaches a prompt; the handler answers with Go's text
+/// and audit row.
+fn run_command_arguments(name: &str, arguments: &Value) -> Option<Vec<String>> {
+    let command = arguments
+        .get("command")?
+        .as_array()?
+        .iter()
+        .map(|part| part.as_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()?;
+    if command.is_empty() {
+        return None;
+    }
+    if name != "run_command" {
+        // `execute_with_secret` requires its references and parses every one of
+        // them (`op://entry[#field]`); the handler refuses anything else before
+        // it asks for the capability.
+        let refs = arguments.get("secret_refs")?;
+        if !refs.is_null() {
+            for reference in refs.as_array()? {
+                parse_op_ref(reference.as_str()?).ok()?;
+            }
+        }
+    }
+    Some(command)
 }
 
 fn adapter_gate_refusal(
@@ -6139,8 +6404,8 @@ mod tests {
     use super::ApprovalSeam;
     use super::{
         MCP_RATE_LIMIT_WINDOW, MinuteRateLimiter, StoreReadOnlyRuntime, denied_env_names,
-        execute_with_secret_audit_path, generate_env_var_name, parse_command_timeout,
-        parse_run_file_spec, render_list_shares,
+        encode_argv, execute_with_secret_audit_path, generate_env_var_name, parse_command_timeout,
+        parse_run_file_spec, render_list_shares, test_audit,
     };
     use crate::approval::ApprovalQueue;
     use crate::{CommandExecution, CommandExecutor, ReadOnlyRuntimeConfig, ToolCallRuntime};
@@ -6155,6 +6420,28 @@ mod tests {
     use symvault_platform::approval::{ApprovalRequest, ApprovalResult, RiskLevel};
     use symvault_store::{Entry, Store, sharing::ShareStore};
     use tempfile::tempdir;
+
+    /// Review S7-int4 I3: the argv statement is injective, so two different
+    /// argument vectors cannot share a manifest digest.
+    #[test]
+    fn the_run_argv_statement_is_length_prefixed_and_injective() {
+        let compact = vec!["a b".to_owned()];
+        let split = vec!["a".to_owned(), "b".to_owned()];
+        assert_eq!(
+            compact.join(" "),
+            split.join(" "),
+            "a space-joined encoding would collapse the two commands"
+        );
+        assert_ne!(
+            encode_argv(&compact),
+            encode_argv(&split),
+            "the length prefix keeps the argument boundaries in the digest"
+        );
+        assert_eq!(
+            encode_argv(&["a".to_owned(), "bc".to_owned()]),
+            b"1:a2:bc".to_vec()
+        );
+    }
 
     #[test]
     fn rate_limit_window_starts_on_first_call_and_resets_without_sleep() {
@@ -6341,9 +6628,15 @@ mod tests {
             allowed_paths: vec!["github".into()],
             ..ReadOnlyRuntimeConfig::default()
         };
-        let runtime = StoreReadOnlyRuntime::open(directory.path(), identity, config, None, None)
-            .expect("runtime")
-            .with_command_executor(Arc::new(SecretCommandExecutor));
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
+            directory.path(),
+            identity,
+            config,
+            None,
+            Some(test_audit(directory.path())),
+        )
+        .expect("runtime")
+        .with_command_executor(Arc::new(SecretCommandExecutor));
         let arguments = json!({
             "command": ["sh", "-c", "echo ok"],
             "secret_refs": ["op://vault/github/password"],
@@ -6459,9 +6752,23 @@ mod tests {
                 )
                 .expect("synthetic API credential entry");
         }
-        StoreReadOnlyRuntime::open(root, identity, config, None, None)
-            .expect("API runtime")
-            .with_approval_seam(approval)
+        StoreReadOnlyRuntime::open_with_audit(
+            root,
+            identity,
+            config,
+            None,
+            Some(std::sync::Arc::new(std::sync::Mutex::new(
+                symvault_store::audit::open_with_keyring(
+                    "review-agent",
+                    root,
+                    &symvault_core::session::MemoryKeyring::new(),
+                    symvault_store::audit::RotationConfig::default(),
+                )
+                .expect("synthetic audit logger"),
+            ))),
+        )
+        .expect("API runtime")
+        .with_approval_seam(approval)
     }
 
     #[test]
@@ -6773,9 +7080,15 @@ mod tests {
             allowed_paths: vec!["*".into()],
             ..ReadOnlyRuntimeConfig::default()
         };
-        let runtime = StoreReadOnlyRuntime::open(directory.path(), identity, config, None, None)
-            .expect("runtime")
-            .with_command_executor(Arc::new(FakeCommandExecutor));
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
+            directory.path(),
+            identity,
+            config,
+            None,
+            Some(test_audit(directory.path())),
+        )
+        .expect("runtime")
+        .with_command_executor(Arc::new(FakeCommandExecutor));
         let arguments = json!({"command":["sh", "-c", "echo ok"], "env":{"TOKEN":"service.token"}});
 
         runtime
@@ -6831,7 +7144,7 @@ mod tests {
             binary,
             b"synthetic-file-pin".to_vec(),
         ];
-        let runtime = StoreReadOnlyRuntime::open(
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
             directory.path(),
             identity,
             ReadOnlyRuntimeConfig {
@@ -6842,7 +7155,7 @@ mod tests {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(test_audit(directory.path())),
         )
         .expect("runtime")
         .with_command_executor(Arc::new(FileCommandExecutor {
@@ -6904,7 +7217,7 @@ mod tests {
                 &identity,
             )
             .expect("write dotted bare entry");
-        let runtime = StoreReadOnlyRuntime::open(
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
             directory.path(),
             identity,
             ReadOnlyRuntimeConfig {
@@ -6915,7 +7228,7 @@ mod tests {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(test_audit(directory.path())),
         )
         .expect("runtime")
         .with_command_executor(Arc::new(FakeCommandExecutor));
@@ -6975,7 +7288,7 @@ mod tests {
                 &identity,
             )
             .expect("write dotted bare entry");
-        let runtime = StoreReadOnlyRuntime::open(
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
             directory.path(),
             identity,
             ReadOnlyRuntimeConfig {
@@ -6986,7 +7299,7 @@ mod tests {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(test_audit(directory.path())),
         )
         .expect("runtime")
         .with_command_executor(Arc::new(FakeCommandExecutor));
@@ -7018,7 +7331,7 @@ mod tests {
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
             .expect("identity marker");
-        let runtime = StoreReadOnlyRuntime::open(
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
             directory.path(),
             symvault_crypto::generate_identity(),
             ReadOnlyRuntimeConfig {
@@ -7029,7 +7342,7 @@ mod tests {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(test_audit(directory.path())),
         )
         .expect("runtime")
         .with_command_executor(Arc::new(FakeCommandExecutor));
@@ -7130,7 +7443,7 @@ mod tests {
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
             .expect("identity marker");
-        let runtime = StoreReadOnlyRuntime::open(
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
             directory.path(),
             symvault_crypto::generate_identity(),
             ReadOnlyRuntimeConfig {
@@ -7203,7 +7516,7 @@ mod tests {
             &identity,
         )
         .unwrap();
-        let runtime = StoreReadOnlyRuntime::open(
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
             directory.path(),
             identity,
             ReadOnlyRuntimeConfig {
@@ -7214,7 +7527,7 @@ mod tests {
                 ..Default::default()
             },
             None,
-            None,
+            Some(test_audit(directory.path())),
         )
         .unwrap()
         .with_command_executor(Arc::new(FakeCommandExecutor));

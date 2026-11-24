@@ -242,6 +242,50 @@ impl Mock {
     }
 }
 
+/// The vault audit rows of one replay, minus the Rust-only `<op>.released` gate
+/// rows (design §6.5, ADR 0042 row 19).
+///
+/// A gate-off fixture still records the fail-closed release row for every value
+/// it releases; the Go oracle predates the gate and cannot have it. Every
+/// dropped line must be an `<op>.released` action with `ok: true` and a seal
+/// (`hmac`/`kid`), so a renamed or malformed row still fails the replay. No
+/// recorded line is edited and no fixture is re-sealed.
+fn audit_rows_without_release_rows(text: &str) -> Vec<AuditEvent> {
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let object: BTreeMap<String, Value> =
+                serde_json::from_str(line).expect("audit line is JSON");
+            let action = object
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if action.ends_with(".released") {
+                assert_eq!(
+                    object.get("ok").and_then(Value::as_bool),
+                    Some(true),
+                    "the fail-closed released row records ok: true: {line}"
+                );
+                assert!(
+                    object.contains_key("hmac") && object.contains_key("kid"),
+                    "the released row is sealed: {line}"
+                );
+                return None;
+            }
+            Some(AuditEvent {
+                action,
+                path: object
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                ok: object.get("ok").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn perplexity_replays_go_fixture_against_loopback_tls_mock() {
     let fixture: Fixture =
@@ -260,11 +304,19 @@ fn perplexity_replays_go_fixture_against_loopback_tls_mock() {
     for case in fixture.cases {
         reset_rate_limiter_for_tests();
         let root = tempdir().expect("synthetic disposable vault");
-        fs::write(
-            root.path().join("config.yaml"),
-            "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
-        )
-        .unwrap();
+        // The harness owns this throw-away config: the gate-off block is the
+        // documented §8.1 fixture state, and `mcp.perplexity.api_key` carries the
+        // case's config credential, which is read only from these approved
+        // bytes (review S7-int4 I2). The frozen recording is untouched.
+        let mut config =
+            String::from("vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n");
+        if !case.config_key.is_empty() {
+            config.push_str(&format!(
+                "mcp: {}\n",
+                serde_json::json!({"perplexity": {"api_key": case.config_key}})
+            ));
+        }
+        fs::write(root.path().join("config.yaml"), config).unwrap();
         fs::write(
             root.path().join("identity.age"),
             b"synthetic identity marker",
@@ -336,7 +388,6 @@ fn perplexity_replays_go_fixture_against_loopback_tls_mock() {
         )
         .expect("construct synthetic runtime")
         .with_perplexity_config(Some(PerplexityRuntimeConfig {
-            api_key: case.config_key.clone(),
             base_url,
             rate_limit_per_min: case.rate_limit_per_min,
             allow_private: case.allow_private,
@@ -394,11 +445,7 @@ fn perplexity_replays_go_fixture_against_loopback_tls_mock() {
         );
 
         let audit_text = fs::read_to_string(&audit_path).unwrap_or_default();
-        let actual_audit: Vec<AuditEvent> = audit_text
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_str(line).expect("audit line is JSON"))
-            .collect();
+        let actual_audit = audit_rows_without_release_rows(&audit_text);
         assert_eq!(
             actual_audit, case.observed.audit,
             "audit trail for {}",
@@ -428,17 +475,125 @@ fn production_endpoint_is_the_go_constant_and_config_cannot_enable_private_targe
     assert_eq!(
         loaded,
         PerplexityRuntimeConfig {
-            api_key: "k".into(),
             base_url: "https://example.test".into(),
             rate_limit_per_min: 3,
             // Go's mergeMCPConfig never reads allow_private from config.yaml.
             allow_private: false,
         }
     );
+    assert_eq!(
+        symvault_mcp::perplexity::api_key_from_config_bytes(&fs::read(&config).unwrap()).as_deref(),
+        Some("k"),
+        "the credential is parsed from the approved bytes, not a snapshot"
+    );
     fs::write(&config, "mcp:\n  perplexity:\n    rate_limit_per_min: -4\n").unwrap();
     let loaded = symvault_mcp::perplexity::load_perplexity_config(&config).unwrap();
     assert_eq!(
         loaded.rate_limit_per_min, 0,
         "non-positive limits keep the default"
+    );
+    assert_eq!(
+        symvault_mcp::perplexity::api_key_from_config_bytes(&fs::read(&config).unwrap()),
+        None,
+        "a file without a key names no config credential"
+    );
+}
+
+/// A config-key edit between server construction and the call is the key the
+/// send presents (review S7-int4 I2).
+///
+/// The credential has no startup snapshot any more: it is parsed from the
+/// `config.yaml` bytes the value gate binds and re-reads, so the edit made after
+/// the runtime exists is what reaches the third party.
+#[test]
+fn a_config_key_edit_after_startup_is_what_the_send_presents() {
+    reset_rate_limiter_for_tests();
+    let pki = pki();
+    let ca = reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap();
+    let mock = Mock::start(
+        &pki,
+        Reply {
+            status: 200,
+            body: "{\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"message\":{\"content\":\"ok\",\"role\":\"assistant\"}}],\"model\":\"sonar-pro\"}".into(),
+        },
+    );
+    let root = tempdir().expect("synthetic disposable vault");
+    let config = |key: &str| {
+        format!(
+            "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\nmcp:\n  perplexity:\n    api_key: {key}\n"
+        )
+    };
+    fs::write(root.path().join("config.yaml"), config("startup-key")).unwrap();
+    fs::write(
+        root.path().join("identity.age"),
+        b"synthetic identity marker",
+    )
+    .unwrap();
+    fs::create_dir(root.path().join("entries")).unwrap();
+    let identity = symvault_crypto::generate_identity();
+    let store = Store::open(
+        symvault_store::data_safety::test_support_pre_marked(root.path()),
+        &identity,
+    )
+    .expect("open synthetic store");
+    let audit = symvault_store::audit::open_with_keyring(
+        "pp-drift",
+        root.path(),
+        &MemoryKeyring::new(),
+        RotationConfig::default(),
+    )
+    .expect("open synthetic audit logger");
+    let mut tools = read_only_tool_names();
+    tools.extend(["perplexity_search".to_owned(), "perplexity_ask".to_owned()]);
+    let runtime = StoreReadOnlyRuntime::from_store_with_audit(
+        store,
+        identity,
+        ReadOnlyRuntimeConfig {
+            server_name: "symvault".into(),
+            server_version: "1.0.0".into(),
+            transport: "stdio".into(),
+            agent_name: "pp-drift".into(),
+            tier: "admin".into(),
+            allowed_paths: vec!["*".into()],
+            approval_mode: "none".into(),
+            available_tools: tools,
+            vault_dir: "<fixture-vault>".into(),
+            vault_unlocked: true,
+            ..ReadOnlyRuntimeConfig::default()
+        },
+        None,
+        Some(Arc::new(Mutex::new(audit))),
+    )
+    .expect("construct synthetic runtime")
+    .with_perplexity_config(Some(PerplexityRuntimeConfig {
+        base_url: format!("https://127.0.0.1:{}", mock.port),
+        rate_limit_per_min: 100,
+        allow_private: true,
+    }))
+    .with_api_transport_options(ApiTransportOptions {
+        upstream_root_certificates: vec![ca],
+        dns_server: None,
+    });
+    let mut handler =
+        ProtocolHandler::with_tool_call_runtime("symvault", "1.0.0", Arc::new(runtime));
+
+    // The edit the review names: after server startup, before the call.
+    fs::write(root.path().join("config.yaml"), config("edited-key")).unwrap();
+
+    let input = format!(
+        "{}\n{}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"drift","version":"1"},"capabilities":{}}}"#,
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"perplexity_search","arguments":{"query":"drift"}}})
+    );
+    run_stream(&input, &mut handler).expect("dispatch");
+    let upstream = mock.finish();
+    assert_eq!(upstream.len(), 1, "one send");
+    assert_eq!(
+        upstream[0].authorization, "Bearer edited-key",
+        "the approved config bytes name the key that is sent"
+    );
+    assert!(
+        !format!("{upstream:?}").contains("startup-key"),
+        "the startup snapshot is never used"
     );
 }

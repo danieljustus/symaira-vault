@@ -258,9 +258,18 @@ impl GateAudit for McpAudit {
 /// `.runtime-access.json` under an exclusive, non-blocking lock (design §5.5).
 ///
 /// The state is written back even when the gate refused, so a denial charges
-/// the streak. Bytes are written at offset 0 and the file is then truncated to
-/// their length: a crash leaves the old tail, which loads as a conservative
-/// cooldown, instead of an empty file that would load as a clean state.
+/// the streak. The rewrite is ordered write-then-truncate: the new bytes go in
+/// at offset 0, then `set_len` cuts the file to their length, so a crash leaves
+/// the old tail or a partial prefix — both of which [`LimiterState::load`] reads
+/// as `RecoveredCorrupt` (a conservative cooldown). Truncating first would
+/// instead leave a zero-length file, which loads as a *fresh clean* state and
+/// silently resets the window and the streak.
+///
+/// A temp-file-and-rename replacement is deliberately not used, exactly as the
+/// CLI's limiter (review S4-int M1): the `flock` belongs to this file's inode,
+/// so after a rename a concurrent operation would lock the new inode and open
+/// a second sheet. The in-place rewrite under the inode lock is the atomic
+/// replacement this state file can have.
 pub struct LimiterFile {
     vault: PathBuf,
 }
@@ -312,6 +321,11 @@ impl ApprovalStateStore for LimiterFile {
 fn write_state(file: &mut File, state: &LimiterState) -> Result<(), GateError> {
     use std::io::{Seek, SeekFrom, Write};
     let bytes = state.to_bytes();
+    // Write, then truncate to the new length (review S7-int4 M2). The reverse
+    // order would leave a zero-length file if the process died in between, and
+    // an empty file loads as a fresh clean state, silently resetting the window
+    // and the streak; a leftover tail of a shorter file parses as nothing and
+    // loads as a cooldown.
     file.seek(SeekFrom::Start(0))
         .map_err(|_| GateError::ApprovalBusy)?;
     file.write_all(&bytes)
@@ -484,6 +498,70 @@ mod tests {
             Err(symvault_core::gate::GateError::AuditUnavailable),
             "no row means no prompt and no value"
         );
+    }
+
+    #[test]
+    fn the_limiter_state_is_rewritten_in_place_without_a_stale_tail() {
+        use std::fs;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use super::{LIMITER_FILE, LimiterFile};
+        use symvault_core::gate::{ApprovalStateStore, LimiterState, StateHealth};
+
+        let dir = tempfile::tempdir().expect("temp vault");
+        let limiter = LimiterFile::new(dir.path());
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let path = dir.path().join(LIMITER_FILE);
+
+        // A first, longer state: two recorded prompts.
+        limiter
+            .with_exclusive(now, &mut |state| {
+                state.record_prompt(now);
+                state.record_prompt(now);
+                Ok(())
+            })
+            .expect("first write");
+        let longer = fs::read(&path).expect("read first state");
+        assert_eq!(
+            longer.len(),
+            limiter_state_with_prompts(now).to_bytes().len(),
+            "the first state carries the prompt timestamps"
+        );
+
+        // A second, shorter state: one prompt after the window expires, so the
+        // rewrite must cut the old tail away, not leave it behind (a leftover
+        // tail would load as a conservative cooldown instead of the state this
+        // call recorded).
+        let later = now + symvault_core::gate::WINDOW + Duration::from_secs(1);
+        limiter
+            .with_exclusive(later, &mut |state| {
+                state.record_prompt(later);
+                Ok(())
+            })
+            .expect("second write");
+        let shorter = fs::read(&path).expect("read second state");
+        assert!(shorter.len() < longer.len(), "the second state is shorter");
+        let expected = {
+            let mut state = LimiterState::new();
+            state.record_prompt(later);
+            state
+        };
+        assert_eq!(
+            shorter,
+            expected.to_bytes(),
+            "the file is exactly the new state, with no stale tail (review S7-int4 M2)"
+        );
+        let (loaded, health) = LimiterState::load(&shorter, later);
+        assert_eq!(health, StateHealth::Clean, "the rewritten state is clean");
+        assert_eq!(loaded.prompts_in_window(later), 1);
+        assert_eq!(loaded.consecutive_non_approvals(), 0);
+    }
+
+    fn limiter_state_with_prompts(now: std::time::SystemTime) -> symvault_core::gate::LimiterState {
+        let mut state = symvault_core::gate::LimiterState::new();
+        state.record_prompt(now);
+        state.record_prompt(now);
+        state
     }
 
     #[test]

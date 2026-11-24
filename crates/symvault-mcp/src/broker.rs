@@ -503,14 +503,17 @@ pub fn validate_api_request(
     )
 }
 
-pub(crate) fn validate_api_request_with_context(
+/// The pure part of [`validate_api_request_with_context`]: the template route,
+/// method and header checks, without the DNS lookup.
+///
+/// Design §5.4 puts argument validation before the gate, so the MCP plan phase
+/// calls this to defer a call the handler would refuse for its shape instead of
+/// prompting for it (review S7-int4 M1).
+pub(crate) fn precheck_api_route(
     template: &ApiTemplate,
     method: &str,
     endpoint: &str,
-    context: &RequestContext,
-    options: &ApiTransportOptions,
 ) -> Result<(), String> {
-    context.check()?;
     let target = Target::parse(&template.base_url, endpoint, template.allow_private)?;
     if template.allowed_endpoints.is_empty()
         || !template
@@ -548,6 +551,19 @@ pub(crate) fn validate_api_request_with_context(
         add_header_bytes(&mut header_bytes, value.len())?;
         add_header_bytes(&mut header_bytes, 4)?;
     }
+    Ok(())
+}
+
+pub(crate) fn validate_api_request_with_context(
+    template: &ApiTemplate,
+    method: &str,
+    endpoint: &str,
+    context: &RequestContext,
+    options: &ApiTransportOptions,
+) -> Result<(), String> {
+    context.check()?;
+    precheck_api_route(template, method, endpoint)?;
+    let target = Target::parse(&template.base_url, endpoint, template.allow_private)?;
     let context = context.with_timeout(Duration::from_secs(10));
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
