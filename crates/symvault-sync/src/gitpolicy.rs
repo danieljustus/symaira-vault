@@ -44,8 +44,12 @@ pub enum DenyClass {
     /// The value-gate limiter state (`.runtime-access.*`).
     RuntimeAccess,
     /// A migration journal (`.config-secret-migration.json`,
-    /// `.hk-migration.json`).
+    /// `.hk-migration.json`), or any copy of one
+    /// (`*.config-secret-migration*`).
     MigrationJournal,
+    /// The re-encryption journal (`.reencrypt.journal`): a crash record that
+    /// steers a recovery.
+    ReencryptJournal,
     /// The presence-slot rotation journal and its lock (`.rotation.*`).
     Rotation,
     /// The persisted OAuth flow directory (`.oauth-pending/`).
@@ -79,6 +83,7 @@ impl DenyClass {
             Self::Token => "token",
             Self::RuntimeAccess => "runtime-access",
             Self::MigrationJournal => "migration-journal",
+            Self::ReencryptJournal => "reencrypt-journal",
             Self::Rotation => "rotation",
             Self::OAuthPending => "oauth-pending",
             Self::SymvaultState => "symvault-state",
@@ -122,15 +127,20 @@ pub fn deny_class(relative: &str) -> Option<DenyClass> {
         return None;
     }
     // Whole-directory members first: a file *inside* them is runtime state.
-    for (prefix, class) in [
-        (".git", DenyClass::GitDirectory),
-        (QUARANTINE_DIR, DenyClass::Quarantine),
-        (".symvault", DenyClass::SymvaultState),
-        (".oauth-pending", DenyClass::OAuthPending),
-        ("mcp-tokens", DenyClass::Token),
-    ] {
-        if path == prefix || path.starts_with(&format!("{prefix}/")) {
-            return Some(class);
+    // The same names are denied at any depth, because a nested copy of the
+    // directory is the same state and must not be walked, archived or restored
+    // (review S17-C2).
+    for component in path.split('/') {
+        for (prefix, class) in [
+            (".git", DenyClass::GitDirectory),
+            (QUARANTINE_DIR, DenyClass::Quarantine),
+            (".symvault", DenyClass::SymvaultState),
+            (".oauth-pending", DenyClass::OAuthPending),
+            ("mcp-tokens", DenyClass::Token),
+        ] {
+            if component == prefix {
+                return Some(class);
+            }
         }
     }
     // Root artifacts by exact name. `config.yaml` is denied by its base name as
@@ -142,11 +152,21 @@ pub fn deny_class(relative: &str) -> Option<DenyClass> {
         ".hk-migration.json" | ".config-secret-migration.json" => {
             return Some(DenyClass::MigrationJournal);
         }
-        ".symvault-migrated" => return Some(DenyClass::SymvaultState),
+        ".reencrypt.journal" => return Some(DenyClass::ReencryptJournal),
+        ".symvault-migrated" | ".migrated" => return Some(DenyClass::SymvaultState),
         ".lock" => return Some(DenyClass::Lock),
-        ".runtime-port" => return Some(DenyClass::RuntimeAccess),
+        ".runtime-port" | ".quotas.json" => return Some(DenyClass::RuntimeAccess),
         "identity.age.prev" | "identity.age.new" => return Some(DenyClass::IdentityVariant),
         _ => {}
+    }
+    // Any copy of the config-secret migration journal, including a rollback or
+    // hand-made sibling (`.config-secret-migration.json.rollback`), and any copy
+    // of the plaintext pre-migration config (`config.yaml.pre-migration.rollback`).
+    if base.contains("config-secret-migration") {
+        return Some(DenyClass::MigrationJournal);
+    }
+    if base.starts_with("config.yaml.pre-migration") {
+        return Some(DenyClass::ConfigPreMigration);
     }
     if path.starts_with(".rotation.") || base.starts_with(".rotation.") {
         return Some(DenyClass::Rotation);
@@ -186,6 +206,31 @@ pub fn deny_class(relative: &str) -> Option<DenyClass> {
 #[must_use]
 pub fn is_denied(relative: &str) -> bool {
     deny_class(relative).is_some()
+}
+
+/// The deny class of `relative` or of any of its parent components.
+///
+/// [`deny_class`] classifies a path as a whole; a backup walk and a restore also
+/// have to refuse a *descendant* of a denied directory (`entries/.symvault/x`)
+/// and prune the directory itself, which is why every component prefix is
+/// classified too (review S17-C1/C2).
+#[must_use]
+pub fn deny_class_any_component(relative: &str) -> Option<DenyClass> {
+    let (path, _) = normalise(relative);
+    if path.is_empty() {
+        return None;
+    }
+    let mut prefix = String::new();
+    for component in path.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(component);
+        if let Some(class) = deny_class(&prefix) {
+            return Some(class);
+        }
+    }
+    deny_class(&path)
 }
 
 /// Whether a vault-relative path is the vault's own config document.
@@ -291,6 +336,10 @@ pub const DENY_GITIGNORE_LINES: &[&str] = &[
     ".runtime-port",
     ".hk-migration.json",
     ".config-secret-migration.json",
+    "*.config-secret-migration*",
+    ".reencrypt.journal",
+    ".migrated",
+    ".quotas.json",
     ".rotation.*",
     ".oauth-pending/",
     "identity.age.prev",
@@ -593,5 +642,52 @@ mod tests {
         );
         assert!(is_denied("config.yaml"));
         assert_eq!(deny_class(""), None);
+    }
+
+    /// Review S17-C1/C2: the state and steering files a restore must never
+    /// plant and a backup must never carry are one class each, at any depth.
+    #[test]
+    fn every_state_and_steering_file_is_denied_at_any_depth() {
+        for (path, expected) in [
+            (".config-secret-migration.json", DenyClass::MigrationJournal),
+            (
+                ".config-secret-migration.json.rollback",
+                DenyClass::MigrationJournal,
+            ),
+            (
+                "config.yaml.pre-migration.rollback",
+                DenyClass::ConfigPreMigration,
+            ),
+            ("versions/.config-secret-migration.json", DenyClass::MigrationJournal),
+            ("config.yaml.pre-migration", DenyClass::ConfigPreMigration),
+            (".hk-migration.json", DenyClass::MigrationJournal),
+            (".reencrypt.journal", DenyClass::ReencryptJournal),
+            ("entries/.reencrypt.journal", DenyClass::ReencryptJournal),
+            (".runtime-access.json", DenyClass::RuntimeAccess),
+            (".runtime-access.lock", DenyClass::RuntimeAccess),
+            (".quotas.json", DenyClass::RuntimeAccess),
+            (".symvault-migrated", DenyClass::SymvaultState),
+            (".migrated", DenyClass::SymvaultState),
+            (".rotation.json", DenyClass::Rotation),
+            (".rotation.lock", DenyClass::Rotation),
+            (".oauth-pending/flow.json", DenyClass::OAuthPending),
+            (".quarantine/config.yaml", DenyClass::Quarantine),
+            (".git/config", DenyClass::GitDirectory),
+            ("entries/.symvault/device-sessions.json", DenyClass::SymvaultState),
+            ("templates/.quarantine/item.age", DenyClass::Quarantine),
+        ] {
+            assert_eq!(deny_class(path), Some(expected), "{path}");
+            assert_eq!(deny_class_any_component(path), Some(expected), "{path}");
+        }
+        // Vault content stays unclassified.
+        for allowed in ["entries/login.age", "versions/0001.age", "identity.age"] {
+            assert_eq!(deny_class(allowed), None, "{allowed}");
+            assert_eq!(deny_class_any_component(allowed), None, "{allowed}");
+        }
+        // A denied directory prunes its subtree even when the leaf is ordinary.
+        assert_eq!(
+            deny_class_any_component("entries/.quarantine/notes.txt"),
+            Some(DenyClass::Quarantine)
+        );
     }
 }

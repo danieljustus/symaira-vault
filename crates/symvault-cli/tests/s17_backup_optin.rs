@@ -346,7 +346,11 @@ fn an_opt_in_backup_of_a_required_vault_is_refused_headless() {
 }
 
 /// T-K6: `--include-config` refuses a config that still holds a plaintext
-/// secret, names the keys, and writes nothing — before any approval is asked.
+/// secret, names the keys, and writes nothing.
+///
+/// The refusal is a **content** decision, so it happens after the one
+/// `backup_secrets` approval (review S17-I1: no secret file is read before the
+/// grant) and still before the first archive byte.
 #[test]
 fn include_config_refuses_a_plaintext_secret_config() {
     let fixture = fixture();
@@ -624,3 +628,4 @@ fn restore_with_config_alone_leaves_the_token_store_alone() {
         stderr_of(&restore)
     );
 }
+

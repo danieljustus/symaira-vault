@@ -648,6 +648,116 @@ fn scan_entry_limit<R: Read>(reader: R, max_file: u64, max_total: u64) -> Result
     Ok(())
 }
 
+/// One member of an archive as the read-only pre-pass sees it (review S17-C1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScannedMember {
+    /// The sanitised vault-relative path.
+    pub path: String,
+    /// Whether the header is a directory member.
+    pub directory: bool,
+    /// The declared size of a regular member (0 for a directory).
+    pub size: u64,
+}
+
+/// Reads every header of `input` and validates the archive as a whole without
+/// writing anything (review S17-C1).
+///
+/// The checks and their wording are the extraction pass's: gzip framing, the
+/// entry limit, `cleanBackupMemberName`, both size caps, the mode field and the
+/// entry type. Two rules are added because a restore that is going to write must
+/// be able to refuse the whole archive *before* its first byte: a duplicate
+/// cleaned member path and a device/hardlink/symlink entry are errors, not
+/// something the last writer wins on.
+///
+/// # Errors
+/// `restore failed: ...`, as [`restore`] words it.
+pub fn scan(input: &Path) -> Result<Vec<ScannedMember>, ArchiveError> {
+    check_gzip_header(input)?;
+    check_entry_limit(input)?;
+    let file = fs::File::open(input).map_err(|error| {
+        restore_error(format!(
+            "open archive: open {}: {}",
+            input.display(),
+            go_reason(&error)
+        ))
+    })?;
+    let failure = Failure::default();
+    let mut gzip = GoGzip::new(file);
+    gzip.read_first_header()
+        .map_err(|reason| restore_error(format!("read gzip: {reason}")))?;
+    let decoder = Tracked {
+        inner: gzip,
+        failure: failure.clone(),
+    };
+    let mut archive = GoTar::new(decoder);
+    let read_error = |error: &io::Error| {
+        restore_error(format!(
+            "read archive: {}",
+            go_stream_error(error, &failure)
+        ))
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut members = Vec::new();
+    let mut total = 0u64;
+    loop {
+        let header = match archive.next() {
+            Ok(Some(header)) => header,
+            Ok(None) => break,
+            Err(error) => return Err(read_error(&error.into_io())),
+        };
+        let name = String::from_utf8_lossy(&header.name).into_owned();
+        let clean_bytes = go_clean_member_name(&header.name).map_err(restore_error)?;
+        let clean = String::from_utf8_lossy(&clean_bytes).into_owned();
+        if !seen.insert(clean.clone()) {
+            return Err(restore_error(format!(
+                "archive contains duplicate member: {clean}"
+            )));
+        }
+        let kind = header.typeflag;
+        if kind == b'5' {
+            if header.mode < 0 {
+                return Err(restore_error(format!(
+                    "invalid negative mode in archive: {name}"
+                )));
+            }
+            members.push(ScannedMember {
+                path: clean,
+                directory: true,
+                size: 0,
+            });
+            continue;
+        }
+        if kind != b'0' {
+            return Err(restore_error(format!(
+                "unsupported archive entry type: {name}"
+            )));
+        }
+        let size = header.size as u64;
+        if size > MAX_ARCHIVE_FILE {
+            return Err(restore_error(format!(
+                "archive entry {name} exceeds maximum file size of {MAX_ARCHIVE_FILE} bytes"
+            )));
+        }
+        if total > MAX_ARCHIVE_TOTAL - size {
+            return Err(restore_error(format!(
+                "archive exceeds maximum extraction size of {MAX_ARCHIVE_TOTAL} bytes"
+            )));
+        }
+        total += size;
+        if header.mode < 0 {
+            return Err(restore_error(format!(
+                "invalid negative mode in archive: {name}"
+            )));
+        }
+        members.push(ScannedMember {
+            path: clean,
+            directory: false,
+            size,
+        });
+    }
+    Ok(members)
+}
+
 /// Restores a gzip tar backup into an existing or newly created directory.
 ///
 /// The gzip layer is multistream like Go's `gzip.Reader` (see

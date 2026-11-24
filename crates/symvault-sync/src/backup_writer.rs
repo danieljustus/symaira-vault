@@ -97,26 +97,52 @@ impl BackupMembers {
     }
 
     /// Whether a vault-relative path is a member of this archive.
+    ///
+    /// The order matters (review S17-C2): the explicit opt-in classes are
+    /// exactly the **root** config document and the **root** agent-token stores,
+    /// and they are checked first because they are deny-listed by design — that
+    /// is what the switch overrides. Everything else is refused as soon as any
+    /// component is on the deny-list, so a nested `entries/config.yaml` or
+    /// `templates/api.token` can never ride along inside an allowed subtree.
     #[must_use]
     pub fn is_member(self, relative: &Path) -> bool {
-        if self.everything || is_default_backup_member(relative) {
+        if self.everything {
             return true;
         }
         let text = relative_text(relative);
-        (self.config && crate::gitpolicy::is_config_document(&text))
-            || (self.agent_tokens && crate::gitpolicy::is_agent_token_store(&text))
+        if self.config && crate::gitpolicy::is_config_document(&text) {
+            return true;
+        }
+        if self.agent_tokens && crate::gitpolicy::is_agent_token_store(&text) {
+            return true;
+        }
+        if crate::gitpolicy::deny_class_any_component(&text).is_some() {
+            return false;
+        }
+        is_default_backup_member(relative)
     }
 
     /// Whether a directory may contain members. The default rule cannot descend
     /// into a directory outside the allow-list (its first component names the
     /// member), but the token class is a subtree: `mcp-tokens/` and any other
-    /// `mcp-token*` directory are walked.
+    /// `mcp-token*` directory are walked. A denied directory is never entered,
+    /// so its subtree is pruned rather than filtered file by file.
     #[must_use]
     pub fn descends(self, relative: &Path) -> bool {
-        if self.everything || is_default_backup_member(relative) {
+        if self.everything {
             return true;
         }
-        self.agent_tokens && crate::gitpolicy::is_agent_token_store(&relative_text(relative))
+        let text = relative_text(relative);
+        if self.agent_tokens && crate::gitpolicy::is_agent_token_store(&text) {
+            return true;
+        }
+        if self.config && crate::gitpolicy::is_config_document(&text) {
+            return false;
+        }
+        if crate::gitpolicy::deny_class_any_component(&text).is_some() {
+            return false;
+        }
+        is_default_backup_member(relative)
     }
 }
 
@@ -217,6 +243,68 @@ pub fn backup(root: &Path, destination: &Path, exclude_git: bool) -> Result<Path
     .map_err(|error| format!("backup failed: {error}"))
 }
 
+/// The stat identity of one member: what an approval binds without reading its
+/// content (review S17-I1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemberStat {
+    /// File length.
+    pub len: u64,
+    /// Permission bits.
+    pub mode: u32,
+    /// Modification time in nanoseconds since the epoch.
+    pub modified_ns: i128,
+    /// Device of the file.
+    pub device: u64,
+    /// Inode of the file.
+    pub inode: u64,
+}
+
+impl MemberStat {
+    /// The identity of one file, from metadata only.
+    #[must_use]
+    pub fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                len: meta.len(),
+                mode: meta.mode(),
+                modified_ns: i128::from(meta.mtime()) * 1_000_000_000
+                    + i128::from(meta.mtime_nsec()),
+                device: meta.dev(),
+                inode: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                mode: 0,
+                modified_ns: 0,
+                device: 0,
+                inode: 0,
+            }
+        }
+    }
+}
+
+/// One opt-in member's exact bytes, captured **once** after the approval.
+///
+/// The writer archives these bytes instead of reading the path again (review
+/// S17-I2): what was verified against the approval is what the archive carries.
+/// `stat` is the identity the bytes were read under; the writer re-checks it, so
+/// a member that changed or disappeared after the capture aborts the backup
+/// instead of producing an archive nobody approved.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberSnapshot {
+    /// The vault-relative member path.
+    pub relative: String,
+    /// The exact bytes captured after the grant.
+    pub bytes: Vec<u8>,
+    /// The stat identity the bytes were read under.
+    pub stat: MemberStat,
+}
+
 /// `backup` with an explicit member rule, and the manifest of the classes the
 /// archive carries (design §5.9.1, slice S17).
 ///
@@ -232,12 +320,30 @@ pub fn backup_with(
     exclude_git: bool,
     members: BackupMembers,
 ) -> Result<BackupArchive, String> {
+    backup_with_snapshot(root, destination, exclude_git, members, &[])
+}
+
+/// [`backup_with`] over the exact bytes an approval bound.
+///
+/// Every regular member named in `snapshot` is written from those bytes, never
+/// from a fresh read of the path; a member that changed size or vanished after
+/// the capture fails the walk, so no archive is produced from unapproved bytes.
+///
+/// # Errors
+/// Go's error text, without the `backup failed: ` prefix.
+pub fn backup_with_snapshot(
+    root: &Path,
+    destination: &Path,
+    exclude_git: bool,
+    members: BackupMembers,
+    snapshot: &[MemberSnapshot],
+) -> Result<BackupArchive, String> {
     let mut destination = destination.as_os_str().to_owned();
     if !destination.as_encoded_bytes().ends_with(b".tar.gz") {
         destination.push(".tar.gz");
     }
     let path = PathBuf::from(destination);
-    let written = create_backup_collecting(root, &path, exclude_git, members)?;
+    let written = create_backup_collecting(root, &path, exclude_git, members, snapshot)?;
     let classes = classes_of(&written);
     let manifest = if members.wants_manifest() {
         Some(write_manifest(&path, &classes, &written)?)
@@ -348,6 +454,7 @@ fn make_private_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+#[allow(dead_code)] // the Go-shaped default writer of the data-safety path
 pub fn create_backup(vault: &Path, archive_path: &Path, exclude_git: bool) -> Result<(), String> {
     create_backup_with(
         vault,
@@ -364,7 +471,7 @@ pub fn create_backup_with(
     exclude_git: bool,
     members: BackupMembers,
 ) -> Result<(), String> {
-    create_backup_collecting(vault, archive_path, exclude_git, members).map(|_| ())
+    create_backup_collecting(vault, archive_path, exclude_git, members, &[]).map(|_| ())
 }
 
 /// The writer with an explicit member rule, returning the members it wrote in
@@ -374,6 +481,7 @@ fn create_backup_collecting(
     archive_path: &Path,
     exclude_git: bool,
     members: BackupMembers,
+    snapshot: &[MemberSnapshot],
 ) -> Result<Vec<String>, String> {
     go_mkdir_all(&go_dir(archive_path)).map_err(|(path, reason)| {
         format!(
@@ -410,22 +518,43 @@ fn create_backup_collecting(
     });
     // filepath.Walk reports a symlinked root as a symlink, which the callback
     // skips: the archive is then empty. A missing root fails the initial lstat.
-    let mut written = Vec::new();
     let walked = match fs::symlink_metadata(vault) {
         Err(error) => Err(format!(
             "lstat {}: {}",
             vault.display(),
             archive::go_reason(&error)
         )),
-        Ok(meta) if meta.file_type().is_symlink() => Ok(()),
-        Ok(_) => walk(
-            vault,
-            vault,
-            exclude_git,
-            members,
-            &mut builder,
-            &mut written,
-        ),
+        Ok(meta) if meta.file_type().is_symlink() => match snapshot.first() {
+            Some(member) => Err(format!(
+                "member {} disappeared after the approval",
+                member.relative
+            )),
+            None => Ok(Vec::new()),
+        },
+        Ok(_) => {
+            let index: std::collections::BTreeMap<&str, &MemberSnapshot> = snapshot
+                .iter()
+                .map(|member| (member.relative.as_str(), member))
+                .collect();
+            let mut walk = Walk {
+                root: vault,
+                exclude_git,
+                members,
+                snapshot: &index,
+                used: std::collections::BTreeSet::new(),
+                builder: &mut builder,
+                written: Vec::new(),
+            };
+            let outcome = walk.run(vault);
+            // Every approved member must be in the archive: a member that
+            // vanished between the approval and the write is a drift, not a
+            // silently smaller archive (review S17-I2).
+            let missing = index
+                .keys()
+                .find(|label| !walk.used.contains(**label))
+                .map(|label| format!("member {label} disappeared after the approval"));
+            outcome.and_then(|()| missing.map_or(Ok(()), Err)).map(|()| walk.written)
+        }
     };
     // Go's deferred closers: the footer only when no entry is left unfinished,
     // then the gzip trailer; their errors are not reported.
@@ -437,46 +566,111 @@ fn create_backup_collecting(
     if let Some(gzip) = gzip.borrow_mut().take() {
         let _ = gzip.finish();
     }
-    walked.map(|()| written)
+    walked
 }
 
-/// `filepath.Walk` over `dir`: sorted names, pre-order, symlinks neither
-/// archived nor followed. Excluded `.git*` entries are skipped but, as in Go
-/// (the callback returns nil, not `SkipDir`), their directories are still read.
-fn walk(
-    root: &Path,
-    dir: &Path,
+/// One walk of the vault: the sorted, pre-order `filepath.Walk` Go performed,
+/// over the exact bytes an approval bound for the opt-in members.
+struct Walk<'a> {
+    root: &'a Path,
     exclude_git: bool,
     members: BackupMembers,
-    builder: &mut Builder<Gate>,
-    written: &mut Vec<String>,
-) -> Result<(), String> {
-    let open_error =
-        |error: &io::Error| format!("open {}: {}", dir.display(), archive::go_reason(error));
-    let mut names = fs::read_dir(dir)
-        .map_err(|error| open_error(&error))?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| open_error(&error))?;
-    names.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
-    for name in names {
-        let path = dir.join(&name);
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|error| format!("lstat {}: {}", path.display(), archive::go_reason(&error)))?;
-        if meta.file_type().is_symlink() {
-            continue;
+    snapshot: &'a std::collections::BTreeMap<&'a str, &'a MemberSnapshot>,
+    used: std::collections::BTreeSet<String>,
+    builder: &'a mut Builder<Gate>,
+    written: Vec<String>,
+}
+
+impl Walk<'_> {
+    /// Symlinks are neither archived nor followed. Excluded `.git*` entries are
+    /// skipped but, as in Go (the callback returns nil, not `SkipDir`), their
+    /// directories are still read.
+    fn run(&mut self, dir: &Path) -> Result<(), String> {
+        let open_error =
+            |error: &io::Error| format!("open {}: {}", dir.display(), archive::go_reason(error));
+        let mut names = fs::read_dir(dir)
+            .map_err(|error| open_error(&error))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| open_error(&error))?;
+        names.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
+        for name in names {
+            let path = dir.join(&name);
+            let meta = fs::symlink_metadata(&path).map_err(|error| {
+                format!("lstat {}: {}", path.display(), archive::go_reason(&error))
+            })?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let relative = path.strip_prefix(self.root).unwrap_or(&path);
+            let excluded =
+                self.exclude_git && relative.as_os_str().as_encoded_bytes().starts_with(b".git");
+            if !excluded && self.members.is_member(relative) {
+                self.append(&path, relative, &meta)?;
+                self.written.push(relative_text(relative));
+            }
+            if meta.is_dir() && self.members.descends(relative) {
+                self.run(&path)?;
+            }
         }
-        let relative = path.strip_prefix(root).unwrap_or(&path);
-        let excluded = exclude_git && relative.as_os_str().as_encoded_bytes().starts_with(b".git");
-        if !excluded && members.is_member(relative) {
-            append_member(builder, &path, relative, &meta)?;
-            written.push(relative_text(relative));
+        Ok(())
+    }
+
+    fn append(&mut self, path: &Path, relative: &Path, meta: &fs::Metadata) -> Result<(), String> {
+        let mut header = Header::new_gnu();
+        header.set_metadata(meta);
+        // Go's FileInfoHeader keeps the permission bits plus setuid/setgid/sticky;
+        // the file-type bits live in the type flag only.
+        header.set_mode(permission_bits(meta));
+        if meta.is_dir() {
+            header.set_entry_type(EntryType::Directory);
+            header.set_size(0);
+            return self
+                .builder
+                .append_data(&mut header, relative, io::empty())
+                .map_err(|error| archive::go_reason(&error));
         }
-        if meta.is_dir() && members.descends(relative) {
-            walk(root, &path, exclude_git, members, builder, written)?;
+        if !meta.is_file() {
+            return Err(if is_socket(meta) {
+                "archive/tar: sockets not supported".to_owned()
+            } else {
+                format!("archive/tar: unsupported file type for {}", path.display())
+            });
+        }
+        header.set_entry_type(EntryType::Regular);
+        let text = relative_text(relative);
+        if let Some(snapshot) = self.snapshot.get(text.as_str()) {
+            // The approved bytes, never a fresh read of the path. A stat change
+            // since the capture means the file is not the one that was approved,
+            // so the archive must not be produced at all.
+            if MemberStat::of(meta) != snapshot.stat || meta.len() != snapshot.bytes.len() as u64 {
+                return Err(format!("member {text} changed after the approval"));
+            }
+            header.set_size(snapshot.bytes.len() as u64);
+            self.builder
+                .append_data(&mut header, relative, snapshot.bytes.as_slice())
+                .map_err(|error| archive::go_reason(&error))?;
+            self.used.insert(text);
+            return Ok(());
+        }
+        header.set_size(meta.len());
+        match fs::File::open(path) {
+            Ok(file) => self
+                .builder
+                .append_data(&mut header, relative, file)
+                .map_err(|error| archive::go_reason(&error)),
+            Err(error) => {
+                // Go writes the header first and only then opens the file, so the
+                // failed member's header stays in the archive.
+                let _ = self.builder.append_data(&mut header, relative, io::empty());
+                Err(format!(
+                    "open {}: {}",
+                    path.display(),
+                    archive::go_reason(&error)
+                ))
+            }
         }
     }
-    Ok(())
 }
 
 /// The manifest path that belongs to an archive: `<archive>.manifest.json`
@@ -542,50 +736,6 @@ fn write_manifest(
         )
     })?;
     Ok(path)
-}
-
-fn append_member(
-    builder: &mut Builder<Gate>,
-    path: &Path,
-    relative: &Path,
-    meta: &fs::Metadata,
-) -> Result<(), String> {
-    let mut header = Header::new_gnu();
-    header.set_metadata(meta);
-    // Go's FileInfoHeader keeps the permission bits plus setuid/setgid/sticky;
-    // the file-type bits live in the type flag only.
-    header.set_mode(permission_bits(meta));
-    if meta.is_dir() {
-        header.set_entry_type(EntryType::Directory);
-        header.set_size(0);
-        return builder
-            .append_data(&mut header, relative, io::empty())
-            .map_err(|error| archive::go_reason(&error));
-    }
-    if !meta.is_file() {
-        return Err(if is_socket(meta) {
-            "archive/tar: sockets not supported".to_owned()
-        } else {
-            format!("archive/tar: unsupported file type for {}", path.display())
-        });
-    }
-    header.set_entry_type(EntryType::Regular);
-    header.set_size(meta.len());
-    match fs::File::open(path) {
-        Ok(file) => builder
-            .append_data(&mut header, relative, file)
-            .map_err(|error| archive::go_reason(&error)),
-        Err(error) => {
-            // Go writes the header first and only then opens the file, so the
-            // failed member's header stays in the archive.
-            let _ = builder.append_data(&mut header, relative, io::empty());
-            Err(format!(
-                "open {}: {}",
-                path.display(),
-                archive::go_reason(&error)
-            ))
-        }
-    }
 }
 
 #[cfg(unix)]

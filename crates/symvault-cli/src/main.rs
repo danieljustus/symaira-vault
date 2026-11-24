@@ -5213,6 +5213,49 @@ fn finish_go_command_result(result: Result<(), String>) -> ExitCode {
     }
 }
 
+/// The value gate behind the ordered backup (design §5.9.1; S17).
+///
+/// The approval binds the planned member set — names, sizes and stat identity,
+/// never content — so it can be asked before any secret-bearing file is read.
+/// The grant is kept until [`BackupApproval::release`], which writes the
+/// fail-closed row once the archive's bytes are fixed and before they are
+/// written. A refusal or an audit failure writes no archive.
+struct VaultBackupApproval<'a> {
+    vault: &'a Path,
+    approval: value_gate::FileSubjectApproval,
+    call: std::cell::RefCell<Option<symvault_core::gate::ApprovedCall>>,
+}
+
+impl backup_commands::BackupApproval for VaultBackupApproval<'_> {
+    fn approve(&self, plan: &backup_commands::BackupPlan) -> Result<(), String> {
+        let mut request =
+            value_gate::ApprovalRequest::new(symvault_core::gate::GateOperation::BackupSecrets)
+                .reason("backup");
+        for member in &plan.opt_in {
+            // The sheet names each member and its size; the statement binds the
+            // stat record into the manifest digest. Neither carries a value.
+            request = request
+                .statement(&member.label, member.binding())
+                .note(format!("member: {} ({} bytes)", member.label, member.len()));
+        }
+        let call = self
+            .approval
+            .authorize(&request)
+            .map_err(|error| value_gate::gate_failure(self.vault, error))?;
+        *self.call.borrow_mut() = Some(call);
+        Ok(())
+    }
+
+    fn release(&self, _plan: &backup_commands::BackupPlan) -> Result<(), String> {
+        let call = self
+            .call
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| "backup failed: the approval was not recorded".to_owned())?;
+        value_gate::record_release(self.vault, &self.approval, &call)
+    }
+}
+
 fn run_backup(
     explicit_vault: Option<&Path>,
     profile: Option<&str>,
@@ -5224,39 +5267,18 @@ fn run_backup(
     let result = (|| {
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
-        // Design §5.9.1: the plan refuses `config_has_secrets` before anything
-        // is asked, and names every file the archive would add.
-        let plan = backup_commands::plan(&vault, options)?;
-        // One `backup_secrets` approval covers the extra members: the manifest
-        // binds the exact bytes of every unencrypted file the archive would
-        // carry, so a file that changed between the sheet and the write refuses
-        // with `config_changed` and no archive is produced. A default backup
-        // binds nothing and asks nothing; a gate-off (unattended) vault answers
-        // the request without a sheet, as every gated operation does.
-        if !plan.subjects.is_empty() {
-            let approval = value_gate::FileSubjectApproval::new(&vault);
-            let mut request =
-                value_gate::ApprovalRequest::new(symvault_core::gate::GateOperation::BackupSecrets)
-                    .reason("backup");
-            for subject in &plan.subjects {
-                request = request
-                    .subject(
-                        &subject.label,
-                        symvault_core::gate::SubjectKind::Config,
-                        vault.join(&subject.label),
-                        subject.bytes.clone(),
-                    )
-                    // The sheet names each member, never a value (design §5.9.1).
-                    .note(format!("member: {}", subject.label));
-            }
-            let call = approval
-                .authorize(&request)
-                .map_err(|error| value_gate::gate_failure(&vault, error))?;
-            // The archive is the release: its fail-closed row goes in before
-            // the first byte is written (design §6.5).
-            value_gate::record_release(&vault, &approval, &call)?;
-        }
-        let report = backup_commands::execute(&vault, archive, exclude_git, &plan)?;
+        // Design §5.9.1 and reviews S17-I1/S17-I2: the plan reads no content, one
+        // `backup_secrets` approval covers the extra members, the member set is
+        // read exactly once after the grant, and the archive is written from that
+        // snapshot. A default backup binds nothing and asks nothing; a gate-off
+        // (unattended) vault answers the request without a sheet, as every gated
+        // operation does.
+        let approval = VaultBackupApproval {
+            vault: &vault,
+            approval: value_gate::FileSubjectApproval::new(&vault),
+            call: std::cell::RefCell::new(None),
+        };
+        let report = backup_commands::run(&vault, archive, exclude_git, options, &approval)?;
         // The warning names keys and files, never a value, and `--quiet` does
         // not suppress it: the archive carries unencrypted local state.
         for line in report.warnings() {
@@ -5285,7 +5307,7 @@ fn run_restore(
             symvault_store::data_safety::ensure_marker(&vault)
                 .map_err(|error| error.to_string())?;
         }
-        let skipped = backup_commands::restore_with(&vault, archive, options)?;
+        let skipped = backup_commands::restore_backup(&vault, archive, options)?;
         // A member the policy kept out of the tree is reported, never silent.
         for line in backup_commands::restore_warnings(&skipped) {
             eprintln!("{line}");
