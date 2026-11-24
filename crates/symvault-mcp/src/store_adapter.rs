@@ -11,6 +11,7 @@ use crate::call::{
     ReadOnlyUnavailableTool, SecureInputPreflightError, ToolCallResult, ToolCallRuntime,
     WriteApprovalDecision, normalize_scope_path, write_approval_decision,
 };
+use crate::call::{PlanStop, ValueRelease};
 use crate::policy_context::build_context;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::{Value, json};
@@ -24,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use symvault_core::gate::{
-    GateError, GateOperation, GateRequest, ManifestSource, Requester, ValueGate,
+    ApprovedCall, GateOperation, GateRequest, Manifest, ManifestSource, Requester, ValueGate,
 };
 use symvault_core::policy::{Action, Engine};
 use symvault_core::secret_ref::SecretHandle;
@@ -217,7 +218,9 @@ impl SecureInputSeam for PlatformSecureInput {
     }
 }
 
-/// Go's `handleApproveShare` prompt timeout.
+/// Go's `handleApproveShare` prompt timeout (design §5.4: the pre-gate
+/// confirmation that stays in force when the capability carries no human
+/// approval).
 const SHARE_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 const MCP_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -328,9 +331,69 @@ impl StoreReadOnlyAdapter {
         Ok(reference.to_owned())
     }
 
+    /// The entry one approved call bound, released (design §5.10): used by the
+    /// command tools, whose references must be resolved from approved bytes.
+    fn released_entry(&self, call: &ApprovedCall, path: &str) -> Result<Option<Entry>, String> {
+        // A path the approval never bound is "no such entry", not a TOCTOU
+        // failure: a reference that vanished before the prompt resolves to the
+        // handler's not-found answer. A bound path whose bytes moved is the
+        // failure (`ApprovedEntryChanged`).
+        if call.version_of(path).is_none() {
+            return Ok(None);
+        }
+        match self.store.release(call, path, &self.identity) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(StoreError::EntryNotFound(_)) => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
+
+    /// [`Self::ref_at_path`] over the approved snapshot.
+    fn ref_at_path_released(
+        &self,
+        call: &ApprovedCall,
+        reference: &str,
+        expected_path: &str,
+    ) -> Result<String, String> {
+        if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
+            let candidate_path = &reference[..index];
+            let candidate_field = &reference[index + 1..];
+            if let Some(entry) = self.released_entry(call, candidate_path)?
+                && let Some(value) = entry.data.get(candidate_field)
+            {
+                if candidate_path != expected_path {
+                    return Err("secret ref target changed during resolution".into());
+                }
+                if candidate_field.is_empty() {
+                    return Ok(format_go_secret_map(&entry.data));
+                }
+                return Ok(format_go_secret_value(value.expose_secret()));
+            }
+        }
+        if reference != expected_path {
+            return Err("secret ref target changed during resolution".into());
+        }
+        let entry = self
+            .released_entry(call, reference)?
+            .ok_or_else(|| format!("entry not found: {reference}"))?;
+        Ok(format_go_secret_map(&entry.data))
+    }
+
+    /// [`Self::ref_path`] over the approved snapshot.
+    fn ref_path_released(&self, call: &ApprovedCall, reference: &str) -> Result<String, String> {
+        if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
+            let candidate_path = &reference[..index];
+            let candidate_field = &reference[index + 1..];
+            if let Some(entry) = self.released_entry(call, candidate_path)?
+                && entry.data.contains_key(candidate_field)
+            {
+                return Ok(candidate_path.to_owned());
+            }
+        }
+        Ok(reference.to_owned())
+    }
+
     fn project(path: &str, entry: Entry) -> ReadOnlyEntry {
-        // Release site: the MCP read-only port hands the store's secret values
-        // to the in-process projection. The gate for MCP tools arrives in S7.
         let fields: BTreeMap<String, Value> = entry
             .data
             .into_iter()
@@ -407,6 +470,37 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
         self.store
             .get(path, &self.identity)
             .is_ok_and(|entry| entry.canary)
+    }
+
+    /// The ciphertext of one entry for a gate manifest (design §5.6): no
+    /// decryption, so a manifest can be built before any prompt.
+    fn ciphertext(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.store.ciphertext(path, &self.identity) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) => Err(store_error(error)),
+        }
+    }
+
+    /// A value read released by an approved call (design §5.10): the store
+    /// compares the approved version token before it decrypts, so an entry that
+    /// changed after the prompt is never released.
+    fn release(&self, call: &ApprovedCall, path: &str) -> Result<Option<ReadOnlyEntry>, String> {
+        match self.store.release(call, path, &self.identity) {
+            Ok(entry) => Ok(Some(Self::project(path, entry))),
+            Err(StoreError::EntryNotFound(_)) => Ok(None),
+            Err(error) => Err(store_error(error)),
+        }
+    }
+
+    /// Every entry the approved call bound, released (bulk `search_values`).
+    fn release_list(&self, call: &ApprovedCall) -> Result<Vec<ReadOnlyEntry>, String> {
+        let mut entries = Vec::new();
+        for target in call.targets() {
+            if let Some(entry) = self.release(call, target.path())? {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
     }
 
     fn resolve_secret_ref_at_path(
@@ -561,8 +655,6 @@ pub struct StoreReadOnlyRuntime {
     /// tool chain), run after each dispatched tool call.
     anomaly: AnomalyMonitor,
     approval_key_counter: std::sync::atomic::AtomicI64,
-    approval_mode: String,
-    require_approval: bool,
     approval_timeout: Duration,
     approval_queue_attached: bool,
     command_executor: Option<Arc<dyn CommandExecutor>>,
@@ -580,14 +672,17 @@ pub struct StoreReadOnlyRuntime {
     /// injects a platform authenticator (`with_touch_id`).
     challenger: Challenger,
     auth_backend: Arc<dyn AuthMethodBackend>,
+    /// The profile's approval mode, kept for the pre-gate refusals that stay in
+    /// force when no person approved the call (design §5.4).
+    approval_mode: String,
+    require_approval: bool,
     /// Go `Server.canManageConfig()` for this agent's profile.
     can_manage_config: bool,
-    /// The value gate for operations this server performs itself. Slice S4
-    /// installs the seam and refuses `auth_change` without it: an MCP process
-    /// has no approval route until slice S7 wires the single owner, so the
-    /// default is "no approver" and every auth change fails closed (design §5.4,
-    /// C-1/C-2).
-    value_gate: Option<Arc<ValueGate>>,
+    /// The value gate for operations this server performs itself (design
+    /// §5.4). Built once per runtime from the vault config, with this
+    /// process's approver, audit sink and limiter; the same instance is
+    /// installed in the inner runtime for the tools it dispatches (S7).
+    value_gate: Arc<ValueGate>,
     /// The vault directory spelling Go keys sessions and the Touch ID item by.
     vault_dir: String,
     /// Go mutates the in-memory config on `set_auth_method`, so
@@ -677,9 +772,9 @@ impl StoreReadOnlyRuntime {
         config.vault_unlocked = true;
         let agent_name = config.agent_name.clone();
         let transport = config.transport.clone();
+        let approval_timeout = config.approval_timeout;
         let approval_mode = config.approval_mode.clone();
         let require_approval = config.require_approval;
-        let approval_timeout = config.approval_timeout;
         let allowed_executables = config.allowed_executables.clone();
         let now_unix = config.now_unix;
         let unavailable_tools = config
@@ -692,15 +787,26 @@ impl StoreReadOnlyRuntime {
             .retain(|name| !unavailable_tools.iter().any(|blocked| blocked == name));
         let vault_dir = config.vault_dir.clone();
         let auth_status_snapshot = AuthStatusSnapshot::of(&config);
+        // One gate per runtime: the adapter and the inner runtime share it, so
+        // the prompt budget, the single-flight lock and the audit rows are the
+        // same whichever layer dispatches a gated tool (design §5.4).
+        let session_id = crate::audit_identity::generate_session_id();
+        let value_gate = Arc::new(crate::value_gate::build_gate(
+            &root,
+            audit.clone(),
+            &agent_name,
+            &transport,
+            &session_id,
+        ));
         Ok(Self {
-            inner: ReadOnlyRuntime::new(adapter, config),
+            inner: ReadOnlyRuntime::new(adapter, config).with_value_gate(Arc::clone(&value_gate)),
             share_store: Mutex::new(share_store),
             grant_signing_key: None,
             share_root: root,
             policy,
             audit,
             rate_limiter: Mutex::new(None),
-            session_id: crate::audit_identity::generate_session_id(),
+            session_id,
             agent_name,
             transport,
             unavailable_tools,
@@ -710,9 +816,9 @@ impl StoreReadOnlyRuntime {
             approval_cache: Mutex::new(HashSet::new()),
             anomaly: AnomalyMonitor::new(),
             approval_key_counter: std::sync::atomic::AtomicI64::new(0),
+            approval_timeout,
             approval_mode,
             require_approval,
-            approval_timeout,
             approval_queue_attached: false,
             command_executor: None,
             allowed_executables,
@@ -726,7 +832,7 @@ impl StoreReadOnlyRuntime {
             challenger: Challenger::unavailable(),
             auth_backend: Arc::new(UnavailableAuthMethodBackend),
             can_manage_config: false,
-            value_gate: None,
+            value_gate,
             vault_dir,
             auth_method_override: Mutex::new(None),
             auth_status_snapshot,
@@ -760,9 +866,9 @@ impl StoreReadOnlyRuntime {
         config.vault_unlocked = true;
         let agent_name = config.agent_name.clone();
         let transport = config.transport.clone();
+        let approval_timeout = config.approval_timeout;
         let approval_mode = config.approval_mode.clone();
         let require_approval = config.require_approval;
-        let approval_timeout = config.approval_timeout;
         let allowed_executables = config.allowed_executables.clone();
         let share_root = adapter.root().to_path_buf();
         let now_unix = config.now_unix;
@@ -776,15 +882,23 @@ impl StoreReadOnlyRuntime {
             .retain(|name| !unavailable_tools.iter().any(|blocked| blocked == name));
         let vault_dir = config.vault_dir.clone();
         let auth_status_snapshot = AuthStatusSnapshot::of(&config);
+        let session_id = crate::audit_identity::generate_session_id();
+        let value_gate = Arc::new(crate::value_gate::build_gate(
+            &share_root,
+            audit.clone(),
+            &agent_name,
+            &transport,
+            &session_id,
+        ));
         Ok(Self {
-            inner: ReadOnlyRuntime::new(adapter, config),
+            inner: ReadOnlyRuntime::new(adapter, config).with_value_gate(Arc::clone(&value_gate)),
             share_store: Mutex::new(share_store),
             grant_signing_key: None,
             share_root,
             policy,
             audit,
             rate_limiter: Mutex::new(None),
-            session_id: crate::audit_identity::generate_session_id(),
+            session_id,
             agent_name,
             transport,
             unavailable_tools,
@@ -794,9 +908,9 @@ impl StoreReadOnlyRuntime {
             approval_cache: Mutex::new(HashSet::new()),
             anomaly: AnomalyMonitor::new(),
             approval_key_counter: std::sync::atomic::AtomicI64::new(0),
+            approval_timeout,
             approval_mode,
             require_approval,
-            approval_timeout,
             approval_queue_attached: false,
             command_executor: None,
             allowed_executables,
@@ -810,7 +924,7 @@ impl StoreReadOnlyRuntime {
             challenger: Challenger::unavailable(),
             auth_backend: Arc::new(UnavailableAuthMethodBackend),
             can_manage_config: false,
-            value_gate: None,
+            value_gate,
             vault_dir,
             auth_method_override: Mutex::new(None),
             auth_status_snapshot,
@@ -840,7 +954,8 @@ impl StoreReadOnlyRuntime {
     /// single owner that prompts once per gated operation.
     #[must_use]
     pub fn with_value_gate(mut self, gate: Arc<ValueGate>) -> Self {
-        self.value_gate = Some(gate);
+        self.value_gate = Arc::clone(&gate);
+        self.inner.set_value_gate(gate);
         self
     }
 
@@ -989,6 +1104,20 @@ impl StoreReadOnlyRuntime {
         }
     }
 
+    /// Go's approval-mode read: an empty mode with `requireApproval` is
+    /// `prompt`, an empty mode without it is `none`.
+    fn effective_mode(&self) -> &str {
+        if self.approval_mode.is_empty() {
+            if self.require_approval {
+                "prompt"
+            } else {
+                "none"
+            }
+        } else {
+            self.approval_mode.as_str()
+        }
+    }
+
     fn append_audit(&self, action: &str, path: &str, ok: bool) {
         let Some(audit) = &self.audit else {
             return;
@@ -1131,9 +1260,16 @@ impl StoreReadOnlyRuntime {
         Ok(())
     }
 
-    fn run_command(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn run_command(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
+        let call = match release.require("run_command") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
         let adapter = self.inner.store();
-        let reader = adapter.store.read_session(&adapter.identity);
         let Some(executor) = &self.command_executor else {
             return Err("run_command has no configured command executor".into());
         };
@@ -1239,9 +1375,11 @@ impl StoreReadOnlyRuntime {
                     });
                 }
             }
-            let path = StoreReadOnlyAdapter::ref_path(&reader, reference).map_err(|error| {
-                format!("cannot resolve secret ref path {reference:?}: {error}")
-            })?;
+            let path = adapter
+                .ref_path_released(call, reference)
+                .map_err(|error| {
+                    format!("cannot resolve secret ref path {reference:?}: {error}")
+                })?;
             if !self.inner.scope_allows(&path) {
                 self.append_audit("scope_denied", &path, false);
                 return Err(format!(
@@ -1266,7 +1404,7 @@ impl StoreReadOnlyRuntime {
             let expected_path = resolved_paths
                 .get(name)
                 .expect("every validated command secret has a resolved path");
-            let value = match StoreReadOnlyAdapter::ref_at_path(&reader, reference, expected_path) {
+            let value = match adapter.ref_at_path_released(call, reference, expected_path) {
                 Ok(value) => value,
                 Err(error) => {
                     return Ok(ToolCallResult::error(format!(
@@ -1277,7 +1415,7 @@ impl StoreReadOnlyRuntime {
             };
             environment.insert(name.clone(), value);
         }
-        let files = match self.resolve_run_command_files(&reader, arguments.get("files")) {
+        let files = match self.resolve_run_command_files(call, arguments.get("files")) {
             Ok(files) => files,
             Err(RunFilesError::Tool(message)) => return Ok(ToolCallResult::error(message)),
             Err(RunFilesError::Denied(message)) => return Err(message),
@@ -1292,12 +1430,9 @@ impl StoreReadOnlyRuntime {
                 .filter(|value| !value.is_empty())
                 .map(|value| value.as_bytes().to_vec()),
         );
-        let mode = if self.approval_mode.is_empty() && self.require_approval {
-            "prompt"
-        } else {
-            self.approval_mode.as_str()
-        };
-        if matches!(mode, "deny" | "prompt") {
+        // With a human approval the gate is the whole decision; without one the
+        // pre-gate refusal stays (design §5.4).
+        if !release.is_human_approved() && matches!(self.effective_mode(), "deny" | "prompt") {
             self.append_audit("approval_denied", "run_command", false);
             return Err("run_command denied: approval required but cannot be granted".into());
         }
@@ -1463,9 +1598,16 @@ impl StoreReadOnlyRuntime {
         Ok(())
     }
 
-    fn execute_with_secret(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn execute_with_secret(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
+        let call = match release.require("execute_with_secret") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
         let adapter = self.inner.store();
-        let reader = adapter.store.read_session(&adapter.identity);
         let Some(executor) = &self.command_executor else {
             return Err("execute_with_secret has no configured command executor".into());
         };
@@ -1567,16 +1709,17 @@ impl StoreReadOnlyRuntime {
                 } else {
                     format!("{entry_path}.{field}")
                 };
-                let resolved_path = StoreReadOnlyAdapter::ref_path(&reader, &resolver_ref)
+                let resolved_path = adapter
+                    .ref_path_released(call, &resolver_ref)
                     .map_err(|error| format!("cannot resolve secret ref {reference:?}: {error}"))?;
                 self.authorize_run_secret_path(&resolved_path)
                     .map_err(run_files_error)?;
-                let value =
-                    StoreReadOnlyAdapter::ref_at_path(&reader, &resolver_ref, &resolved_path)
-                        .map_err(|error| {
-                            self.append_audit("execute_with_secret", reference, false);
-                            format!("cannot resolve secret ref {reference:?}: {error}")
-                        });
+                let value = adapter
+                    .ref_at_path_released(call, &resolver_ref, &resolved_path)
+                    .map_err(|error| {
+                        self.append_audit("execute_with_secret", reference, false);
+                        format!("cannot resolve secret ref {reference:?}: {error}")
+                    });
                 let value = match value {
                     Ok(value) => value,
                     Err(error) => {
@@ -1638,7 +1781,13 @@ impl StoreReadOnlyRuntime {
                 denied.join(", ")
             )));
         }
-        if let Err(error) = self.check_execute_with_secret_approval(&command, &environment) {
+        // The `run` approval is the gate's when a person approved the call. A
+        // gate-off vault issues a capability with `ApprovalMethod::None`, which
+        // is not an approval: the pre-gate refusal stays in force (design §5.4
+        // removes it only for an approval a method granted).
+        if !release.is_human_approved()
+            && let Err(error) = self.check_execute_with_secret_approval(&command, &environment)
+        {
             self.append_audit("execute_with_secret", "<approval-denied>", false);
             return Err(error);
         }
@@ -1709,10 +1858,94 @@ impl StoreReadOnlyRuntime {
         ))
     }
 
+    fn check_execute_api_request_approval(&self) -> Result<(), String> {
+        let mode = if self.approval_mode.is_empty() {
+            if self.require_approval {
+                "prompt"
+            } else {
+                "none"
+            }
+        } else {
+            self.approval_mode.as_str()
+        };
+        match mode {
+            "none" | "auto" => Ok(()),
+            "deny" => {
+                self.append_audit("approval.execute_api_request.denied", "", false);
+                Err("execute_api_request denied: approval mode is 'deny'".into())
+            }
+            "prompt" => {
+                if !self.approval_queue_attached && !self.approval.is_tty_present() {
+                    self.append_audit("approval.execute_api_request.denied", "", false);
+                    return Err(
+                        "execute_api_request requires approval but no TTY or GUI dialog available"
+                            .into(),
+                    );
+                }
+                self.append_audit("approval.execute_api_request.requested", "", true);
+                let request = ApprovalRequest {
+                    operation: "execute_api_request".into(),
+                    details: format!(
+                        "agent {:?} requests to execute an API request",
+                        self.agent_name
+                    ),
+                    timeout: if self.approval_timeout.is_zero() {
+                        Duration::from_secs(30)
+                    } else {
+                        self.approval_timeout
+                    },
+                    agent_name: self.agent_name.clone(),
+                    working_dir: std::env::current_dir()
+                        .map(|directory| directory.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    risk_level: RiskLevel::Critical,
+                    secrets_accessed: self
+                        .approval_key_counter
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    can_remember: false,
+                    ..ApprovalRequest::default()
+                };
+                if self.approval_queue_attached {
+                    if let Err(error) = self.inner.request_approval_queue(
+                        "execute_api_request",
+                        "",
+                        true,
+                        "agent API request requires approval",
+                    ) {
+                        if error.contains("denied") || error.contains("expired") {
+                            self.append_audit("approval.execute_api_request.denied", "", false);
+                        }
+                        return Err(error);
+                    }
+                } else {
+                    let outcome = self.approval.request(&request);
+                    if let Some(error) = outcome.error {
+                        return Err(format!("execute_api_request approval failed: {error}"));
+                    }
+                    if !outcome.approved {
+                        self.append_audit("approval.execute_api_request.denied", "", false);
+                        return Err("execute_api_request denied: user did not approve".into());
+                    }
+                }
+                self.approval_key_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.append_audit("approval.execute_api_request.granted", "", true);
+                Ok(())
+            }
+            _ => {
+                self.append_audit("approval.execute_api_request.denied", "", false);
+                Err(format!(
+                    "execute_api_request denied: unknown approval mode {mode:?}"
+                ))
+            }
+        }
+    }
+
     fn execute_api_request(
         &self,
         arguments: &Value,
         context: &crate::RequestContext,
+        release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
         context.check()?;
         let Some(name) = arguments.get("template").and_then(Value::as_str) else {
@@ -1809,10 +2042,21 @@ impl StoreReadOnlyRuntime {
             }));
         }
 
-        if let Err(error) = self.check_execute_api_request_approval() {
+        // The gate asked once before dispatch; when it issued the capability
+        // without a human method, the pre-gate refusal of this tool stays.
+        if !release.is_human_approved()
+            && let Err(error) = self.check_execute_api_request_approval()
+        {
             self.append_audit("execute_api_request", "<approval-denied>", false);
             return Err(error);
         }
+        let call = match release.require("execute_api_request") {
+            Ok(call) => call,
+            Err(result) => {
+                self.append_audit("execute_api_request", "<approval-denied>", false);
+                return Ok(result);
+            }
+        };
 
         context.check()?;
 
@@ -1848,7 +2092,7 @@ impl StoreReadOnlyRuntime {
         // the authorized entry projection and response-redaction strings.
         let (entry_fields, mut known_values) = self
             .inner
-            .resolve_api_entry_at_path(&entry_path)
+            .resolve_api_entry_at_path_released(call, &entry_path)
             .map_err(|error| {
                 self.append_audit(
                     "execute_api_request",
@@ -2043,92 +2287,9 @@ impl StoreReadOnlyRuntime {
         Ok(ToolCallResult::text(text))
     }
 
-    fn check_execute_api_request_approval(&self) -> Result<(), String> {
-        let mode = if self.approval_mode.is_empty() {
-            if self.require_approval {
-                "prompt"
-            } else {
-                "none"
-            }
-        } else {
-            self.approval_mode.as_str()
-        };
-        match mode {
-            "none" | "auto" => Ok(()),
-            "deny" => {
-                self.append_audit("approval.execute_api_request.denied", "", false);
-                Err("execute_api_request denied: approval mode is 'deny'".into())
-            }
-            "prompt" => {
-                if !self.approval_queue_attached && !self.approval.is_tty_present() {
-                    self.append_audit("approval.execute_api_request.denied", "", false);
-                    return Err(
-                        "execute_api_request requires approval but no TTY or GUI dialog available"
-                            .into(),
-                    );
-                }
-                self.append_audit("approval.execute_api_request.requested", "", true);
-                let request = ApprovalRequest {
-                    operation: "execute_api_request".into(),
-                    details: format!(
-                        "agent {:?} requests to execute an API request",
-                        self.agent_name
-                    ),
-                    timeout: if self.approval_timeout.is_zero() {
-                        Duration::from_secs(30)
-                    } else {
-                        self.approval_timeout
-                    },
-                    agent_name: self.agent_name.clone(),
-                    working_dir: std::env::current_dir()
-                        .map(|directory| directory.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    risk_level: RiskLevel::Critical,
-                    secrets_accessed: self
-                        .approval_key_counter
-                        .load(std::sync::atomic::Ordering::Acquire),
-                    can_remember: false,
-                    ..ApprovalRequest::default()
-                };
-                if self.approval_queue_attached {
-                    if let Err(error) = self.inner.request_approval_queue(
-                        "execute_api_request",
-                        "",
-                        true,
-                        "agent API request requires approval",
-                    ) {
-                        if error.contains("denied") || error.contains("expired") {
-                            self.append_audit("approval.execute_api_request.denied", "", false);
-                        }
-                        return Err(error);
-                    }
-                } else {
-                    let outcome = self.approval.request(&request);
-                    if let Some(error) = outcome.error {
-                        return Err(format!("execute_api_request approval failed: {error}"));
-                    }
-                    if !outcome.approved {
-                        self.append_audit("approval.execute_api_request.denied", "", false);
-                        return Err("execute_api_request denied: user did not approve".into());
-                    }
-                }
-                self.approval_key_counter
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                self.append_audit("approval.execute_api_request.granted", "", true);
-                Ok(())
-            }
-            _ => {
-                self.append_audit("approval.execute_api_request.denied", "", false);
-                Err(format!(
-                    "execute_api_request denied: unknown approval mode {mode:?}"
-                ))
-            }
-        }
-    }
-
     fn resolve_run_command_files(
         &self,
-        reader: &symvault_store::ReadSession<'_>,
+        call: &ApprovedCall,
         raw: Option<&Value>,
     ) -> Result<ResolvedRunFiles, RunFilesError> {
         let mut files = ResolvedRunFiles::default();
@@ -2148,12 +2309,16 @@ impl StoreReadOnlyRuntime {
                 .map_err(|message| RunFilesError::Tool(format!("files.{name}: {message}")))?;
             let candidate_path = extract_path_from_secret_ref(&reference);
             self.authorize_run_secret_path(&candidate_path)?;
-            let path = StoreReadOnlyAdapter::ref_path(reader, &reference).map_err(|error| {
-                RunFilesError::Tool(format!("cannot resolve secret ref {reference:?}: {error}"))
-            })?;
+            let adapter = self.inner.store();
+            let path = adapter
+                .ref_path_released(call, &reference)
+                .map_err(|error| {
+                    RunFilesError::Tool(format!("cannot resolve secret ref {reference:?}: {error}"))
+                })?;
             self.authorize_run_secret_path(&path)?;
-            let source =
-                StoreReadOnlyAdapter::ref_at_path(reader, &reference, &path).map_err(|error| {
+            let source = adapter
+                .ref_at_path_released(call, &reference, &path)
+                .map_err(|error| {
                     RunFilesError::Tool(format!(
                         "cannot resolve secret ref {reference:?}: {}",
                         go_secret_ref_detail(&error)
@@ -2333,7 +2498,14 @@ impl StoreReadOnlyRuntime {
     /// human answers the controlling-terminal prompt, and the agent that
     /// requested the share can never approve it. A non-approval answer rejects
     /// the grant instead of leaving it pending.
-    fn approve_share(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn approve_share(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
+        if let Err(result) = release.require("approve_share") {
+            return Ok(result);
+        }
         let grant_id = match crate::call::required_string(arguments, "grant_id") {
             Ok(value) => value,
             Err(error) => {
@@ -2377,40 +2549,53 @@ impl StoreReadOnlyRuntime {
                 "the requesting agent cannot approve its own share request",
             ));
         }
-        if !self.approval.is_tty_present() {
-            self.append_audit("share_approve", &grant.secret_path, false);
-            return Ok(ToolCallResult::error(
-                "cannot approve share: no TTY available for human confirmation",
-            ));
-        }
-
-        // Go slices `grant.ID[:8]` by bytes: a multi-byte character cut in half
-        // renders as U+FFFD (a shorter id would panic in Go; Rust shows it whole).
-        let short_id =
-            String::from_utf8_lossy(&grant.id.as_bytes()[..grant.id.len().min(8)]).into_owned();
-        let mut details = format!(
-            "Share {short_id}: {} → {}, path: {}\nAgent requesting approval: {}",
-            grant.from_agent, grant.to_agent, grant.secret_path, self.agent_name
-        );
-        if !grant.secret_field.is_empty() {
-            details.push_str(&format!(", field: {}", grant.secret_field));
-        }
-        if grant.ttl > 0 {
-            details.push_str(&format!(
-                ", ttl: {}",
-                format_go_duration(Duration::from_nanos(u64::try_from(grant.ttl).unwrap_or(0)))
-            ));
-        }
-
-        let approval = self.approval.request(&ApprovalRequest {
-            operation: "approve_share".into(),
-            details,
-            timeout: SHARE_APPROVAL_TIMEOUT,
-            ..ApprovalRequest::default()
-        });
-        if let Some(error) = &approval.error {
-            self.append_audit("share_approve", &grant.secret_path, false);
-            return Ok(ToolCallResult::error(format!("approval failed: {error}")));
+        // Without a human approval the pre-gate TTY confirmation stays in force
+        // (design §5.4: only an approval a method granted replaces it).
+        if !release.is_human_approved() {
+            if !self.approval.is_tty_present() {
+                self.append_audit("share_approve", &grant.secret_path, false);
+                return Ok(ToolCallResult::error(
+                    "cannot approve share: no TTY available for human confirmation",
+                ));
+            }
+            let short_id =
+                String::from_utf8_lossy(&grant.id.as_bytes()[..grant.id.len().min(8)]).into_owned();
+            let mut details = format!(
+                "Share {short_id}: {} → {}, path: {}\nAgent requesting approval: {}",
+                grant.from_agent, grant.to_agent, grant.secret_path, self.agent_name
+            );
+            if !grant.secret_field.is_empty() {
+                details.push_str(&format!(", field: {}", grant.secret_field));
+            }
+            if grant.ttl > 0 {
+                details.push_str(&format!(
+                    ", ttl: {}",
+                    format_go_duration(Duration::from_nanos(u64::try_from(grant.ttl).unwrap_or(0)))
+                ));
+            }
+            let approval = self.approval.request(&ApprovalRequest {
+                operation: "approve_share".into(),
+                details,
+                timeout: SHARE_APPROVAL_TIMEOUT,
+                ..ApprovalRequest::default()
+            });
+            if let Some(error) = &approval.error {
+                self.append_audit("share_approve", &grant.secret_path, false);
+                return Ok(ToolCallResult::error(format!("approval failed: {error}")));
+            }
+            if !approval.approved {
+                let mut share_store = self
+                    .share_store
+                    .lock()
+                    .map_err(|_| "share store lock poisoned".to_owned())?;
+                share_store
+                    .reject_at(&self.share_root, grant_id)
+                    .map_err(|error| format!("failed to reject share grant: {error}"))?;
+                self.append_audit("share_reject", &grant.secret_path, true);
+                return Ok(ToolCallResult::text(format!(
+                    "Share grant {grant_id} rejected"
+                )));
+            }
         }
 
         let now = self
@@ -2423,7 +2608,7 @@ impl StoreReadOnlyRuntime {
             .share_store
             .lock()
             .map_err(|_| "share store lock poisoned".to_owned())?;
-        if approval.approved {
+        {
             // Go records the deciding agent when one exists, otherwise "human".
             let approved_by = if self.agent_name.is_empty() {
                 "human"
@@ -2440,17 +2625,9 @@ impl StoreReadOnlyRuntime {
                 )
                 .map_err(|error| format!("failed to approve share grant: {error}"))?;
             self.append_audit("share_approve", &grant.secret_path, true);
-            return Ok(ToolCallResult::text(format!(
-                "Share grant {grant_id} approved"
-            )));
         }
-
-        share_store
-            .reject_at(&self.share_root, grant_id)
-            .map_err(|error| format!("failed to reject share grant: {error}"))?;
-        self.append_audit("share_reject", &grant.secret_path, true);
         Ok(ToolCallResult::text(format!(
-            "Share grant {grant_id} rejected"
+            "Share grant {grant_id} approved"
         )))
     }
 
@@ -2509,93 +2686,6 @@ impl StoreReadOnlyRuntime {
         }
     }
 
-    fn secret_unseal(&self, arguments: &Value) -> Result<ToolCallResult, String> {
-        let handle_text = match crate::call::required_string(arguments, "handle") {
-            Ok(handle) => handle,
-            Err(result) => {
-                self.append_audit("secret_unseal", "<invalid>", false);
-                return Ok(result);
-            }
-        };
-        let Some(handle) = SecretHandle::parse(handle_text) else {
-            self.append_audit("secret_unseal", handle_text, false);
-            return Ok(ToolCallResult::error(format!(
-                "invalid handle format: {handle_text}"
-            )));
-        };
-        if handle.field.is_none() {
-            self.append_audit("secret_unseal", &handle.path, false);
-            return Ok(ToolCallResult::error(
-                "secret_unseal requires a field handle",
-            ));
-        }
-        let path = handle.path.as_str();
-        let entry_path = handle
-            .field
-            .as_deref()
-            .map_or_else(|| path.to_owned(), |field| format!("{path}/{field}"));
-        if !self.inner.scope_allows(path) {
-            self.append_audit("secret_unseal", &entry_path, false);
-            return Err(format!(
-                "access denied: path {path:?} outside allowed scope"
-            ));
-        }
-
-        let handle_key = format!("{}:secret_unseal:{handle_text}", self.agent_name);
-        let is_remembered = self
-            .approval_cache
-            .lock()
-            .is_ok_and(|cache| cache.contains(&handle_key));
-        if !is_remembered {
-            let mode = if self.approval_mode.is_empty() {
-                if self.require_approval {
-                    "prompt"
-                } else {
-                    "none"
-                }
-            } else {
-                self.approval_mode.as_str()
-            };
-            let remember_handle = match mode {
-                "none" | "auto" => false,
-                "deny" => {
-                    self.append_audit("approval.secret_unseal.denied", &entry_path, false);
-                    self.append_audit("secret_unseal", &entry_path, false);
-                    return Ok(ToolCallResult::error(
-                        "secret_unseal denied: approval mode is 'deny'",
-                    ));
-                }
-                "prompt" => match self.request_secret_unseal_approval(&entry_path) {
-                    Ok(remembered) => remembered,
-                    Err(error) => {
-                        self.append_audit("secret_unseal", &entry_path, false);
-                        return Ok(ToolCallResult::error(error));
-                    }
-                },
-                _ => {
-                    self.append_audit("secret_unseal", &entry_path, false);
-                    return Ok(ToolCallResult::error(
-                        "secret_unseal denied: invalid approval mode",
-                    ));
-                }
-            };
-            if remember_handle {
-                if let Ok(mut cache) = self.approval_cache.lock() {
-                    cache.insert(handle_key);
-                }
-                self.append_audit("secret_unseal_remembered", &entry_path, true);
-            }
-        }
-
-        let result = self.inner.secret_unseal(&handle)?;
-        if !result.is_error {
-            self.append_audit("secret_unseal", &entry_path, true);
-        } else if !result.text.starts_with("max secrets per session exceeded") {
-            self.append_audit("secret_unseal", &entry_path, false);
-        }
-        Ok(result)
-    }
-
     fn request_secret_unseal_approval(&self, path: &str) -> Result<bool, String> {
         let path_key = format!(
             "{}:secret_unseal:{}",
@@ -2649,6 +2739,90 @@ impl StoreReadOnlyRuntime {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.append_audit("approval.secret_unseal.granted", path, true);
         Ok(approval.remembered)
+    }
+
+    fn secret_unseal(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
+        let handle_text = match crate::call::required_string(arguments, "handle") {
+            Ok(handle) => handle,
+            Err(result) => {
+                self.append_audit("secret_unseal", "<invalid>", false);
+                return Ok(result);
+            }
+        };
+        let Some(handle) = SecretHandle::parse(handle_text) else {
+            self.append_audit("secret_unseal", handle_text, false);
+            return Ok(ToolCallResult::error(format!(
+                "invalid handle format: {handle_text}"
+            )));
+        };
+        if handle.field.is_none() {
+            self.append_audit("secret_unseal", &handle.path, false);
+            return Ok(ToolCallResult::error(
+                "secret_unseal requires a field handle",
+            ));
+        }
+        let path = handle.path.as_str();
+        let entry_path = handle
+            .field
+            .as_deref()
+            .map_or_else(|| path.to_owned(), |field| format!("{path}/{field}"));
+        if !self.inner.scope_allows(path) {
+            self.append_audit("secret_unseal", &entry_path, false);
+            return Err(format!(
+                "access denied: path {path:?} outside allowed scope"
+            ));
+        }
+
+        // With a human approval the gate is the whole decision. Without one
+        // (gate off), Go's mode check, TTY prompt and remember cache stay in
+        // force: nothing was approved, so the pre-gate refusal applies.
+        if !release.is_human_approved() {
+            let handle_key = format!("{}:secret_unseal:{handle_text}", self.agent_name);
+            let is_remembered = self
+                .approval_cache
+                .lock()
+                .is_ok_and(|cache| cache.contains(&handle_key));
+            if !is_remembered {
+                let remember_handle = match self.effective_mode() {
+                    "none" | "auto" => false,
+                    "deny" => {
+                        self.append_audit("approval.secret_unseal.denied", &entry_path, false);
+                        self.append_audit("secret_unseal", &entry_path, false);
+                        return Ok(ToolCallResult::error(
+                            "secret_unseal denied: approval mode is 'deny'",
+                        ));
+                    }
+                    "prompt" => match self.request_secret_unseal_approval(&entry_path) {
+                        Ok(remembered) => remembered,
+                        Err(error) => {
+                            self.append_audit("secret_unseal", &entry_path, false);
+                            return Ok(ToolCallResult::error(error));
+                        }
+                    },
+                    _ => {
+                        self.append_audit("secret_unseal", &entry_path, false);
+                        return Ok(ToolCallResult::error(
+                            "secret_unseal denied: invalid approval mode",
+                        ));
+                    }
+                };
+                if remember_handle && let Ok(mut cache) = self.approval_cache.lock() {
+                    cache.insert(handle_key);
+                    self.append_audit("secret_unseal_remembered", &entry_path, true);
+                }
+            }
+        }
+        let result = self.inner.secret_unseal(&handle, release)?;
+        if !result.is_error {
+            self.append_audit("secret_unseal", &entry_path, true);
+        } else if !result.text.starts_with("max secrets per session exceeded") {
+            self.append_audit("secret_unseal", &entry_path, false);
+        }
+        Ok(result)
     }
 
     fn audit_target(name: &str, arguments: &Value) -> String {
@@ -2720,6 +2894,13 @@ impl StoreReadOnlyRuntime {
             return Ok(());
         }
         if result.matched && result.action == Action::RequireBiometry {
+            // A gated operation's approval is the value gate's, asked after
+            // this step (design §5.4 step 4): the policy's `require_biometry`
+            // challenge is suppressed there instead of opening a second sheet,
+            // and a policy deny above is kept.
+            if crate::value_gate::is_gated(name) {
+                return Ok(());
+            }
             return self.policy_biometry_challenge(name, path);
         }
         self.append_audit("policy_denied", path, false);
@@ -2839,18 +3020,15 @@ impl StoreReadOnlyRuntime {
         let mut source = ConfigFileSource {
             path: config_path.clone(),
         };
-        let approved = match self.value_gate.as_ref() {
-            Some(gate) => gate.require(
-                GateRequest::new(
-                    GateOperation::AuthChange,
-                    &manifest,
-                    &requester,
-                    &mut source,
-                )
-                .reason(&reason),
-            ),
-            None => Err(GateError::ApprovalUnavailable),
-        };
+        let approved = self.value_gate.require(
+            GateRequest::new(
+                GateOperation::AuthChange,
+                &manifest,
+                &requester,
+                &mut source,
+            )
+            .reason(&reason),
+        );
         if let Err(error) = approved {
             self.append_audit("auth_config_denied", "<config>", false);
             return Ok(ToolCallResult::error(format!(
@@ -3265,6 +3443,9 @@ impl ToolCallRuntime for StoreReadOnlyRuntime {
         self.call_with_context(name, arguments, &crate::RequestContext::default())
     }
 
+    /// The MCP outer sequence (design §5.4): context and rate limit, then the
+    /// approval of the gated tool, then the dispatch with the capability, then
+    /// the canary observation from the approved snapshot only.
     fn call_with_context(
         &self,
         name: &str,
@@ -3274,7 +3455,13 @@ impl ToolCallRuntime for StoreReadOnlyRuntime {
         let started = Instant::now();
         if let Err(error) = context.check() {
             // Go's handlers observe the cancelled context: a failed call.
-            self.observe_anomaly(name, arguments, false, started, &Err(error.clone()));
+            self.observe_anomaly(
+                name,
+                arguments,
+                CanaryObservation::Unknown,
+                started,
+                &Err(error.clone()),
+            );
             return Err(error);
         }
         // Go registers rate limiting as a pre-call hook. It runs only after
@@ -3288,12 +3475,40 @@ impl ToolCallRuntime for StoreReadOnlyRuntime {
                 "rate limit exceeded: max {limit} requests per minute"
             ));
         }
-        // Go computes the canary flag when the completion event is built; here
-        // it is read before the handler so a call that deletes the entry is
-        // still attributed to the canary.
-        let is_canary = self.canary_target(arguments);
-        let result = self.dispatch_tool(name, arguments, context);
-        self.observe_anomaly(name, arguments, is_canary, started, &result);
+        // (3)–(5) of the outer sequence. A refusal is a tool result and stops
+        // here: no handler ran, so no value was read and no canary could be
+        // observed (`canary: unknown`).
+        let approval = match self.plan_adapter_call(name, arguments) {
+            Err(PlanStop::Tool(result)) => {
+                self.observe_anomaly(
+                    name,
+                    arguments,
+                    CanaryObservation::Unknown,
+                    started,
+                    &Ok(result.clone()),
+                );
+                return Ok(result);
+            }
+            Err(PlanStop::Internal(message)) => {
+                self.observe_anomaly(
+                    name,
+                    arguments,
+                    CanaryObservation::Unknown,
+                    started,
+                    &Err(message.clone()),
+                );
+                return Err(message);
+            }
+            Ok(approval) => approval,
+        };
+        let release = approval
+            .as_ref()
+            .map_or(ValueRelease::Missing, ValueRelease::Approved);
+        let result = self.dispatch_tool(name, arguments, context, release);
+        // (7) The canary is classified after the approval, from the entry the
+        // approved call bound, and never by an early decrypt (design §5.4).
+        let canary = self.canary_after_approval(arguments, approval.as_ref(), &result);
+        self.observe_anomaly(name, arguments, canary, started, &result);
         result
     }
 }
@@ -3307,6 +3522,7 @@ impl StoreReadOnlyRuntime {
         name: &str,
         arguments: &Value,
         context: &crate::RequestContext,
+        release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
         let mut approval_failed = false;
         let result = if matches!(name, "set_entry_field" | "delete_entry" | "symaira_delete")
@@ -3334,31 +3550,33 @@ impl StoreReadOnlyRuntime {
         } else if name == "request_share" {
             self.request_share(arguments)
         } else if name == "approve_share" {
-            self.approve_share(arguments)
+            self.approve_share(arguments, release)
         } else if name == "revoke_share" {
             self.revoke_share(arguments)
         } else if name == "secret_unseal" {
-            self.secret_unseal(arguments)
+            self.secret_unseal(arguments, release)
         } else if name == "execute_with_secret" {
-            self.execute_with_secret(arguments)
+            self.execute_with_secret(arguments, release)
         } else if name == "execute_api_request" {
-            self.execute_api_request(arguments, context)
+            self.execute_api_request(arguments, context, release)
         } else if name == "prepare_payment" {
-            self.prepare_payment(arguments, context)
+            self.prepare_payment(arguments, context, release)
         } else if name == "perplexity_search" {
-            self.perplexity_search(arguments, context)
+            self.perplexity_search(arguments, context, release)
         } else if name == "perplexity_ask" {
-            self.perplexity_ask(arguments, context)
+            self.perplexity_ask(arguments, context, release)
         } else if name == "copy_to_clipboard" {
-            self.copy_to_clipboard(arguments)
+            self.copy_to_clipboard(arguments, release)
         } else if name == "autotype" {
-            self.autotype(arguments)
+            self.autotype(arguments, release)
         } else if name == "generate_totp" {
-            self.generate_totp(arguments)
+            self.generate_totp(arguments, release)
         } else if name == "run_command" {
-            self.run_command(arguments)
+            self.run_command(arguments, release)
         } else {
-            self.inner.call(name, arguments)
+            // The inner runtime owns the gate for the tools it dispatches
+            // (`get_entry_value`, `fetch`, `find_entries`, `search`).
+            self.inner.call_with_context(name, arguments, context)
         };
         match name {
             "symaira_audit_self" => {}
@@ -3491,11 +3709,6 @@ impl StoreReadOnlyRuntime {
             .unwrap_or_default()
     }
 
-    fn canary_target(&self, arguments: &Value) -> bool {
-        let path = Self::call_path(arguments);
-        !self.agent_name.is_empty() && !path.is_empty() && self.inner.store().is_canary(path)
-    }
-
     /// Go `detectAnomalyAsync` (`server_dispatch.go`), run synchronously after
     /// the handler so the audit rows and the cache invalidation are ordered
     /// before the response. Only the first alert of a call is audited and
@@ -3505,7 +3718,7 @@ impl StoreReadOnlyRuntime {
         &self,
         name: &str,
         arguments: &Value,
-        is_canary: bool,
+        canary: CanaryObservation,
         started: Instant,
         result: &Result<ToolCallResult, String>,
     ) {
@@ -3531,7 +3744,7 @@ impl StoreReadOnlyRuntime {
             path: path.to_owned(),
             duration: started.elapsed(),
             ok,
-            is_canary: is_canary && !path.is_empty(),
+            is_canary: canary.is_canary() && !path.is_empty(),
             request_id: crate::audit_identity::current().request_id,
             field_length,
         };
@@ -3664,7 +3877,8 @@ impl StoreReadOnlyRuntime {
     fn prepare_payment(
         &self,
         arguments: &Value,
-        context: &crate::RequestContext,
+        _context: &crate::RequestContext,
+        release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
         use crate::call::required_string;
         let path = match required_string(arguments, "entry_path") {
@@ -3710,7 +3924,11 @@ impl StoreReadOnlyRuntime {
             self.append_audit("payment.requested", path, false);
             return Err(error);
         }
-        let entry = match self.inner.store().get(path) {
+        let call = match release.require("prepare_payment") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
+        let entry = match self.inner.store().release(call, path) {
             Ok(Some(entry)) => entry,
             Ok(None) => {
                 self.append_audit("payment.requested", path, false);
@@ -3747,7 +3965,11 @@ impl StoreReadOnlyRuntime {
             return Ok(ToolCallResult::error(error));
         }
 
-        if let Err(error) = self.require_payment_approval(path, &summary, context) {
+        // The gate asked once before dispatch; without a human method the
+        // pre-gate refusal of this tool stays in force (design §5.4).
+        if !release.is_human_approved()
+            && let Err(error) = self.require_payment_approval(path, &summary, _context)
+        {
             self.append_audit("payment.denied", path, false);
             return Err(format!("payment denied: {error}"));
         }
@@ -3800,8 +4022,9 @@ impl StoreReadOnlyRuntime {
         Ok(ToolCallResult::text("{\"success\": true}"))
     }
 
-    /// `resolvePerplexityAPIKey`: config first, then the `perplexity` entry.
-    fn resolve_perplexity_api_key(&self) -> Result<String, String> {
+    /// `resolvePerplexityAPIKey`: config first, then the `perplexity` entry,
+    /// read only from the bytes the approved `third_party_send` call bound.
+    fn resolve_perplexity_api_key(&self, call: &ApprovedCall) -> Result<String, String> {
         if let Some(config) = &self.perplexity
             && !config.api_key.is_empty()
         {
@@ -3813,7 +4036,11 @@ impl StoreReadOnlyRuntime {
                 symvault_core::go_quote(crate::perplexity::API_KEY_ENTRY)
             )
         };
-        let Ok(Some(entry)) = self.inner.store().get(crate::perplexity::API_KEY_ENTRY) else {
+        let Ok(Some(entry)) = self
+            .inner
+            .store()
+            .release(call, crate::perplexity::API_KEY_ENTRY)
+        else {
             return Err(missing());
         };
         for key in ["credential", "token", "password", "api_key"] {
@@ -3860,7 +4087,12 @@ impl StoreReadOnlyRuntime {
         &self,
         arguments: &Value,
         context: &crate::RequestContext,
+        release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
+        let call = match release.require("perplexity_search") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
         context.check()?;
         let query = match crate::call::required_string(arguments, "query") {
             Ok(query) => query,
@@ -3869,7 +4101,7 @@ impl StoreReadOnlyRuntime {
                 return Ok(result);
             }
         };
-        let api_key = match self.resolve_perplexity_api_key() {
+        let api_key = match self.resolve_perplexity_api_key(call) {
             Ok(key) => key,
             Err(error) => {
                 self.append_audit("perplexity_search", "<api-key-error>", false);
@@ -3930,7 +4162,12 @@ impl StoreReadOnlyRuntime {
         &self,
         arguments: &Value,
         context: &crate::RequestContext,
+        release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
+        let call = match release.require("perplexity_ask") {
+            Ok(call) => call,
+            Err(result) => return Ok(result),
+        };
         context.check()?;
         let question = match crate::call::required_string(arguments, "question") {
             Ok(question) => question,
@@ -3939,7 +4176,7 @@ impl StoreReadOnlyRuntime {
                 return Ok(result);
             }
         };
-        let api_key = match self.resolve_perplexity_api_key() {
+        let api_key = match self.resolve_perplexity_api_key(call) {
             Ok(key) => key,
             Err(error) => {
                 self.append_audit("perplexity_ask", "<api-key-error>", false);
@@ -4020,7 +4257,11 @@ impl StoreReadOnlyRuntime {
 }
 
 impl StoreReadOnlyRuntime {
-    fn copy_to_clipboard(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn copy_to_clipboard(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
         let preflight = match self.inner.clipboard_preflight(arguments) {
             Ok(preflight) => preflight,
             Err(SecureInputPreflightError::Tool(result)) => {
@@ -4037,38 +4278,47 @@ impl StoreReadOnlyRuntime {
             }
         };
 
-        if self.approval_queue_attached
-            && write_approval_decision(&preflight.approval_mode) == WriteApprovalDecision::Prompt
-        {
-            self.append_audit(
-                "approval.copy_to_clipboard.requested",
-                &preflight.path,
-                true,
-            );
-            if let Err(error) = self.inner.request_approval_queue(
-                "copy_to_clipboard",
-                &preflight.path,
-                true,
-                "copy password to clipboard",
-            ) {
-                if error.contains("denied") || error.contains("expired") {
-                    self.append_audit("approval.copy_to_clipboard.denied", &preflight.path, false);
+        // With a human approval the gate is the whole decision; without one the
+        // preflight approval/queue path of this tool stays in force (design
+        // §5.4).
+        if !release.is_human_approved() {
+            if self.approval_queue_attached
+                && write_approval_decision(self.effective_mode()) == WriteApprovalDecision::Prompt
+            {
+                self.append_audit(
+                    "approval.copy_to_clipboard.requested",
+                    &preflight.path,
+                    true,
+                );
+                if let Err(error) = self.inner.request_approval_queue(
+                    "copy_to_clipboard",
+                    &preflight.path,
+                    true,
+                    "copy password to clipboard",
+                ) {
+                    if error.contains("denied") || error.contains("expired") {
+                        self.append_audit(
+                            "approval.copy_to_clipboard.denied",
+                            &preflight.path,
+                            false,
+                        );
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+                self.approval_key_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.append_audit("approval.copy_to_clipboard.granted", &preflight.path, true);
+            } else {
+                self.approve_write(
+                    "copy_to_clipboard",
+                    &preflight.path,
+                    None,
+                    self.effective_mode(),
+                )?;
             }
-            self.approval_key_counter
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            self.append_audit("approval.copy_to_clipboard.granted", &preflight.path, true);
-        } else {
-            self.approve_write(
-                "copy_to_clipboard",
-                &preflight.path,
-                None,
-                &preflight.approval_mode,
-            )?;
         }
 
-        let password = match self.inner.clipboard_password(&preflight.path) {
+        let password = match self.inner.clipboard_password(&preflight.path, release) {
             Ok(password) => password,
             Err(error) => {
                 self.append_audit("copy_to_clipboard", &preflight.path, false);
@@ -4093,7 +4343,11 @@ impl StoreReadOnlyRuntime {
     /// Go `handleAutotype`: type one string field through the application-owned
     /// backend. Every failure writes Go's `autotype` audit row; the typed text
     /// never becomes a protocol result.
-    fn autotype(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn autotype(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
         let preflight = match self.inner.autotype_preflight(arguments) {
             Ok(preflight) => preflight,
             Err(SecureInputPreflightError::Tool(result)) => {
@@ -4113,7 +4367,10 @@ impl StoreReadOnlyRuntime {
                 return Err(error);
             }
         };
-        let value = match self.inner.autotype_value(&preflight.path, &preflight.field) {
+        let value = match self
+            .inner
+            .autotype_value(&preflight.path, &preflight.field, release)
+        {
             Ok(value) => value,
             Err(error) => {
                 self.append_audit("autotype", &preflight.path, false);
@@ -4141,7 +4398,11 @@ impl StoreReadOnlyRuntime {
     /// `copy_to_clipboard` (Go `totpClipboard` uses `clipboard.DefaultClipboard()`
     /// and `startClipboardAutoClear`); approval is not prompted for here, Go
     /// refuses it, which `generate_totp_with` reproduces.
-    fn generate_totp(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn generate_totp(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
         let copy = |code: &str| -> Result<i64, String> {
             self.clipboard
                 .set(code.as_bytes())
@@ -4149,7 +4410,8 @@ impl StoreReadOnlyRuntime {
             self.start_clipboard_auto_clear();
             Ok(self.clipboard_auto_clear_seconds)
         };
-        self.inner.generate_totp_with(arguments, Some(&copy))
+        self.inner
+            .generate_totp_with(arguments, Some(&copy), release)
     }
 
     fn start_clipboard_auto_clear(&self) {
@@ -4394,6 +4656,341 @@ fn format_go_secret_value(value: &Value) -> String {
 /// The connected handlers in this bounded runtime. The catalog remains owned by
 /// the protocol layer; this list is the injected availability registry used
 /// by authorization and whoami.
+/// What the anomaly detector may claim about a call's canary classification
+/// (design §5.4 step 7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CanaryObservation {
+    /// Classified from the entry the approved call bound.
+    Known(bool),
+    /// No approval exists (refused or ungated): nothing was decrypted, so the
+    /// answer is `unknown` rather than a claim of `false`.
+    Unknown,
+}
+
+impl CanaryObservation {
+    fn is_canary(self) -> bool {
+        matches!(self, Self::Known(true))
+    }
+}
+
+impl StoreReadOnlyRuntime {
+    /// The adapter's side of the single owner (design §5.4).
+    ///
+    /// The four value tools whose handlers live in the inner runtime reuse its
+    /// plan, so preflight, manifest and prompt are the same code the inner
+    /// owner runs. The tools only this adapter can dispatch — a child process,
+    /// an HTTP request, a share store, a payment — get their manifest here.
+    fn plan_adapter_call(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Option<ApprovedCall>, crate::call::PlanStop> {
+        if matches!(
+            name,
+            "copy_to_clipboard" | "autotype" | "generate_totp" | "secret_unseal"
+        ) {
+            return self.inner.plan_gated_call(name, arguments);
+        }
+        let Some(operation) = crate::value_gate::value_operation(name) else {
+            return Ok(None);
+        };
+        let mut manifest = Manifest::new(operation);
+        let mut path: Option<String> = None;
+        let reason;
+        match name {
+            "run_command" | "execute_with_secret" => {
+                // Every dotted reference binds both candidates (`PATH.FIELD`
+                // and `PATH`, design §5.6), and the argv enters the digest.
+                let refs = command_secret_refs(arguments);
+                for reference in &refs {
+                    for candidate in secret_ref_candidates(reference) {
+                        if let Ok(Some(bytes)) = self.inner.store().ciphertext(&candidate) {
+                            let key = candidate.clone();
+                            manifest.expect_bytes(key.as_str(), &bytes);
+                        }
+                    }
+                }
+                let command = arguments
+                    .get("command")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                manifest.bind_statement("argv", command.as_bytes());
+                reason = format!(
+                    "run {} with {} vault reference(s)",
+                    if name == "run_command" {
+                        "a command"
+                    } else {
+                        "a command with literal secrets"
+                    },
+                    refs.len()
+                );
+            }
+            "execute_api_request" => {
+                let template = arguments
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let endpoint = arguments
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let method = arguments
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                match load_api_template_definition(&self.share_root, template) {
+                    Ok(definition) => {
+                        if let Ok(entry_path) = api_entry_path(&definition.entry_ref)
+                            && let Ok(Some(bytes)) = self.inner.store().ciphertext(&entry_path)
+                        {
+                            manifest.expect_bytes(entry_path.as_str(), &bytes);
+                            path = Some(entry_path);
+                        }
+                    }
+                    Err(_) => {
+                        // The handler reports the template error without a
+                        // prompt; an unbindable template approves nothing.
+                        return Err(PlanStop::Tool(ToolCallResult::error(format!(
+                            "cannot load template {template:?}: template is unavailable"
+                        ))));
+                    }
+                }
+                manifest.bind_statement("request", format!("{method} {endpoint}").as_bytes());
+                reason = format!("send a {method} request to {endpoint} with a vault credential");
+            }
+            "prepare_payment" => {
+                let entry_path = arguments
+                    .get("entry_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Ok(Some(bytes)) = self.inner.store().ciphertext(entry_path) {
+                    manifest.expect_bytes(entry_path, &bytes);
+                } else {
+                    return Err(PlanStop::Tool(ToolCallResult::error(format!(
+                        "entry not found: {entry_path}"
+                    ))));
+                }
+                path = Some(entry_path.to_owned());
+                let merchant = arguments
+                    .get("merchant")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let amount = arguments
+                    .get("amount")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let currency = arguments
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                manifest.bind_statement(
+                    "payment",
+                    format!("{currency} {amount} to {merchant}").as_bytes(),
+                );
+                reason = format!("prepare a payment of {currency} {amount} to {merchant}");
+            }
+            "perplexity_search" | "perplexity_ask" => {
+                // The credential is `mcp.perplexity.api_key` in config.yaml or a
+                // vault entry; the config bytes are the subject that is shown
+                // and re-read after the grant.
+                let config_path = self.share_root.join("config.yaml");
+                let bytes = fs::read(&config_path).unwrap_or_default();
+                if bytes.is_empty() {
+                    return Err(PlanStop::Tool(ToolCallResult::error(
+                        "perplexity: no configuration to bind for this request",
+                    )));
+                }
+                manifest.bind_subject(
+                    symvault_core::gate::CONFIG_SUBJECT,
+                    symvault_core::gate::SubjectKind::Config,
+                    &bytes,
+                );
+                // The credential may live in the `perplexity` entry instead of
+                // the config; bind it too so the release can read it.
+                if let Ok(Some(key_bytes)) = self
+                    .inner
+                    .store()
+                    .ciphertext(crate::perplexity::API_KEY_ENTRY)
+                {
+                    manifest.expect_bytes(crate::perplexity::API_KEY_ENTRY, &key_bytes);
+                }
+                manifest.bind_statement("request", name.as_bytes());
+                reason = format!("send {name} to Perplexity with the configured API key");
+            }
+            "approve_share" => {
+                let grant_id = arguments
+                    .get("grant_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let grant =
+                    self.share_store.lock().ok().and_then(|store| {
+                        store.grants().iter().find(|g| g.id == grant_id).cloned()
+                    });
+                let Some(grant) = grant else {
+                    return Err(PlanStop::Tool(ToolCallResult::error(format!(
+                        "share grant \"{grant_id}\" not found"
+                    ))));
+                };
+                if grant.status != "pending" {
+                    return Err(PlanStop::Tool(ToolCallResult::error(format!(
+                        "share grant \"{grant_id}\" is not pending (status: {})",
+                        grant.status
+                    ))));
+                }
+                if self.agent_name == grant.from_agent {
+                    return Err(PlanStop::Tool(ToolCallResult::error(
+                        "the requesting agent cannot approve its own share request",
+                    )));
+                }
+                manifest.bind_statement("target", grant.to_agent.as_bytes());
+                manifest.bind_statement("grant", grant.id.as_bytes());
+                if let Ok(Some(bytes)) = self.inner.store().ciphertext(&grant.secret_path) {
+                    manifest.expect_bytes(grant.secret_path.as_str(), &bytes);
+                }
+                path = Some(grant.secret_path.clone());
+                reason = format!(
+                    "approve share of {} to {}",
+                    grant.secret_path, grant.to_agent
+                );
+            }
+            _ => return Ok(None),
+        }
+        if manifest.is_empty() {
+            return Ok(None);
+        }
+        let requester = Requester::AgentProfile {
+            name: self.agent_name.clone(),
+        };
+        let mut source = AdapterGateSource {
+            inner: &self.inner,
+            config: &self.share_root,
+        };
+        let mut request =
+            GateRequest::new(operation, &manifest, &requester, &mut source).reason(&reason);
+        if let Some(path) = path.as_deref() {
+            request = request.path(path);
+        }
+        self.value_gate
+            .require(request)
+            .map(Some)
+            .map_err(|error| PlanStop::Tool(adapter_gate_refusal(name, error, &self.vault_dir)))
+    }
+
+    /// The canary classification of one call, computed only from the approved
+    /// snapshot (design §5.4 step 7).
+    fn canary_after_approval(
+        &self,
+        arguments: &Value,
+        approval: Option<&ApprovedCall>,
+        _result: &Result<ToolCallResult, String>,
+    ) -> CanaryObservation {
+        if self.agent_name.is_empty() {
+            return CanaryObservation::Unknown;
+        }
+        let path = Self::call_path(arguments);
+        if path.is_empty() {
+            return CanaryObservation::Unknown;
+        }
+        let Some(call) = approval else {
+            return CanaryObservation::Unknown;
+        };
+        if call.version_of(path).is_none() {
+            return CanaryObservation::Unknown;
+        }
+        // The release path re-checks the version token, so reading the flag
+        // here cannot observe anything the person did not approve.
+        match self.inner.store().released_entry(call, path) {
+            Ok(Some(entry)) => CanaryObservation::Known(entry.canary),
+            _ => CanaryObservation::Unknown,
+        }
+    }
+}
+
+/// A [`ManifestSource`] over the adapter: entry ciphertext and the vault's
+/// `config.yaml`, never a decrypted value.
+struct AdapterGateSource<'a> {
+    inner: &'a ReadOnlyRuntime<StoreReadOnlyAdapter>,
+    config: &'a Path,
+}
+
+impl ManifestSource for AdapterGateSource<'_> {
+    fn ciphertext(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.inner.store().ciphertext(path).ok().flatten()
+    }
+
+    fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
+        if label == symvault_core::gate::CONFIG_SUBJECT {
+            fs::read(self.config.join("config.yaml")).ok()
+        } else {
+            None
+        }
+    }
+
+    fn paths(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Every secret reference string in a command tool's arguments.
+fn command_secret_refs(arguments: &Value) -> Vec<String> {
+    let mut refs = Vec::new();
+    for key in ["env", "files", "secret_refs", "env_vars"] {
+        let Some(value) = arguments.get(key) else {
+            continue;
+        };
+        match value {
+            Value::Object(map) => {
+                refs.extend(map.values().filter_map(Value::as_str).map(str::to_owned));
+            }
+            Value::Array(items) => {
+                refs.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            _ => {}
+        }
+    }
+    refs.sort();
+    refs.dedup();
+    refs
+}
+
+/// The two candidate paths of a dotted reference (design §5.6: `PATH.FIELD`
+/// and the bare `PATH`).
+fn secret_ref_candidates(reference: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
+        candidates.push(reference[..index].to_owned());
+    }
+    candidates.push(reference.to_owned());
+    candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+fn adapter_gate_refusal(
+    name: &str,
+    error: symvault_core::gate::GateError,
+    vault: &str,
+) -> ToolCallResult {
+    if matches!(error, symvault_core::gate::GateError::ApprovalUnavailable) {
+        return ToolCallResult::error(format!(
+            "value access on vault \"{vault}\" needs approval at this Mac (Touch ID or account \
+             password). Unattended callers must use a vault with security.value_approval: off — \
+             see docs/access-approval.md#agent-vault."
+        ));
+    }
+    ToolCallResult::error(format!("{name} refused: {error} ({})", error.reason()))
+}
+
+/// The read-only tool names a locked `--allow-locked` server lists (design
+/// §5.4, addendum r9.1 row f).
 pub fn read_only_tool_names() -> Vec<String> {
     [
         "generate_template",
@@ -5417,7 +6014,7 @@ mod tests {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
@@ -5470,106 +6067,6 @@ mod tests {
         assert!(!result.text.contains("synthetic-secret"));
     }
 
-    #[test]
-    fn execute_with_secret_fails_closed_for_duplicate_names_and_prompt_approval() {
-        let directory = tempdir().expect("temporary vault directory");
-        fs::create_dir(directory.path().join("entries")).expect("entries directory");
-        fs::write(
-            directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
-        )
-        .expect("vault config");
-        fs::write(directory.path().join("identity.age"), b"fixture marker")
-            .expect("identity marker");
-        let identity = symvault_crypto::generate_identity();
-        Store::open(
-            symvault_store::data_safety::test_support_pre_marked(directory.path()),
-            &identity,
-        )
-        .expect("open temporary vault")
-        .write_new_entry(
-            "github",
-            &Entry {
-                path: "github".into(),
-                data: EntryData::from([("password".into(), json!("synthetic-secret"))]),
-                ..Entry::default()
-            },
-            &identity,
-        )
-        .expect("write source-shaped secret entry");
-        let base_config = ReadOnlyRuntimeConfig {
-            available_tools: vec!["execute_with_secret".into()],
-            can_run_commands: true,
-            allowed_executables: vec!["sh".into()],
-            allowed_paths: vec!["github".into()],
-            ..ReadOnlyRuntimeConfig::default()
-        };
-        let runtime =
-            StoreReadOnlyRuntime::open(directory.path(), identity, base_config.clone(), None, None)
-                .expect("runtime")
-                .with_command_executor(Arc::new(SecretCommandExecutor));
-        let duplicate = json!({
-            "command": ["sh", "-c", "echo ok"],
-            "secret_refs": ["op://vault/github/password", "op://vault/github/password"]
-        });
-        assert!(
-            runtime
-                .call("execute_with_secret", &duplicate)
-                .unwrap()
-                .text
-                .contains("duplicate environment variable name")
-        );
-
-        let prompt_directory = tempdir().expect("temporary prompt vault");
-        fs::create_dir(prompt_directory.path().join("entries")).expect("entries directory");
-        fs::write(
-            prompt_directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
-        )
-        .expect("vault config");
-        fs::write(
-            prompt_directory.path().join("identity.age"),
-            b"fixture marker",
-        )
-        .expect("identity marker");
-        let prompt_identity = symvault_crypto::generate_identity();
-        Store::open(
-            symvault_store::data_safety::test_support_pre_marked(prompt_directory.path()),
-            &prompt_identity,
-        )
-        .expect("open prompt vault")
-        .write_new_entry(
-            "github",
-            &Entry {
-                path: "github".into(),
-                data: EntryData::from([("password".into(), json!("synthetic-secret"))]),
-                ..Entry::default()
-            },
-            &prompt_identity,
-        )
-        .expect("write source-shaped secret entry");
-        let prompt_config = ReadOnlyRuntimeConfig {
-            approval_mode: "prompt".into(),
-            ..base_config
-        };
-        let prompt_runtime = StoreReadOnlyRuntime::open(
-            prompt_directory.path(),
-            prompt_identity,
-            prompt_config,
-            None,
-            None,
-        )
-        .expect("prompt runtime")
-        .with_command_executor(Arc::new(SecretCommandExecutor));
-        let prompt = prompt_runtime
-            .call(
-                "execute_with_secret",
-                &json!({"command":["sh","-c","echo ok"],"secret_refs":[]}),
-            )
-            .unwrap_err();
-        assert!(prompt.contains("requires approval"));
-    }
-
     struct RecordingApproval {
         tty: bool,
         answer: ApprovalResult,
@@ -5612,181 +6109,6 @@ mod tests {
         }
     }
 
-    fn approval_test_runtime(
-        root: &Path,
-        mut config: ReadOnlyRuntimeConfig,
-        approval: Arc<dyn ApprovalSeam>,
-    ) -> StoreReadOnlyRuntime {
-        config.available_tools = vec!["execute_with_secret".into()];
-        fs::create_dir_all(root.join("entries")).expect("entries directory");
-        fs::write(root.join("config.yaml"), b"vault:\n  format_version: 2\n")
-            .expect("vault config");
-        fs::write(root.join("identity.age"), b"fixture marker").expect("identity marker");
-        let identity = symvault_crypto::generate_identity();
-        Store::open(
-            symvault_store::data_safety::test_support_pre_marked(
-                symvault_store::data_safety::test_support_pre_marked(root),
-            ),
-            &identity,
-        )
-        .expect("open temporary vault");
-        StoreReadOnlyRuntime::open(root, identity, config, None, None)
-            .expect("runtime")
-            .with_approval_seam(approval)
-    }
-
-    #[test]
-    fn execute_with_secret_prompt_redacts_values_and_remembers_agent_scope() {
-        let directory = tempdir().expect("temporary vault directory");
-        let fake = RecordingApproval::new(true, true, true);
-        let runtime = approval_test_runtime(
-            directory.path(),
-            ReadOnlyRuntimeConfig {
-                agent_name: "alice".into(),
-                approval_mode: "prompt".into(),
-                approval_timeout: Duration::from_secs(73),
-                ..ReadOnlyRuntimeConfig::default()
-            },
-            Arc::clone(&fake) as Arc<dyn ApprovalSeam>,
-        );
-        let environment = BTreeMap::from([
-            ("API_KEY".to_owned(), "secret-from-ref".to_owned()),
-            ("PLAIN".to_owned(), "literal-value".to_owned()),
-        ]);
-        let command = vec![
-            "curl".to_owned(),
-            "--header=secret-from-ref".to_owned(),
-            "literal-value".to_owned(),
-        ];
-
-        runtime
-            .check_execute_with_secret_approval(&command, &environment)
-            .expect("approval granted");
-        let request = fake.requests().pop().expect("one approval request");
-        assert_eq!(request.operation, "execute_with_secret");
-        assert_eq!(request.agent_name, "alice");
-        assert_eq!(request.timeout, Duration::from_secs(73));
-        assert_eq!(request.risk_level, RiskLevel::High);
-        assert_eq!(request.secrets_accessed, 0);
-        assert!(request.can_remember);
-        assert!(request.details.contains("[REDACTED]"));
-        assert!(request.details.contains("env vars: [API_KEY PLAIN]"));
-        assert!(!request.details.contains("secret-from-ref"));
-        assert!(!request.details.contains("literal-value"));
-
-        runtime
-            .check_execute_with_secret_approval(&["sh".into()], &environment)
-            .expect("remembered approval applies to this agent's action scope");
-        assert_eq!(fake.requests().len(), 1, "remembered approval skips prompt");
-        assert_eq!(
-            runtime
-                .approval_key_counter
-                .load(std::sync::atomic::Ordering::Acquire),
-            1,
-            "remembered cache hit does not increment the approval counter"
-        );
-    }
-
-    #[test]
-    fn execute_with_secret_approval_denial_and_missing_tty_fail_closed() {
-        let directory = tempdir().expect("temporary vault directory");
-        let no_tty = RecordingApproval::new(false, true, false);
-        let runtime = approval_test_runtime(
-            directory.path(),
-            ReadOnlyRuntimeConfig {
-                approval_mode: "prompt".into(),
-                ..ReadOnlyRuntimeConfig::default()
-            },
-            Arc::clone(&no_tty) as Arc<dyn ApprovalSeam>,
-        );
-        let result = runtime.check_execute_with_secret_approval(&["sh".into()], &BTreeMap::new());
-        assert_eq!(
-            result.unwrap_err(),
-            "execute_with_secret requires approval but no TTY or GUI dialog available"
-        );
-        assert!(no_tty.requests().is_empty());
-        assert_eq!(
-            no_tty.tty_checks.load(std::sync::atomic::Ordering::Acquire),
-            1
-        );
-
-        let prompt_directory = tempdir().expect("temporary prompt vault");
-        let denied = RecordingApproval::new(true, false, false);
-        let runtime = approval_test_runtime(
-            prompt_directory.path(),
-            ReadOnlyRuntimeConfig {
-                approval_mode: "prompt".into(),
-                ..ReadOnlyRuntimeConfig::default()
-            },
-            Arc::clone(&denied) as Arc<dyn ApprovalSeam>,
-        );
-        assert_eq!(
-            runtime
-                .check_execute_with_secret_approval(&["sh".into()], &BTreeMap::new())
-                .unwrap_err(),
-            "execute_with_secret denied: user did not approve"
-        );
-        assert_eq!(denied.requests().len(), 1);
-
-        let deny_directory = tempdir().expect("temporary deny vault");
-        let unused = RecordingApproval::new(true, true, false);
-        let runtime = approval_test_runtime(
-            deny_directory.path(),
-            ReadOnlyRuntimeConfig {
-                approval_mode: "deny".into(),
-                ..ReadOnlyRuntimeConfig::default()
-            },
-            Arc::clone(&unused) as Arc<dyn ApprovalSeam>,
-        );
-        assert_eq!(
-            runtime
-                .check_execute_with_secret_approval(&["sh".into()], &BTreeMap::new())
-                .unwrap_err(),
-            "execute_with_secret denied: approval mode is 'deny'"
-        );
-        assert!(unused.requests().is_empty());
-    }
-
-    #[test]
-    fn execute_with_secret_unknown_mode_fails_closed_and_zero_timeout_defaults() {
-        let directory = tempdir().expect("temporary vault directory");
-        let unused = RecordingApproval::new(true, true, false);
-        let runtime = approval_test_runtime(
-            directory.path(),
-            ReadOnlyRuntimeConfig {
-                approval_mode: "unrecognized".into(),
-                ..ReadOnlyRuntimeConfig::default()
-            },
-            Arc::clone(&unused) as Arc<dyn ApprovalSeam>,
-        );
-        assert!(
-            runtime
-                .check_execute_with_secret_approval(&["sh".into()], &BTreeMap::new())
-                .unwrap_err()
-                .contains("unknown approval mode")
-        );
-        assert!(
-            unused.requests().is_empty(),
-            "unknown mode cannot reach executor"
-        );
-
-        let zero_directory = tempdir().expect("temporary zero-timeout vault");
-        let prompt = RecordingApproval::new(true, true, false);
-        let runtime = approval_test_runtime(
-            zero_directory.path(),
-            ReadOnlyRuntimeConfig {
-                approval_mode: "prompt".into(),
-                approval_timeout: Duration::ZERO,
-                ..ReadOnlyRuntimeConfig::default()
-            },
-            Arc::clone(&prompt) as Arc<dyn ApprovalSeam>,
-        );
-        runtime
-            .check_execute_with_secret_approval(&["sh".into()], &BTreeMap::new())
-            .expect("approved with fallback timeout");
-        assert_eq!(prompt.requests()[0].timeout, Duration::from_secs(30));
-    }
-
     fn api_approval_runtime(
         root: &Path,
         config: ReadOnlyRuntimeConfig,
@@ -5797,8 +6119,11 @@ mod tests {
         let mut config = config;
         config.available_tools = vec!["execute_api_request".into()];
         fs::create_dir_all(root.join("entries")).expect("entries directory");
-        fs::write(root.join("config.yaml"), b"vault:\n  format_version: 2\n")
-            .expect("vault config");
+        fs::write(
+            root.join("config.yaml"),
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+        )
+        .expect("vault config");
         fs::write(root.join("identity.age"), b"fixture marker").expect("identity marker");
         fs::create_dir_all(root.join("templates")).expect("template directory");
         fs::write(
@@ -6121,7 +6446,7 @@ mod tests {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
@@ -6172,7 +6497,7 @@ mod tests {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
@@ -6247,7 +6572,7 @@ mod tests {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
@@ -6318,7 +6643,7 @@ mod tests {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
@@ -6389,7 +6714,7 @@ mod tests {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
@@ -6501,7 +6826,7 @@ mod tests {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
@@ -6554,7 +6879,7 @@ mod tests {
         fs::create_dir(directory.path().join("entries")).unwrap();
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .unwrap();
         fs::write(directory.path().join("identity.age"), b"fixture marker").unwrap();

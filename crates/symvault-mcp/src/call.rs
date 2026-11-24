@@ -7,11 +7,72 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use symvault_core::gate::FieldKind;
+use symvault_core::gate::{
+    ApprovedCall, FieldKind, GateOperation, GateRequest, Manifest, ManifestSource, Requester,
+    ValueGate,
+};
 use symvault_core::metadata::TotpStructure;
 use symvault_core::secret_ref::SecretHandle;
 use symvault_store::MetadataView;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+/// The capability a value-bearing read needs (design §5.4, §5.10).
+///
+/// A handler receives one of these from the owner of the gate. `Approved`
+/// carries the [`ApprovedCall`] that `ValueGate::require` produced for this
+/// call; it is the only thing `ReadOnlyStore::release` accepts. `Missing` means
+/// no approval exists — the gate could not run or was not consulted — and every
+/// value read fails closed with no store access at all.
+#[derive(Clone, Copy)]
+pub enum ValueRelease<'a> {
+    /// An approved call from `ValueGate::require`.
+    Approved(&'a ApprovedCall),
+    /// No approval: nothing may be released.
+    Missing,
+}
+
+impl<'a> ValueRelease<'a> {
+    /// The capability, or the refusal a handler returns when it has none.
+    ///
+    /// # Errors
+    ///
+    /// A tool-result error naming the handler; the call never reached the
+    /// store, so there is nothing to release and nothing to audit beyond the
+    /// gate's own rows.
+    pub(crate) fn require(self, tool: &str) -> Result<&'a ApprovedCall, ToolCallResult> {
+        match self {
+            Self::Approved(call) => Ok(call),
+            Self::Missing => Err(ToolCallResult::error(format!(
+                "{tool} requires an approved call: value access on this vault needs an approval \
+                 (design §5.4)"
+            ))),
+        }
+    }
+
+    /// The capability when one exists.
+    #[must_use]
+    pub(crate) fn approved(self) -> Option<&'a ApprovedCall> {
+        match self {
+            Self::Approved(call) => Some(call),
+            Self::Missing => None,
+        }
+    }
+
+    /// Whether a person actually approved this call (design §5.4).
+    ///
+    /// `false` covers a gate-off vault (`ApprovalMethod::None`) and a missing
+    /// capability. The pre-gate refusals the value gate replaces stay in force
+    /// for that case: nothing was approved, so the old fail-closed answer is
+    /// still the right one, and the Go-recorded outcomes of gate-off fixtures
+    /// stay byte-identical.
+    #[must_use]
+    pub(crate) fn is_human_approved(self) -> bool {
+        matches!(
+            self,
+            Self::Approved(call) if call.method() != symvault_core::gate::ApprovalMethod::None
+        )
+    }
+}
 
 /// A result returned by an MCP tool handler.
 #[derive(Clone, Debug, Default)]
@@ -262,8 +323,36 @@ pub trait ReadOnlyStore: Send + Sync {
     /// Whether the stored entry at `path` is flagged as a canary/honeytoken.
     /// Feeds the anomaly detector's canary rule; stores without the flag, and
     /// unreadable or missing entries, report `false`.
+    ///
+    /// The MCP runtime does **not** consult this before a gated call: the
+    /// canary is observed after the approval, from the released entry (design
+    /// §5.4), so classifying it can never decrypt ahead of the gate.
     fn is_canary(&self, _path: &str) -> bool {
         false
+    }
+
+    /// The ciphertext bytes of one entry, used only to build a gate manifest
+    /// (design §5.6). Nothing here is decrypted, and the default refuses: a
+    /// store that cannot hand out the bytes a person approved cannot gate a
+    /// value either.
+    fn ciphertext(&self, _path: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("value gate: this store cannot bind an entry manifest".into())
+    }
+
+    /// A value-bearing read released by an approved call (design §5.10).
+    ///
+    /// The production adapter compares the entry's current ciphertext with the
+    /// version token the call bound and decrypts from exactly those bytes; the
+    /// default fails closed, so a store that does not implement it can never
+    /// release a value through a handler.
+    fn release(&self, _call: &ApprovedCall, _path: &str) -> Result<Option<ReadOnlyEntry>, String> {
+        Err("value gate: this store cannot release an approved entry".into())
+    }
+
+    /// Every entry the approved call names, released (bulk operations:
+    /// `search_values`). The default fails closed.
+    fn release_list(&self, _call: &ApprovedCall) -> Result<Vec<ReadOnlyEntry>, String> {
+        Err("value gate: this store cannot release an approved entry set".into())
     }
 
     /// Resolve a reference only if its current interpretation still selects
@@ -439,6 +528,10 @@ pub struct ReadOnlyRuntime<S> {
     config: ReadOnlyRuntimeConfig,
     secrets_accessed: AtomicI64,
     approval_queue: Option<Arc<ApprovalQueue>>,
+    /// The value gate this runtime asks before a gated tool (design §5.4).
+    /// Installed by the owning application; absent means every value tool
+    /// fails closed because nothing can produce an `ApprovedCall`.
+    value_gate: Option<Arc<ValueGate>>,
 }
 
 /// One approval-mode policy is shared by the plain runtime and the owning
@@ -467,7 +560,6 @@ pub(crate) struct AutotypePreflight {
 
 pub(crate) struct ClipboardPreflight {
     pub path: String,
-    pub approval_mode: String,
 }
 
 pub(crate) enum SecureInputPreflightError {
@@ -495,6 +587,7 @@ impl<S> ReadOnlyRuntime<S> {
             config,
             secrets_accessed,
             approval_queue: None,
+            value_gate: None,
         }
     }
 
@@ -502,6 +595,25 @@ impl<S> ReadOnlyRuntime<S> {
     pub fn with_approval_queue(mut self, queue: Arc<ApprovalQueue>) -> Self {
         self.approval_queue = Some(queue);
         self
+    }
+
+    /// Installs the value gate this runtime asks before a gated tool (design
+    /// §5.4). The owning application builds the gate once and installs the same
+    /// instance here and in its own adapter, so the audit sink, the prompt
+    /// budget and the single-flight lock are shared.
+    ///
+    /// Without a gate every value tool fails closed: an ungated runtime has no
+    /// approval route and therefore no way to release anything.
+    #[must_use]
+    pub fn with_value_gate(mut self, gate: Arc<ValueGate>) -> Self {
+        self.value_gate = Some(gate);
+        self
+    }
+
+    /// Replaces the gate after construction (the store adapter installs it
+    /// once it has built the audit sink of this process).
+    pub fn set_value_gate(&mut self, gate: Arc<ValueGate>) {
+        self.value_gate = Some(gate);
     }
 
     fn request_write_approval(&self, tool: &str, path: &str) -> Result<(), String> {
@@ -537,8 +649,11 @@ impl<S> ReadOnlyRuntime<S> {
     /// Returns the fields and response-redaction strings for one already-scoped
     /// API template entry. This keeps API auth from parsing the Go-compatible
     /// display form returned by secret-ref resolution or exposing the store.
-    pub(crate) fn resolve_api_entry_at_path(
+    /// The credential entry of an API template, read only from the bytes the
+    /// person approved (design §5.10).
+    pub(crate) fn resolve_api_entry_at_path_released(
         &self,
+        call: &ApprovedCall,
         path: &str,
     ) -> Result<(BTreeMap<String, Value>, Vec<String>), String>
     where
@@ -551,14 +666,19 @@ impl<S> ReadOnlyRuntime<S> {
         }
         let entry = self
             .store
-            .get(path)?
+            .release(call, path)?
             .ok_or_else(|| format!("entry not found: {path}"))?;
-        let mut values = Vec::new();
-        for value in entry.fields.values() {
-            collect_string_values(value, &mut values);
-        }
-        Ok((entry.fields, values))
+        Ok(project_api_entry(entry))
     }
+}
+
+/// The substitution fields and redaction strings of one API credential entry.
+fn project_api_entry(entry: ReadOnlyEntry) -> (BTreeMap<String, Value>, Vec<String>) {
+    let mut values = Vec::new();
+    for value in entry.fields.values() {
+        collect_string_values(value, &mut values);
+    }
+    (entry.fields, values)
 }
 
 fn collect_string_values(value: &Value, values: &mut Vec<String>) {
@@ -670,12 +790,391 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             .unwrap_or_else(|| format!("tool {name:?} is not allowed"));
         Err(ToolCallResult::error(message))
     }
+}
 
-    /// Go's `handleGetValue` approval gate. It follows argument validation,
-    /// scope and the quarantine check, so malformed calls report the argument
-    /// error first. A profile without value capability needs an explicit
-    /// `none`/`auto` approval policy (ADR 0016: an empty configuration does not
-    /// imply consent to expose values).
+impl<S: ReadOnlyStore> ToolCallRuntime for ReadOnlyRuntime<S> {
+    fn authorize(&self, name: &str, _arguments: &Value) -> Result<(), ToolCallResult> {
+        self.authorize_access(name)?;
+        self.authorize_dispatch(name)
+    }
+
+    fn call(&self, name: &str, arguments: &Value) -> Result<ToolCallResult, String> {
+        self.call_with_context(name, arguments, &crate::RequestContext::default())
+    }
+
+    /// The MCP value-gate owner for the tools this runtime dispatches (design
+    /// §5.4): the plan validates the call, the gate asks once, and the handler
+    /// receives the capability. A refusal is a tool result, exactly as Go's
+    /// handler-level denials are; it is not a JSON-RPC error.
+    fn call_with_context(
+        &self,
+        name: &str,
+        arguments: &Value,
+        context: &crate::RequestContext,
+    ) -> Result<ToolCallResult, String> {
+        context.check()?;
+        let approved = match self.plan_gated_call(name, arguments) {
+            Err(PlanStop::Tool(result)) => return Ok(result),
+            Err(PlanStop::Internal(message)) => return Err(message),
+            Ok(None) => None,
+            Ok(Some(call)) => Some(call),
+        };
+        let release = approved
+            .as_ref()
+            .map_or(ValueRelease::Missing, ValueRelease::Approved);
+        self.dispatch_plain(name, arguments, release)
+    }
+}
+
+impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
+    /// The ungated dispatch of [`ToolCallRuntime::call_with_context`]: every
+    /// handler, with the value-bearing ones taking the capability the gate
+    /// issued.
+    fn dispatch_plain(
+        &self,
+        name: &str,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
+        match name {
+            "health" => self.health(),
+            "get_auth_status" => self.get_auth_status(),
+            "symaira_whoami" => self.whoami(),
+            "list_entries" => self.list_entries(arguments),
+            "generate_password" => self.generate_password(arguments),
+            "sanitize_output" => self.sanitize_output(arguments),
+            "symaira_search" => self.search_tools(arguments),
+            "generate_template" => self.generate_template(arguments),
+            "generate_totp" => self.generate_totp_with(arguments, None, release),
+            "set_entry_field" => self.set_entry_field(arguments, None),
+            // `symaira_delete` is Go's deprecated alias for the same handler
+            // (Go dispatches both names in server_dispatch.go). Go's tier map
+            // only blocks the canonical name, so the alias slips past a
+            // read-only/standard restriction there; this port keeps the alias
+            // subject to the same rules and names the invoked tool in the error,
+            // which is the stricter side and recorded as a deliberate deviation.
+            "delete_entry" | "symaira_delete" => self.delete_entry(arguments, None),
+            "find_entries" => self.find_entries(arguments, release),
+            "get_entry" | "get_entry_metadata" => self.get_entry_metadata(arguments),
+            "get_entry_value" => self.get_entry_value(arguments, release),
+            "run_command" => Err("run_command has no configured command executor".into()),
+            "execute_with_secret" => {
+                Err("execute_with_secret has no configured command executor".into())
+            }
+            "search" => self.search_openai(arguments, release),
+            "fetch" => self.fetch_openai(arguments, release),
+            _ => Err(format!("read-only runtime has no handler for {name}")),
+        }
+    }
+}
+
+/// How a plan-phase refusal leaves the runtime, matching the handler it
+/// replaces: an argument/quarantine refusal is a tool result (Go's
+/// `ToolCallResult::error`), a capability/scope refusal is a handler error
+/// (JSON-RPC `-32603`).
+pub(crate) enum PlanStop {
+    /// A tool-result refusal (`isError: true`).
+    Tool(ToolCallResult),
+    /// A handler error (the protocol's internal error).
+    Internal(String),
+}
+
+fn plan_tool(message: impl Into<String>) -> PlanStop {
+    PlanStop::Tool(ToolCallResult::error(message))
+}
+
+/// One gated operation's manifest description, built before the prompt.
+struct GatedPlan {
+    path: Option<String>,
+    field: Option<String>,
+    reason: String,
+    manifest: Manifest,
+    /// The in-scope path set a bulk manifest enumerated (the gate re-checks it
+    /// after the grant).
+    scope_paths: Vec<String>,
+}
+
+/// A [`ManifestSource`] over a [`ReadOnlyStore`]: ciphertext only, no decrypt.
+struct StoreGateSource<'a, S> {
+    store: &'a S,
+    paths: Vec<String>,
+}
+
+impl<S: ReadOnlyStore> ManifestSource for StoreGateSource<'_, S> {
+    fn ciphertext(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.store.ciphertext(path).ok().flatten()
+    }
+
+    fn subject(&mut self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn paths(&mut self) -> Vec<String> {
+        self.paths.clone()
+    }
+}
+
+impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
+    /// The configured approval mode, with Go's legacy `requireApproval` flag
+    /// read as `prompt` (design §5.4 step 3).
+    fn effective_approval_mode(&self) -> &str {
+        if self.config.approval_mode.is_empty() {
+            if self.config.require_approval {
+                "prompt"
+            } else {
+                "none"
+            }
+        } else {
+            self.config.approval_mode.as_str()
+        }
+    }
+
+    /// Plans and asks for the approval of one gated tool (design §5.4).
+    ///
+    /// `Ok(None)` is an ungated tool. `Ok(Some(call))` is the capability the
+    /// handler releases through. `Err` is a tool result that stops the call
+    /// before the gate, matching the handler's own refusal order: argument
+    /// validation, scope, the quarantine refusal, the profile's
+    /// `approvalMode: deny`. Only a well-formed, in-scope call ever reaches a
+    /// prompt, and a bulk operation over an empty scope releases nothing and so
+    /// asks nothing.
+    pub(crate) fn plan_gated_call(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Option<ApprovedCall>, PlanStop> {
+        let Some(operation) = crate::value_gate::value_operation(name) else {
+            return Ok(None);
+        };
+        let plan = self.plan_manifest(name, operation, arguments)?;
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+
+        // (3) The profile's `approvalMode` is the handlers' own business: each
+        // gated tool keeps Go's mode refusal (zero prompts for `deny`), and the
+        // gate only runs for a call that already passed it.
+
+        // A bulk operation over no in-scope entry has nothing to approve and
+        // nothing to release; the handler returns its empty result.
+        if plan.manifest.is_empty() {
+            return Ok(None);
+        }
+
+        let (Some(gate), vault_dir) = (self.value_gate.as_ref(), &self.config.vault_dir) else {
+            return Err(plan_tool(format!(
+                "{name} requires an approved call: value access on this vault needs an approval \
+                 (design §5.4)"
+            )));
+        };
+        let requester = Requester::AgentProfile {
+            name: self.config.agent_name.clone(),
+        };
+        let mut source = StoreGateSource {
+            store: &self.store,
+            paths: plan.scope_paths.clone(),
+        };
+        let mut request = GateRequest::new(operation, &plan.manifest, &requester, &mut source)
+            .reason(&plan.reason);
+        if let Some(path) = plan.path.as_deref() {
+            request = request.path(path);
+        }
+        if let Some(field) = plan.field.as_deref() {
+            request = request.field(field);
+        }
+        gate.require(request)
+            .map(Some)
+            .map_err(|error| PlanStop::Tool(gate_refusal(name, error, vault_dir)))
+    }
+
+    /// Builds the manifest of one gated tool, with the handler's own
+    /// argument/scope preflight in front of it.
+    #[allow(clippy::too_many_lines)] // One arm per gated tool, in catalog order.
+    fn plan_manifest(
+        &self,
+        name: &str,
+        operation: GateOperation,
+        arguments: &Value,
+    ) -> Result<Option<GatedPlan>, PlanStop> {
+        let mut manifest = Manifest::new(operation);
+        let mut scope_paths = Vec::new();
+        let mut path = None;
+        let mut field = None;
+        let reason;
+
+        match name {
+            "get_entry_value" => {
+                let Ok(entry) = required_string(arguments, "path") else {
+                    return Ok(None);
+                };
+                if !self.scope_allows(entry) {
+                    return Err(PlanStop::Internal(format!(
+                        "access denied: path {entry:?} outside allowed scope"
+                    )));
+                }
+                if is_quarantined(entry) {
+                    return Err(plan_tool(
+                        "entry is in quarantine — run 'symvault import review promote' to make it accessible",
+                    ));
+                }
+                if let Some(denied) = self.value_read_gate() {
+                    return Err(PlanStop::Tool(denied));
+                }
+                if !bind_single(&mut manifest, self.store.ciphertext(entry), entry)? {
+                    return Ok(None);
+                }
+                reason = "read a secret value over MCP".into();
+                path = Some(entry.to_owned());
+            }
+            "fetch" => {
+                let Ok(id) = required_string(arguments, "id") else {
+                    return Ok(None);
+                };
+                if !self.scope_allows(id) {
+                    return Err(plan_tool(format!(
+                        "access denied: path {id:?} outside allowed scope"
+                    )));
+                }
+                if is_quarantined(id) {
+                    return Err(plan_tool(
+                        "entry is in quarantine — run 'symvault import review promote' to make it accessible",
+                    ));
+                }
+                if !bind_single(&mut manifest, self.store.ciphertext(id), id)? {
+                    return Ok(None);
+                }
+                reason = "fetch a secret over MCP".into();
+                path = Some(id.to_owned());
+            }
+            "generate_totp" => {
+                let Ok(entry) = required_string(arguments, "path") else {
+                    return Ok(None);
+                };
+                if !self.scope_allows(entry) {
+                    return Err(PlanStop::Internal(format!(
+                        "access denied: path {entry:?} outside allowed scope"
+                    )));
+                }
+                if !bind_single(&mut manifest, self.store.ciphertext(entry), entry)? {
+                    return Ok(None);
+                }
+                reason = "generate a one-time code over MCP".into();
+                path = Some(entry.to_owned());
+            }
+            "copy_to_clipboard" => {
+                let preflight =
+                    self.clipboard_preflight(arguments)
+                        .map_err(|error| match error {
+                            SecureInputPreflightError::Tool(result) => PlanStop::Tool(result),
+                            SecureInputPreflightError::Handler(message) => {
+                                PlanStop::Internal(message)
+                            }
+                        })?;
+                if !bind_single(
+                    &mut manifest,
+                    self.store.ciphertext(&preflight.path),
+                    &preflight.path,
+                )? {
+                    return Ok(None);
+                }
+                reason = "copy a secret to the clipboard over MCP".into();
+                path = Some(preflight.path);
+            }
+            "autotype" => {
+                let preflight =
+                    self.autotype_preflight(arguments)
+                        .map_err(|error| match error {
+                            SecureInputPreflightError::Tool(result) => PlanStop::Tool(result),
+                            SecureInputPreflightError::Handler(message) => {
+                                PlanStop::Internal(message)
+                            }
+                        })?;
+                if !bind_single(
+                    &mut manifest,
+                    self.store.ciphertext(&preflight.path),
+                    &preflight.path,
+                )? {
+                    return Ok(None);
+                }
+                reason = "autotype a secret over MCP".into();
+                path = Some(preflight.path);
+                field = Some(preflight.field);
+            }
+            "secret_unseal" => {
+                let Ok(handle_text) = required_string(arguments, "handle") else {
+                    return Ok(None);
+                };
+                let Some(handle) = SecretHandle::parse(handle_text) else {
+                    return Err(plan_tool(format!("invalid handle format: {handle_text}")));
+                };
+                if handle.field.is_none() {
+                    return Err(plan_tool("secret_unseal requires a field handle"));
+                }
+                if !self.scope_allows(&handle.path) {
+                    return Err(PlanStop::Internal(format!(
+                        "access denied: path {:?} outside allowed scope",
+                        handle.path
+                    )));
+                }
+                if !bind_single(
+                    &mut manifest,
+                    self.store.ciphertext(&handle.path),
+                    &handle.path,
+                )? {
+                    return Ok(None);
+                }
+                reason = "unseal a secret handle over MCP".into();
+                path = Some(handle.path);
+                field = handle.field;
+            }
+            // Bulk value search over every entry in scope (design §5.6).
+            "find_entries" | "search" => {
+                if required_string(arguments, "query").is_err() {
+                    return Ok(None);
+                }
+                // The ungated listing gives the candidate paths without
+                // decrypting; the ciphertext of each one enters the manifest.
+                let mut paths = self
+                    .store
+                    .list_metadata()
+                    .map_err(|error| PlanStop::Internal(format!("find entries: {error}")))?
+                    .into_iter()
+                    .map(|entry| entry.path().to_owned())
+                    .filter(|entry| self.scope_allows(entry))
+                    .collect::<Vec<_>>();
+                paths.sort();
+                paths.dedup();
+                for entry in &paths {
+                    if let Some(bytes) = self.store.ciphertext(entry).ok().flatten() {
+                        manifest.expect_bytes(entry.as_str(), &bytes);
+                    }
+                }
+                scope_paths = paths;
+                reason = "search secret values over MCP".into();
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(GatedPlan {
+            path,
+            field,
+            reason,
+            manifest,
+            scope_paths,
+        }))
+    }
+
+    /// When no capability exists because the entry does not exist, the
+    /// handler's own not-found answer is the right one: a metadata read is
+    /// value-free and cannot release anything.
+    fn absent_entry(&self, path: &str) -> bool {
+        matches!(self.store.metadata(path), Ok(None))
+    }
+
+    /// Go's `handleGetValue` approval gate (ADR 0016). It follows argument
+    /// validation, scope and the quarantine check, so malformed calls report
+    /// the argument error first: a profile without value capability needs an
+    /// explicit `none`/`auto` approval policy. Kept verbatim ahead of the value
+    /// gate so its refusal text and order are unchanged.
     fn value_read_gate(&self) -> Option<ToolCallResult> {
         if self.config.can_read_values {
             return None;
@@ -697,43 +1196,41 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
     }
 }
 
-impl<S: ReadOnlyStore> ToolCallRuntime for ReadOnlyRuntime<S> {
-    fn authorize(&self, name: &str, _arguments: &Value) -> Result<(), ToolCallResult> {
-        self.authorize_access(name)?;
-        self.authorize_dispatch(name)
-    }
+/// `true` for the reserved quarantine namespace.
+fn is_quarantined(path: &str) -> bool {
+    let cleaned = normalize_scope_path(path);
+    cleaned == "quarantine" || cleaned.starts_with("quarantine/")
+}
 
-    fn call(&self, name: &str, arguments: &Value) -> Result<ToolCallResult, String> {
-        match name {
-            "health" => self.health(),
-            "get_auth_status" => self.get_auth_status(),
-            "symaira_whoami" => self.whoami(),
-            "list_entries" => self.list_entries(arguments),
-            "generate_password" => self.generate_password(arguments),
-            "sanitize_output" => self.sanitize_output(arguments),
-            "symaira_search" => self.search_tools(arguments),
-            "generate_template" => self.generate_template(arguments),
-            "generate_totp" => self.generate_totp(arguments),
-            "set_entry_field" => self.set_entry_field(arguments, None),
-            // `symaira_delete` is Go's deprecated alias for the same handler
-            // (Go dispatches both names in server_dispatch.go). Go's tier map
-            // only blocks the canonical name, so the alias slips past a
-            // read-only/standard restriction there; this port keeps the alias
-            // subject to the same rules and names the invoked tool in the error,
-            // which is the stricter side and recorded as a deliberate deviation.
-            "delete_entry" | "symaira_delete" => self.delete_entry(arguments, None),
-            "find_entries" => self.find_entries(arguments),
-            "get_entry" | "get_entry_metadata" => self.get_entry_metadata(arguments),
-            "get_entry_value" => self.get_entry_value(arguments),
-            "run_command" => Err("run_command has no configured command executor".into()),
-            "execute_with_secret" => {
-                Err("execute_with_secret has no configured command executor".into())
-            }
-            "search" => self.search_openai(arguments),
-            "fetch" => self.fetch_openai(arguments),
-            _ => Err(format!("read-only runtime has no handler for {name}")),
+/// Binds one entry's ciphertext, or the handler's missing-entry refusal.
+/// Binds one entry's ciphertext. `Ok(false)` means the entry does not exist:
+/// there is nothing to approve, and the handler answers with its own
+/// not-found text — no read happens either way.
+fn bind_single(
+    manifest: &mut Manifest,
+    ciphertext: Result<Option<Vec<u8>>, String>,
+    path: &str,
+) -> Result<bool, PlanStop> {
+    match ciphertext {
+        Ok(Some(bytes)) => {
+            manifest.expect_bytes(path, &bytes);
+            Ok(true)
         }
+        Ok(None) => Ok(false),
+        Err(error) => Err(PlanStop::Internal(error)),
     }
+}
+
+/// The MCP sentence for a gate refusal (design §5.3, §6.6).
+fn gate_refusal(name: &str, error: symvault_core::gate::GateError, vault: &str) -> ToolCallResult {
+    if matches!(error, symvault_core::gate::GateError::ApprovalUnavailable) {
+        return ToolCallResult::error(format!(
+            "value access on vault \"{vault}\" needs approval at this Mac (Touch ID or account \
+             password). Unattended callers must use a vault with security.value_approval: off — \
+             see docs/access-approval.md#agent-vault."
+        ));
+    }
+    ToolCallResult::error(format!("{name} refused: {error} ({})", error.reason()))
 }
 
 impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
@@ -754,28 +1251,29 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 "access denied: path {path:?} outside allowed scope"
             )));
         }
-        let approval_mode = if self.config.approval_mode.is_empty() {
-            if self.config.require_approval {
-                "prompt"
-            } else {
-                "none"
-            }
-        } else {
-            self.config.approval_mode.as_str()
-        };
-        Ok(ClipboardPreflight {
-            path,
-            approval_mode: approval_mode.to_owned(),
-        })
+        Ok(ClipboardPreflight { path })
     }
 
     /// Read only the password field after authorization and approval. The
     /// returned text is consumed by the injected clipboard and never becomes
     /// a protocol result.
-    pub(crate) fn clipboard_password(&self, path: &str) -> Result<ToolCallResult, String> {
+    pub(crate) fn clipboard_password(
+        &self,
+        path: &str,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
+        let call = match release.require("copy_to_clipboard") {
+            Ok(call) => call,
+            Err(result) => {
+                if self.absent_entry(path) {
+                    return Ok(ToolCallResult::error("Entry \"\" not found"));
+                }
+                return Ok(result);
+            }
+        };
         let Some(entry) = self
             .store
-            .get(path)
+            .release(call, path)
             .map_err(|error| format!("read entry: {error}"))?
         else {
             // The Go handler passes the raw `ReadEntry` error through
@@ -817,20 +1315,37 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 symvault_core::go_quote(&path)
             )));
         }
-        if self.requires_approval() {
-            return Err(SecureInputPreflightError::Handler(
-                "autotype denied: approval required but cannot be granted".into(),
-            ));
-        }
+        // The value gate already asked for `autotype`; a profile that needs an
+        // approval and has no route is refused by the gate, not here (design
+        // §5.4).
         Ok(AutotypePreflight { path, field })
     }
 
     /// The string field Go's autotype handler types; the text never becomes a
     /// protocol result.
-    pub(crate) fn autotype_value(&self, path: &str, field: &str) -> Result<ToolCallResult, String> {
+    pub(crate) fn autotype_value(
+        &self,
+        path: &str,
+        field: &str,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
+        if !release.is_human_approved() && self.requires_approval() {
+            // No person approved this call: the pre-gate refusal stays (design
+            // §5.4 removes it only for an approval a method actually granted).
+            return Err("autotype denied: approval required but cannot be granted".into());
+        }
+        let call = match release.require("autotype") {
+            Ok(call) => call,
+            Err(result) => {
+                if self.absent_entry(path) {
+                    return Ok(ToolCallResult::error("Entry \"\" not found"));
+                }
+                return Ok(result);
+            }
+        };
         let Some(entry) = self
             .store
-            .get(path)
+            .release(call, path)
             .map_err(|error| format!("read entry: {error}"))?
         else {
             return Ok(ToolCallResult::error("Entry \"\" not found"));
@@ -932,7 +1447,23 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         }
     }
 
-    pub(crate) fn secret_unseal(&self, handle: &SecretHandle) -> Result<ToolCallResult, String> {
+    pub(crate) fn secret_unseal(
+        &self,
+        handle: &SecretHandle,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
+        let call = match release.require("secret_unseal") {
+            Ok(call) => call,
+            Err(result) => {
+                if self.absent_entry(&handle.path) {
+                    return Ok(ToolCallResult::error(format!(
+                        "entry not found: {}",
+                        handle.path
+                    )));
+                }
+                return Ok(result);
+            }
+        };
         let Some(field) = handle.field.as_deref() else {
             return Ok(ToolCallResult::error(
                 "secret_unseal requires a field handle",
@@ -973,7 +1504,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             }
         }
 
-        let entry = match self.store.get(path) {
+        let entry = match self.store.release(call, path) {
             Ok(Some(entry)) => entry,
             Ok(None) | Err(_) => {
                 if reserved {
@@ -1367,24 +1898,11 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         }
     }
 
-    fn generate_totp(&self, arguments: &Value) -> Result<ToolCallResult, String> {
-        self.generate_totp_with(arguments, None)
-    }
-
     /// Go `requiresApproval()`: `deny` and `prompt` (also the legacy
     /// `requireApproval` flag with no explicit mode) need approval, every other
     /// mode does not.
     fn requires_approval(&self) -> bool {
-        let mode = if self.config.approval_mode.is_empty() {
-            if self.config.require_approval {
-                "prompt"
-            } else {
-                return false;
-            }
-        } else {
-            self.config.approval_mode.as_str()
-        };
-        matches!(mode, "deny" | "prompt")
+        matches!(self.effective_approval_mode(), "prompt" | "deny")
     }
 
     /// Go `handleGenerateTOTP`. `clipboard` is the application-owned copy for
@@ -1396,6 +1914,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         &self,
         arguments: &Value,
         clipboard: Option<&TotpClipboardCopy<'_>>,
+        release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
         let path = match required_string(arguments, "path") {
             Ok(path) => path,
@@ -1406,6 +1925,15 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 "access denied: path {path:?} outside allowed scope"
             ));
         }
+        let call = match release.require("generate_totp") {
+            Ok(call) => call,
+            Err(result) => {
+                if self.absent_entry(path) {
+                    return Ok(ToolCallResult::error(format!("entry not found: {path}")));
+                }
+                return Ok(result);
+            }
+        };
         let destination = arguments
             .get("destination")
             .and_then(Value::as_str)
@@ -1425,7 +1953,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             .unwrap_or(false);
         let Some(entry) = self
             .store
-            .get(path)
+            .release(call, path)
             .map_err(|error| format!("get entry: {error}"))?
         else {
             return Ok(ToolCallResult::error(format!("entry not found: {path}")));
@@ -1469,7 +1997,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 if !self.config.can_use_clipboard {
                     return Err("clipboard operations not permitted for this agent".into());
                 }
-                if self.requires_approval() {
+                if !release.is_human_approved() && self.requires_approval() {
                     return Err("generate_totp denied: approval required but clipboard mode does not support approval".into());
                 }
                 let Some(copy) = clipboard else {
@@ -1498,25 +2026,19 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                         "return_code must be true when destination is \"return\"",
                     ));
                 }
-                let approval_mode = if self.config.approval_mode.is_empty() {
-                    if self.config.require_approval {
-                        "prompt"
-                    } else {
-                        "none"
-                    }
-                } else {
-                    self.config.approval_mode.as_str()
-                };
-                if !self.config.can_read_values {
-                    if approval_mode == "deny" {
-                        return Ok(ToolCallResult::error(
-                            "generate_totp_return denied: approval mode is 'deny'",
-                        ));
-                    }
-                    if approval_mode == "prompt" {
-                        return Ok(ToolCallResult::error(
-                            "generate_totp_return requires approval but no TTY or GUI dialog available",
-                        ));
+                if !release.is_human_approved() && !self.config.can_read_values {
+                    match self.effective_approval_mode() {
+                        "deny" => {
+                            return Ok(ToolCallResult::error(
+                                "generate_totp_return denied: approval mode is 'deny'",
+                            ));
+                        }
+                        "prompt" => {
+                            return Ok(ToolCallResult::error(
+                                "generate_totp_return requires approval but no TTY or GUI dialog available",
+                            ));
+                        }
+                        _ => {}
                     }
                 }
                 let expires_at = OffsetDateTime::from_unix_timestamp(code.expires_at)
@@ -1536,9 +2058,11 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
     }
 
     fn whoami(&self) -> Result<ToolCallResult, String> {
+        // Structural count only: the identity projection never needs a
+        // decrypted entry (§5.10).
         let entries_count = self
             .store
-            .list()
+            .list_metadata()
             .map_err(|error| format!("list entries: {error}"))?
             .len();
         let profile = serde_json::json!({
@@ -1647,12 +2171,16 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         json_text(Value::Array(summaries))
     }
 
-    fn find_entries(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn find_entries(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
         let query = match required_string(arguments, "query") {
             Ok(query) => query,
             Err(result) => return Ok(result),
         };
-        let matches = self.find_matching_entries(query)?;
+        let matches = self.find_matching_entries(query, release)?;
         let matches = matches
             .into_iter()
             .map(|entry| ReadOnlyMatch {
@@ -1665,7 +2193,11 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             .map_err(|error| error.to_string())
     }
 
-    fn find_matching_entries(&self, query: &str) -> Result<Vec<ReadOnlyMatch>, String> {
+    fn find_matching_entries(
+        &self,
+        query: &str,
+        release: ValueRelease<'_>,
+    ) -> Result<Vec<ReadOnlyMatch>, String> {
         if scope_grants_nothing(&self.config.allowed_paths) {
             return Err(
                 "access denied: this agent profile has no allowed paths, so no entry is in scope"
@@ -1674,11 +2206,19 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         }
         let needle = symvault_core::go_to_lower(query);
         let mut matches = Vec::new();
-        for entry in self
-            .store
-            .list()
-            .map_err(|error| format!("find entries: {error}"))?
-        {
+        // The bulk `search_values` approval covers every in-scope entry; the
+        // store releases only the entries that call bound (`release_list`).
+        let entries = match release.approved() {
+            Some(call) => self
+                .store
+                .release_list(call)
+                .map_err(|error| format!("find entries: {error}"))?,
+            // No bound entry set: the gate approved an empty scope (or the
+            // vault has no in-scope entry), so there is nothing to read and
+            // nothing to refuse.
+            None => return Ok(Vec::new()),
+        };
+        for entry in entries {
             if !self.scope_allows(&entry.path) {
                 continue;
             }
@@ -1714,12 +2254,16 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         Ok(matches)
     }
 
-    fn search_openai(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn search_openai(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
         let query = match required_string(arguments, "query") {
             Ok(query) => query,
             Err(result) => return Ok(result),
         };
-        let matches = self.find_matching_entries(query)?;
+        let matches = self.find_matching_entries(query, release)?;
         let results = matches
             .into_iter()
             .map(|entry| {
@@ -1747,7 +2291,11 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         Ok(ToolCallResult::structured(text, structured))
     }
 
-    fn fetch_openai(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn fetch_openai(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
         let id = match required_string(arguments, "id") {
             Ok(id) => id,
             Err(result) => return Ok(result),
@@ -1763,9 +2311,18 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 "entry is in quarantine — run 'symvault import review promote' to make it accessible",
             ));
         }
+        let call = match release.require("fetch") {
+            Ok(call) => call,
+            Err(result) => {
+                if self.absent_entry(id) {
+                    return Ok(ToolCallResult::error("Entry \"\" not found"));
+                }
+                return Ok(result);
+            }
+        };
         let Some(mut entry) = self
             .store
-            .get(id)
+            .release(call, id)
             .map_err(|error| format!("fetch entry: {error}"))?
         else {
             // Go maps a raw store error without a populated service path.
@@ -1907,7 +2464,11 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         json_text(Value::Object(result))
     }
 
-    fn get_entry_value(&self, arguments: &Value) -> Result<ToolCallResult, String> {
+    fn get_entry_value(
+        &self,
+        arguments: &Value,
+        release: ValueRelease<'_>,
+    ) -> Result<ToolCallResult, String> {
         let path = match required_string(arguments, "path") {
             Ok(path) => path,
             Err(result) => return Ok(result),
@@ -1923,12 +2484,18 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 "entry is in quarantine — run 'symvault import review promote' to make it accessible",
             ));
         }
-        if let Some(denied) = self.value_read_gate() {
-            return Ok(denied);
-        }
+        let call = match release.require("get_entry_value") {
+            Ok(call) => call,
+            Err(result) => {
+                if self.absent_entry(path) {
+                    return Ok(ToolCallResult::error(format!("entry not found: {path}")));
+                }
+                return Ok(result);
+            }
+        };
         let Some(mut entry) = self
             .store
-            .get(path)
+            .release(call, path)
             .map_err(|error| format!("get entry: {error}"))?
         else {
             return Ok(ToolCallResult::error(format!("entry not found: {path}")));

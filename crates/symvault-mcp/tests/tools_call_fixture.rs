@@ -1,4 +1,7 @@
 use serde::Deserialize;
+#[path = "support/gate.rs"]
+mod gate;
+
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -43,6 +46,30 @@ struct MemoryStore {
 }
 
 impl ReadOnlyStore for MemoryStore {
+    /// Gate fixture: the fake binds a stable, value-free ciphertext so a
+    /// manifest can be built (design §5.6); the release ignores the call
+    /// because a fake has no version to compare.
+    fn ciphertext(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .get(path)?
+            .map(|entry| format!("fixture:{path}:{}", entry.version).into_bytes()))
+    }
+
+    fn release(
+        &self,
+        _call: &symvault_mcp::ApprovedCall,
+        path: &str,
+    ) -> Result<Option<symvault_mcp::ReadOnlyEntry>, String> {
+        self.get(path)
+    }
+
+    fn release_list(
+        &self,
+        _call: &symvault_mcp::ApprovedCall,
+    ) -> Result<Vec<symvault_mcp::ReadOnlyEntry>, String> {
+        self.list()
+    }
+
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String> {
         Ok(self.entries.clone())
     }
@@ -139,6 +166,7 @@ fn initialized_runtime() -> ReadOnlyRuntime<MemoryStore> {
             ..ReadOnlyRuntimeConfig::default()
         },
     )
+    .with_value_gate(gate::off_gate())
 }
 
 fn normalize_text(text: &str) -> (String, usize) {

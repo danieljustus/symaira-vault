@@ -85,7 +85,7 @@ fn fixture_runtime(
     let root = tempfile::tempdir().expect("synthetic vault tempdir");
     fs::write(
         root.path().join("config.yaml"),
-        "vault:\n  format_version: 1\n",
+        "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
     )
     .expect("synthetic vault config");
     fs::write(

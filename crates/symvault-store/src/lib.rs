@@ -117,6 +117,11 @@ pub enum StoreError {
     InvalidEntryPath(String),
     #[error("entry ciphertext is invalid: {0}")]
     Decryption(String),
+    /// The entry no longer holds the bytes the person approved (design §5.6):
+    /// the ciphertext changed between the manifest hash and the release, so
+    /// nothing is decrypted.
+    #[error("entry changed while the approval was pending: {0}")]
+    ApprovedEntryChanged(String),
     #[error("{0}")]
     SearchIndex(String),
     #[error("search index build produced no entries")]
@@ -1106,6 +1111,64 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Decrypts one entry **only** from the ciphertext an approval bound
+    /// (design §5.6, §5.10).
+    ///
+    /// This is the one value-bearing read a caller may perform after
+    /// `ValueGate::require`: the entry's current bytes are compared against the
+    /// version token of `call` before anything is decrypted, and the decryption
+    /// runs on exactly those compared bytes. A changed or unapproved path is
+    /// [`StoreError::ApprovedEntryChanged`] with no plaintext, so a release site
+    /// cannot turn an approval into a read of different content.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::ApprovedEntryChanged`] when the path is not in the call's
+    /// manifest or its ciphertext moved; [`StoreError::EntryNotFound`] when no
+    /// candidate exists; the read/decrypt errors of [`Self::get`].
+    pub fn release(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<Entry, StoreError> {
+        let approved = call
+            .version_of(path)
+            .ok_or_else(|| StoreError::ApprovedEntryChanged(path.to_owned()))?;
+        validate_entry_path(path)?;
+        let batch = read_admission::Batch::default();
+        for candidate in self.candidates_for(path, identity)? {
+            if self.regular_exists_path(&candidate.path)? {
+                let _lease = read_admission::acquire()?;
+                batch.consume(0)?;
+                let mut raw = self.read_candidate_bytes(&candidate, Some(&batch))?;
+                if symvault_core::gate::VersionToken::from_ciphertext(&raw) != approved {
+                    raw.zeroize();
+                    return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
+                }
+                let decrypted =
+                    symvault_crypto::decrypt_bounded(&raw, identity, MAX_ENTRY_PLAINTEXT_BYTES_V1);
+                raw.zeroize();
+                let mut plaintext = match decrypted {
+                    Ok(plaintext) => plaintext,
+                    Err(error) if error.class() == symvault_crypto::FailureClass::SizeLimit => {
+                        return Err(StoreError::Limit {
+                            path: candidate.path.clone(),
+                            limit: MAX_ENTRY_PLAINTEXT_BYTES_V1,
+                        });
+                    }
+                    Err(error) => return Err(StoreError::Decryption(error.to_string())),
+                };
+                let result =
+                    entry_budget::validate_with_batch(&plaintext, &candidate.logical, None)
+                        .and_then(|()| decode_entry_plaintext(&plaintext, &candidate.logical));
+                plaintext.zeroize();
+                return result;
+            }
+        }
+        Err(StoreError::EntryNotFound(path.to_owned()))
     }
 
     /// Writes a new encrypted entry to the current `entries/` layout using

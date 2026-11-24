@@ -177,7 +177,7 @@ fn source_bound_go_execute_with_secret_contract() {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")
@@ -314,7 +314,7 @@ fn source_bound_go_execute_with_secret_approval_contract() {
         fs::create_dir(directory.path().join("entries")).expect("entries directory");
         fs::write(
             directory.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .expect("vault config");
         fs::write(directory.path().join("identity.age"), b"fixture marker")

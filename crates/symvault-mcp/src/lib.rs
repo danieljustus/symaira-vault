@@ -46,15 +46,26 @@ pub use request_context::RequestContext;
 pub mod store_adapter;
 pub mod toolhash;
 mod tools;
+pub mod value_gate;
 pub use call::{
     CommandExecution, CommandExecutor, ReadOnlyEntry, ReadOnlyRuntime, ReadOnlyRuntimeConfig,
-    ReadOnlyStore, ReadOnlyUnavailableTool, ToolCallResult, ToolCallRuntime,
+    ReadOnlyStore, ReadOnlyUnavailableTool, ToolCallResult, ToolCallRuntime, ValueRelease,
 };
 pub use store_adapter::{
     SharedAuditLogger, StoreReadOnlyAdapter, StoreReadOnlyRuntime, read_only_tool_names,
     unavailable_tool,
 };
 pub use tools::ToolListConfig;
+pub use value_gate::{is_gated, value_operation};
+// The gate's public vocabulary, re-exported for the seams an embedding or a
+// harness has to name (design §5.4): the capability, the policy, the prompt and
+// the audit types.
+pub use symvault_core::gate::{
+    ApprovalAvailability, ApprovalDecision, ApprovalMethod, ApprovedCall, AuditStage,
+    EffectiveGate, GateApprover, GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform,
+    GateRequest, Manifest, ManifestSource, MemoryApprovalState, NoAudit, PromptText, RefusalClass,
+    Requester, SealCheck, ValueGate,
+};
 
 /// The newest protocol version this server speaks.
 pub const LATEST_SUPPORTED_PROTOCOL_VERSION: &str = "2025-11-25";

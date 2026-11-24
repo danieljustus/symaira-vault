@@ -186,7 +186,7 @@ fn run_case(fixture: &Fixture, case: &Case) {
     fs::create_dir(directory.path().join("entries")).unwrap();
     fs::write(
         directory.path().join("config.yaml"),
-        b"vault:\n  format_version: 2\n",
+        b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
     )
     .unwrap();
     fs::write(directory.path().join("identity.age"), b"fixture marker").unwrap();

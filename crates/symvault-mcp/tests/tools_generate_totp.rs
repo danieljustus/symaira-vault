@@ -1,4 +1,7 @@
 use serde::Deserialize;
+#[path = "support/gate.rs"]
+mod gate;
+
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,6 +39,30 @@ struct MemoryStore {
 }
 
 impl ReadOnlyStore for MemoryStore {
+    /// Gate fixture: the fake binds a stable, value-free ciphertext so a
+    /// manifest can be built (design §5.6); the release ignores the call
+    /// because a fake has no version to compare.
+    fn ciphertext(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .get(path)?
+            .map(|entry| format!("fixture:{path}:{}", entry.version).into_bytes()))
+    }
+
+    fn release(
+        &self,
+        _call: &symvault_mcp::ApprovedCall,
+        path: &str,
+    ) -> Result<Option<symvault_mcp::ReadOnlyEntry>, String> {
+        self.get(path)
+    }
+
+    fn release_list(
+        &self,
+        _call: &symvault_mcp::ApprovedCall,
+    ) -> Result<Vec<symvault_mcp::ReadOnlyEntry>, String> {
+        self.list()
+    }
+
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String> {
         Ok(self.entries.clone())
     }
@@ -78,39 +105,43 @@ fn runtime(case_name: &str) -> Arc<ReadOnlyRuntime<MemoryStore>> {
         .into_iter()
         .filter(|name| !(denied_by_profile && name == "generate_totp"))
         .collect();
-    Arc::new(ReadOnlyRuntime::new(
-        MemoryStore {
-            entries: fixture_entries(),
-        },
-        ReadOnlyRuntimeConfig {
-            server_name: "Symaira Vault MCP".into(),
-            server_version: "1.0.0".into(),
-            transport: "stdio".into(),
-            agent_name: "fixture".into(),
-            approval_mode: if case_name == "return_denied_approval" {
-                "deny".into()
-            } else {
-                "none".into()
+    Arc::new(
+        ReadOnlyRuntime::new(
+            MemoryStore {
+                entries: fixture_entries(),
             },
-            can_read_values: !denied_by_profile,
-            now_unix: Some(1_700_000_000),
-            available_tools,
-            unavailable_tools: if denied_by_profile {
-                vec![ReadOnlyUnavailableTool {
-                    name: "generate_totp".into(),
-                    code: "not_available".into(),
-                    reason: "tool \"generate_totp\" is not available in the current environment"
-                        .into(),
-                }]
-            } else {
-                Vec::new()
+            ReadOnlyRuntimeConfig {
+                server_name: "Symaira Vault MCP".into(),
+                server_version: "1.0.0".into(),
+                transport: "stdio".into(),
+                agent_name: "fixture".into(),
+                approval_mode: if case_name == "return_denied_approval" {
+                    "deny".into()
+                } else {
+                    "none".into()
+                },
+                can_read_values: !denied_by_profile,
+                now_unix: Some(1_700_000_000),
+                available_tools,
+                unavailable_tools: if denied_by_profile {
+                    vec![ReadOnlyUnavailableTool {
+                        name: "generate_totp".into(),
+                        code: "not_available".into(),
+                        reason:
+                            "tool \"generate_totp\" is not available in the current environment"
+                                .into(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                allowed_paths: vec!["*".into()],
+                vault_dir: "<fixture-vault>".into(),
+                vault_unlocked: true,
+                ..ReadOnlyRuntimeConfig::default()
             },
-            allowed_paths: vec!["*".into()],
-            vault_dir: "<fixture-vault>".into(),
-            vault_unlocked: true,
-            ..ReadOnlyRuntimeConfig::default()
-        },
-    ))
+        )
+        .with_value_gate(gate::off_gate()),
+    )
 }
 
 fn normalize(value: &mut Value) {

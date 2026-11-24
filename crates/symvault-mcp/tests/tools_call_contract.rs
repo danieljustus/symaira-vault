@@ -1,4 +1,7 @@
 use serde_json::Value;
+#[path = "support/gate.rs"]
+mod gate;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use symvault_mcp::{
@@ -12,6 +15,30 @@ struct MemoryStore {
 }
 
 impl ReadOnlyStore for MemoryStore {
+    /// Gate fixture: the fake binds a stable, value-free ciphertext so a
+    /// manifest can be built (design §5.6); the release ignores the call
+    /// because a fake has no version to compare.
+    fn ciphertext(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .get(path)?
+            .map(|entry| format!("fixture:{path}:{}", entry.version).into_bytes()))
+    }
+
+    fn release(
+        &self,
+        _call: &symvault_mcp::ApprovedCall,
+        path: &str,
+    ) -> Result<Option<symvault_mcp::ReadOnlyEntry>, String> {
+        self.get(path)
+    }
+
+    fn release_list(
+        &self,
+        _call: &symvault_mcp::ApprovedCall,
+    ) -> Result<Vec<symvault_mcp::ReadOnlyEntry>, String> {
+        self.list()
+    }
+
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String> {
         Ok(self.entries.clone())
     }
@@ -90,7 +117,7 @@ fn fixture_runtime() -> RecordingRuntime<ReadOnlyRuntime<MemoryStore>> {
         ..ReadOnlyRuntimeConfig::default()
     };
     RecordingRuntime {
-        inner: ReadOnlyRuntime::new(store, config),
+        inner: ReadOnlyRuntime::new(store, config).with_value_gate(gate::off_gate()),
         authorized: Mutex::new(Vec::new()),
         called: Mutex::new(Vec::new()),
     }

@@ -112,7 +112,7 @@ fn session_with_sink(options: Options, sink: Option<symvault_mcp::anomaly::WarnS
     let root = tempfile::tempdir().expect("synthetic vault");
     fs::write(
         root.path().join("config.yaml"),
-        "vault:\n  format_version: 1\n",
+        "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
     )
     .unwrap();
     fs::write(
