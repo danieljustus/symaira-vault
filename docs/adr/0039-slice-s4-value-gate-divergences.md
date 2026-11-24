@@ -57,7 +57,10 @@ because the first version of it said less (review-s4-int M3).
   the first gated operation, never by `doctor` or `status`. It is rewritten in
   place under the held lock, write-then-truncate, so a crash mid-write loads as
   a cooldown rather than as a fresh clean state; a temp-file-and-rename would
-  move the lock to another inode (review-s4-int M1).
+  move the lock to another inode (review-s4-int M1). **Superseded by ADR 0044
+  row 11** (review S7-fix M2): exclusion now lives on a separate, stable
+  `.runtime-access.lock`, so the state can be replaced atomically (temp file,
+  fsync, rename, parent fsync) without moving the lock.
 - The audit sink's `ok` column is the operation's success column: `granted` and
   `released` rows are `ok=true`, `requested` and `denied` rows are `ok=false`
   (design §6.5, review-s4-int I1).
