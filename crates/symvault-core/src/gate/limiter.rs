@@ -33,6 +33,16 @@ pub const COOLDOWN: Duration = Duration::from_secs(30);
 /// Upper bound on tracked prompt timestamps, so a hostile file cannot grow the
 /// state without bound.
 pub const MAX_TRACKED_PROMPTS: usize = 64;
+/// The stable inode the limiter's exclusive lock lives on (design §5.5).
+///
+/// The state file is replaced by a rename, so its inode changes on every write;
+/// an inode lock on the state would therefore let the next operation lock the
+/// new file and open a second sheet. Every writer locks this one file instead:
+/// the MCP server's limiter and the CLI's limiter use the same name, so a vault
+/// keeps one prompt budget whichever process asks. The dotted
+/// `.runtime-access.*` prefix is already runtime state for the backup
+/// allow-list and the Git deny-list, so the lock is never archived or staged.
+pub const LIMITER_LOCK_FILE: &str = ".runtime-access.lock";
 /// The state schema this build writes and accepts.
 pub const LIMITER_SCHEMA_VERSION: u32 = 1;
 

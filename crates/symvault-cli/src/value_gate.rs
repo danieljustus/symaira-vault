@@ -106,19 +106,26 @@ impl GateAudit for AuditSink {
     }
 }
 
-/// `.runtime-access.json` under an exclusive, non-blocking file lock.
+/// `.runtime-access.json` (0600) replaced atomically under an exclusive lock on
+/// `.runtime-access.lock` (design §5.5, review S7-fix M2).
 ///
 /// The lock is taken with `try_lock` and released when this value is dropped, so
 /// the gate can hold it across the prompt: a concurrent operation gets
-/// [`GateError::ApprovalBusy`] without blocking and without a second sheet. The
-/// state is rewritten in place under that lock, ordered write-then-truncate:
-/// new bytes at offset 0, then `set_len` to their length, so a crash leaves the
-/// old tail or a partial prefix — both of which [`LimiterState::load`] reads as
-/// `RecoveredCorrupt` (cooldown, conservative). Truncating first would instead
-/// leave a zero-length file, which loads as a *fresh clean* state and resets the
-/// window and the streak. A temp-file-and-rename replacement is not used because
-/// the lock belongs to this file's inode: after a rename a concurrent operation
-/// would lock the new inode and open a second sheet (review-s4-int M1).
+/// [`GateError::ApprovalBusy`] without blocking and without a second sheet.
+///
+/// The state is written to a same-directory temporary file (0600), fsynced,
+/// renamed over the live file, and the parent directory is fsynced, so a crash
+/// at any point leaves either the previous complete state or the new complete
+/// state — never a partial prefix, a stale tail or a zero-length file that would
+/// load as a *fresh clean* window. Truncating in place could leave a zero-length
+/// file, which `LimiterState::load` reads as a fresh clean state.
+///
+/// The `flock` lives on the separate lock file, not on the state inode: the
+/// rename replaces the state inode on every write, so an inode lock would let
+/// the next operation lock the new file and open a second sheet. The MCP
+/// server's limiter locks the same file
+/// ([`symvault_core::gate::LIMITER_LOCK_FILE`]), so one vault keeps one prompt
+/// budget across processes.
 pub struct LimiterFile {
     vault: PathBuf,
 }
@@ -132,15 +139,21 @@ impl LimiterFile {
         }
     }
 
+    fn state_path(&self) -> PathBuf {
+        self.vault.join(LIMITER_FILE)
+    }
+
+    /// Takes the exclusive limiter lock (held until the returned handle drops).
     fn open(&self) -> Result<File, GateError> {
-        let path = self.vault.join(LIMITER_FILE);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|_| GateError::ApprovalBusy)?;
+        let path = self.vault.join(symvault_core::gate::LIMITER_LOCK_FILE);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|_| GateError::ApprovalBusy)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -151,22 +164,14 @@ impl LimiterFile {
         Ok(file)
     }
 
-    fn write_state(&self, file: &mut File, state: &LimiterState) -> Result<(), GateError> {
-        let bytes = state.to_bytes();
-        // Write, then truncate to the new length. The reverse order would leave a
-        // zero-length file if the process died in between, and an empty file
-        // loads as a fresh clean state (`LimiterState::load`), silently resetting
-        // the window and the streak; the leftover tail of a shorter file parses
-        // as nothing, which loads as a cooldown (review-s4-int M1).
-        use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(0))
-            .map_err(|_| GateError::ApprovalBusy)?;
-        file.write_all(&bytes)
-            .map_err(|_| GateError::ApprovalBusy)?;
-        file.set_len(bytes.len() as u64)
-            .map_err(|_| GateError::ApprovalBusy)?;
-        file.sync_all().map_err(|_| GateError::ApprovalBusy)?;
-        Ok(())
+    /// The state of the live file: an absent file is the empty window.
+    fn read_state(&self, now: SystemTime) -> Result<LimiterState, GateError> {
+        let bytes = match fs::read(self.state_path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return Err(GateError::ApprovalBusy),
+        };
+        Ok(LimiterState::load(&bytes, now).0)
     }
 }
 
@@ -176,20 +181,62 @@ impl ApprovalStateStore for LimiterFile {
         now: SystemTime,
         body: &mut dyn FnMut(&mut LimiterState) -> Result<(), GateError>,
     ) -> Result<(), GateError> {
-        let mut file = self.open()?;
-        let mut bytes = Vec::new();
-        {
-            use std::io::Read;
-            file.read_to_end(&mut bytes)
-                .map_err(|_| GateError::ApprovalBusy)?;
-        }
-        let (mut state, _health) = LimiterState::load(&bytes, now);
+        // The lock is held across the prompt, so a second operation is
+        // `approval_busy` instead of a second sheet (§5.5).
+        let _lock = self.open()?;
+        let mut state = self.read_state(now)?;
         let result = body(&mut state);
         // The state is written back even when `body` refused, so a denial still
         // charges the streak (design §5.5).
-        self.write_state(&mut file, &state)?;
+        write_state(&self.state_path(), &state)?;
         result
     }
+}
+
+/// Replaces one limiter state atomically (design §5.5, review S7-fix M2).
+fn write_state(path: &Path, state: &LimiterState) -> Result<(), GateError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let bytes = state.to_bytes();
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| LIMITER_FILE.to_owned());
+    // A unique same-directory temporary: `rename` is only atomic within one
+    // filesystem, and a fixed name could collide with a leftover of a crashed
+    // write.
+    let temp = directory.join(format!(
+        "{file_name}.tmp.{}.{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).map_err(|_| GateError::ApprovalBusy)?;
+    if file.write_all(&bytes).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(GateError::ApprovalBusy);
+    }
+    if file.sync_all().is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(GateError::ApprovalBusy);
+    }
+    drop(file);
+    if fs::rename(&temp, path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(GateError::ApprovalBusy);
+    }
+    // Make the rename itself durable.
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| GateError::ApprovalBusy)
 }
 
 /// An approver that never prompts and reports itself unavailable.
@@ -1407,19 +1454,18 @@ mod tests {
             "fixture: the second state must be shorter"
         );
 
-        let mut file = limiter.open().expect("lock");
-        limiter.write_state(&mut file, &long).expect("long state");
+        super::write_state(&limiter.state_path(), &long).expect("long state");
         assert_eq!(
             std::fs::metadata(vault.join(super::LIMITER_FILE))
                 .expect("metadata")
                 .len(),
             long.to_bytes().len() as u64
         );
-        // Write-then-truncate: the shorter state must not leave the old tail
-        // behind, which would load as `RecoveredCorrupt` instead of the state
-        // that was written (review-s4-int M1).
-        limiter.write_state(&mut file, &short).expect("short state");
-        drop(file);
+        // The replacement is a rename of a complete temporary: the shorter state
+        // must not leave the old tail behind, which would load as
+        // `RecoveredCorrupt` instead of the state that was written (review-s4-int
+        // M1, review S7-fix M2).
+        super::write_state(&limiter.state_path(), &short).expect("short state");
 
         let bytes = std::fs::read(vault.join(super::LIMITER_FILE)).expect("state file");
         assert_eq!(
@@ -1430,6 +1476,48 @@ mod tests {
         let (reloaded, health) = LimiterState::load(&bytes, now);
         assert_eq!(health, symvault_core::gate::StateHealth::Clean);
         assert_eq!(reloaded.prompts_in_window(now), 0);
+    }
+
+    /// The CLI locks the shared lock file (the same one the MCP limiter uses) and
+    /// replaces the state instead of rewriting that inode, so the exclusion
+    /// survives the replacement (review S7-fix M2).
+    #[test]
+    fn the_limiter_locks_the_shared_lock_file_across_a_replacement() {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (_dir, vault) = test_vault();
+        let limiter = LimiterFile::new(&vault);
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let state = vault.join(super::LIMITER_FILE);
+        let lock = vault.join(symvault_core::gate::LIMITER_LOCK_FILE);
+
+        limiter
+            .with_exclusive(now, &mut |state| {
+                state.record_prompt(now);
+                Ok(())
+            })
+            .expect("first transaction");
+        assert!(lock.is_file(), "the exclusion lock has its own file");
+        let state_inode = std::fs::metadata(&state).expect("state metadata").ino();
+        let lock_inode = std::fs::metadata(&lock).expect("lock metadata").ino();
+
+        limiter
+            .with_exclusive(now, &mut |state| {
+                state.record_prompt(now);
+                Ok(())
+            })
+            .expect("second transaction");
+        assert_eq!(
+            std::fs::metadata(&lock).expect("lock metadata").ino(),
+            lock_inode,
+            "the lock file keeps its inode"
+        );
+        assert_ne!(
+            std::fs::metadata(&state).expect("state metadata").ino(),
+            state_inode,
+            "the state is replaced, not rewritten in place"
+        );
     }
 
     #[test]

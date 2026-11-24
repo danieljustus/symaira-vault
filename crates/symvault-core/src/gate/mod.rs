@@ -44,7 +44,7 @@ pub use json::{
     SCHEMA_VERSION, ValueGateState, WriteReceiptJson,
 };
 pub use limiter::{
-    Admission, COOLDOWN, LimiterState, MAX_TRACKED_PROMPTS, NON_APPROVAL_STREAK,
+    Admission, COOLDOWN, LIMITER_LOCK_FILE, LimiterState, MAX_TRACKED_PROMPTS, NON_APPROVAL_STREAK,
     PROMPTS_PER_WINDOW, StateHealth, WINDOW,
 };
 pub use manifest::{
