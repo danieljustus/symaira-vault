@@ -437,8 +437,11 @@ pub fn run<A: BackupApproval + ?Sized>(
 
 /// Writes the archive a plan describes, plus its manifest.
 ///
-/// A failure removes the partial archive and manifest: an archive the approval
-/// did not cover must not be left behind for a later restore (review S17-I2).
+/// A failure of an **approved** archive removes the partial archive and manifest:
+/// an archive the approval did not cover must not be left behind for a later
+/// restore (review S17-I2). A default backup keeps Go's observable behaviour — a
+/// walk or read failure leaves the members written so far — because no approval
+/// covers it and the recorded oracle pins that shape.
 ///
 /// # Errors
 /// The writer's `backup failed: ...`.
@@ -462,7 +465,9 @@ pub fn execute(
             config_secret_keys,
         }),
         Err(error) => {
-            discard_partial(destination);
+            if !plan.is_empty() {
+                discard_partial(destination);
+            }
             Err(format!("backup failed: {error}"))
         }
     }
@@ -508,10 +513,15 @@ pub const SKIP_CONFIG: &str = "config";
 pub const SKIP_TOKENS: &str = "agent-tokens";
 
 impl RestoreOptions {
-    /// Whether this restore may write `relative` over local state.
+    /// Whether the Go-parity extraction pass writes `relative`.
+    ///
+    /// This is the *skip* predicate of `archive::restore_skipping`: only an
+    /// opt-in class whose switch is off is left alone. The allow-list refusal is
+    /// [`RestoreOptions::decision`] plus [`restore_backup`], which validates the
+    /// whole archive before this predicate is ever consulted.
     #[must_use]
     pub fn allows(&self, relative: &str) -> bool {
-        self.decision(relative) == MemberDecision::Write
+        !matches!(self.decision(relative), MemberDecision::Skip(_))
     }
 
     /// The allow-list decision for one archived member.

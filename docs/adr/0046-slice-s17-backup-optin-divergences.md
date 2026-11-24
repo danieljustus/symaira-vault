@@ -91,6 +91,20 @@ produced by `backup --include-secrets` still restores its vault content.
   would still fail the case. Its existing `is_restored_config` /
   `is_restored_deny_listed` tree projections (S5) already cover the missing
   members.
+- **The replay asserts the allow-list refusal where the recording restored a Go
+  archive.** A Go-era archive carries `.git/`, `.lock`, `.symvault-migrated`,
+  `*.token` or an entry path outside `entries/versions/templates`, so the S17
+  restore refuses it. The harness derives that expectation from the fixture
+  archive itself — `archive::scan` plus `RestoreOptions::decision` on the step's
+  own switches — and then asserts the contract instead of the recording: exit 1,
+  a `restore failed: refused archive:` report naming **every** refused member,
+  the trailing `No file was written.`, and an untouched destination (the
+  recorded restored tree and the `removed` list under that destination are not
+  compared). Where `scan` itself fails (a truncated member, a duplicate name),
+  the scan's own error is asserted instead. Steps after such a step are not
+  compared: they run against a vault that was never restored. This is a
+  projection derived from the frozen corpus, not an edit of it: no recording,
+  oracle pin or fixture seal changed.
 - **No fixture was re-sealed.** `scripts/rust-port/fixtures_verify.py` passes
   unchanged.
 - **Gate-off fixtures.** Opt-in backup cases need a vault whose own config says
