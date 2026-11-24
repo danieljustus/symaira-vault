@@ -49,6 +49,26 @@ impl GateAudit for ClosedAudit {
     }
 }
 
+/// The audit sink of one synthetic vault (design §6.5, review S7-int4 I1).
+///
+/// A gate-off release appends its fail-closed `released` row too (ADR 0042 row
+/// 19), so a replay harness that expects a value out of a gate-off vault hands
+/// the runtime a real, appendable log. Without one the release fails closed.
+pub fn audit_log(
+    root: &std::path::Path,
+    agent: &str,
+) -> std::sync::Arc<std::sync::Mutex<symvault_store::audit::Logger>> {
+    std::sync::Arc::new(std::sync::Mutex::new(
+        symvault_store::audit::open_with_keyring(
+            agent,
+            root,
+            &symvault_core::session::MemoryKeyring::new(),
+            symvault_store::audit::RotationConfig::default(),
+        )
+        .expect("synthetic audit logger"),
+    ))
+}
+
 /// The gate of an explicitly `off` vault (design §8.1).
 pub fn off_gate() -> Arc<ValueGate> {
     let effective = symvault_mcp::value_gate::off_policy();

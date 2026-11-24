@@ -1,3 +1,7 @@
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
+
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -128,7 +132,7 @@ fn fetch_id_uses_get_policy_before_storage() {
     let (root, identity) = write_synthetic_vault();
     let mut available_tools = read_only_tool_names();
     available_tools.push("fetch".into());
-    let runtime = StoreReadOnlyRuntime::open(
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
         root.path(),
         identity,
         ReadOnlyRuntimeConfig {
@@ -153,7 +157,7 @@ fn fetch_id_uses_get_policy_before_storage() {
                 action: Action::Deny,
             }],
         }])),
-        None,
+        Some(gate::audit_log(root.path(), "fixture")),
     )
     .expect("open fetch policy runtime");
 
@@ -179,7 +183,7 @@ fn fetch_id_uses_get_policy_before_storage() {
 #[test]
 fn configured_rate_limit_matches_go_pre_call_hook() {
     let (root, identity) = write_synthetic_vault();
-    let runtime = StoreReadOnlyRuntime::open(
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
         root.path(),
         identity,
         ReadOnlyRuntimeConfig {
@@ -188,7 +192,7 @@ fn configured_rate_limit_matches_go_pre_call_hook() {
             ..ReadOnlyRuntimeConfig::default()
         },
         None,
-        None,
+        Some(gate::audit_log(root.path(), "fixture")),
     )
     .expect("open rate-limit fixture runtime");
     runtime.set_rate_limit_per_minute(Some(1));
@@ -270,7 +274,7 @@ fn go_generated_rate_limit_fixture_matches_rust_dispatch() {
         } else {
             Vec::new()
         };
-        let runtime = StoreReadOnlyRuntime::open(
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
             root.path(),
             identity,
             ReadOnlyRuntimeConfig {
@@ -287,7 +291,7 @@ fn go_generated_rate_limit_fixture_matches_rust_dispatch() {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(gate::audit_log(root.path(), "fixture")),
         )
         .expect("open fixture runtime");
         runtime.set_rate_limit_per_minute(Some(1));
@@ -313,7 +317,7 @@ fn go_generated_rate_limit_fixture_matches_rust_dispatch() {
 #[test]
 fn policy_denial_does_not_consume_rate_limit_window() {
     let (root, identity) = write_synthetic_vault();
-    let runtime = StoreReadOnlyRuntime::open(
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
         root.path(),
         identity,
         ReadOnlyRuntimeConfig {
@@ -336,7 +340,7 @@ fn policy_denial_does_not_consume_rate_limit_window() {
                 action: Action::Deny,
             }],
         }])),
-        None,
+        Some(gate::audit_log(root.path(), "fixture")),
     )
     .expect("open policy fixture runtime");
     runtime.set_rate_limit_per_minute(Some(1));
@@ -577,7 +581,7 @@ fn actual_encrypted_store_matches_go_initialized_fixture() {
         .find(|case| case.name == "initialized_read_only_calls")
         .expect("fixture has initialized read-only case");
     let (root, identity) = write_synthetic_vault();
-    let runtime = ProtocolHandler::with_store_read_only_runtime(
+    let runtime = ProtocolHandler::with_store_read_only_runtime_and_audit(
         &fixture.server_name,
         &fixture.server_version,
         root.path(),
@@ -585,6 +589,7 @@ fn actual_encrypted_store_matches_go_initialized_fixture() {
         fixture_config(),
         Some(policy()),
         None,
+        Some(gate::audit_log(root.path(), "fixture")),
     )
     .expect("construct store-backed MCP runtime");
     let input = case
@@ -648,8 +653,14 @@ fn get_entry_value_seals_redacts_and_blocks_sensitive_paths() {
         .retain(|tool| tool.name != "get_entry_value");
     config.can_read_values = true;
     config.auto_unseal = false;
-    let runtime = StoreReadOnlyRuntime::open(root.path(), identity, config, None, None)
-        .expect("construct sealed get-value runtime");
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
+        root.path(),
+        identity,
+        config,
+        None,
+        Some(gate::audit_log(root.path(), "fixture")),
+    )
+    .expect("construct sealed get-value runtime");
     runtime
         .authorize("get_entry_value", &serde_json::json!({"path": "secret"}))
         .expect("explicit value capability allows sealed get");
@@ -669,8 +680,14 @@ fn get_entry_value_seals_redacts_and_blocks_sensitive_paths() {
     config.can_read_values = true;
     config.auto_unseal = true;
     config.redact_fields = Some(vec!["note".into()]);
-    let runtime = StoreReadOnlyRuntime::open(root.path(), identity, config, None, None)
-        .expect("construct redaction runtime");
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
+        root.path(),
+        identity,
+        config,
+        None,
+        Some(gate::audit_log(root.path(), "fixture")),
+    )
+    .expect("construct redaction runtime");
     let redacted = runtime
         .call("get_entry_value", &serde_json::json!({"path": "payment"}))
         .expect("redacted payment get succeeds");
@@ -723,8 +740,14 @@ fn get_entry_value_seals_redacts_and_blocks_sensitive_paths() {
     config.can_read_values = true;
     config.auto_unseal = true;
     config.allowed_paths = vec!["allowed/*".into()];
-    let runtime = StoreReadOnlyRuntime::open(root.path(), identity, config, None, None)
-        .expect("construct scope runtime");
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
+        root.path(),
+        identity,
+        config,
+        None,
+        Some(gate::audit_log(root.path(), "fixture")),
+    )
+    .expect("construct scope runtime");
     let scope_error = runtime
         .call("get_entry_value", &serde_json::json!({"path": "secret"}))
         .expect_err("scope denial must precede storage");
@@ -738,8 +761,14 @@ fn get_entry_value_seals_redacts_and_blocks_sensitive_paths() {
         .retain(|tool| tool.name != "get_entry_value");
     config.can_read_values = true;
     config.auto_unseal = true;
-    let runtime = StoreReadOnlyRuntime::open(root.path(), identity, config, None, None)
-        .expect("construct quarantine runtime");
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
+        root.path(),
+        identity,
+        config,
+        None,
+        Some(gate::audit_log(root.path(), "fixture")),
+    )
+    .expect("construct quarantine runtime");
     let quarantine = runtime
         .call(
             "get_entry_value",
@@ -764,7 +793,7 @@ fn authorization_matches_go_path_policy_and_quota_order() {
     // extracted. A pathless health call therefore remains usable even when a
     // policy is configured, and profile read limits are reported by whoami but
     // are not enforced by the Go MCP server.
-    let runtime = StoreReadOnlyRuntime::open(
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
         root.path(),
         identity,
         config,
@@ -782,7 +811,7 @@ fn authorization_matches_go_path_policy_and_quota_order() {
                 action: Action::Deny,
             }],
         }])),
-        None,
+        Some(gate::audit_log(root.path(), "fixture")),
     )
     .expect("construct authorization fixture runtime");
 
@@ -806,8 +835,14 @@ fn authorization_matches_go_path_policy_and_quota_order() {
     let mut config = fixture_config();
     config.allowed_paths = vec!["allowed/*".into()];
     config.available_tools = read_only_tool_names();
-    let runtime = StoreReadOnlyRuntime::open(root.path(), identity, config, None, None)
-        .expect("construct scope fixture runtime");
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
+        root.path(),
+        identity,
+        config,
+        None,
+        Some(gate::audit_log(root.path(), "fixture")),
+    )
+    .expect("construct scope fixture runtime");
     runtime
         .authorize("get_entry_metadata", &serde_json::json!({"path": "github"}))
         .expect("scope is checked by the metadata handler after authorization");
@@ -827,8 +862,14 @@ fn search_with_an_empty_scope_is_an_access_error_not_an_empty_result() {
     let mut config = fixture_config();
     config.allowed_paths = Vec::new();
     config.available_tools = read_only_tool_names();
-    let runtime = StoreReadOnlyRuntime::open(root.path(), identity, config, None, None)
-        .expect("construct empty-scope runtime");
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
+        root.path(),
+        identity,
+        config,
+        None,
+        Some(gate::audit_log(root.path(), "fixture")),
+    )
+    .expect("construct empty-scope runtime");
     for (tool, arguments) in [
         ("find_entries", serde_json::json!({"query": "github"})),
         ("search", serde_json::json!({"query": "github"})),
