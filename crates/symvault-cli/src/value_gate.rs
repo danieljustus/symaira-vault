@@ -1632,6 +1632,132 @@ mod tests {
         assert_eq!(GateError::ApprovalUnavailable.exit_status(), 5);
     }
 
+    /// Env marker that turns the PTY case into its own child.
+    #[cfg(target_os = "linux")]
+    const PTY_CHILD: &str = "SYMVAULT_ACCESS_PTY_CHILD";
+
+    /// The `access` prompt on a **real** controlling terminal (native Linux).
+    ///
+    /// The child runs a full `required` gate over `PassphraseTtyApprover::on_tty`
+    /// inside a pty allocated by `script(1)`, gets one empty answer, and must
+    /// come back with `approval_denied` (exit 5). The parent then checks the two
+    /// channels the contract is about: the headline and caller line appear in
+    /// the terminal stream, and the child's stderr file is **empty** — the
+    /// B-1 regression is that this prose used to land on stderr
+    /// (review-s7fix-s8 B, ADR 0045 row 2a).
+    ///
+    /// `#[ignore]`: this needs an attended/native Linux host with util-linux
+    /// `script(1)` (`-e` returns the child's exit code), which macOS does not
+    /// have; the macOS CI suite cannot exercise it. Run it with
+    /// `cargo nextest run -p symvault-cli -E 'test(the_denied_prompt_over_a_real_terminal_keeps_stderr_empty)' --run-ignored ignored`
+    /// on Linux. It is hermetic: a throw-away temp vault, no keyring, no
+    /// approval sheet — the approver is injected, so `CI=1` /
+    /// `SYMVAULT_TEST_KEYRING=memory` stay set and nothing but the pty is
+    /// touched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "attended/native Linux: needs a real /dev/tty via util-linux script(1)"]
+    fn the_denied_prompt_over_a_real_terminal_keeps_stderr_empty() {
+        const NAME: &str = "the_denied_prompt_over_a_real_terminal_keeps_stderr_empty";
+
+        fn quote(word: &str) -> String {
+            format!("'{}'", word.replace('\'', "'\\''"))
+        }
+
+        if std::env::var_os(PTY_CHILD).is_some() {
+            let (_dir, vault) = test_vault();
+            // An absent gate key resolves to `off` on Linux, so the fixture
+            // states the gate it needs.
+            std::fs::write(
+                vault.join("config.yaml"),
+                "security:\n  value_approval: required\n",
+            )
+            .expect("config");
+            let gate = ValueGate::new(
+                effective_gate(&vault),
+                Arc::new(PassphraseTtyApprover::on_tty()),
+                Arc::new(NoAudit),
+                Arc::new(MemoryApprovalState::new()),
+            );
+            let mut manifest = Manifest::new(GateOperation::Reveal);
+            manifest.expect_bytes("entries/github.age", b"ciphertext");
+            let requester = symvault_core::gate::Requester::AgentProfile {
+                name: "hermes".into(),
+            };
+            let mut source = Vault {
+                entries: [("entries/github.age".to_owned(), b"ciphertext".to_vec())].into(),
+            };
+            let error = gate
+                .require(
+                    symvault_core::gate::GateRequest::new(
+                        GateOperation::Reveal,
+                        &manifest,
+                        &requester,
+                        &mut source,
+                    )
+                    .path("entries/github.age")
+                    .field("password"),
+                )
+                .expect_err("an empty answer on a real terminal is a denial");
+            assert_eq!(error, GateError::ApprovalDenied, "{error}");
+            assert_eq!(error.reason(), "approval_denied");
+            assert_eq!(error.exit_status(), 5);
+            return;
+        }
+
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let exe = std::env::current_exe().expect("test binary");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let stderr_path = dir.path().join("stderr");
+        let command = format!(
+            "{} {} 2>{}",
+            quote(&exe.display().to_string()),
+            NAME,
+            quote(&stderr_path.display().to_string())
+        );
+        let mut child = std::process::Command::new("script")
+            .args(["-q", "-e", "-c", command.as_str(), "/dev/null"])
+            .env(PTY_CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn script(1)");
+        let mut stdin = child.stdin.take().expect("pty stdin");
+        // The answer arrives after the prompt: an empty line is the denial the
+        // finding is about. Keeping the pipe open lets `script` keep copying.
+        std::thread::sleep(Duration::from_millis(400));
+        stdin.write_all(b"\n").expect("empty answer");
+        stdin.flush().expect("flush the answer");
+        let output = child.wait_with_output().expect("wait for script(1)");
+        drop(stdin);
+
+        let terminal = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "the pty child failed; terminal: {terminal:?}; script stderr: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The prose reached the terminal: both lines, the same bytes the two
+        // `eprintln!` calls used to put on stderr.
+        assert!(
+            terminal.contains("Symaira Vault"),
+            "the prompt headline never reached the terminal: {terminal:?}"
+        );
+        assert!(
+            terminal.contains("entries/github.age"),
+            "the caller line never reached the terminal: {terminal:?}"
+        );
+        let stderr = std::fs::read_to_string(&stderr_path).expect("stderr file");
+        assert!(
+            stderr.is_empty(),
+            "the prompt reached the process stderr on a real terminal: {stderr:?}"
+        );
+    }
+
     #[test]
     fn an_absent_config_is_required_here_and_an_explicit_off_is_unauthenticated() {
         let (_dir, vault) = test_vault();
