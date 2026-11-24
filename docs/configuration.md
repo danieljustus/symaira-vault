@@ -141,6 +141,55 @@ Behavior when `method: icloud-drive`:
 
 CloudKit is intentionally not used.
 
+### What a vault commit may contain
+
+`symvault` stages commits by an **explicit allow-list**, never with `git add -A`
+over the vault root: `identity.age`, `manifest.age`, `entries/**`,
+`versions/**`, `templates/**`, `.gitignore` and a legacy vault's root-level
+`*.age` entries. An auto-commit (an entry write, a device join, a passphrase
+rotation) therefore cannot sweep configuration or runtime state into history.
+
+A **credential-path deny-list** overrides the allow-list everywhere — staging, the
+pre-push scan, backups and `doctor`:
+
+`config.yaml`, `config.yaml.pre-migration`, `mcp-token*`, `mcp-tokens.json`,
+`mcp-tokens/**`, `*.token`, `.runtime-access.*`, `.runtime-port`,
+`.hk-migration.json`, `.config-secret-migration.json`, `.rotation.*`,
+`.oauth-pending/`, `identity.age.prev`, `identity.age.new`, `*.new`,
+`*.conflict-*`, `.quarantine/`, `.symvault/`, `.symvault-migrated`, `*.bak`,
+`.lock`, logs.
+
+The generated `.gitignore` lists the same names as defence in depth, and
+`symvault sync` merges missing lines into an existing file. `symvault git push`
+and `symvault sync --push` refuse to publish when the index or an outgoing commit
+carries one of those paths, when `config.yaml` holds a plaintext secret-bearing
+value, or when the remote URL stores a password in its userinfo. The refusal
+names the path, the commit and the key — never a value.
+
+A legacy vault that already tracks `config.yaml` (or another deny-listed file)
+is migrated explicitly:
+
+```bash
+symvault sync migrate-config
+```
+
+It removes those paths from the index in one commit and **keeps the working
+files**. History is not rewritten, so anything the repository already published
+stays exposed: `symvault doctor` lists the commits, paths and secret-bearing key
+names, and the remediation is rotating the affected values
+(`symvault auth rotate-passphrase` for the vault, plus rotating each leaked
+credential at its provider).
+
+### Conflict copies live in `.quarantine/`
+
+A pull or force pull that would lose a local change preserves it below
+`<vault>/.quarantine/` (directory `0700`, files `0600`) instead of the tree root.
+Quarantined copies are never committed, never staged and never part of a backup
+archive; `symvault doctor` reports `conflict_copies: <n> (.quarantine/)` and
+`symvault sync` lists the files it created. A pull that would write a
+secret-bearing `config.yaml` or a token store into the worktree is refused before
+anything is materialised, and the local file stays byte-identical.
+
 Use `symvault auth status` to inspect the current unlock method and session
 cache backend. Use `symvault auth set touchid` on macOS to enable Touch ID
 unlock, or `symvault auth set passphrase` to return to passphrase-only unlock.

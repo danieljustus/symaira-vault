@@ -295,7 +295,12 @@ fn divergent_pull_matches_go_oracle_projection() {
         expected["final_sha256"]
     );
     assert_eq!(
-        fs::read(local.join("entry.conflict-test-device.age")).unwrap(),
+        fs::read(
+            local
+                .join(".quarantine")
+                .join("entry.conflict-test-device.age")
+        )
+        .unwrap(),
         input["local_bytes"].as_str().unwrap().as_bytes()
     );
 }

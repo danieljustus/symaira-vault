@@ -42,6 +42,12 @@ pub struct DoctorResult {
     pub fixed: bool,
     #[serde(skip)]
     pub fix: Option<FixClosure>,
+    /// A row that only exists to report an exposure (design §5.9.1:
+    /// `conflict_copies`, `git_remote_userinfo`, a tracked `config.yaml`, a
+    /// historical deny-list path). When the check is clean there is nothing to
+    /// say, so the row is dropped instead of adding a line that claims "none".
+    #[serde(skip)]
+    pub omit_when_ok: bool,
 }
 
 impl DoctorResult {
@@ -61,7 +67,15 @@ impl DoctorResult {
             fixable,
             fixed: false,
             fix: None,
+            omit_when_ok: false,
         }
+    }
+
+    /// Mark the row as an exposure report: it disappears when the check is OK.
+    #[must_use]
+    pub fn omit_when_ok(mut self) -> Self {
+        self.omit_when_ok = true;
+        self
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
@@ -177,6 +191,28 @@ const ALL_CHECKS: &[CheckDef] = &[
         id: "git.gitignore.protects",
         tags: &[],
         run: check_git_gitignore_protects,
+    },
+    // S15 (design §5.9.1; addendum r9.1 A1/A4/A8): exposure rows that stay
+    // silent while there is nothing to report.
+    CheckDef {
+        id: "git.conflict_copies",
+        tags: &[],
+        run: check_conflict_copies,
+    },
+    CheckDef {
+        id: "git.remote.userinfo",
+        tags: &[],
+        run: check_git_remote_userinfo,
+    },
+    CheckDef {
+        id: "git.tracked_config",
+        tags: &[],
+        run: check_git_tracked_config,
+    },
+    CheckDef {
+        id: "git.history.denylist",
+        tags: &[],
+        run: check_git_history_denylist,
     },
     CheckDef {
         id: "git.lastsync.fresh",
@@ -372,6 +408,10 @@ pub fn run_checks(vault_dir: &Path, opts: &DoctorOptions) -> Vec<DoctorResult> {
     if !opts.exclude.is_empty() {
         results.retain(|r| !matches_any(&opts.exclude, &r.id));
     }
+
+    // An exposure report is silent while it has nothing to report: a clean
+    // vault prints no extra line and the score keeps counting only what ran.
+    results.retain(|r| !(r.omit_when_ok && r.status == Status::Ok));
 
     results
 }
@@ -785,6 +825,170 @@ fn check_git_remote(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     }
 }
 
+/// `conflict_copies: <n> (.quarantine/)` — the copies a pull preserved
+/// (design §5.9.1; addendum r9.1 A4).
+///
+/// The row is silent on a clean vault: it exists to report an exposure, and
+/// the existing `vault.conflict_files` check keeps listing the individual
+/// paths for anyone who asks for them.
+fn check_conflict_copies(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    match find_conflict_copies(vault_dir) {
+        Ok(found) if found.is_empty() => DoctorResult::new(
+            "git.conflict_copies",
+            "conflict_copies",
+            Status::Ok,
+            "0 (.quarantine/)",
+            false,
+        )
+        .omit_when_ok(),
+        Ok(found) => DoctorResult::new(
+            "git.conflict_copies",
+            "conflict_copies",
+            Status::Warn,
+            format!("{} (.quarantine/)", found.len()),
+            false,
+        )
+        .with_hint(
+            "review the copies; they are never backed up or committed, and `doctor --fix` removes the redundant ones",
+        )
+        .omit_when_ok(),
+        Err(error) => DoctorResult::new(
+            "git.conflict_copies",
+            "conflict_copies",
+            Status::Warn,
+            format!("cannot inspect .quarantine/: {error}"),
+            false,
+        )
+        .omit_when_ok(),
+    }
+}
+
+/// `git_remote_userinfo: present (FAIL)` (addendum r9.1 A8; S0-7).
+///
+/// The predicate is `symvault_sync::remote_url::password_userinfo_host`, the
+/// same one `remote init` and the pre-push scan use, so "present" means the
+/// same thing on every surface. Only the host is printed.
+fn check_git_remote_userinfo(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    let host = GitRepository::open(vault_dir)
+        .ok()
+        .and_then(|repo| repo.remote_url("origin").ok().flatten())
+        .and_then(|url| symvault_sync::remote_url::password_userinfo_host(&url).map(str::to_owned));
+    match host {
+        Some(host) => {
+            let host = if host.is_empty() { "<none>" } else { &host[..] };
+            DoctorResult::new(
+                "git.remote.userinfo",
+                "git_remote_userinfo",
+                Status::Fail,
+                "present (FAIL)",
+                false,
+            )
+            .with_hint(format!(
+                "the remote URL stores a password (host {host}); remove it with `git remote set-url` and use an SSH key or the git credential helper"
+            ))
+            .omit_when_ok()
+        }
+        None => DoctorResult::new(
+            "git.remote.userinfo",
+            "git_remote_userinfo",
+            Status::Ok,
+            "absent",
+            false,
+        )
+        .omit_when_ok(),
+    }
+}
+
+/// A legacy vault that still tracks a deny-list path (addendum r9.1 A1/A8).
+///
+/// The fix is explicit (`symvault sync migrate-config`): it removes the path
+/// from the index and keeps the file on disk, so `doctor --fix` must not do it
+/// silently.
+fn check_git_tracked_config(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    let tracked = GitRepository::open(vault_dir)
+        .ok()
+        .and_then(|repo| repo.tracked_paths().ok())
+        .map(|paths| {
+            paths
+                .into_iter()
+                .filter(|path| symvault_sync::is_denied(path))
+                .collect::<Vec<_>>()
+        });
+    match tracked {
+        Some(paths) if !paths.is_empty() => DoctorResult::new(
+            "git.tracked_config",
+            "config_tracked",
+            Status::Warn,
+            format!("{} tracked (legacy)", paths.join(", ")),
+            false,
+        )
+        .with_hint("run `symvault sync migrate-config` to untrack it (the file stays on disk)")
+        .omit_when_ok(),
+        _ => DoctorResult::new(
+            "git.tracked_config",
+            "config_tracked",
+            Status::Ok,
+            "none tracked",
+            false,
+        )
+        .omit_when_ok(),
+    }
+}
+
+/// `history: <n> commit(s) ...` — the deny-list paths the repository already
+/// published (design §5.9.1; S0-8 asked for names-only history reporting).
+///
+/// Only the commit id, the path and the secret-bearing key names are listed;
+/// remediation is rotation, so the row is a warning and the push refusal is the
+/// hard block.
+fn check_git_history_denylist(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    let hits = GitRepository::open(vault_dir)
+        .ok()
+        .and_then(|repo| repo.history_denied_paths(500).ok())
+        .unwrap_or_default();
+    if hits.is_empty() {
+        return DoctorResult::new(
+            "git.history.denylist",
+            "history",
+            Status::Ok,
+            "no deny-list paths in history",
+            false,
+        )
+        .omit_when_ok();
+    }
+    let mut commits: Vec<&str> = hits.iter().map(|hit| hit.short_commit()).collect();
+    commits.sort_unstable();
+    commits.dedup();
+    let mut listed: Vec<String> = hits
+        .iter()
+        .take(3)
+        .map(|hit| {
+            let keys = if hit.keys.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", hit.keys.join(", "))
+            };
+            format!("{} @ {}{keys}", hit.path, hit.short_commit())
+        })
+        .collect();
+    if hits.len() > listed.len() {
+        listed.push(format!("… {} more", hits.len() - listed.len()));
+    }
+    DoctorResult::new(
+        "git.history.denylist",
+        "history",
+        Status::Warn,
+        format!(
+            "{} path(s) in {} commit(s) — rotate the exposed values",
+            hits.len(),
+            commits.len()
+        ),
+        false,
+    )
+    .with_hint(listed.join("; "))
+    .omit_when_ok()
+}
+
 fn check_git_gitignore_protects(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     let vd = vault_dir.to_path_buf();
     let fix_fn = move || {
@@ -1136,10 +1340,16 @@ fn walk_conflicts(
             }
             walk_conflicts(root, &path, found)?;
         } else if let Some((shadowed, _)) = parse_conflict_name(&name) {
-            let shadowed_path = current.join(shadowed);
             let rel = match path.strip_prefix(root) {
                 Ok(p) => p.to_string_lossy().into_owned(),
-                Err(_) => name,
+                Err(_) => name.clone(),
+            };
+            // A quarantined copy (`.quarantine/<path>`) shadows the file it was
+            // copied from in the vault tree, not one next to itself (addendum
+            // r9.1 A4).
+            let shadowed_path = match symvault_sync::gitpolicy::strip_quarantine(&rel) {
+                Some(_) => root.join(&shadowed),
+                None => current.join(&shadowed),
             };
             found.push(ConflictFile {
                 path: path.clone(),

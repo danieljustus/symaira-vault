@@ -1,3 +1,4 @@
+use crate::gitpolicy::{self, DenyClass};
 use crate::offline::{NETWORK_MESSAGE, PushError, is_offline_error};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,7 +13,13 @@ use std::{
 use std::{thread, time::Instant};
 use thiserror::Error;
 
-pub const DEFAULT_GITIGNORE: &str = "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n";
+/// The generated `.gitignore` of a vault (design §5.9.1; addendum r9.1 A1).
+///
+/// The deny-list block mirrors [`crate::gitpolicy::deny_class`]: every name here
+/// is also refused by the staging, push and backup policy, so the ignore file is
+/// defence in depth and never the only control. `create_gitignore` merges these
+/// lines into an existing file, which is how a legacy vault gains them.
+pub const DEFAULT_GITIGNORE: &str = "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design §5.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n";
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -86,6 +93,54 @@ pub struct PullResult {
     pub skipped: bool,
     pub remote_url: Option<String>,
     pub error: Option<String>,
+}
+
+/// One deny-list path the repository's history or index carries (§5.9.1).
+///
+/// Only the commit id, the path and the secret-bearing *key names* of a
+/// `config.yaml` are recorded; never a value, a length or a digest.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HistoryHit {
+    /// The full commit id, or `:index` for a staged path.
+    pub commit: String,
+    pub path: String,
+    pub keys: Vec<String>,
+}
+
+impl HistoryHit {
+    /// The short id used in messages and doctor rows.
+    #[must_use]
+    pub fn short_commit(&self) -> &str {
+        let end = self.commit.len().min(9);
+        &self.commit[..end]
+    }
+
+    /// The value-free sentence a refusal or a doctor row prints.
+    #[must_use]
+    pub fn message(&self) -> String {
+        if self.keys.is_empty() {
+            format!(
+                "{} is a deny-list path (commit {}); remove it from history and rotate any value it carried",
+                self.path,
+                self.short_commit()
+            )
+        } else {
+            format!(
+                "{} holds a secret-bearing value ({}) in commit {}; rotate the value and remove the path from history",
+                self.path,
+                self.keys.join(", "),
+                self.short_commit()
+            )
+        }
+    }
+}
+
+/// What `sync migrate-config` changed (design §5.9.1; addendum r9.1 A1).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MigrateConfigReport {
+    /// The vault-relative paths removed from the index; the files stay on disk.
+    pub untracked: Vec<String>,
+    pub commit: Option<Commit>,
 }
 
 #[derive(Clone, Debug)]
@@ -196,31 +251,27 @@ impl GitRepository {
         if opts.message.is_empty() {
             opts.message = "Update from Symaira Vault".to_owned();
         }
-        let paths = if opts.affected_paths.is_empty() {
-            vec![".".to_owned()]
-        } else {
-            validate_paths(&opts.affected_paths)?;
-            // `git add` rejects a pathspec that matches neither the worktree
-            // nor the index. A deleted entry that was never committed (a
-            // promoted quarantine entry, #1606) is such a path, and must not
-            // keep the manifest change next to it out of the commit.
-            let known: Vec<String> = opts
-                .affected_paths
-                .iter()
-                .filter(|path| {
-                    self.root.join(path).symlink_metadata().is_ok()
-                        || self
-                            .command(&["ls-files", "--error-unmatch", "--", path.as_str()])
-                            .is_ok()
-                })
-                .cloned()
-                .collect();
-            if known.is_empty() {
-                return Ok(None);
-            }
-            known
-        };
-        let mut add = vec!["add", "--all", "--"];
+        // Staging is by allow-list (design §5.9.1; addendum r9.1 A2): the old
+        // `git add --all -- .` is gone, so a rotation or a device auto-commit
+        // cannot sweep `config.yaml`, a conflict copy or runtime state into
+        // history when the caller passes no paths. `git commit` commits the
+        // whole index, so a deny-list path someone staged by hand is refused
+        // here instead of riding along.
+        if let Some(path) = self.staged_denied_path()? {
+            return Err(GitError::DataSafety(format!(
+                "refusing to commit: {path} is a deny-list path in the index; \
+                 unstage it with 'git restore --staged {path}'"
+            )));
+        }
+        let paths = self.stageable_paths(&opts.affected_paths)?;
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        // `-f` because the allow-list deliberately admits content the generated
+        // `.gitignore` ignores (`identity.age` and a legacy root `*.age` entry):
+        // forcing applies to the paths we computed, never to a pathspec like `.`
+        // that would sweep a deny-list name in too.
+        let mut add = vec!["add", "-A", "-f", "--"];
         add.extend(paths.iter().map(String::as_str));
         self.command(&add)?;
         let staged = self.command(&["diff", "--cached", "--quiet"]);
@@ -234,16 +285,7 @@ impl GitRepository {
         // user.name/user.email — which is exactly how the rotate-passphrase
         // differential diverged between macOS and CI. `-c` must precede the
         // subcommand, so the identity options open the argument list.
-        let name = opts
-            .author
-            .clone()
-            .or_else(|| self.git_config_user("user.name"))
-            .unwrap_or_else(|| "Symaira Vault".to_owned());
-        let email = opts
-            .email
-            .clone()
-            .or_else(|| self.git_config_user("user.email"))
-            .unwrap_or_else(|| "symvault@example.com".to_owned());
+        let (name, email) = self.commit_identity(&opts);
         let mut args = vec![
             "-c".to_owned(),
             format!("user.name={name}"),
@@ -261,6 +303,306 @@ impl GitRepository {
         self.command(&refs)?;
         self.log(1).map(|mut v| v.pop())
     }
+
+    /// The identity a commit is recorded with: the caller's options, then the
+    /// repository's own configuration, then Go's defaults.
+    fn commit_identity(&self, opts: &CommitOptions) -> (String, String) {
+        let name = opts
+            .author
+            .clone()
+            .or_else(|| self.git_config_user("user.name"))
+            .unwrap_or_else(|| "Symaira Vault".to_owned());
+        let email = opts
+            .email
+            .clone()
+            .or_else(|| self.git_config_user("user.email"))
+            .unwrap_or_else(|| "symvault@example.com".to_owned());
+        (name, email)
+    }
+
+    /// The explicit commit allow-list, computed from the caller's paths or, when
+    /// the caller names none, from the worktree status.
+    ///
+    /// Every returned path is a *file* path: a directory prefix would also stage
+    /// a deny-list name below it (`entries/x.conflict-dev.age`), so the filter
+    /// runs per path.
+    fn stageable_paths(&self, affected: &[String]) -> Result<Vec<String>, GitError> {
+        let candidates: Vec<String> = if affected.is_empty() {
+            let mut paths: Vec<String> = self
+                .force_status()?
+                .into_iter()
+                .filter(|entry| entry.index != ' ' || entry.worktree != ' ')
+                .map(|entry| entry.path)
+                .collect();
+            // Ignored vault content (`identity.age`, a legacy root `*.age`
+            // entry) never appears in `git status`; the allow-list is what makes
+            // these paths admit-able, and the filter below still drops every
+            // deny-list name.
+            if let Ok(output) = self.command(&[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+            ]) {
+                paths.extend(paths_from_z(&output.stdout));
+            }
+            paths
+        } else {
+            validate_paths(affected)?;
+            // `git add` rejects a pathspec that matches neither the worktree
+            // nor the index. A deleted entry that was never committed (a
+            // promoted quarantine entry, #1606) is such a path, and must not
+            // keep the manifest change next to it out of the commit.
+            affected
+                .iter()
+                .filter(|path| {
+                    self.root.join(path).symlink_metadata().is_ok()
+                        || self
+                            .command(&["ls-files", "--error-unmatch", "--", path.as_str()])
+                            .is_ok()
+                })
+                .cloned()
+                .collect()
+        };
+        let mut allowed: Vec<String> = candidates
+            .into_iter()
+            .filter(|path| gitpolicy::is_commit_allowed(path))
+            .collect();
+        allowed.sort();
+        allowed.dedup();
+        Ok(allowed)
+    }
+
+    /// The first deny-list path in the index, if any (§5.9.1 pre-push scan).
+    fn staged_denied_path(&self) -> Result<Option<String>, GitError> {
+        Ok(self
+            .staged_paths()?
+            .into_iter()
+            .find(|path| gitpolicy::is_denied(path)))
+    }
+
+    /// Every path the index holds a not-yet-committed change for.
+    fn staged_paths(&self) -> Result<Vec<String>, GitError> {
+        let output = self.command(&["diff", "--cached", "--name-only", "-z"])?;
+        Ok(paths_from_z(&output.stdout))
+    }
+
+    /// Refs whose commits a push of HEAD would publish: the upstream when git
+    /// knows one, else the remote-tracking branch, else the whole history (a
+    /// first push of a legacy vault is exactly the case the scan exists for).
+    fn outgoing_revision_range(&self, name: &str) -> String {
+        if let Ok(output) = self.command(&[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ]) {
+            let upstream = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !upstream.is_empty() {
+                return format!("{upstream}..HEAD");
+            }
+        }
+        if let Some(branch) = self.branch_name() {
+            let remote_branch = format!("{name}/{branch}");
+            if self
+                .command(&["rev-parse", "--verify", "--quiet", &remote_branch])
+                .is_ok()
+            {
+                return format!("{remote_branch}..HEAD");
+            }
+        }
+        "HEAD".to_owned()
+    }
+
+    /// Every deny-list path the outgoing commits carry (§5.9.1 pre-push scan).
+    ///
+    /// A `config.yaml` without a plaintext secret is not a hit: it holds
+    /// references only, and `symvault://` is not a secret.
+    pub fn outgoing_denied_paths(&self, name: &str) -> Result<Vec<HistoryHit>, GitError> {
+        let range = self.outgoing_revision_range(name);
+        let output = self.command(&[
+            "log",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--format=%x00%H",
+            &range,
+        ])?;
+        Ok(self.collect_hits(&output.stdout))
+    }
+
+    /// The deny-list paths the repository's history carries, newest first
+    /// (`doctor`, §5.9.1 legacy history reporting).
+    pub fn history_denied_paths(&self, limit: usize) -> Result<Vec<HistoryHit>, GitError> {
+        if self.head().is_err() {
+            return Ok(Vec::new());
+        }
+        let limit = format!("-{limit}");
+        let output = self.command(&[
+            "log",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--format=%x00%H",
+            &limit,
+        ])?;
+        Ok(self.collect_hits(&output.stdout))
+    }
+
+    /// Parses `git log --name-only -z --format=%x00%H` into deny-list hits.
+    fn collect_hits(&self, stdout: &[u8]) -> Vec<HistoryHit> {
+        let mut hits = Vec::new();
+        let mut commit = String::new();
+        for token in stdout.split(|byte| *byte == 0) {
+            let text = String::from_utf8_lossy(token);
+            let text = text.trim_matches(['\n', '\r']);
+            if text.is_empty() {
+                continue;
+            }
+            if text.len() >= 7 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                commit = text.to_owned();
+                continue;
+            }
+            let Some(class) = gitpolicy::deny_class(text) else {
+                continue;
+            };
+            let keys = self.hit_keys(class, &commit, text);
+            if class == DenyClass::Config && keys.is_empty() {
+                // A config without a plaintext secret carries no exposure.
+                continue;
+            }
+            hits.push(HistoryHit {
+                commit: commit.clone(),
+                path: text.to_owned(),
+                keys,
+            });
+        }
+        hits
+    }
+
+    /// The secret-bearing leaf keys of a committed (or staged) config document.
+    ///
+    /// An unreadable or unparsable document is reported as secret-bearing: the
+    /// scan cannot prove it clean.
+    fn hit_keys(&self, class: DenyClass, commit: &str, path: &str) -> Vec<String> {
+        if class != DenyClass::Config {
+            return Vec::new();
+        }
+        let spec = if commit.is_empty() {
+            format!(":{path}")
+        } else {
+            format!("{commit}:{path}")
+        };
+        match self.command(&["show", &spec]) {
+            Ok(output) => gitpolicy::secret_bearing_config_keys(&output.stdout)
+                .unwrap_or_else(|| vec!["<unanalysable>".to_owned()]),
+            Err(_) => vec!["<unreadable>".to_owned()],
+        }
+    }
+
+    /// The pre-push scan of design §5.9.1, fail closed.
+    ///
+    /// Refuses a remote URL with a password in its userinfo (addendum A8), a
+    /// staged deny-list path and an outgoing deny-list path. The message names
+    /// the host, the path, the short commit and — for a config document — the
+    /// key, never a value.
+    pub fn pre_push_refusal(&self, name: &str) -> Result<Option<String>, GitError> {
+        if let Some(url) = self.remote_url(name)?
+            && let Some(host) = crate::remote_url::password_userinfo_host(&url)
+        {
+            let host = if host.is_empty() { "<none>" } else { host };
+            return Ok(Some(format!(
+                "push blocked: the remote URL stores a password in its userinfo (host {host}); \
+                 remove it with 'git remote set-url' and use an SSH key or the git credential helper"
+            )));
+        }
+        if let Some(path) = self.staged_denied_path()? {
+            return Ok(Some(format!(
+                "push blocked: {path} is a deny-list path in the index; \
+                 unstage it with 'git restore --staged {path}'"
+            )));
+        }
+        Ok(self
+            .outgoing_denied_paths(name)?
+            .first()
+            .map(|hit| format!("push blocked: {}", hit.message())))
+    }
+
+    /// `doctor`: the deny-list paths still present in the index.
+    pub fn staged_denied_paths(&self) -> Result<Vec<String>, GitError> {
+        let output = self.command(&["diff", "--cached", "--name-only", "-z"])?;
+        Ok(paths_from_z(&output.stdout)
+            .into_iter()
+            .filter(|path| gitpolicy::is_denied(path))
+            .collect())
+    }
+
+    /// Every path the index tracks.
+    pub fn tracked_paths(&self) -> Result<Vec<String>, GitError> {
+        let output = self.command(&["ls-files", "-z"])?;
+        Ok(paths_from_z(&output.stdout))
+    }
+
+    /// Whether the index tracks a given vault-relative path.
+    pub fn is_tracked(&self, relative: &str) -> Result<bool, GitError> {
+        Ok(self
+            .command(&["ls-files", "--error-unmatch", "--", relative])
+            .is_ok())
+    }
+
+    /// `symvault sync migrate-config` (design §5.9.1; addendum r9.1 A1).
+    ///
+    /// A legacy vault may track a deny-list path — most often `config.yaml`.
+    /// This removes it from the index in one commit and keeps the working file
+    /// byte-identical on disk, so nothing the user has is deleted: the file
+    /// simply stops being committed, and the ignore rules added by
+    /// `create_gitignore` keep it out afterwards.
+    pub fn migrate_config(&self) -> Result<MigrateConfigReport, GitError> {
+        self.gate()?;
+        self.create_gitignore()?;
+        let untracked: Vec<String> = self
+            .tracked_paths()?
+            .into_iter()
+            .filter(|path| gitpolicy::is_denied(path))
+            .collect();
+        if untracked.is_empty() {
+            return Ok(MigrateConfigReport::default());
+        }
+        // The removal is committed as an index-only deletion, and git cannot
+        // express that as a pathspec commit while the file stays on disk
+        // (`git commit -- config.yaml` would commit the worktree version). The
+        // command therefore commits the index, and refuses when the index holds
+        // a staged change that is not part of the migration.
+        if let Some(other) = self
+            .staged_paths()?
+            .into_iter()
+            .find(|path| !untracked.contains(path))
+        {
+            return Err(GitError::DataSafety(format!(
+                "refusing to migrate: {other} is staged; commit or unstage it first"
+            )));
+        }
+        let mut args = vec!["rm", "--cached", "--force", "--quiet", "--"];
+        args.extend(untracked.iter().map(String::as_str));
+        self.command(&args)?;
+        let (name, email) = self.commit_identity(&CommitOptions::default());
+        let commit_args = [
+            "-c".to_owned(),
+            format!("user.name={name}"),
+            "-c".to_owned(),
+            format!("user.email={email}"),
+            "commit".to_owned(),
+            "--quiet".to_owned(),
+            "-m".to_owned(),
+            "Untrack credential-path files".to_owned(),
+        ];
+        let refs: Vec<_> = commit_args.iter().map(String::as_str).collect();
+        self.command(&refs)?;
+        let commit = self.log(1).map(|mut v| v.pop())?;
+        Ok(MigrateConfigReport { untracked, commit })
+    }
+
     /// Reads one git identity key from the repository config, as Go's
     /// `gitConfigUser` does. A missing key or a failing git invocation yields
     /// `None`, which lets the caller apply Go's defaults.
@@ -363,6 +705,39 @@ impl GitRepository {
             }
         };
         let had_merge_state = self.merge_state_exists();
+        // The pre-pull scan (design §5.9.1; addendum r9.1 A4): fetch first, so
+        // the scan sees what the pull would write, and refuse a secret-bearing
+        // config or a token change before it can reach the worktree. The local
+        // file stays byte-identical and nothing is materialised.
+        if self.head().is_ok()
+            && let Some(branch) = branch.as_deref()
+        {
+            if let Err(error) = self.command(&["fetch", name]) {
+                return PullResult {
+                    remote_url,
+                    error: Some(classify_pull_error(&error)),
+                    ..Default::default()
+                };
+            }
+            let remote_branch = format!("{name}/{branch}");
+            match self.incoming_refusal(&remote_branch) {
+                Ok(None) => {}
+                Ok(Some(refusal)) => {
+                    return PullResult {
+                        remote_url,
+                        error: Some(refusal),
+                        ..Default::default()
+                    };
+                }
+                Err(error) => {
+                    return PullResult {
+                        remote_url,
+                        error: Some(classify_pull_error(&error)),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
         let args = ["pull", "--no-edit", "--no-rebase", name];
         match self.command(&args) {
             Ok(out) => PullResult {
@@ -415,6 +790,67 @@ impl GitRepository {
         let output = self.command(&["symbolic-ref", "--short", "HEAD"]).ok()?;
         let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         (!branch.is_empty()).then_some(branch)
+    }
+
+    /// The refusal for an incoming change that would write a secret into the
+    /// worktree (§5.9.1: "pulls of secret-bearing or token changes ... are
+    /// quarantined"; addendum r9.1 A4: the local secret is kept and never
+    /// written into the tree root).
+    ///
+    /// The caller has fetched, so `remote_branch` is current. A `config.yaml`
+    /// without a plaintext value is not refused — references are not secrets —
+    /// and a document that cannot be parsed counts as secret-bearing.
+    fn incoming_refusal(&self, remote_branch: &str) -> Result<Option<String>, GitError> {
+        // An empty (or never-fetched) remote has no branch to compare against:
+        // there is nothing to materialise, so there is nothing to refuse.
+        if self
+            .command(&["rev-parse", "--verify", "--quiet", remote_branch])
+            .is_err()
+        {
+            return Ok(None);
+        }
+        // Three-dot: the paths the *remote* side changed since the merge base.
+        // A local-only change is not something a pull materialises, and a
+        // two-dot diff would report the local token store as an incoming one.
+        let spec = format!("HEAD...{remote_branch}");
+        let output = self.command(&["diff", "--name-only", "-z", &spec])?;
+        let incoming: Vec<String> = paths_from_z(&output.stdout);
+        for path in incoming {
+            let Some(class) = gitpolicy::deny_class(&path) else {
+                continue;
+            };
+            // A path the remote removes materialises nothing: the local file
+            // stays as it is and no secret can arrive.
+            if !self.exists_at(remote_branch, &path) {
+                continue;
+            }
+            let secret_config =
+                class == DenyClass::Config && self.config_at_is_secret(remote_branch, &path);
+            if gitpolicy::refuses_incoming_change(&path, secret_config) {
+                return Ok(Some(format!(
+                    "pull blocked: {path} would be written into the vault and is a deny-list path; \
+                     the local copy was kept, nothing was written"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `revision:path` names an object.
+    fn exists_at(&self, revision: &str, path: &str) -> bool {
+        self.command(&["cat-file", "-e", &format!("{revision}:{path}")])
+            .is_ok()
+    }
+
+    /// Whether the config document at `revision:path` holds a plaintext secret.
+    /// An unreadable or unparsable document counts as secret-bearing.
+    fn config_at_is_secret(&self, revision: &str, path: &str) -> bool {
+        match self.file_at_ref(revision, path) {
+            Ok(bytes) => gitpolicy::secret_bearing_config_keys(&bytes)
+                .map(|keys| !keys.is_empty())
+                .unwrap_or(true),
+            Err(_) => true,
+        }
     }
 
     fn snapshot_dirty_candidates(&self) -> Result<BTreeMap<String, Option<Vec<u8>>>, GitError> {
@@ -549,6 +985,27 @@ impl GitRepository {
             };
         }
         let remote_branch = format!("{name}/{branch}");
+        // The same pre-materialisation scan as `pull`: a force reset must not
+        // write a secret-bearing config or a token change into the worktree.
+        if before.is_some() {
+            match self.incoming_refusal(&remote_branch) {
+                Ok(None) => {}
+                Ok(Some(refusal)) => {
+                    return PullResult {
+                        remote_url,
+                        error: Some(refusal),
+                        ..Default::default()
+                    };
+                }
+                Err(error) => {
+                    return PullResult {
+                        remote_url,
+                        error: Some(classify_pull_error(&error)),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
         let mut paths = BTreeSet::new();
         paths.extend(
             status
@@ -807,12 +1264,36 @@ impl GitRepository {
                 ..Default::default()
             };
         }
-        if push && let Err(error) = self.gate() {
-            return PushResult {
-                remote_url,
-                error: Some(error.to_string()),
-                ..Default::default()
-            };
+        if push {
+            if let Err(error) = self.gate() {
+                return PushResult {
+                    remote_url,
+                    error: Some(error.to_string()),
+                    ..Default::default()
+                };
+            }
+            // The pre-push scan (design §5.9.1) runs before the transport: a
+            // staged or outgoing deny-list path, a secret-bearing `config.yaml`
+            // value and a remote URL with userinfo all block the push.
+            match self.pre_push_refusal(name) {
+                Ok(None) => {}
+                Ok(Some(refusal)) => {
+                    return PushResult {
+                        remote_url,
+                        error: Some(refusal),
+                        ..Default::default()
+                    };
+                }
+                Err(error) => {
+                    return PushResult {
+                        remote_url,
+                        error: Some(format!(
+                            "push blocked: cannot inspect the push scope: {error}"
+                        )),
+                        ..Default::default()
+                    };
+                }
+            }
         }
         let args = if push {
             vec!["push", "--set-upstream", name, "HEAD"]
@@ -912,6 +1393,12 @@ fn is_protected_runtime_path(path: &str) -> bool {
     .any(|protected| path == *protected || path.starts_with(&format!("{protected}.")))
 }
 
+/// The vault-relative path a preserved local copy is written to.
+///
+/// Addendum r9.1 A4: conflict copies live in `<vault>/.quarantine/` (0700,
+/// files 0600), never in the tree root, so they are outside the commit
+/// allow-list, outside the backup members and harmless to `git status` in the
+/// tree itself.
 fn conflict_copy_path(path: &str, device: &str) -> String {
     let path = Path::new(path);
     let extension = path
@@ -922,12 +1409,17 @@ fn conflict_copy_path(path: &str, device: &str) -> String {
     let base = path_string
         .strip_suffix(&extension)
         .unwrap_or(path_string.as_ref());
-    format!("{base}.conflict-{device}{extension}")
+    gitpolicy::quarantine_relative(&format!("{base}.conflict-{device}{extension}"))
 }
 
 fn write_conflict_copy(root: &Path, relative_path: &str, data: &[u8]) -> Result<(), GitError> {
     reject_symlinked_ancestors(root, relative_path)?;
     let destination = root.join(relative_path);
+    if let Some(parent) = destination.parent() {
+        // `.quarantine/` and any entry subdirectory: 0700, owner only.
+        crate::safeio::create_dir_all(parent)
+            .map_err(|error| GitError::Parse(format!("{}: {error}", parent.display())))?;
+    }
     match crate::safeio::read(&destination) {
         Ok(Some(existing)) if existing == data => return Ok(()),
         Ok(Some(_)) => {
@@ -946,6 +1438,15 @@ fn write_conflict_copy(root: &Path, relative_path: &str, data: &[u8]) -> Result<
     }
     crate::safeio::write_atomic(&destination, data)
         .map_err(|error| GitError::Parse(format!("{}: {error}", destination.display())))
+}
+
+/// Splits `git ... -z` output into path strings.
+fn paths_from_z(stdout: &[u8]) -> Vec<String> {
+    stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
 }
 
 fn normalize_device_name(value: &str) -> String {
@@ -1575,6 +2076,12 @@ mod tests {
         let conflict = local
             .path()
             .join(conflict_copy_path(&relative_name, "test-device"));
+        assert!(
+            conflict.starts_with(local.path().join(".quarantine")),
+            "a conflict copy belongs in the quarantine directory, not the tree"
+        );
+        fs::create_dir_all(conflict.parent().expect("quarantine parent"))
+            .expect("quarantine directory");
         fs::write(&conflict, b"existing sentinel\n").expect("existing conflict");
         let before_head = repo.head().expect("head before reset");
         let result = repo.force_pull("origin");

@@ -12,6 +12,7 @@ pub mod device_sessions;
 pub mod devices;
 pub mod export;
 pub mod git;
+pub mod gitpolicy;
 mod goflate;
 mod gotar;
 pub mod gotemplate;
@@ -32,7 +33,11 @@ pub use archive::{ArchiveEntry, ArchiveError, backup, restore};
 pub use autocommit::auto_commit_entry;
 pub use device_sessions::{DeviceSession, DeviceSessionError, DeviceSessionStore};
 pub use devices::{Device, DeviceError, DeviceList, DeviceRegistry};
-pub use git::{Commit, CommitOptions, GitError, GitRepository, GitStatus, PullResult, PushResult};
+pub use git::{
+    Commit, CommitOptions, GitError, GitRepository, GitStatus, HistoryHit, MigrateConfigReport,
+    PullResult, PushResult,
+};
+pub use gitpolicy::{DenyClass, deny_class, is_commit_allowed, is_denied};
 pub use offline::{NETWORK_MESSAGE, OFFLINE_ERROR_MARKERS, PushError, is_offline_error};
 pub use pairing::{
     GoTime, JoinResponse, PairingError, PairingFile, TokenStore, display_token, generate_token,

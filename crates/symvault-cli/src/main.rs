@@ -454,6 +454,10 @@ enum Command {
     },
     /// Synchronize encrypted vault files with the Git remote.
     Sync {
+        /// `sync migrate-config` (design §5.9.1; hidden: the V1 Git policy
+        /// migration, not a Go command).
+        #[command(subcommand)]
+        command: Option<SyncCommand>,
         #[arg(long, short = 'p', action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "push")]
         push: bool,
         #[arg(long, short = 'f', action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "force")]
@@ -1075,6 +1079,17 @@ enum ProfileCommand {
     List,
     Add { name: String },
     Use { name: String },
+}
+
+/// The V1 Git-policy migrations below `symvault sync` (design §5.9.1;
+/// addendum r9.1 A1). Hidden: the Go command tree has no such command, so it
+/// must not change `sync --help`, the root help or the generated completions.
+#[derive(Debug, Subcommand)]
+enum SyncCommand {
+    /// Untrack deny-list paths (config.yaml, token stores, runtime state) that a
+    /// legacy vault committed; the working files stay on disk.
+    #[command(name = "migrate-config", hide = true)]
+    MigrateConfig,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1771,10 +1786,22 @@ fn run_cli() -> ExitCode {
             rebuild_only,
             cli.quiet,
         ),
-        Some(Command::Sync { push, force }) => {
+        Some(Command::Sync {
+            command,
+            push,
+            force,
+        }) => {
             let result = (|| {
                 let vault = resolve_vault(cli.vault.as_deref(), cli._profile.as_deref())?;
                 require_initialized(&vault)?;
+                if let Some(SyncCommand::MigrateConfig) = command {
+                    return sync_commands::migrate_config(
+                        &vault,
+                        cli.quiet,
+                        &mut io::stdout().lock(),
+                        &mut io::stderr().lock(),
+                    );
+                }
                 sync_commands::sync(
                     &vault,
                     push,
@@ -3690,7 +3717,11 @@ fn run_auth_rotate_passphrase(
             .map_err(|error| format!("save config: {error}"))?;
 
         // Git auto-commit is best-effort in Go: absence of a repo is silent,
-        // any other failure is a warning, never a rotation failure.
+        // any other failure is a warning, never a rotation failure. Rotation
+        // names no paths and relies on the S15 commit allow-list (design
+        // §5.9.1; addendum r9.1 A2): identity.age, entries/**, manifest.age and
+        // versions/** only — never config.yaml, a conflict copy or runtime
+        // state, which is what S0-1d caught `git add --all -- .` staging.
         match GitRepository::open(&vault) {
             Ok(repo) => {
                 if let Err(error) = repo.commit(CommitOptions {

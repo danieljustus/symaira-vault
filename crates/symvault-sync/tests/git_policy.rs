@@ -1,0 +1,534 @@
+//! The S15 Git policy on throwaway vaults and throwaway local remotes
+//! (design §5.9.1; addendum r9.1 A1/A2/A4/A8).
+//!
+//! Every fixture is created in a `tempfile` directory and pushed to a bare
+//! repository beside it; nothing here touches a real vault or a real remote.
+//! The tests assert path names and commit contents only — never a value.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use symvault_sync::{CommitOptions, GitRepository};
+use tempfile::TempDir;
+
+fn git(dir: &Path, args: &[&str]) -> Output {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8(git(dir, args).stdout).expect("git output is UTF-8")
+}
+
+/// A vault-shaped directory with a repository whose `.gitignore` is already
+/// committed, so a later commit only carries the content a caller changed.
+struct Vault {
+    dir: TempDir,
+    repo: GitRepository,
+}
+
+impl Vault {
+    fn new(name: &str) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("symvault-s15-{name}-"))
+            .tempdir()
+            .expect("temporary vault");
+        let repo = GitRepository::init(dir.path()).expect("init repository");
+        symvault_store::data_safety::test_support_pre_marked(dir.path());
+        git(dir.path(), &["config", "user.name", "S15 Fixture"]);
+        git(dir.path(), &["config", "user.email", "s15@example.invalid"]);
+        fs::write(dir.path().join("identity.age"), b"identity").expect("identity");
+        fs::create_dir_all(dir.path().join("entries")).expect("entries");
+        fs::write(dir.path().join("entries/login.age"), b"ciphertext").expect("entry");
+        fs::write(dir.path().join("manifest.age"), b"manifest").expect("manifest");
+        repo.commit(CommitOptions {
+            message: "baseline".to_owned(),
+            ..CommitOptions::default()
+        })
+        .expect("baseline commit");
+        Self { dir, repo }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn write(&self, relative: &str, bytes: &[u8]) {
+        let path = self.path().join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, bytes).expect("write fixture file");
+    }
+
+    fn committed_paths(&self) -> Vec<String> {
+        let text = git_text(self.path(), &["show", "--format=", "--name-only", "HEAD"]);
+        let mut paths: Vec<String> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn head(&self) -> String {
+        git_text(self.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned()
+    }
+
+    fn tracked(&self) -> Vec<String> {
+        let text = git_text(self.path(), &["ls-files", "-z"]);
+        text.split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn bare_remote(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::create_dir_all(&path).expect("bare parent");
+    git(&path, &["init", "--bare", "--quiet"]);
+    path
+}
+
+/// T-S15b (addendum A2, S0-1d): the rotation auto-commit carries the encrypted
+/// content and nothing else, although the vault holds a secret-bearing config,
+/// a conflict copy and runtime state.
+#[test]
+fn rotation_commit_carries_only_the_allow_list() {
+    let vault = Vault::new("rotation");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n",
+    );
+    vault.write("config.conflict-unknown.yaml", b"api_key: legacy\n");
+    vault.write(".lock", b"");
+    vault.write(".symvault/device-sessions.json", b"{}");
+    fs::remove_file(vault.path().join("entries/login.age")).expect("delete entry");
+    vault.write("entries/second.age", b"ciphertext-two");
+    fs::write(vault.path().join("identity.age"), b"rotated-identity").expect("rotate identity");
+    fs::write(vault.path().join("manifest.age"), b"rotated-manifest").expect("rotate manifest");
+
+    let commit = vault
+        .repo
+        .commit(CommitOptions {
+            message: "Rotate vault passphrase".to_owned(),
+            ..CommitOptions::default()
+        })
+        .expect("rotation commit")
+        .expect("a commit was created");
+
+    assert_eq!(commit.message, "Rotate vault passphrase");
+    assert_eq!(
+        vault.committed_paths(),
+        vec![
+            "entries/login.age".to_owned(),
+            "entries/second.age".to_owned(),
+            "identity.age".to_owned(),
+            "manifest.age".to_owned(),
+        ],
+        "the rotation commit must not carry config.yaml, a conflict copy or runtime state"
+    );
+    // The deleted entry and the new one are both recorded; nothing else.
+    let status = git_text(vault.path(), &["status", "--porcelain"]);
+    assert!(!status.contains("config.yaml"), "{status}");
+    assert!(!status.contains(".lock"), "{status}");
+}
+
+/// A deny-list path someone staged by hand must not ride along: `git commit`
+/// records the whole index, so the commit refuses instead.
+#[test]
+fn commit_refuses_a_preexisting_staged_deny_list_path() {
+    let vault = Vault::new("staged");
+    vault.write("config.yaml", b"vault:\n  format_version: 1\n");
+    // gitignore already lists config.yaml, so staging needs -f.
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    fs::write(vault.path().join("manifest.age"), b"changed").expect("change manifest");
+
+    let error = vault
+        .repo
+        .commit(CommitOptions {
+            message: "Update".to_owned(),
+            ..CommitOptions::default()
+        })
+        .expect_err("a staged deny-list path must block the commit");
+    assert!(error.to_string().contains("config.yaml"), "{error}");
+    assert!(error.to_string().contains("deny-list"), "{error}");
+}
+
+/// T-S15a (addendum A1): a legacy vault that tracks `config.yaml` is migrated
+/// with `git rm --cached`; the file stays on disk and one commit records it.
+#[test]
+fn migrate_config_untracks_a_legacy_config_and_keeps_the_file() {
+    let vault = Vault::new("migrate");
+    let config = b"vault:\n  format_version: 1\n";
+    vault.write("config.yaml", config);
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(vault.path(), &["commit", "--quiet", "-m", "legacy config"]);
+    assert!(vault.tracked().iter().any(|path| path == "config.yaml"));
+
+    let report = vault.repo.migrate_config().expect("migrate config");
+    assert_eq!(report.untracked, vec!["config.yaml".to_owned()]);
+    assert_eq!(
+        report.commit.as_ref().map(|commit| commit.message.as_str()),
+        Some("Untrack credential-path files")
+    );
+    assert!(
+        !vault.tracked().iter().any(|path| path == "config.yaml"),
+        "config.yaml is still tracked"
+    );
+    assert_eq!(
+        fs::read(vault.path().join("config.yaml")).expect("config kept"),
+        config,
+        "the working file must stay byte-identical"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(vault.path().join("config.yaml"))
+            .expect("config metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644, "the migration must not change the file mode");
+    }
+    // The migration is one commit and records the removal of that one path.
+    assert_eq!(vault.committed_paths(), vec!["config.yaml".to_owned()]);
+    // The ignore rules now carry the deny-list names (defence in depth).
+    let gitignore = fs::read_to_string(vault.path().join(".gitignore")).expect("gitignore");
+    assert!(gitignore.lines().any(|line| line == "config.yaml"));
+    assert!(gitignore.lines().any(|line| line == ".quarantine/"));
+    // A second run has nothing to do.
+    let again = vault.repo.migrate_config().expect("idempotent migrate");
+    assert!(again.untracked.is_empty());
+    assert!(again.commit.is_none());
+}
+
+/// T-S15c / T-K7a (addendum A4): a diverged tracked config produces a copy
+/// under `.quarantine/` only, `git status` does not see it, and a backup
+/// archive never carries a quarantine member.
+#[test]
+fn a_diverged_config_is_quarantined_and_never_backed_up() {
+    let root = tempfile::Builder::new()
+        .prefix("symvault-s15-quarantine-")
+        .tempdir()
+        .expect("temporary root");
+    let remote = bare_remote(root.path(), "remote.git");
+    let vault = Vault::new("quarantine");
+    vault.write("config.yaml", b"vault:\n  format_version: 1\nlocal: 1\n");
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(vault.path(), &["commit", "--quiet", "-m", "local config"]);
+    vault
+        .repo
+        .add_remote("origin", remote.to_str().expect("remote path"))
+        .expect("add remote");
+    assert!(vault.repo.push("origin").success);
+
+    let other = root.path().join("other");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().expect("remote path"),
+            other.to_str().expect("clone path"),
+        ],
+    );
+    git(&other, &["config", "user.name", "Other"]);
+    git(&other, &["config", "user.email", "other@example.invalid"]);
+    fs::write(
+        other.join("config.yaml"),
+        b"vault:\n  format_version: 1\nremote: 1\n",
+    )
+    .expect("remote config");
+    git(&other, &["add", "-f", "config.yaml"]);
+    git(&other, &["commit", "--quiet", "-m", "remote config"]);
+    git(&other, &["push", "origin", "HEAD"]);
+
+    fs::write(
+        vault.path().join("config.yaml"),
+        b"vault:\n  format_version: 1\nlocal: 2\n",
+    )
+    .expect("local config edit");
+    fs::write(vault.path().join(".device-id"), b"test-device\n").expect("device id");
+
+    let pull = vault.repo.pull("origin");
+    assert!(
+        !pull.success,
+        "a diverged config must not fast-forward: {pull:?}"
+    );
+
+    let quarantined = vault
+        .path()
+        .join(".quarantine/config.conflict-test-device.yaml");
+    assert!(
+        quarantined.is_file(),
+        "the conflict copy belongs in .quarantine/, found {:?}",
+        fs::read_dir(vault.path())
+            .map(|entries| entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect::<Vec<_>>())
+            .unwrap_or_default()
+    );
+    assert_eq!(
+        fs::read(&quarantined).expect("quarantined bytes"),
+        b"vault:\n  format_version: 1\nlocal: 2\n"
+    );
+    // Nothing was written into the tree root, and git does not see the copy.
+    assert!(
+        !vault
+            .path()
+            .join("config.conflict-test-device.yaml")
+            .exists()
+    );
+    let status = git_text(
+        vault.path(),
+        &["status", "--porcelain", "--untracked-files=all"],
+    );
+    assert!(
+        !status.contains(".quarantine"),
+        "quarantine members must be ignored: {status}"
+    );
+
+    // A backup archive is allow-list based, so it has no quarantine member.
+    let archive = root.path().join("backup.tar.gz");
+    symvault_sync::backup_writer::backup(vault.path(), &archive, true).expect("backup");
+    let file = fs::File::open(&archive).expect("archive");
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let members: Vec<String> = tar
+        .entries()
+        .expect("archive entries")
+        .map(|entry| {
+            entry
+                .expect("archive entry")
+                .path()
+                .expect("member path")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        !members
+            .iter()
+            .any(|member| member.starts_with(".quarantine")),
+        "the archive carries a quarantine member: {members:?}"
+    );
+    assert!(
+        !members.iter().any(|member| member == "config.yaml"),
+        "the default archive carries config.yaml: {members:?}"
+    );
+}
+
+/// §5.9.1: a pull that would write a secret-bearing config into the worktree is
+/// refused before anything is materialised; the local file is untouched.
+#[test]
+fn a_pull_of_a_secret_bearing_config_is_refused() {
+    let root = tempfile::Builder::new()
+        .prefix("symvault-s15-pull-refusal-")
+        .tempdir()
+        .expect("temporary root");
+    let remote = bare_remote(root.path(), "remote.git");
+    let vault = Vault::new("pull-refusal");
+    vault
+        .repo
+        .add_remote("origin", remote.to_str().expect("remote path"))
+        .expect("add remote");
+    assert!(vault.repo.push("origin").success);
+
+    let other = root.path().join("other");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().expect("remote path"),
+            other.to_str().expect("clone path"),
+        ],
+    );
+    git(&other, &["config", "user.name", "Other"]);
+    git(&other, &["config", "user.email", "other@example.invalid"]);
+    fs::write(
+        other.join("config.yaml"),
+        b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n",
+    )
+    .expect("remote config");
+    git(&other, &["add", "-f", "config.yaml"]);
+    git(&other, &["commit", "--quiet", "-m", "remote config"]);
+    git(&other, &["push", "origin", "HEAD"]);
+
+    fs::write(vault.path().join("config.yaml"), b"vault: {}\n").expect("local config");
+    let pull = vault.repo.pull("origin");
+    assert!(!pull.success, "{pull:?}");
+    let error = pull.error.expect("a refusal message");
+    assert!(error.contains("config.yaml"), "{error}");
+    assert!(error.contains("deny-list"), "{error}");
+    assert!(
+        !error.contains("p-not-a-real-key"),
+        "the refusal must never name the value: {error}"
+    );
+    assert!(
+        !error.contains("api_key"),
+        "the refusal names no key: {error}"
+    );
+    assert_eq!(
+        fs::read(vault.path().join("config.yaml")).expect("local config kept"),
+        b"vault: {}\n"
+    );
+}
+
+/// The pre-push scan (§5.9.1; addendum A8) refuses a userinfo URL, a staged
+/// deny-list path and an outgoing deny-list path — and pushes nothing.
+#[test]
+fn the_pre_push_scan_refuses_userinfo_staged_and_outgoing_paths() {
+    let root = tempfile::Builder::new()
+        .prefix("symvault-s15-prepush-")
+        .tempdir()
+        .expect("temporary root");
+    let remote = bare_remote(root.path(), "remote.git");
+
+    // 1. A remote URL with a password in its userinfo.
+    let userinfo = Vault::new("prepush-userinfo");
+    userinfo
+        .repo
+        .add_remote(
+            "origin",
+            "https://user:p-not-a-real-key@example.invalid/repo.git",
+        )
+        .expect("add remote");
+    let push = userinfo.repo.push("origin");
+    assert!(!push.success, "{push:?}");
+    let error = push.error.expect("refusal");
+    assert!(error.contains("userinfo"), "{error}");
+    assert!(error.contains("example.invalid"), "{error}");
+    assert!(!error.contains("p-not-a-real-key"), "{error}");
+
+    // 2. A staged deny-list path.
+    let staged = Vault::new("prepush-staged");
+    staged
+        .repo
+        .add_remote("origin", remote.to_str().expect("remote path"))
+        .expect("add remote");
+    staged.write("config.yaml", b"vault:\n  format_version: 1\n");
+    git(staged.path(), &["add", "-f", "config.yaml"]);
+    let push = staged.repo.push("origin");
+    assert!(!push.success, "{push:?}");
+    let error = push.error.expect("refusal");
+    assert!(error.contains("config.yaml"), "{error}");
+    assert!(error.contains("index"), "{error}");
+    git(staged.path(), &["restore", "--staged", "config.yaml"]);
+    assert!(
+        staged.repo.push("origin").success,
+        "the same push now lands"
+    );
+
+    // 3. An outgoing commit that carries a token store.
+    let outgoing = Vault::new("prepush-outgoing");
+    outgoing
+        .repo
+        .add_remote("origin", remote.to_str().expect("remote path"))
+        .expect("add remote");
+    fs::write(
+        outgoing.path().join("mcp-tokens.json"),
+        b"{\"version\":2,\"tokens\":{}}",
+    )
+    .expect("token store");
+    git(outgoing.path(), &["add", "-f", "mcp-tokens.json"]);
+    git(outgoing.path(), &["commit", "--quiet", "-m", "token store"]);
+    let push = outgoing.repo.push("origin");
+    assert!(!push.success, "{push:?}");
+    let error = push.error.expect("refusal");
+    assert!(error.contains("mcp-tokens.json"), "{error}");
+    assert!(error.contains("deny-list"), "{error}");
+}
+
+/// §5.9.1: the history report names the commit, the path and the key, and the
+/// same hit blocks an outgoing push. Values never appear.
+#[test]
+fn history_hits_name_commit_path_and_key_only() {
+    let vault = Vault::new("history");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(vault.path(), &["commit", "--quiet", "-m", "secret config"]);
+    let head = vault.head();
+
+    let hits = vault.repo.history_denied_paths(50).expect("history scan");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].path, "config.yaml");
+    assert_eq!(hits[0].commit, head);
+    assert_eq!(hits[0].keys, vec!["mcp.perplexity.api_key".to_owned()]);
+    assert!(
+        !hits[0].message().contains("p-not-a-real-key"),
+        "{}",
+        hits[0].message()
+    );
+
+    // The same commit is what a first push would publish.
+    let outgoing = vault.repo.outgoing_denied_paths("origin").expect("scan");
+    assert_eq!(outgoing.len(), 1, "{outgoing:?}");
+    assert_eq!(outgoing[0].path, "config.yaml");
+}
+
+/// A non-secret `config.yaml` (references only) is not a history hit and does
+/// not block a pull: the design's exposure is a plaintext value, not the file.
+#[test]
+fn a_reference_only_config_is_not_an_exposure() {
+    let vault = Vault::new("reference-config");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_key: symvault://_config/perplexity/api_key#credential\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(
+        vault.path(),
+        &["commit", "--quiet", "-m", "reference config"],
+    );
+    assert!(
+        vault
+            .repo
+            .history_denied_paths(50)
+            .expect("history scan")
+            .is_empty()
+    );
+}
+
+/// The classifier keeps the documented non-secret leaves out.
+#[test]
+fn a_documented_non_secret_leaf_is_not_secret_bearing() {
+    let vault = Vault::new("non-secret-leaf");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_key: symvault://_config/perplexity/api_key#credential\n    base_url: https://example.invalid\n    rate_limit_per_min: 30\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(
+        vault.path(),
+        &["commit", "--quiet", "-m", "non-secret leaves"],
+    );
+    assert!(
+        vault
+            .repo
+            .history_denied_paths(50)
+            .expect("history scan")
+            .is_empty()
+    );
+}

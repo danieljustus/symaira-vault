@@ -17,6 +17,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- Vault commits are staged by an explicit allow-list (`identity.age`,
+  `manifest.age`, `entries/**`, `versions/**`, `templates/**`, `.gitignore` and
+  a legacy vault's root `*.age` entries) instead of `git add -A` over the
+  vault: a passphrase rotation or a device join no longer commits
+  `config.yaml`, a conflict copy or runtime state. One credential-path
+  deny-list (`config.yaml*`, `mcp-token*`, `mcp-tokens.json`, `*.token`,
+  `.runtime-access.*`, `.rotation.*`, `.oauth-pending/`, `identity.age.prev`,
+  `*.conflict-*`, `.quarantine/`, `.symvault/`, locks, logs) now governs
+  staging, the generated `.gitignore`, backups and a fail-closed pre-push scan
+  that refuses a deny-list path, a secret-bearing `config.yaml` value and a
+  remote URL with a password in its userinfo. Conflict copies move to
+  `<vault>/.quarantine/` (0700, 0600 files) and are never committed or backed
+  up. `symvault sync migrate-config` untracks a legacy vault's tracked
+  deny-list files and keeps them on disk; `symvault doctor` reports
+  `conflict_copies`, `git_remote_userinfo`, a tracked config and the commits
+  that already carry such a path (rotate the values — history is not
+  rewritten). See `docs/configuration.md#what-a-vault-commit-may-contain`.
 - `symvault get` masks every value in structured output (`--json`,
   `--output json|yaml`) unless `--print` is given: `username`, `url`, `notes`,
   `pin`, `cvv`, `otp`, mnemonics, key material, arrays and objects were printed
@@ -38,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interactive `set` prompt asks for a confirmation.
 
 ### Changed
+- `symvault sync --push` prints `Warning: push blocked: …` on stderr when the
+  pre-push scan refuses, and a pull that would write a secret-bearing
+  `config.yaml` or a token store into the worktree is refused before anything
+  is materialised. `symvault sync migrate-config` is a hidden migration
+  subcommand.
 - `symvault list` and the MCP listing emit only the ungated metadata allow-list
   (`path`, `auto_rotate`, `field_count`); `type`, `usage_hint` and the
   value-derived `has_value` are gone, and so are `has_value`, `tags`, `type`,

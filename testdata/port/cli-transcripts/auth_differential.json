@@ -126,7 +126,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
@@ -448,7 +448,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
@@ -805,7 +805,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
@@ -1217,7 +1217,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
@@ -1543,7 +1543,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
@@ -1762,7 +1762,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
@@ -2022,7 +2022,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
@@ -2282,7 +2282,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
@@ -2571,7 +2571,7 @@
               "op": "file",
               "mode": 384,
               "content": {
-                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Ignore Symaira Vault runtime artifacts\nmcp-token\nmcp-tokens.json\n.runtime-port\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
+                "text": "# Symaira Vault vault - ignore sensitive files\nidentity.age\n.device-id\n*.key\n*.pem\n# Credential-path deny-list (design \u00a75.9.1): never staged, never pushed\nconfig.yaml\nconfig.yaml.pre-migration\nmcp-token\nmcp-token.*\nmcp-tokens.json\nmcp-tokens/\n*.token\n.runtime-access.*\n.runtime-port\n.hk-migration.json\n.config-secret-migration.json\n.rotation.*\n.oauth-pending/\nidentity.age.prev\nidentity.age.new\n*.new\n*.conflict-*\n.quarantine/\n.symvault/\n.symvault-migrated\n*.bak\n.lock\n# Ignore OS files\n.DS_Store\nThumbs.db\n# Ignore IDE files\n.idea/\n.vscode/\n*.swp\n*.swo\n*~\n"
               }
             },
             {
