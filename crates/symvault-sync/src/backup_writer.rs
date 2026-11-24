@@ -109,14 +109,14 @@ impl BackupMembers {
 
     /// Whether a directory may contain members. The default rule cannot descend
     /// into a directory outside the allow-list (its first component names the
-    /// member), but `mcp-tokens/` is a subtree of the token class.
+    /// member), but the token class is a subtree: `mcp-tokens/` and any other
+    /// `mcp-token*` directory are walked.
     #[must_use]
     pub fn descends(self, relative: &Path) -> bool {
         if self.everything || is_default_backup_member(relative) {
             return true;
         }
-        let text = relative_text(relative);
-        self.agent_tokens && (text == "mcp-tokens" || text.starts_with("mcp-tokens/"))
+        self.agent_tokens && crate::gitpolicy::is_agent_token_store(&relative_text(relative))
     }
 }
 
@@ -207,9 +207,14 @@ pub fn is_default_backup_member(relative: &Path) -> bool {
 /// # Errors
 /// Go's error text.
 pub fn backup(root: &Path, destination: &Path, exclude_git: bool) -> Result<PathBuf, String> {
-    backup_with(root, destination, exclude_git, BackupMembers::default_allow_list())
-        .map(|archive| archive.path)
-        .map_err(|error| format!("backup failed: {error}"))
+    backup_with(
+        root,
+        destination,
+        exclude_git,
+        BackupMembers::default_allow_list(),
+    )
+    .map(|archive| archive.path)
+    .map_err(|error| format!("backup failed: {error}"))
 }
 
 /// `backup` with an explicit member rule, and the manifest of the classes the
@@ -344,7 +349,12 @@ fn make_private_dir(path: &Path) -> io::Result<()> {
 }
 
 pub fn create_backup(vault: &Path, archive_path: &Path, exclude_git: bool) -> Result<(), String> {
-    create_backup_with(vault, archive_path, exclude_git, BackupMembers::everything())
+    create_backup_with(
+        vault,
+        archive_path,
+        exclude_git,
+        BackupMembers::everything(),
+    )
 }
 
 /// The writer with an explicit member rule.

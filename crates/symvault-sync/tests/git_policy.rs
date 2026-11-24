@@ -479,7 +479,10 @@ fn the_pre_push_scan_blocks_every_plaintext_config_artefact() {
             .repo
             .add_remote("origin", remote.to_str().expect("remote path"))
             .expect("add remote");
-        vault.write(relative, b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n");
+        vault.write(
+            relative,
+            b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n",
+        );
 
         // A staged artefact is refused by name, without a value.
         git(vault.path(), &["add", "-f", relative]);
@@ -492,7 +495,10 @@ fn the_pre_push_scan_blocks_every_plaintext_config_artefact() {
 
         // The same artefact in an outgoing commit is blocked as well.
         git(vault.path(), &["add", "-f", relative]);
-        git(vault.path(), &["commit", "--quiet", "-m", "legacy artefact"]);
+        git(
+            vault.path(),
+            &["commit", "--quiet", "-m", "legacy artefact"],
+        );
         let outgoing = vault.repo.push("origin");
         assert!(!outgoing.success, "{case}: {outgoing:?}");
         let error = outgoing.error.expect("outgoing refusal");

@@ -154,7 +154,11 @@ pub fn deny_class(relative: &str) -> Option<DenyClass> {
     if path.starts_with(".runtime-access.") || base.starts_with(".runtime-access.") {
         return Some(DenyClass::RuntimeAccess);
     }
-    if base == "mcp-token" || base.starts_with("mcp-token.") || base == "mcp-tokens.json" {
+    // `mcp-token*` (design §5.9.1): the bearer token, a per-use copy beside it
+    // and the JSON token store are one class. A name that only shares the prefix
+    // is denied too — an archive or a push is not the place to discover that a
+    // once-legacy variant was not covered.
+    if base.starts_with("mcp-token") {
         return Some(DenyClass::Token);
     }
     if base.ends_with(".token") {
@@ -197,21 +201,16 @@ pub fn is_config_document(relative: &str) -> bool {
     path == "config.yaml"
 }
 
-/// Whether a vault-relative path is an agent token store: `mcp-token`,
-/// `mcp-token.*`, `mcp-tokens.json` or `mcp-tokens/**` at the vault root.
+/// Whether a vault-relative path is an agent token store: `mcp-token*` at the
+/// vault root — the bearer token, a copy beside it and the JSON store —
+/// including the `mcp-tokens/` subtree.
 ///
-/// These are the members `backup --include-agent-tokens` adds and
-/// `restore --with-agent-tokens` writes (design §5.9.1, slice S17). A `*.token`
-/// file stays excluded: the design admits `mcp-token*`, not every token-shaped
-/// name.
+/// These are the members an opt-in backup adds and `restore --with-secrets`
+/// writes (design §5.9.1, slice S17). A `*.token` file stays out of the class:
+/// the design admits `mcp-token*`, not every token-shaped name.
 #[must_use]
 pub fn is_agent_token_store(relative: &str) -> bool {
-    let (path, _) = normalise(relative);
-    path == "mcp-token"
-        || path.starts_with("mcp-token.")
-        || path == "mcp-tokens.json"
-        || path == "mcp-tokens"
-        || path.starts_with("mcp-tokens/")
+    normalise(relative).0.starts_with("mcp-token")
 }
 
 /// Whether a base name is a conflict copy (`*.conflict` or `*.conflict-<device>`).
@@ -410,10 +409,7 @@ mod tests {
         }
         // A nested config is not the vault's document but is still denied.
         assert!(!is_config_document("nested/config.yaml"));
-        assert_eq!(
-            deny_class("nested/config.yaml"),
-            Some(DenyClass::Config)
-        );
+        assert_eq!(deny_class("nested/config.yaml"), Some(DenyClass::Config));
         // The pre-migration copy holds plaintext for as long as it exists and is
         // never an opt-in member.
         assert!(!is_config_document("config.yaml.pre-migration"));
@@ -425,6 +421,7 @@ mod tests {
         for path in [
             "mcp-token",
             "mcp-token.work",
+            "mcp-token-work",
             "mcp-tokens.json",
             "mcp-tokens",
             "mcp-tokens/secondary.json",
@@ -432,6 +429,10 @@ mod tests {
             assert!(is_agent_token_store(path), "{path}");
             assert_eq!(deny_class(path), Some(DenyClass::Token), "{path}");
         }
+        // Root-only: a token copy in a subdirectory is not an opt-in member but
+        // is still denied, so it can never be staged, pushed or archived.
+        assert!(!is_agent_token_store("sub/mcp-token.work"));
+        assert_eq!(deny_class("sub/mcp-token.work"), Some(DenyClass::Token));
         for path in ["api.token", "entries/a.age", "identity.age", "tokens.json"] {
             assert!(!is_agent_token_store(path), "{path}");
         }
