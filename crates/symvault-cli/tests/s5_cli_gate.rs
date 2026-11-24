@@ -13,7 +13,10 @@
 //! * `get --json` without `--print` stays a no-approval metadata read, because
 //!   it prints `***`;
 //! * `config list` redacts a plaintext secret-bearing value and never resolves
-//!   it (§5.9.2);
+//!   it (§5.9.2), and refuses to print a document it cannot analyse (S5-M3);
+//! * a release whose `released` audit row cannot be appended produces **no**
+//!   plaintext, no child, no editor and no output file — one case per command
+//!   family (§6.5, review S5-I1);
 //! * the default backup archive is allow-list based (§5.9.1) and `restore`
 //!   accepts the resulting archive without a `config.yaml`.
 //!
@@ -285,10 +288,24 @@ fn a_required_vault_refuses_get_before_it_decrypts() {
         "get (whole entry)",
         &fixture.run(&["get", "s5/login", "--print"]),
     );
-    // The length and digest projections are value-derived and gated too.
+    // The length and digest projections are value-derived and gated too, with
+    // or without `--quiet`: quiet suppresses the output, not the decrypt behind
+    // it (review S5-M1).
     assert_refused(
         "get --length",
         &fixture.run(&["get", "s5/login.password", "--length"]),
+    );
+    assert_refused(
+        "get --length --quiet",
+        &fixture.run(&["get", "s5/login.password", "--length", "--quiet"]),
+    );
+    assert_refused(
+        "get --digest --quiet",
+        &fixture.run(&["get", "s5/login.password", "--digest", "--quiet"]),
+    );
+    assert_refused(
+        "get --metadata",
+        &fixture.run(&["get", "s5/login.password", "--metadata"]),
     );
 }
 
@@ -447,6 +464,196 @@ fn config_list_redacts_secret_values_and_never_resolves_them() {
     );
     // The rest of the document is untouched byte for byte.
     assert!(stdout.contains("git:"), "{stdout}");
+}
+
+/// Design §6.5: the `released` row is fail-closed like `requested` and
+/// `granted`. With the audit log unopenable, every releasing command of a
+/// gate-off vault (the fixture shape §8.1 allows a replay to release with) must
+/// exit 1 `audit_unavailable` and produce nothing: no stdout, no child, no
+/// editor rewrite, no output file, no attachment file (review S5-I1).
+#[test]
+fn a_release_whose_audit_row_cannot_be_appended_produces_no_plaintext() {
+    let fixture = fixture(true);
+    // A directory where the log file belongs makes `Logger::open` fail, which
+    // the sink maps to `audit_unavailable`.
+    let log = fixture.vault.join("audit-symvault.log");
+    if log.exists() {
+        fs::remove_file(&log).expect("remove log");
+    }
+    fs::create_dir(&log).expect("blocked audit log");
+
+    let assert_audit_refused = |label: &str, output: &Output| {
+        let stderr = stderr_of(output);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: expected audit_unavailable (1), stderr: {stderr}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{label}: no plaintext may reach stdout, got {:?}",
+            stdout_of(output)
+        );
+        assert!(
+            !stderr.contains(SECRET) && !stderr.contains(CONFIG_KEY),
+            "{label}: the refusal leaked a value: {stderr}"
+        );
+    };
+
+    assert_audit_refused(
+        "get --print",
+        &fixture.run(&["get", "s5/login.password", "--print"]),
+    );
+    assert_audit_refused(
+        "get (whole entry)",
+        &fixture.run(&["get", "s5/login", "--print"]),
+    );
+    assert_audit_refused(
+        "get --length",
+        &fixture.run(&["get", "s5/login.password", "--length"]),
+    );
+    assert_audit_refused(
+        "get --digest",
+        &fixture.run(&["get", "s5/login.password", "--digest"]),
+    );
+
+    let marker = fixture.root.join("child-ran");
+    assert_audit_refused(
+        "run",
+        &fixture.run(&[
+            "run",
+            "--env",
+            "PASSWORD=s5/login.password",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch {}", marker.display()),
+        ]),
+    );
+    assert!(!marker.exists(), "a refused run must not start the child");
+
+    let before = fs::read(fixture.entry_file("s5/login")).expect("entry");
+    assert_audit_refused("edit", &fixture.run(&["edit", "s5/login"]));
+    assert_eq!(
+        before,
+        fs::read(fixture.entry_file("s5/login")).expect("entry"),
+        "a refused edit must not rewrite the entry"
+    );
+
+    let out = fixture.root.join("attachment.bin");
+    assert_audit_refused(
+        "file get",
+        &fixture.run(&[
+            "file",
+            "get",
+            "s5/login#password",
+            "--out",
+            out.to_str().expect("utf8"),
+        ]),
+    );
+    assert!(!out.exists(), "a refused file get must not write the file");
+
+    let use_marker = fixture.root.join("file-use-ran");
+    assert_audit_refused(
+        "file use",
+        &fixture.run(&[
+            "file",
+            "use",
+            "s5/login#password",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch {}", use_marker.display()),
+        ]),
+    );
+    assert!(
+        !use_marker.exists(),
+        "a refused file use must not start a child"
+    );
+
+    let export = fixture.root.join("export.json");
+    assert_audit_refused(
+        "export",
+        &fixture.run(&[
+            "export",
+            "--format",
+            "json",
+            "--yes",
+            "--output",
+            export.to_str().expect("utf8"),
+        ]),
+    );
+    // Go creates and truncates the output file before it reads an entry, so the
+    // file may exist — but the refused `released` row stops the write, so it
+    // stays empty (design §6.5: no plaintext, not "no file").
+    let exported = fs::read(&export).unwrap_or_default();
+    assert!(
+        exported.is_empty(),
+        "a refused export must not write values: {}",
+        String::from_utf8_lossy(&exported)
+    );
+
+    let config_file = fixture.vault.join("config.yaml");
+    assert_audit_refused(
+        "config get api_key",
+        &fixture.run(&[
+            "config",
+            "get",
+            "mcp.perplexity.api_key",
+            "--file",
+            config_file.to_str().expect("utf8"),
+        ]),
+    );
+}
+
+/// `config list` refuses a document it cannot analyse instead of printing raw
+/// bytes that may carry a plaintext secret (review S5-M3, design §5.9.2).
+#[test]
+fn config_list_refuses_a_document_it_cannot_analyse() {
+    let fixture = fixture(true);
+    let config_file = fixture.vault.join("config.yaml");
+    let broken = format!("mcp:\n  perplexity:\n    api_key:\t{CONFIG_KEY}\n  broken: [\n");
+    fs::write(&config_file, broken).expect("broken config");
+    let list = fixture.run(&[
+        "config",
+        "list",
+        "--file",
+        config_file.to_str().expect("utf8"),
+    ]);
+    let stderr = stderr_of(&list);
+    assert_eq!(list.status.code(), Some(6), "{stderr}");
+    assert!(
+        list.stdout.is_empty(),
+        "an unparsable document must not be printed: {:?}",
+        stdout_of(&list)
+    );
+    assert!(
+        stderr.contains("cannot list config"),
+        "missing the refusal: {stderr}"
+    );
+    assert!(!stderr.contains(CONFIG_KEY), "the refusal leaked a value");
+}
+
+/// The same refusal for a document that is not valid UTF-8: the classifier
+/// cannot name its leaves, so nothing is printed.
+#[test]
+fn config_list_refuses_bytes_that_are_not_utf8() {
+    let fixture = fixture(true);
+    let config_file = fixture.vault.join("config.yaml");
+    let mut bytes = b"mcp:\n  api_key: ".to_vec();
+    bytes.push(0xff);
+    bytes.push(b'\n');
+    fs::write(&config_file, bytes).expect("invalid utf-8 config");
+    let list = fixture.run(&[
+        "config",
+        "list",
+        "--file",
+        config_file.to_str().expect("utf8"),
+    ]);
+    let stderr = stderr_of(&list);
+    assert_eq!(list.status.code(), Some(6), "{stderr}");
+    assert!(list.stdout.is_empty(), "{:?}", stdout_of(&list));
+    assert!(stderr.contains("cannot list config"), "{stderr}");
 }
 
 #[test]

@@ -433,6 +433,8 @@ pub struct ApprovalRequest {
     path: Option<String>,
     field: Option<String>,
     reason: Option<String>,
+    /// Further prompt lines (the sanitised argv and the entries a `run` reads).
+    notes: Vec<String>,
 }
 
 impl ApprovalRequest {
@@ -447,6 +449,7 @@ impl ApprovalRequest {
             path: None,
             field: None,
             reason: None,
+            notes: Vec::new(),
         }
     }
 
@@ -521,6 +524,15 @@ impl ApprovalRequest {
         self.reason = Some(reason.to_owned());
         self
     }
+
+    /// One further prompt line: the sanitised argv, the resolved references a
+    /// `run` will read (design §5.6). Each line is clamped by the prompt on its
+    /// own, so a long command cannot truncate the entry list away.
+    #[must_use]
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
 }
 
 /// What a command needs from the gate: one approval, or its refusal.
@@ -537,6 +549,19 @@ pub trait ValueApproval {
     /// `approval_busy`, `approval_timeout`, `entry_changed`, …), mapped to the
     /// design's exit classes by the caller.
     fn authorize(&self, request: &ApprovalRequest) -> Result<ApprovedCall, GateError>;
+
+    /// Appends the fail-closed `released` row and returns its result.
+    ///
+    /// A release site calls this **after** [`authorize`] and **before** it
+    /// produces the plaintext: an error means the audit trail could not record
+    /// the release, so the value must not be emitted (design §6.5).
+    ///
+    /// [`authorize`]: ValueApproval::authorize
+    ///
+    /// # Errors
+    ///
+    /// [`GateError::AuditUnavailable`] when the row cannot be appended.
+    fn released(&self, call: &ApprovedCall) -> Result<(), GateError>;
 }
 
 /// The production seam: builds the manifest from ciphertext, then runs
@@ -629,7 +654,14 @@ impl ValueApproval for VaultApproval<'_> {
         if let Some(reason) = request.reason.as_deref() {
             gate_request = gate_request.reason(reason);
         }
+        for note in &request.notes {
+            gate_request = gate_request.note(note.as_str());
+        }
         self.gate.require(gate_request)
+    }
+
+    fn released(&self, call: &ApprovedCall) -> Result<(), GateError> {
+        self.gate.release(call)
     }
 }
 
@@ -725,7 +757,14 @@ impl ValueApproval for FileSubjectApproval {
         if let Some(reason) = request.reason.as_deref() {
             gate_request = gate_request.reason(reason);
         }
+        for note in &request.notes {
+            gate_request = gate_request.note(note.as_str());
+        }
         self.gate.require(gate_request)
+    }
+
+    fn released(&self, call: &ApprovedCall) -> Result<(), GateError> {
+        self.gate.release(call)
     }
 }
 
@@ -755,6 +794,26 @@ pub fn refusal_message(error: GateError, vault: &Path) -> String {
 #[must_use]
 pub fn gate_failure(vault: &Path, error: GateError) -> String {
     crate::reported(error.exit_status(), &refusal_message(error, vault), None)
+}
+
+/// Records the release and refuses when the trail cannot carry it (design §6.5).
+///
+/// Every CLI release site calls this between the approval and the plaintext: the
+/// `released` row is fail-closed exactly like `requested` and `granted`, so a
+/// log that cannot be appended stops the command (exit 1, `audit_unavailable`)
+/// with nothing on stdout, nothing in the editor, no child and no output file.
+///
+/// # Errors
+///
+/// The already-reported refusal string, carrying the §6.6 exit class.
+pub fn record_release(
+    vault: &Path,
+    approval: &dyn ValueApproval,
+    call: &ApprovedCall,
+) -> Result<(), String> {
+    approval
+        .released(call)
+        .map_err(|error| gate_failure(vault, error))
 }
 
 #[cfg(test)]
@@ -1120,6 +1179,73 @@ mod tests {
         fn paths(&mut self) -> Vec<String> {
             self.entries.keys().cloned().collect()
         }
+    }
+
+    #[test]
+    fn a_release_that_cannot_be_audited_produces_no_plaintext() {
+        assert!(
+            crate::is_test_or_ci(),
+            "run with CI=1 SYMVAULT_TEST_KEYRING=memory: quarantine the guard pair"
+        );
+        /// Grants, refuses nothing, and fails only the third fail-closed stage.
+        struct ReleasedFails;
+        impl GateAudit for ReleasedFails {
+            fn append(&self, row: GateAuditRow<'_>) -> Result<(), GateError> {
+                if row.stage == symvault_core::gate::AuditStage::Released {
+                    Err(GateError::AuditUnavailable)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        struct OneGrantOff;
+        impl GateApprover for OneGrantOff {
+            fn availability(&self) -> ApprovalAvailability {
+                ApprovalAvailability::TouchId
+            }
+            fn approve(&self, _: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
+                ApprovalDecision::Granted(symvault_core::gate::ApprovalMethod::TouchId)
+            }
+        }
+
+        let (dir, vault) = test_vault();
+        let gate = ValueGate::new(
+            symvault_core::gate::EffectiveGate::resolve(
+                None,
+                None,
+                symvault_core::gate::GatePlatform::MacOs,
+                symvault_core::gate::SealCheck::Unavailable,
+            ),
+            Arc::new(OneGrantOff),
+            Arc::new(ReleasedFails),
+            Arc::new(MemoryApprovalState::new()),
+        );
+        let approval = super::FileSubjectApproval::with_gate(gate);
+        let request = super::ApprovalRequest::new(GateOperation::ConfigReveal).subject(
+            "config.yaml",
+            symvault_core::gate::SubjectKind::Config,
+            vault.join("config.yaml"),
+            b"api_key: canary\n".to_vec(),
+        );
+        std::fs::write(vault.join("config.yaml"), b"api_key: canary\n").expect("config");
+
+        // The release site in miniature: ask, record, then emit. The refused
+        // `released` row must stop the emit, exactly as every command does.
+        let mut emitted: Vec<&'static str> = Vec::new();
+        let result = (|| -> Result<(), String> {
+            let call = approval
+                .authorize(&request)
+                .map_err(|error| super::gate_failure(&vault, error))?;
+            super::record_release(&vault, &approval, &call)?;
+            emitted.push("S5-Canary-SECRET-4711");
+            Ok(())
+        })();
+        let error = result.expect_err("an unappendable release row is fail-closed");
+        assert!(emitted.is_empty(), "a plaintext was produced: {emitted:?}");
+        // `reported` already printed the sentence; the returned marker carries the
+        // §6.6 `audit_unavailable` exit class (1).
+        assert_eq!(error, format!("{}1", crate::REPORTED_PREFIX), "{error}");
+        let _ = dir;
     }
 
     #[test]

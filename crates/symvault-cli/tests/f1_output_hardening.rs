@@ -220,6 +220,31 @@ fn assert_no_canary(label: &str, text: &str) {
 }
 
 /// The decoded stable fields of every audit line.
+/// The exposure rows of the log (F1 item e): the gate's own `approval.*` and
+/// `<op>.released` rows share the file and are counted separately.
+fn exposure_rows(fixture: &Fixture) -> Vec<Value> {
+    fixture.audit_log().map_or_else(Vec::new, |log| {
+        audit_rows(&log)
+            .into_iter()
+            .filter(|row| row["action"] == "expose_plaintext")
+            .collect()
+    })
+}
+
+/// The fail-closed `<op>.released` rows of the log (design §6.5).
+fn released_rows(fixture: &Fixture) -> Vec<Value> {
+    fixture.audit_log().map_or_else(Vec::new, |log| {
+        audit_rows(&log)
+            .into_iter()
+            .filter(|row| {
+                row["action"]
+                    .as_str()
+                    .is_some_and(|action| action.ends_with(".released"))
+            })
+            .collect()
+    })
+}
+
 fn audit_rows(log: &str) -> Vec<Value> {
     log.lines()
         .filter(|line| !line.trim().is_empty())
@@ -400,11 +425,16 @@ fn every_release_branch_writes_one_exposure_row_and_masked_reads_write_none() {
 
     // The text renderer releases the values.
     assert!(fixture.run(&["get", "vault/rich"]).status.success());
-    let rows = audit_rows(&fixture.audit_log().expect("audit log"));
+    let rows = exposure_rows(&fixture);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["action"], "expose_plaintext");
     assert_eq!(rows[0]["path"], "vault/rich");
     assert_eq!(rows[0]["ok"], true);
+    // The same release also wrote the fail-closed gate row, once (S5-I1).
+    let released = released_rows(&fixture);
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert_eq!(released[0]["action"], "reveal_entry.released");
+    assert_eq!(released[0]["ok"], true);
 
     // `--print` releases them too.
     assert!(
@@ -413,9 +443,10 @@ fn every_release_branch_writes_one_exposure_row_and_masked_reads_write_none() {
             .status
             .success()
     );
-    let rows = audit_rows(&fixture.audit_log().expect("audit log"));
+    let rows = exposure_rows(&fixture);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["field"], "password");
+    assert_eq!(released_rows(&fixture).len(), 2);
 
     // `--print --quiet` writes nothing, so it records nothing.
     assert!(
@@ -424,9 +455,11 @@ fn every_release_branch_writes_one_exposure_row_and_masked_reads_write_none() {
             .status
             .success()
     );
+    assert_eq!(exposure_rows(&fixture).len(), 2);
     assert_eq!(
-        audit_rows(&fixture.audit_log().expect("audit log")).len(),
-        2
+        released_rows(&fixture).len(),
+        2,
+        "a quiet read releases nothing and records no released row"
     );
 }
 
@@ -442,7 +475,7 @@ fn template_generate_and_run_record_their_releases() {
     ]);
     assert!(templated.status.success(), "{}", text_of(&templated));
     assert!(String::from_utf8_lossy(&templated.stdout).contains(SECRET));
-    let rows = audit_rows(&fixture.audit_log().expect("audit log"));
+    let rows = exposure_rows(&fixture);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["action"], "expose_plaintext");
 
@@ -456,9 +489,15 @@ fn template_generate_and_run_record_their_releases() {
         "test -n \"$TOKEN\"",
     ]);
     assert!(ran.status.success(), "{}", text_of(&ran));
-    let rows = audit_rows(&fixture.audit_log().expect("audit log"));
+    let rows = exposure_rows(&fixture);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["path"], "vault/rich.password");
+    // `run` appends its own fail-closed `released` row before the child starts
+    // (design §6.5, S5-I1).
+    let released = released_rows(&fixture);
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert_eq!(released[0]["action"], "run.released");
+    assert_eq!(released[0]["ok"], true);
 }
 
 // ---------------------------------------------------------------------------

@@ -610,6 +610,14 @@ mod replay {
                     let changed = before.is_some_and(|before| {
                         before.get(&rel).map(String::as_str) != Some(content_digest.as_str())
                     });
+                    if file_name == "audit-symvault.log" && normalize_audit_log(&content).is_empty()
+                    {
+                        // A log that holds nothing but `<op>.released` rows is
+                        // projected away entirely: Go has no such stage, and a
+                        // release that landed before a failing output write left
+                        // Go with no log file at all (ADR 0040 row 10).
+                        continue;
+                    }
                     let (size, sha256, normalized) = if file_name == "audit-symvault.log" {
                         let normalized = normalize_audit_log(&content);
                         (
@@ -704,6 +712,12 @@ mod replay {
     }
 
     /// The generator's audit-log rule: per-write values replaced, keys sorted.
+    ///
+    /// The `<op>.released` rows are projected away: the Go oracle has no such
+    /// stage (design §6.5, ADR 0040 row 10). The projection is checked — every
+    /// dropped line must be an `<op>.released` action with `ok: true` — so a
+    /// malformed or renamed row still fails the replay. No recorded Go line is
+    /// edited; the stage is a Rust-only addition.
     fn normalize_audit_log(content: &[u8]) -> Vec<u8> {
         let text = String::from_utf8_lossy(content);
         let mut out = Vec::new();
@@ -714,6 +728,22 @@ mod replay {
             }
             let mut object: BTreeMap<String, serde_json::Value> = serde_json::from_str(line)
                 .unwrap_or_else(|error| panic!("audit line {line:?}: {error}"));
+            if object
+                .get("action")
+                .and_then(|action| action.as_str())
+                .is_some_and(|action| action.ends_with(".released"))
+            {
+                assert_eq!(
+                    object.get("ok").and_then(|ok| ok.as_bool()),
+                    Some(true),
+                    "the fail-closed released row records ok: true: {line:?}"
+                );
+                assert!(
+                    object.contains_key("hmac") && object.contains_key("kid"),
+                    "the released row is sealed: {line:?}"
+                );
+                continue;
+            }
             for (key, placeholder) in [
                 ("ts", "<ts>"),
                 ("kid", "<kid>"),

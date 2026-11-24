@@ -130,27 +130,37 @@ pub fn list(path: &Path, quiet: bool) -> Result<(), ConfigFailure> {
         // Design §5.9.2: `config list` prints a `symvault://` reference as-is
         // and `***` for any plaintext secret-bearing value; it never reveals.
         // A config without a secret-bearing leaf is written byte-for-byte.
-        let masked = mask_secret_values(&bytes);
-        match masked {
-            Some(masked) => {
+        //
+        // A document that cannot be analysed is refused instead of printed
+        // (review S5-M3): the raw bytes may carry a plaintext secret the
+        // classifier never got to see.
+        match mask_secret_values(&bytes) {
+            Ok(Some(masked)) => {
                 let _ = io::stdout().write_all(&masked);
             }
-            None => {
+            Ok(None) => {
                 let _ = io::stdout().write_all(&bytes);
+            }
+            Err(cause) => {
+                return Err(ConfigFailure::Plain(format!(
+                    "cannot list config: {cause}; no value is printed when the document cannot be analysed for secret-bearing keys"
+                )));
             }
         }
     }
     Ok(())
 }
 
-/// Rewrites a config document with every secret-bearing value masked, or
-/// `None` when the document holds no such value (the caller then writes the
-/// original bytes, so a config with no secrets keeps byte-identical output).
+/// Rewrites a config document with every secret-bearing value masked.
+///
+/// `Ok(None)` means the document parses and holds no secret-bearing leaf, so the
+/// caller prints the original bytes unchanged. `Err` means the document —
+/// or the one leaf the classifier named — cannot be analysed, which is a refusal
+/// rather than a raw print: `config list` never prints a value (design §5.9.2).
 ///
 /// The classifier is `symvault_core::config::leaf_is_secret_bearing`, the same
-/// one the backup switch and the migration will use (§5.9.2). A secret-bearing
-/// leaf is masked whether it holds a scalar or a nested structure.
-fn mask_secret_values(bytes: &[u8]) -> Option<Vec<u8>> {
+/// one the backup switch and the migration will use.
+fn mask_secret_values(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     use serde_yaml_ng::Value;
     use yaml_edit::path::YamlPath;
 
@@ -174,22 +184,29 @@ fn mask_secret_values(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    let source = std::str::from_utf8(bytes).ok()?;
-    let document: Value = serde_yaml_ng::from_str(source).ok()?;
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    let document: Value = serde_yaml_ng::from_str(source)
+        .map_err(|error| format!("the document does not parse: {error}"))?;
     let mut paths = Vec::new();
     collect(&document, "", &mut paths);
     if paths.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let file = yaml_edit::YamlFile::from_str(source).ok()?;
-    let document = file.documents().next()?;
+    let file = yaml_edit::YamlFile::from_str(source)
+        .map_err(|error| format!("the document cannot be edited: {error}"))?;
+    let document = file
+        .documents()
+        .next()
+        .ok_or_else(|| "the document holds no YAML document".to_owned())?;
     for path in paths {
-        // A path the editor cannot address is left alone; the value stays
-        // visible rather than the listing failing, and `doctor` reports the
-        // config as secret-bearing.
-        let _ = document.try_set_path(path.as_str(), "***");
+        // A path the editor cannot address is a refusal, not a visible value:
+        // the mask is the whole point of the listing.
+        document
+            .try_set_path(path.as_str(), "***")
+            .map_err(|_| format!("the secret-bearing key {path:?} cannot be masked"))?;
     }
-    Some(document.to_string().into_bytes())
+    Ok(Some(document.to_string().into_bytes()))
 }
 
 /// `config get`: one scalar, or a refusal.
@@ -238,9 +255,11 @@ pub fn get(
         )
         .path(&path.to_string_lossy())
         .reason("config get");
-        approval
+        let call = approval
             .authorize(&request)
             .map_err(|error| ConfigFailure::Gate(crate::value_gate::gate_failure(vault, error)))?;
+        // Fail closed before the scalar reaches stdout (design §6.5).
+        crate::value_gate::record_release(vault, approval, &call).map_err(ConfigFailure::Gate)?;
     }
     if output == "json" {
         let key = json_string(key)?;

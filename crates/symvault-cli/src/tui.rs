@@ -489,13 +489,23 @@ impl<'a> Model<'a> {
         let request = ApprovalRequest::single(GateOperation::TuiDisplay, &path)
             .path(&path)
             .reason("details pane");
-        if let Err(error) = self.approval.authorize(&request) {
-            let vault = self.store.root();
-            self.status = terminal_text(&crate::value_gate::refusal_message(error, vault));
-            return;
-        }
+        let vault = self.store.root();
+        let call = match self.approval.authorize(&request) {
+            Ok(call) => call,
+            Err(error) => {
+                self.status = terminal_text(&crate::value_gate::refusal_message(error, vault));
+                return;
+            }
+        };
         match self.store.read_session(self.identity).get(&path) {
             Ok(entry) => {
+                // The entry is decrypted and still only in memory: the
+                // fail-closed `released` row goes in before the pane shows a
+                // value (design §6.5, review S5-I1).
+                if let Err(error) = self.approval.released(&call) {
+                    self.status = terminal_text(&crate::value_gate::refusal_message(error, vault));
+                    return;
+                }
                 self.values = Some(SecretEntry(entry));
                 self.revealed = true;
             }
@@ -701,11 +711,14 @@ impl<'a> Model<'a> {
         let request = ApprovalRequest::single(GateOperation::TuiCopy, &path)
             .path(&path)
             .reason("copy from details pane");
-        if let Err(error) = self.approval.authorize(&request) {
-            let vault = self.store.root();
-            self.status = terminal_text(&crate::value_gate::refusal_message(error, vault));
-            return;
-        }
+        let vault = self.store.root();
+        let call = match self.approval.authorize(&request) {
+            Ok(call) => call,
+            Err(error) => {
+                self.status = terminal_text(&crate::value_gate::refusal_message(error, vault));
+                return;
+            }
+        };
         let entry = match self.store.read_session(self.identity).get(&path) {
             Ok(e) => SecretEntry(e),
             Err(_) => {
@@ -717,6 +730,11 @@ impl<'a> Model<'a> {
             self.status = "no fields found in entry".into();
             return;
         };
+        // Fail closed before the value reaches the clipboard (design §6.5).
+        if let Err(error) = self.approval.released(&call) {
+            self.status = terminal_text(&crate::value_gate::refusal_message(error, vault));
+            return;
+        }
         let text = Zeroizing::new(crate::run_commands::format_go_value(value));
         self.copy(text.as_bytes(), format!("Copied {name} for {path}"));
     }

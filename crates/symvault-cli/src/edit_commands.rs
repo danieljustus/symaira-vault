@@ -60,7 +60,7 @@ pub fn edit(
     let request = ApprovalRequest::single(GateOperation::Edit, &options.path)
         .path(&options.path)
         .reason("edit");
-    let _approved = approval
+    let call = approval
         .authorize(&request)
         .map_err(|error| crate::value_gate::gate_failure(root, error))?;
     let entry = store
@@ -69,6 +69,10 @@ pub fn edit(
             StoreError::EntryNotFound(_) => format!("entry not found: {}", options.path),
             error => format!("cannot read entry {}: {error}", options.path),
         })?;
+    // The entry is decrypted and still only in memory: the fail-closed
+    // `released` row goes in before the editor's document is written
+    // (design §6.5, review S5-I1).
+    crate::value_gate::record_release(root, approval, &call)?;
 
     edit_document(&store, identity, options, entry, "Edit")
 }

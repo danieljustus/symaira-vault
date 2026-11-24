@@ -1071,6 +1071,13 @@ fn presence_only(rel: &str) -> bool {
 /// records (agent, action, path, field, ok, `argv_hash` length, signed); ts,
 /// kid, hmac and the hash itself are never compared. A line that is not a JSON
 /// object is a failure: dropping it would hide a difference.
+///
+/// The `<op>.released` rows are projected away because the Go oracle has no such
+/// stage (design §6.5, ADR 0040 row 10). The projection is narrow and checked:
+/// every dropped line must be an `<op>.released` action with `ok: true`, sealed,
+/// so a malformed or renamed row still fails the replay. The recorded Go audit
+/// lines are untouched — the extra stage is a Rust-only addition, not an edited
+/// expectation.
 fn decode_audit_lines(data: &[u8]) -> Vec<AuditLine> {
     let text = std::str::from_utf8(data).expect("audit log is UTF-8");
     text.split('\n')
@@ -1088,6 +1095,17 @@ fn decode_audit_lines(data: &[u8]) -> Vec<AuditLine> {
                 argv_hash_len: text_of("argv_hash").len(),
                 signed: !text_of("kid").is_empty() && !text_of("hmac").is_empty(),
             }
+        })
+        .filter(|line| {
+            if !line.action.ends_with(".released") {
+                return true;
+            }
+            assert!(
+                line.ok,
+                "the fail-closed released row must record ok: true: {line:?}"
+            );
+            assert!(line.signed, "the released row is sealed: {line:?}");
+            false
         })
         .collect()
 }

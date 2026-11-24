@@ -120,6 +120,7 @@ fn cancellation_precedes_unlock_and_file_creation() {
         || Ok(false),
         || panic!("canceled export must not unlock"),
         |_, _, _| panic!("canceled export must not ask for an approval"),
+        |_, _, _| panic!("canceled export must not record a release"),
         |_, _| panic!("canceled export must not audit success"),
     )
     .unwrap();

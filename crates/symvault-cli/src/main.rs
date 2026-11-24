@@ -1890,9 +1890,40 @@ fn run_cli() -> ExitCode {
                     if let Some(first) = targets.first() {
                         request = request.path(first).reason("run");
                     }
-                    let _approved = value_gate::VaultApproval::new(&root, &store, &identity)
+                    // Design §5.6, `run` row: the argv is shown sanitised and
+                    // every resolved reference is named, so the person approves
+                    // the command they can see over the entries it will read
+                    // (review S5-I2). Each part is clamped on its own line by the
+                    // prompt, so a long command cannot push the entries away.
+                    request = request.note(format!(
+                        "Command: {}",
+                        command
+                            .iter()
+                            .map(|part| symvault_core::gate::sanitize_display(
+                                part,
+                                symvault_core::gate::MAX_PATH_CHARS
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ));
+                    request = request.note(format!(
+                        "Reads: {}",
+                        targets
+                            .iter()
+                            .map(|target| symvault_core::gate::sanitize_display(
+                                target,
+                                symvault_core::gate::MAX_PATH_CHARS
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    let approval = value_gate::VaultApproval::new(&root, &store, &identity);
+                    let call = approval
                         .authorize(&request)
                         .map_err(|error| value_gate::gate_failure(&root, error))?;
+                    // Fail closed before `build_secret_environment` resolves a
+                    // single value (design §6.5).
+                    value_gate::record_release(&root, &approval, &call)?;
                 }
                 let environment =
                     run_commands::build_secret_environment(&env, &env_file, |reference| {
@@ -3761,10 +3792,13 @@ fn run_file(
             if !field.is_empty() {
                 request = request.field(&field);
             }
-            value_gate::VaultApproval::new(&vault, &store, &identity)
+            let approval = value_gate::VaultApproval::new(&vault, &store, &identity);
+            let call = approval
                 .authorize(&request)
-                .map(|_approved| ())
-                .map_err(|error| value_gate::gate_failure(&vault, error))
+                .map_err(|error| value_gate::gate_failure(&vault, error))?;
+            // The attachment leaves as a file or into a child: the `released`
+            // row is fail-closed before either happens (design §6.5).
+            value_gate::record_release(&vault, &approval, &call)
         };
         match command {
             FileCommand::Add {
@@ -4058,7 +4092,13 @@ fn run_get(
         // length/digest/metadata projections, which are value-derived) does.
         let format = if json { "json" } else { output };
         let masked_output = matches!(format, "json" | "yaml") && !print;
-        let releases = !quiet && (!masked_output || length || digest || metadata);
+        let projection = length || digest || metadata;
+        // A projection is value-derived — its length, its digest — so it needs
+        // the approval even when `--quiet` would suppress the output; the
+        // decrypt behind it is the value read (§5.1). `--quiet` and masked
+        // structured output are otherwise value-free and ask nothing
+        // (review S5-M1).
+        let releases = projection || (!quiet && !masked_output);
         // Resolution is path-only and needs no decrypt, so it runs for every
         // shape: even masked output must not learn which entries contain a
         // value (that is `find --scope values`, §6.8).
@@ -4074,6 +4114,7 @@ fn run_get(
                 None,
             ));
         }
+        let approval = value_gate::VaultApproval::new(&vault, &store, &identity);
         let approved = if releases {
             let operation = if field.is_some() {
                 symvault_core::gate::GateOperation::Reveal
@@ -4085,7 +4126,7 @@ fn run_get(
                 request = request.field(field);
             }
             Some(
-                value_gate::VaultApproval::new(&vault, &store, &identity)
+                approval
                     .authorize(&request)
                     .map_err(|error| value_gate::gate_failure(&vault, error))?,
             )
@@ -4104,6 +4145,12 @@ fn run_get(
                     ));
                 }
             };
+            // The projection decrypts the same value the plain read does, so it
+            // repeats the CLI-side re-hash (review S5-M2): a change while the
+            // prompt was open is `entry_changed`.
+            if let Some(call) = approved.as_ref() {
+                ensure_entry_unchanged(&store, &identity, call, target_path)?;
+            }
             let value = match vault_commands::read_target(&reader, target_path, target_field)
                 .map_err(report_get_error)?
             {
@@ -4118,6 +4165,12 @@ fn run_get(
             };
             let str_value = run_commands::format_go_value(&value);
             if !quiet {
+                // The fail-closed `released` row goes in once the projection
+                // exists and before a byte of it is printed (design §6.5); a
+                // refused row prints no projection at all.
+                if let Some(call) = approved.as_ref() {
+                    value_gate::record_release(&vault, &approval, call)?;
+                }
                 if length {
                     println!("{}", str_value.len());
                 } else if digest {
@@ -4158,21 +4211,7 @@ fn run_get(
                 // the manifest hashed for the prompt (§5.6): a path that was
                 // approved as absent must still be absent, a path that was
                 // approved with a token must still hash to that token.
-                let current = entry_bytes(&store, &identity, &path)?;
-                let unchanged = match (call.version_of(&path), current.as_deref()) {
-                    (Some(token), Some(bytes)) => {
-                        token == symvault_core::gate::VersionToken::from_ciphertext(bytes)
-                    }
-                    (None, None) => true,
-                    _ => false,
-                };
-                if !unchanged {
-                    return Err(reported(
-                        1,
-                        "entry changed while approval was pending",
-                        None,
-                    ));
-                }
+                ensure_entry_unchanged(&store, &identity, call, &path)?;
             }
             vault_commands::read_target(&reader, &path, field.as_deref()).map_err(|error| {
                 match error {
@@ -4186,6 +4225,12 @@ fn run_get(
                 }
             })?
         };
+        // The value exists in memory and has not left yet: the fail-closed
+        // `released` row goes in here, so a refused row emits nothing and a read
+        // that failed never records a release that did not happen (design §6.5).
+        if let Some(call) = approved.as_ref() {
+            value_gate::record_release(&vault, &approval, call)?;
+        }
         // Exposure audit (F1 item e): every branch that lets a plaintext value
         // out of the vault records it, not only `--print`. Masked structured
         // output and `--quiet` release nothing and record nothing.
@@ -4218,6 +4263,37 @@ fn run_get(
         Ok(())
     })();
     finish_vault_result_doubled_exit3(result)
+}
+
+/// Fails when the ciphertext a call was approved for is no longer on disk.
+///
+/// `ValueGate::require` re-hashes every target after the prompt; this is the
+/// CLI-side second check, so the bytes about to be decrypted are the bytes the
+/// person saw (design §5.6). A path approved as absent must still be absent; a
+/// path approved with a token must still hash to that token.
+fn ensure_entry_unchanged(
+    store: &symvault_store::Store,
+    identity: &symvault_crypto::Identity,
+    call: &symvault_core::gate::ApprovedCall,
+    path: &str,
+) -> Result<(), String> {
+    let current = entry_bytes(store, identity, path)?;
+    let unchanged = match (call.version_of(path), current.as_deref()) {
+        (Some(token), Some(bytes)) => {
+            token == symvault_core::gate::VersionToken::from_ciphertext(bytes)
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if unchanged {
+        Ok(())
+    } else {
+        Err(reported(
+            1,
+            "entry changed while approval was pending",
+            None,
+        ))
+    }
 }
 
 /// The entry one `get` query names, resolved **without decrypting** (design
@@ -5063,8 +5139,14 @@ fn run_export(
                 .reason("export");
                 value_gate::VaultApproval::new(&vault, store, identity)
                     .authorize(&request)
-                    .map(|_approved| ())
                     .map_err(|error| value_gate::gate_failure(&vault, error))
+            },
+            |store, identity, call| {
+                // Every entry has been read and rendered but no byte has left:
+                // the fail-closed `released` row goes in before the write
+                // (design §6.5).
+                let approval = value_gate::VaultApproval::new(&vault, store, identity);
+                value_gate::record_release(&vault, &approval, call)
             },
             |root, _entries| {
                 let runtime = runtime_session_manager();

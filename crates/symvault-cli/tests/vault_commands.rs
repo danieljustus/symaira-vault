@@ -90,28 +90,36 @@ fn initialize_round_trip_and_read_only_commands() {
     vault_commands::write_list(&mut output, &entries, "text", true).expect("quiet list");
     assert!(output.into_inner().is_empty());
 
-    let result = vault_commands::get(&root, &identity, "work/github.password").expect("get");
+    // The release-side read of slice S5: the caller already holds the approval,
+    // so `read_target` decrypts one named field (or the whole entry) and nothing
+    // else. The ungated `get`/`get_exact`/`exact_field` family is gone
+    // (review S5-M4).
+    let reader = store.read_session(&identity);
+    let result =
+        vault_commands::read_target(&reader, "work/github", Some("password")).expect("get");
     let mut output = Cursor::new(Vec::new());
     vault_commands::write_get(&mut output, &result, "text", false).expect("text get");
     assert_eq!(output.into_inner(), b"secret\n");
 
-    let result = vault_commands::get(&root, &identity, "work/github").expect("get entry");
+    let result = vault_commands::read_target(&reader, "work/github", None).expect("get entry");
     let mut output = Cursor::new(Vec::new());
     vault_commands::write_get(&mut output, &result, "json", false).expect("json get");
     let json: serde_json::Value = serde_json::from_slice(&output.into_inner()).expect("json");
     assert_eq!(json["Path"], "work/github");
     assert_eq!(json["Fields"]["username"], "alice");
 
-    let result = vault_commands::get(&root, &identity, "work/github.missing");
-    assert!(result.is_err());
-    // The substring search fallback lives in `search_commands::get_or_search`;
-    // the exact resolver reports a plain miss.
     assert_eq!(
-        vault_commands::get(&root, &identity, "github"),
+        vault_commands::read_target(&reader, "work/github", Some("missing")),
+        Err(vault_commands::GetError::NotFound("work/github".to_owned()))
+    );
+    // The substring search fallback lives in `search_commands::get_or_search`;
+    // the exact reader reports a plain miss.
+    assert_eq!(
+        vault_commands::read_target(&reader, "github", None),
         Err(vault_commands::GetError::NotFound("github".to_owned()))
     );
     assert!(matches!(
-        vault_commands::get(&root, &identity, ""),
+        vault_commands::read_target(&reader, "", None),
         Err(vault_commands::GetError::InvalidPath(_))
     ));
 
@@ -127,7 +135,7 @@ fn initialize_round_trip_and_read_only_commands() {
         )
         .expect("write dotted entry");
     assert!(matches!(
-        vault_commands::get(&root, &identity, dotted_path),
+        vault_commands::read_target(&store.read_session(&identity), dotted_path, None),
         Ok(vault_commands::GetResult::Entry { .. })
     ));
 

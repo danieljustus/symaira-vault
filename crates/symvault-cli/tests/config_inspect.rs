@@ -199,6 +199,18 @@ fn fixture_pins_go_oracle_and_exercises_config_edges() {
     }
 }
 
+/// `config list` cases whose recorded Go behaviour is deliberately replaced
+/// (review S5-M3, design §5.9.2, ADR 0040 row 10). Go printed the raw file; a
+/// document that cannot be analysed for secret-bearing leaves is refused, so a
+/// plaintext secret can never be echoed just because the YAML is broken.
+///
+/// Each entry is `(case, rust exit, stderr fragment)`: the divergence is
+/// asserted, never skipped, exactly like `S5_CONTRACT_STEPS`.
+const LIST_REFUSAL_CASES: &[(&str, i32, &str)] = &[
+    ("list_malformed", 6, "cannot list config"),
+    ("list_invalid_utf8", 6, "cannot list config"),
+];
+
 #[test]
 fn config_cases_match_go_generated_contract() {
     let root = test_temp_root::TempRoot::existing("symvault-config-cli-");
@@ -220,6 +232,26 @@ fn config_cases_match_go_generated_contract() {
             .collect();
         let after_matches = !case.capture_config_after
             || actual_after.as_deref() == Some(expected_after.as_slice());
+        if let Some((_, rust_exit, stderr_fragment)) = LIST_REFUSAL_CASES
+            .iter()
+            .find(|(name, _, _)| *name == case.name)
+        {
+            // The documented divergence: nothing on stdout, the new exit class,
+            // and the refusal naming itself.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if status != *rust_exit
+                || !output.stdout.is_empty()
+                || !stderr.contains(stderr_fragment)
+                || !after_matches
+            {
+                failures.push(format!(
+                    "{}: refused case expected exit {rust_exit}, empty stdout and {stderr_fragment:?}; got status={status}, stdout={:?}, stderr={stderr:?}",
+                    case.name,
+                    String::from_utf8_lossy(&output.stdout)
+                ));
+            }
+            continue;
+        }
         if status != i32::from(case.expected.exit_code)
             || output.stdout != expected_stdout
             || !after_matches
