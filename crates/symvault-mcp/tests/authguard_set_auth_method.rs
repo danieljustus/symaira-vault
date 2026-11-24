@@ -31,6 +31,9 @@ struct FakeTouchId {
     outcome: Result<(), PlatformErrorKind>,
     prompts: AtomicUsize,
     reasons: Mutex<Vec<String>>,
+    /// Runs inside `authenticate`, i.e. after the gate granted the manifest and
+    /// before `set_auth_method` writes — the window the commit check covers.
+    between: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl FakeTouchId {
@@ -40,6 +43,18 @@ impl FakeTouchId {
             outcome,
             prompts: AtomicUsize::new(0),
             reasons: Mutex::new(Vec::new()),
+            between: None,
+        })
+    }
+
+    /// A fake whose challenge writes something else first (a concurrent editor).
+    fn with_between(available: bool, between: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        Arc::new(Self {
+            available,
+            outcome: Ok(()),
+            prompts: AtomicUsize::new(0),
+            reasons: Mutex::new(Vec::new()),
+            between: Some(between),
         })
     }
 }
@@ -51,6 +66,9 @@ impl TouchId for FakeTouchId {
     fn authenticate(&self, reason: &str, _: Duration) -> Result<(), PlatformError> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
         self.reasons.lock().unwrap().push(reason.to_owned());
+        if let Some(between) = &self.between {
+            between();
+        }
         self.outcome.map_err(|kind| PlatformError {
             kind,
             message: "adapter detail must not reach the agent".into(),
@@ -499,6 +517,59 @@ fn a_concurrent_config_edit_stops_the_auth_change() {
         )
     );
     assert_eq!(backend.cleared.load(Ordering::SeqCst), 0);
+}
+
+/// An edit *after* the grant — here inside the biometric challenge that runs
+/// between `ValueGate::require` and the write — is still refused by the
+/// commit-time compare-and-set (review S16-I1, review-s4-int M5).
+#[test]
+fn a_config_edit_after_the_grant_is_refused_before_the_write() {
+    let backend = Arc::new(FakeBackend::default());
+    let config_path: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let target = Arc::clone(&config_path);
+    // The edit lands inside `authenticate`, so it is invisible to the gate's
+    // post-prompt re-hash and only the commit check can see it.
+    let between: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let path = target.lock().expect("path").clone().expect("path set");
+        fs::write(
+            path,
+            "authMethod: touchid\nuseTouchID: true\nagents: {fixture: {}}\n",
+        )
+        .expect("concurrent write");
+    });
+    let touch = FakeTouchId::with_between(true, between);
+    let mut f = fixture_with_gate(
+        true,
+        Some(touch),
+        Some(backend.clone()),
+        GateSetup::Grant(None),
+    );
+    *config_path.lock().expect("path") = Some(f.root.path().join("config.yaml"));
+    let responses = call(
+        &mut f,
+        &[("set_auth_method", json!({"method": "passphrase"}))],
+    );
+    assert_eq!(
+        text_of(&responses[0]),
+        (
+            "config.yaml changed while the auth change was pending (config_changed); nothing was written",
+            true
+        )
+    );
+    // The concurrent writer's bytes are still there: the tool did not overwrite
+    // them with the method it approved.
+    let config = config_text(&f);
+    assert!(config.contains("authMethod: touchid"), "{config}");
+    assert!(config.contains("agents:"), "{config}");
+    assert_eq!(backend.cleared.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        audit_records(&f),
+        [(
+            "auth_config_changed".to_owned(),
+            "<config>".to_owned(),
+            false
+        )]
+    );
 }
 
 /// With an approval, the change proceeds exactly as before.

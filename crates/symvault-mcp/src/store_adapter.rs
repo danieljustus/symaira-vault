@@ -2896,6 +2896,24 @@ impl StoreReadOnlyRuntime {
             }
         }
 
+        // The documented compare-and-set (design §5.6, `auth_change` row): the
+        // approval re-hashed the config after the prompt, but the availability
+        // lookup and the biometric challenge above widened the window. Re-hash
+        // here — before the Keychain write and before the config write — so a
+        // concurrent `config.yaml` edit is `config_changed` instead of being
+        // silently overwritten, and nothing is mutated on a stale approval
+        // (review S16-I1, review-s4-int M5).
+        let mut commit_source = ConfigFileSource {
+            path: config_path.clone(),
+        };
+        if let Err(error) = symvault_core::gate::commit_check(&manifest, &mut commit_source) {
+            self.append_audit("auth_config_changed", "<config>", false);
+            return Ok(ToolCallResult::error(format!(
+                "config.yaml changed while the auth change was pending ({}); nothing was written",
+                error.reason()
+            )));
+        }
+
         if let Some(passphrase) = touch_id_passphrase {
             self.auth_backend
                 .save_biometric_passphrase(Path::new(&self.vault_dir), &passphrase)
