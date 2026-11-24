@@ -181,22 +181,19 @@ fn a_crafted_state_member_never_reaches_the_vault() {
     );
     let target = fixture.root.join("target");
 
-    let restore = fixture.run_in(
-        &target,
-        &["restore", crafted.to_str().expect("utf8")],
-    );
+    let restore = fixture.run_in(&target, &["restore", crafted.to_str().expect("utf8")]);
     let stderr = stderr_of(&restore);
     assert_eq!(restore.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("refused archive"), "{stderr}");
-    assert!(
-        stderr.contains(".config-secret-migration.json"),
-        "{stderr}"
-    );
+    assert!(stderr.contains(".config-secret-migration.json"), "{stderr}");
     assert!(
         !target.join(".config-secret-migration.json").exists(),
         "the archive planted a migration journal"
     );
-    assert!(!target.join("identity.age").exists(), "the archive was applied");
+    assert!(
+        !target.join("identity.age").exists(),
+        "the archive was applied"
+    );
 }
 
 /// S17-C2: the deny-list runs before the allow-list inside an allowed subtree.
@@ -238,9 +235,7 @@ fn the_default_archive_omits_nested_denied_files() {
 #[test]
 fn an_opt_in_backup_asks_the_gate_before_it_reads_the_config() {
     let fixture = fixture(false);
-    fixture.append_config(&format!(
-        "mcp:\n  perplexity:\n    api_key: {CANARY}\n"
-    ));
+    fixture.append_config(&format!("mcp:\n  perplexity:\n    api_key: {CANARY}\n"));
     let archive_path = fixture.root.join("refused");
     let backup = fixture.run(&[
         "backup",

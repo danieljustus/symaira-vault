@@ -34,7 +34,8 @@ use std::{
 
 use symvault_sync::archive;
 use symvault_sync::backup_writer::{
-    self, BackupArchive, BackupMembers, CLASS_AGENT_TOKENS, CLASS_CONFIG, MemberSnapshot, MemberStat,
+    self, BackupArchive, BackupMembers, CLASS_AGENT_TOKENS, CLASS_CONFIG, MemberSnapshot,
+    MemberStat,
 };
 use symvault_sync::gitpolicy;
 
@@ -449,8 +450,13 @@ pub fn execute(
     snapshot: &[MemberSnapshot],
     config_secret_keys: Vec<String>,
 ) -> Result<BackupReport, String> {
-    match backup_writer::backup_with_snapshot(root, destination, exclude_git, plan.members, snapshot)
-    {
+    match backup_writer::backup_with_snapshot(
+        root,
+        destination,
+        exclude_git,
+        plan.members,
+        snapshot,
+    ) {
         Ok(archive) => Ok(BackupReport {
             archive,
             config_secret_keys,

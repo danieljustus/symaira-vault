@@ -14,9 +14,7 @@ use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 
-use symvault_sync::backup_writer::{
-    BackupMembers, backup_with, is_default_backup_member,
-};
+use symvault_sync::backup_writer::{BackupMembers, backup_with, is_default_backup_member};
 
 const CONFIG_CANARY: &str = "api_key: nested-plaintext-canary-0042";
 const NESTED_TOKEN_CANARY: &str = "tok-nested-only-canary-0042";
@@ -68,7 +66,11 @@ fn vault(root: &Path) {
     write(root, ".reencrypt.journal", "{}");
     write(root, ".migrated", "done");
     write(root, ".symvault-migrated", "done");
-    write(root, ".quarantine/config.conflict-laptop.yaml", CONFIG_CANARY);
+    write(
+        root,
+        ".quarantine/config.conflict-laptop.yaml",
+        CONFIG_CANARY,
+    );
     write(root, ".git/config", "[core]");
 }
 
@@ -165,7 +167,11 @@ fn nested_denied_files_never_enter_any_archive() {
         }
         // A denied directory is pruned: neither the directory nor anything below
         // it is walked.
-        for pruned in ["entries/.quarantine", "entries/.symvault", "entries/.oauth-pending"] {
+        for pruned in [
+            "entries/.quarantine",
+            "entries/.symvault",
+            "entries/.oauth-pending",
+        ] {
             assert!(
                 !listed.iter().any(|member| member == pruned),
                 "{case}: denied directory {pruned} was archived: {listed:?}"
@@ -191,7 +197,10 @@ fn nested_denied_files_never_enter_any_archive() {
             "templates/meeting.age",
             "templates/sub/deep.age",
         ] {
-            assert!(set.contains(kept), "{case}: missing member {kept}: {listed:?}");
+            assert!(
+                set.contains(kept),
+                "{case}: missing member {kept}: {listed:?}"
+            );
         }
         // Every member of the default archive is still on the default
         // allow-list; the switched classes are the documented exception.
@@ -265,7 +274,11 @@ fn the_rollback_copy_still_carries_every_file() {
         &root.path().join("safety.tar.gz"),
         BackupMembers::everything(),
     );
-    for expected in ["config.yaml", ".config-secret-migration.json", "entries/config.yaml"] {
+    for expected in [
+        "config.yaml",
+        ".config-secret-migration.json",
+        "entries/config.yaml",
+    ] {
         assert!(
             listed.iter().any(|member| member == expected),
             "the data-safety copy must carry {expected}: {listed:?}"

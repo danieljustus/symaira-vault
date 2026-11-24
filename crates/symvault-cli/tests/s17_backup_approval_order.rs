@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 
-use backup_commands::{BackupApproval, BackupPlan, BackupReport, BackupOptions};
+use backup_commands::{BackupApproval, BackupOptions, BackupPlan, BackupReport};
 
 const CONFIG: &str = "vault_dir: .\nmcp:\n  perplexity:\n    api_key: canary-value-0042\n";
 const TOKENS: &str = "{\"version\":2,\"tokens\":{\"work\":\"tok-canary-0042\"}}";
@@ -104,11 +104,7 @@ fn archive_path(root: &Path, name: &str) -> std::path::PathBuf {
     root.join(format!("{name}.tar.gz"))
 }
 
-fn run(
-    root: &Path,
-    destination: &Path,
-    approval: &FakeApproval,
-) -> Result<BackupReport, String> {
+fn run(root: &Path, destination: &Path, approval: &FakeApproval) -> Result<BackupReport, String> {
     backup_commands::run(root, destination, true, secrets_options(), approval)
 }
 
@@ -129,9 +125,18 @@ fn a_refused_approval_reads_no_member_content() {
         reads_before,
         "a refused approval read member content"
     );
-    assert!(approval.approved.borrow().is_empty(), "approve was not reached");
-    assert!(!approval.released.borrow().clone(), "a refusal wrote a release row");
-    assert!(!archive_path(temp.path(), "refused").exists(), "a refusal wrote an archive");
+    assert!(
+        approval.approved.borrow().is_empty(),
+        "approve was not reached"
+    );
+    assert!(
+        !approval.released.borrow().clone(),
+        "a refusal wrote a release row"
+    );
+    assert!(
+        !archive_path(temp.path(), "refused").exists(),
+        "a refusal wrote an archive"
+    );
     assert!(
         !std::path::PathBuf::from(format!(
             "{}.manifest.json",
@@ -155,7 +160,11 @@ fn the_plan_binds_the_member_set_without_reading_it() {
         reads_before,
         "plan read member content before the approval"
     );
-    let labels: Vec<&str> = plan.opt_in.iter().map(|member| member.label.as_str()).collect();
+    let labels: Vec<&str> = plan
+        .opt_in
+        .iter()
+        .map(|member| member.label.as_str())
+        .collect();
     assert_eq!(
         labels,
         vec!["config.yaml", "mcp-token.work", "mcp-tokens.json"]
@@ -165,7 +174,10 @@ fn the_plan_binds_the_member_set_without_reading_it() {
         let binding = String::from_utf8(member.binding()).expect("binding is text");
         assert!(binding.starts_with("backup-member-v1|"), "{binding}");
         assert!(binding.contains(&member.label), "{binding}");
-        assert!(!binding.contains("canary"), "the binding carries a value: {binding}");
+        assert!(
+            !binding.contains("canary"),
+            "the binding carries a value: {binding}"
+        );
     }
 }
 
@@ -189,7 +201,10 @@ fn the_members_are_read_once_after_the_grant_and_archived() {
         approval.approved.borrow().clone(),
         vec!["config.yaml", "mcp-token.work", "mcp-tokens.json"]
     );
-    assert!(approval.released.borrow().clone(), "no release row was written");
+    assert!(
+        approval.released.borrow().clone(),
+        "no release row was written"
+    );
     let listed = report.archive.members.join(",");
     for member in ["config.yaml", "mcp-token.work", "mcp-tokens.json"] {
         assert!(listed.contains(member), "{member} missing from {listed}");
@@ -241,17 +256,14 @@ fn a_member_that_changes_after_the_snapshot_aborts_and_leaves_no_archive() {
 
     // The bytes were captured; now the file changes before the archive is
     // written. The archive must not appear at all.
-    fs::write(vault_dir.join("mcp-token.work"), "tok-rotated-after-snapshot\n")
-        .expect("rotate token");
-    let error = backup_commands::execute(
-        &vault_dir,
-        &destination,
-        true,
-        &plan,
-        &snapshot,
-        Vec::new(),
+    fs::write(
+        vault_dir.join("mcp-token.work"),
+        "tok-rotated-after-snapshot\n",
     )
-    .expect_err("the write must abort");
+    .expect("rotate token");
+    let error =
+        backup_commands::execute(&vault_dir, &destination, true, &plan, &snapshot, Vec::new())
+            .expect_err("the write must abort");
     assert!(error.contains("changed after the approval"), "{error}");
     assert!(!archive.exists(), "a drifted backup left an archive");
     assert!(!manifest.exists(), "a drifted backup left a manifest");
@@ -293,7 +305,13 @@ fn a_plaintext_secret_config_is_refused_after_the_grant_without_an_archive() {
     .expect_err("a plaintext secret config must be refused");
     assert!(error.contains("config_has_secrets"), "{error}");
     assert!(error.contains("mcp.perplexity.api_key"), "{error}");
-    assert!(!error.contains("canary-value-0042"), "the refusal leaked a value: {error}");
+    assert!(
+        !error.contains("canary-value-0042"),
+        "the refusal leaked a value: {error}"
+    );
     assert!(!archive_path(temp.path(), "plaintext").exists());
-    assert!(!approval.released.borrow().clone(), "a refusal wrote a release row");
+    assert!(
+        !approval.released.borrow().clone(),
+        "a refusal wrote a release row"
+    );
 }

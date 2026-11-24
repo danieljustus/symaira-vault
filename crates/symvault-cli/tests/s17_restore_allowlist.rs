@@ -85,12 +85,12 @@ fn archive(destination: &Path, members: &[Member]) {
         });
         header.set_entry_type(member.kind);
         let name = member.name.as_bytes();
-        assert!(name.len() <= 100, "test member name too long: {}", member.name);
-        header
-            .as_gnu_mut()
-            .expect("a GNU header")
-            .name[..name.len()]
-            .copy_from_slice(name);
+        assert!(
+            name.len() <= 100,
+            "test member name too long: {}",
+            member.name
+        );
+        header.as_gnu_mut().expect("a GNU header").name[..name.len()].copy_from_slice(name);
         header.set_cksum();
         builder
             .append(&header, member.bytes)
@@ -141,12 +141,9 @@ fn collect(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
 
 fn assert_refused(root: &Path, vault: &Path, archive: &Path) -> String {
     let before = tree(root);
-    let error = backup_commands::restore_backup(
-        vault,
-        archive,
-        backup_commands::RestoreOptions::default(),
-    )
-    .expect_err("a crafted archive must be refused");
+    let error =
+        backup_commands::restore_backup(vault, archive, backup_commands::RestoreOptions::default())
+            .expect_err("a crafted archive must be refused");
     assert_eq!(
         before,
         tree(root),
@@ -179,7 +176,10 @@ fn every_denied_state_member_refuses_the_whole_archive_and_writes_nothing() {
         (".oauth-pending/flow.json", "oauth-pending"),
         (".quarantine/config.yaml", "quarantine"),
         (".symvault/device-sessions.json", "symvault-state"),
-        ("versions/.config-secret-migration.json", "migration-journal"),
+        (
+            "versions/.config-secret-migration.json",
+            "migration-journal",
+        ),
         ("entries/.reencrypt.journal", "reencrypt-journal"),
         ("entries/.quarantine/item.age", "quarantine"),
     ];
@@ -229,15 +229,15 @@ fn an_unknown_root_member_refuses_the_archive() {
         ],
     );
     let error = assert_refused(&root, &vault, &crafted);
-    assert!(
-        error.contains("  - evil.sh: not vault content"),
-        "{error}"
-    );
+    assert!(error.contains("  - evil.sh: not vault content"), "{error}");
     assert!(
         error.contains("  - nested/inner.age: not vault content"),
         "an archive member outside the allow-list is not reported: {error}"
     );
-    assert!(!root.join("evil.sh").exists(), "the archive escaped the vault");
+    assert!(
+        !root.join("evil.sh").exists(),
+        "the archive escaped the vault"
+    );
 }
 
 /// The last duplicate used to win; now the archive is refused.
@@ -255,10 +255,7 @@ fn duplicate_members_are_refused() {
         ],
     );
     let error = assert_refused(&root, &vault, &crafted);
-    assert!(
-        error.contains("duplicate member: identity.age"),
-        "{error}"
-    );
+    assert!(error.contains("duplicate member: identity.age"), "{error}");
     assert_eq!(
         fs::read(vault.join("identity.age")).expect("identity"),
         b"local-identity"
@@ -271,13 +268,48 @@ fn duplicate_members_are_refused() {
 fn traversal_absolute_and_special_entries_are_refused_before_the_first_write() {
     let root = test_temp_root::TempRoot::existing("symvault-s17-c1-types-");
     for (case, name, kind, expected) in [
-        ("traversal", "../escaped", EntryType::Regular, "path traversal"),
-        ("absolute", "/abs/escaped", EntryType::Regular, "absolute path"),
-        ("dotdot", "entries/../escaped", EntryType::Regular, "path traversal"),
-        ("symlink", "entries/link.age", EntryType::Symlink, "unsupported archive entry type"),
-        ("hardlink", "entries/hard.age", EntryType::Link, "unsupported archive entry type"),
-        ("device", "entries/dev", EntryType::Block, "unsupported archive entry type"),
-        ("fifo", "entries/fifo", EntryType::Fifo, "unsupported archive entry type"),
+        (
+            "traversal",
+            "../escaped",
+            EntryType::Regular,
+            "path traversal",
+        ),
+        (
+            "absolute",
+            "/abs/escaped",
+            EntryType::Regular,
+            "absolute path",
+        ),
+        (
+            "dotdot",
+            "entries/../escaped",
+            EntryType::Regular,
+            "path traversal",
+        ),
+        (
+            "symlink",
+            "entries/link.age",
+            EntryType::Symlink,
+            "unsupported archive entry type",
+        ),
+        (
+            "hardlink",
+            "entries/hard.age",
+            EntryType::Link,
+            "unsupported archive entry type",
+        ),
+        (
+            "device",
+            "entries/dev",
+            EntryType::Block,
+            "unsupported archive entry type",
+        ),
+        (
+            "fifo",
+            "entries/fifo",
+            EntryType::Fifo,
+            "unsupported archive entry type",
+        ),
     ] {
         let vault = seeded_target(&root.join(case));
         let crafted = root.join(format!("{case}.tar.gz"));
@@ -309,7 +341,11 @@ fn traversal_absolute_and_special_entries_are_refused_before_the_first_write() {
             "{case}: expected {expected:?} in {error}"
         );
         assert_eq!(before, tree(&root), "{case}: the refused restore wrote");
-        assert!(!vault.join("identity.age").exists() || fs::read(vault.join("identity.age")).expect("identity") == b"local-identity", "{case}");
+        assert!(
+            !vault.join("identity.age").exists()
+                || fs::read(vault.join("identity.age")).expect("identity") == b"local-identity",
+            "{case}"
+        );
     }
 }
 

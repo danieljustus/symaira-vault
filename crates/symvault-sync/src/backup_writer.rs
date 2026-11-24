@@ -553,7 +553,9 @@ fn create_backup_collecting(
                 .keys()
                 .find(|label| !walk.used.contains(**label))
                 .map(|label| format!("member {label} disappeared after the approval"));
-            outcome.and_then(|()| missing.map_or(Ok(()), Err)).map(|()| walk.written)
+            outcome
+                .and_then(|()| missing.map_or(Ok(()), Err))
+                .map(|()| walk.written)
         }
     };
     // Go's deferred closers: the footer only when no entry is left unfinished,

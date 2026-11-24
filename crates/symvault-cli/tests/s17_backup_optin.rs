@@ -628,4 +628,3 @@ fn restore_with_config_alone_leaves_the_token_store_alone() {
         stderr_of(&restore)
     );
 }
-

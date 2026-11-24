@@ -442,9 +442,10 @@ pub fn secret_bearing_config_keys(bytes: &[u8]) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DENY_GITIGNORE_LINES, DenyClass, deny_class, is_agent_token_store, is_commit_allowed,
-        is_config_document, is_conflict_copy_name, is_denied, quarantine_relative,
-        refuses_incoming_change, secret_bearing_config_keys, strip_quarantine,
+        DENY_GITIGNORE_LINES, DenyClass, deny_class, deny_class_any_component,
+        is_agent_token_store, is_commit_allowed, is_config_document, is_conflict_copy_name,
+        is_denied, quarantine_relative, refuses_incoming_change, secret_bearing_config_keys,
+        strip_quarantine,
     };
 
     /// The two classes a backup can add opt-in (slice S17) must be the deny-list
@@ -658,7 +659,10 @@ mod tests {
                 "config.yaml.pre-migration.rollback",
                 DenyClass::ConfigPreMigration,
             ),
-            ("versions/.config-secret-migration.json", DenyClass::MigrationJournal),
+            (
+                "versions/.config-secret-migration.json",
+                DenyClass::MigrationJournal,
+            ),
             ("config.yaml.pre-migration", DenyClass::ConfigPreMigration),
             (".hk-migration.json", DenyClass::MigrationJournal),
             (".reencrypt.journal", DenyClass::ReencryptJournal),
@@ -673,7 +677,10 @@ mod tests {
             (".oauth-pending/flow.json", DenyClass::OAuthPending),
             (".quarantine/config.yaml", DenyClass::Quarantine),
             (".git/config", DenyClass::GitDirectory),
-            ("entries/.symvault/device-sessions.json", DenyClass::SymvaultState),
+            (
+                "entries/.symvault/device-sessions.json",
+                DenyClass::SymvaultState,
+            ),
             ("templates/.quarantine/item.age", DenyClass::Quarantine),
         ] {
             assert_eq!(deny_class(path), Some(expected), "{path}");
