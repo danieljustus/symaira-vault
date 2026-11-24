@@ -162,7 +162,7 @@ fn prepare_payment_replays_go_fixture() {
         let root = tempdir().expect("synthetic disposable vault");
         fs::write(
             root.path().join("config.yaml"),
-            "vault:\n  format_version: 1\n",
+            "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
         )
         .unwrap();
         fs::write(

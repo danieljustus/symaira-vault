@@ -7,7 +7,8 @@ This document provides comprehensive API documentation for the Symaira Vault Mod
 1. [Overview](#overview)
 2. [Authentication](#authentication)
 3. [Transport Modes](#transport-modes)
-4. [Tool Reference](#tool-reference)
+4. [Value Approval](#value-approval)
+5. [Tool Reference](#tool-reference)
 5. [Error Handling](#error-handling)
 6. [Rate Limiting](#rate-limiting)
 7. [Agent Configuration](#agent-configuration)
@@ -360,6 +361,63 @@ detected client configuration without printing the raw token.
 ```bash
 symvault agent token new <agent-name> --tools list_entries,get_entry --ttl 24h
 ```
+
+---
+
+## Value Approval
+
+Every MCP tool that can put a vault value, a one-time code, a credential or an
+access grant into a response, a child process, the clipboard or a third-party
+request goes through `ValueGate::require` **once per call**, before anything is
+decrypted (`crates/symvault-mcp/src/value_gate.rs`). The gate is configured per
+vault in `config.yaml`:
+
+```yaml
+security:
+  value_approval: required      # required | off; absent = required on macOS, off on Linux
+  approval_fallback: device_password
+```
+
+* `required` asks at this Mac (Touch ID, or the account password when the vault
+  allows that fallback) for each call. There is no remember button and no
+  timeout beyond the prompt deadline.
+* `off` is the documented **agent-vault** state: no prompt, and the capability
+  records `ApprovalMethod::None`. Unattended agents that must read values use a
+  vault with `off`; the gate still runs, so a value read is still attributable.
+* An MCP process cannot use `passphrase_tty` and cannot enable `touchid`: the
+  first is a direct-CLI method, the second is refused over MCP so that an agent
+  cannot point unlock at a keychain item it cannot see.
+* A `CI`, `GITHUB_ACTIONS` or `HEADLESS` process never prompts: a `required`
+  vault answers `approval_unavailable` instead.
+
+| Tool | Operation |
+|---|---|
+| `get_entry_value` | `reveal` |
+| `fetch` | `fetch` |
+| `generate_totp` | `totp` |
+| `copy_to_clipboard` | `copy` |
+| `autotype` | `autotype` |
+| `secret_unseal` | `secret_unseal` |
+| `find_entries`, `search` | `search_values` (bulk over every in-scope entry) |
+| `run_command`, `execute_with_secret` | `run` |
+| `execute_api_request`, `perplexity_search`, `perplexity_ask` | `third_party_send` |
+| `prepare_payment` | `payment` |
+| `approve_share` | `access_grant` |
+| `set_auth_method` | `auth_change` |
+
+`get_entry`, `get_entry_metadata`, `list_entries` and every other metadata tool
+are ungated and value-free (design §5.10): they never materialise a field
+value, and `has_value` does not exist on any surface.
+
+### Locked server (`--allow-locked`)
+
+`symvault mcp --stdio --allow-locked` starts a read-only server when the vault
+is locked, so an agent gets an answer instead of no server at all. The mode is
+explicit, stdio-only, and has no value path: `tools/list` returns the ordinary
+catalog, and **every** `tools/call` — including every tool in the table above —
+is answered with `-32603` and `vault locked: run 'symvault unlock' first`. No
+runtime is constructed, so nothing prompts, nothing decrypts and no plaintext
+is produced. Without the flag a locked vault exits 4 before the first frame.
 
 ---
 

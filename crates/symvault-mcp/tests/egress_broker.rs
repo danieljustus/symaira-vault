@@ -44,7 +44,11 @@ fn fixture_options() -> EgressOptions {
 fn vault(root: &std::path::Path) -> (symvault_crypto::Identity, Store) {
     fs::create_dir(root.join("entries")).unwrap();
     fs::create_dir(root.join("templates")).unwrap();
-    fs::write(root.join("config.yaml"), "vault:\n  format_version: 2\n").unwrap();
+    fs::write(
+        root.join("config.yaml"),
+        "vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+    )
+    .unwrap();
     fs::write(root.join("identity.age"), b"test layout marker").unwrap();
     let identity = symvault_crypto::generate_identity();
     let store = Store::open(

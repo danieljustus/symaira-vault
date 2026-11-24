@@ -26,6 +26,24 @@ use symvault_store::{Entry, EntryMetadata, Store};
 const FIXTURE_DARWIN: &str = include_str!("../../../testdata/port/mcp/authz-matrix.json");
 const FIXTURE_LINUX: &str = include_str!("../../../testdata/port/mcp/authz-matrix-linux.json");
 
+/// Adds the documented gate-off `security` block to a recorded `config_yaml`
+/// (see the call site for the projection rationale). Parses the recording
+/// rather than appending text so a recording that ever grows its own
+/// `security` block is merged, not duplicated; a config that does not parse
+/// is passed through verbatim and fails at `Config::load` as before.
+fn project_gate_off(config_yaml: &str) -> String {
+    let Ok(mut config) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(config_yaml) else {
+        return config_yaml.to_owned();
+    };
+    let Some(target) = config.as_mapping_mut() else {
+        return config_yaml.to_owned();
+    };
+    let security: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str("value_approval: off").expect("static gate-off mapping");
+    target.insert("security".into(), security);
+    serde_yaml_ng::to_string(&config).expect("re-serialize projected config")
+}
+
 /// Selects the Go recording for a Rust `std::env::consts::OS` value. Returns the
 /// Go spelling of the OS (the fixture's `oracle.compiler.goos`) and the fixture
 /// text. An OS without a recording is an error, never a fallback to another
@@ -322,6 +340,19 @@ fn replay(goos: &str, fixture_text: &str) {
             .as_str()
             .unwrap()
             .replace("__HOME__", home.to_str().unwrap());
+        // Documented projection (ADR 0044): the recording's `config_yaml` is
+        // the pre-gate Go product's configuration. The V1 vault it is
+        // replayed against is a gate-off fixture vault (design §8.1) — the
+        // recorded bytes stay untouched in the frozen fixture, and the
+        // `security.value_approval: off` block added here is the documented
+        // agent-vault configuration (design §5.7) that preserves the
+        // recorded handler behaviour. Without it, the default (gate
+        // `required`) vault would answer every gated tool call with
+        // `approval_unavailable` in the headless test environment instead of
+        // the recorded response — the gate's own behaviour is pinned by
+        // `symvault-mcp`'s T-M matrix (`tests/value_gate_matrix.rs`), not by
+        // this authorization matrix.
+        let config_yaml = project_gate_off(&config_yaml);
         fs::write(root.join("config.yaml"), &config_yaml).unwrap();
         fs::write(root.join("identity.age"), b"synthetic identity marker").unwrap();
         fs::create_dir(root.join("entries")).unwrap();

@@ -941,8 +941,16 @@ fn run_source_bound_api_template_fixture(before_setup: impl FnOnce()) {
             }).collect::<Vec<_>>().join("\n") + "\n"
         }).unwrap_or_else(|| format!("base_url: http://{address}\nauth_type: bearer\nentry_ref: api-fixture\nallowed_endpoints:\n  - /v1/*\nallowed_methods:\n  - GET\nallow_private: true\n"));
         fs::write(root.join("templates/fixture.yaml"), template).expect("write API template");
-        fs::write(root.join("config.yaml"), "vault:\n  format_version: 2\n")
-            .expect("write synthetic vault config");
+        // The replay vault is a documented gate-off fixture (design §8.1,
+        // ADR 0044 row 4): the recording pins the handler's observable
+        // behaviour, which a gate-off vault preserves byte for byte, and a
+        // default (gate-required) vault would refuse every call with
+        // `approval_unavailable` under the headless test environment.
+        fs::write(
+            root.join("config.yaml"),
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+        )
+        .expect("write synthetic vault config");
         fs::write(root.join("identity.age"), b"synthetic identity marker")
             .expect("write synthetic identity marker");
         fs::create_dir(root.join("entries")).expect("create synthetic entry directory");

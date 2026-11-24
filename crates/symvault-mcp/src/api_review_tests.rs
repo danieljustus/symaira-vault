@@ -461,7 +461,7 @@ fn review_assert_substitution_echo_with_bytes(
     fs::create_dir_all(root.path().join("entries")).unwrap();
     fs::write(
         root.path().join("config.yaml"),
-        b"vault:\n  format_version: 2\n",
+        b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
     )
     .unwrap();
     fs::write(root.path().join("identity.age"), b"fixture marker").unwrap();
@@ -605,7 +605,7 @@ fn api_review_entry_policy_matches_corrected_go_observations() {
         );
         fs::create_dir_all(root.path().join("entries")).unwrap();
         fs::create_dir_all(root.path().join("templates")).unwrap();
-        fs::write(root.path().join("config.yaml"), b"vault:\n  format_version: 2\n").unwrap();
+        fs::write(root.path().join("config.yaml"), b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n").unwrap();
         fs::write(root.path().join("identity.age"), b"fixture marker").unwrap();
         let identity = symvault_crypto::generate_identity();
         let store = Store::open(symvault_store::data_safety::test_support_pre_marked(root.path()), &identity).unwrap();

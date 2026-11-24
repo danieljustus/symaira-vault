@@ -325,7 +325,7 @@ fn synthetic_vault() -> (
     let root = tempdir().expect("synthetic vault tempdir");
     fs::write(
         root.path().join("config.yaml"),
-        "vault:\n  format_version: 1\n",
+        "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
     )
     .expect("write vault config");
     fs::write(root.path().join("identity.age"), b"fixture identity marker")

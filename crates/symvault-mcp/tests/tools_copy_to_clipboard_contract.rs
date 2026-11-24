@@ -112,7 +112,7 @@ fn copy_to_clipboard_replays_source_bound_go_dispatcher() {
         let root = tempdir().expect("synthetic disposable vault");
         fs::write(
             root.path().join("config.yaml"),
-            "vault:\n  format_version: 1\n",
+            "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
         )
         .expect("write synthetic config");
         fs::write(
@@ -368,7 +368,7 @@ fn copy_to_clipboard_signal_clears_active_timer_and_continues() {
         let root = tempdir().expect("synthetic disposable vault");
         fs::write(
             root.path().join("config.yaml"),
-            "vault:\n  format_version: 1\n",
+            "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
         )
         .expect("write synthetic config");
         fs::write(

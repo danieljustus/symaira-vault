@@ -127,7 +127,7 @@ fn secure_input_contract_replays_source_bound_go_handlers() {
         let root = tempdir().expect("synthetic disposable vault");
         fs::write(
             root.path().join("config.yaml"),
-            "vault:\n  format_version: 1\n",
+            "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
         )
         .expect("write synthetic config");
         fs::write(
@@ -319,7 +319,7 @@ fn secure_input_signal_cancel_maps_to_go_context_canceled_without_storing() {
         let root = tempdir().expect("synthetic disposable vault");
         fs::write(
             root.path().join("config.yaml"),
-            "vault:\n  format_version: 1\n",
+            "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
         )
         .expect("write synthetic config");
         fs::write(

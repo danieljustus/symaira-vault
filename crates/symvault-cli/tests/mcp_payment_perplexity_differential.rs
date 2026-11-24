@@ -158,6 +158,22 @@ fn prepare_vault(
         target.insert(key.clone(), value.clone());
     }
     target.insert("defaultAgent".into(), "deny".into());
+    // The replay vault is a documented gate-off fixture (design §8.1, ADR
+    // 0044 row 4): the Go recording pins the handler's observable behaviour,
+    // which a gate-off vault preserves byte for byte, and the default
+    // (gate-required) vault would answer every gated call with
+    // `approval_unavailable` in the headless test environment instead.
+    target.insert(
+        "security".into(),
+        serde_yaml_ng::Value::Mapping(
+            [(
+                serde_yaml_ng::Value::String("value_approval".into()),
+                serde_yaml_ng::Value::String("off".into()),
+            )]
+            .into_iter()
+            .collect(),
+        ),
+    );
     fs::write(&config_path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
 }
 

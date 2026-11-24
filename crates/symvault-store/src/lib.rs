@@ -117,6 +117,11 @@ pub enum StoreError {
     InvalidEntryPath(String),
     #[error("entry ciphertext is invalid: {0}")]
     Decryption(String),
+    /// The entry no longer holds the bytes the person approved (design §5.6):
+    /// the ciphertext changed between the manifest hash and the release, so
+    /// nothing is decrypted.
+    #[error("entry changed while the approval was pending: {0}")]
+    ApprovedEntryChanged(String),
     #[error("{0}")]
     SearchIndex(String),
     #[error("search index build produced no entries")]
@@ -645,6 +650,26 @@ impl ReadSession<'_> {
         let entry = self.get(path)?;
         Ok(metadata_view_of(entry, path))
     }
+
+    /// Decrypts one entry only from the ciphertext an approval bound (design
+    /// §5.6, §5.10), charging this session's shared read allowance — the
+    /// released counterpart of [`ReadSession::get`], so one operation that
+    /// resolves many references cannot exceed the batch budget by splitting
+    /// its reads.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::release`], plus [`StoreError::ResourceLimit`] when the
+    /// session's shared allowance is exhausted.
+    pub fn release(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+        path: &str,
+    ) -> Result<Entry, StoreError> {
+        self.batch.consume(0)?;
+        self.store
+            .release_with_batch(call, path, self.identity, &self.batch)
+    }
 }
 
 impl StoreError {
@@ -1106,6 +1131,87 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Decrypts one entry **only** from the ciphertext an approval bound
+    /// (design §5.6, §5.10).
+    ///
+    /// This is the one value-bearing read a caller may perform after
+    /// `ValueGate::require`: the entry's current bytes are compared against the
+    /// version token of `call` before anything is decrypted, and the decryption
+    /// runs on exactly those compared bytes. A changed or unapproved path is
+    /// [`StoreError::ApprovedEntryChanged`] with no plaintext, so a release site
+    /// cannot turn an approval into a read of different content.
+    ///
+    /// The read runs under its own fresh read allowance; a caller that resolves
+    /// several references for one operation shares one allowance through
+    /// [`Store::read_session`] and [`ReadSession::release`] instead, so one
+    /// call cannot exceed the batch budget by splitting its reads.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::ApprovedEntryChanged`] when the path is not in the call's
+    /// manifest or its ciphertext moved; [`StoreError::EntryNotFound`] when no
+    /// candidate exists; the read/decrypt errors of [`Self::get`].
+    pub fn release(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<Entry, StoreError> {
+        let batch = read_admission::Batch::default();
+        self.release_with_batch(call, path, identity, &batch)
+    }
+
+    /// [`Store::release`] under a caller-owned read allowance: one tool call
+    /// that resolves many references shares one batch, exactly as a
+    /// [`ReadSession`] shares one across its reads.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::release`], plus [`StoreError::ResourceLimit`] when the
+    /// shared allowance is exhausted before this read.
+    pub(crate) fn release_with_batch(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+        path: &str,
+        identity: &Identity,
+        batch: &read_admission::Batch,
+    ) -> Result<Entry, StoreError> {
+        let approved = call
+            .version_of(path)
+            .ok_or_else(|| StoreError::ApprovedEntryChanged(path.to_owned()))?;
+        validate_entry_path(path)?;
+        for candidate in self.candidates_for(path, identity)? {
+            if self.regular_exists_path(&candidate.path)? {
+                let _lease = read_admission::acquire()?;
+                batch.consume(0)?;
+                let mut raw = self.read_candidate_bytes(&candidate, Some(batch))?;
+                if symvault_core::gate::VersionToken::from_ciphertext(&raw) != approved {
+                    raw.zeroize();
+                    return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
+                }
+                let decrypted =
+                    symvault_crypto::decrypt_bounded(&raw, identity, MAX_ENTRY_PLAINTEXT_BYTES_V1);
+                raw.zeroize();
+                let mut plaintext = match decrypted {
+                    Ok(plaintext) => plaintext,
+                    Err(error) if error.class() == symvault_crypto::FailureClass::SizeLimit => {
+                        return Err(StoreError::Limit {
+                            path: candidate.path.clone(),
+                            limit: MAX_ENTRY_PLAINTEXT_BYTES_V1,
+                        });
+                    }
+                    Err(error) => return Err(StoreError::Decryption(error.to_string())),
+                };
+                let result =
+                    entry_budget::validate_with_batch(&plaintext, &candidate.logical, Some(batch))
+                        .and_then(|()| decode_entry_plaintext(&plaintext, &candidate.logical));
+                plaintext.zeroize();
+                return result;
+            }
+        }
+        Err(StoreError::EntryNotFound(path.to_owned()))
     }
 
     /// Writes a new encrypted entry to the current `entries/` layout using

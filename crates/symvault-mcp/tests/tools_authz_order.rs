@@ -38,7 +38,7 @@ fn fixture(config: ReadOnlyRuntimeConfig, with_autotype: bool) -> Fixture {
     let root = tempdir().unwrap();
     fs::write(
         root.path().join("config.yaml"),
-        "vault:\n  format_version: 1\n",
+        "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
     )
     .unwrap();
     fs::write(root.path().join("identity.age"), b"fixture identity").unwrap();

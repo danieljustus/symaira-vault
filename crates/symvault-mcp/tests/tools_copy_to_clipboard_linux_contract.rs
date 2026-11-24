@@ -294,7 +294,7 @@ fn copy_to_clipboard_matches_go_linux_command_clipboard() {
         let vault = tempdir().expect("synthetic disposable vault");
         fs::write(
             vault.path().join("config.yaml"),
-            "vault:\n  format_version: 1\n",
+            "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
         )
         .unwrap();
         fs::write(

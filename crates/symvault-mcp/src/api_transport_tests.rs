@@ -197,7 +197,7 @@ fn stopping_egress_during_dns_joins_workers_and_releases_socket() {
         std::fs::create_dir(root.path().join("templates")).unwrap();
         std::fs::write(
             root.path().join("config.yaml"),
-            "vault:\n  format_version: 2\n",
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .unwrap();
         std::fs::write(root.path().join("identity.age"), b"test layout marker").unwrap();

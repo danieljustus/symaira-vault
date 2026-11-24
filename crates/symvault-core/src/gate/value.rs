@@ -521,6 +521,16 @@ impl ValueGate {
     pub fn release(&self, call: &ApprovedCall) -> Result<(), GateError> {
         call.record_release(self.audit.as_ref())
     }
+
+    /// Whether this gate's policy requires an approval for a value operation.
+    ///
+    /// A caller uses this to keep a refusal that must precede any prompt (for
+    /// example a `deny` approval profile) ahead of the gate itself (design
+    /// §5.4 step 3).
+    #[must_use]
+    pub fn requires_approval(&self) -> bool {
+        self.policy.requires_approval()
+    }
 }
 
 #[cfg(test)]
