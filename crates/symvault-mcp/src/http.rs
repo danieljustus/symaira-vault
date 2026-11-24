@@ -415,12 +415,22 @@ pub fn load_tls_server_config(
         .map_err(|error| format!("configure TLS server identity: {error}"))
 }
 
-/// OAuth consent result; daemon mode can request browser-based confirmation.
+/// What a consent hook may answer (design §5.12.2, §5.12.4).
+///
+/// There is deliberately no `Approved` variant: only the OS approval of
+/// `ValueGate::require(oauth_grant, …)` may issue a grant, and it lands with
+/// slice S19. A hook can deny, or ask for the browser flow, and nothing more —
+/// so a caller, a TTY answer or a script cannot authorize an authorization
+/// code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OAuthConsentDecision {
-    Approved,
     Denied,
-    Browser,
+    Pending,
+    /// Test-only stand-in for the S19 approval route: it lets the token,
+    /// refresh and PKCE tests keep a code to redeem. It does not exist in a
+    /// release build, so no consent hook can authorize a grant there.
+    #[cfg(test)]
+    Approved,
 }
 
 #[derive(Clone)]
@@ -589,18 +599,16 @@ where
 /// approves only after that verifier accepts the submitted vault passphrase.
 /// Approval grants the agent's full tool scope, which the consent callback
 /// should state clearly.
-pub fn serve_loopback_with_oauth<F, C, V>(
+pub fn serve_loopback_with_oauth<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
     handler_for_agent: F,
     oauth_agent_name: impl Into<String>,
     consent: C,
-    verify_passphrase: V,
 ) -> Result<(), std::io::Error>
 where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
-    V: Fn(&str) -> bool + Send + Sync + 'static,
 {
     let root = registry_path
         .as_ref()
@@ -615,7 +623,6 @@ where
             root,
             oauth_agent_name.into(),
             Box::new(consent),
-            Box::new(verify_passphrase),
         )),
         None,
         None,
@@ -624,19 +631,17 @@ where
 
 /// Serves MCP and OAuth HTTP over TLS. TLS permits a non-loopback listener;
 /// cleartext entry points retain their loopback-only restriction.
-pub fn serve_with_tls_and_oauth<F, C, V>(
+pub fn serve_with_tls_and_oauth<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
     handler_for_agent: F,
     oauth_agent_name: impl Into<String>,
     consent: C,
-    verify_passphrase: V,
     tls: Arc<ServerConfig>,
 ) -> Result<(), std::io::Error>
 where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
-    V: Fn(&str) -> bool + Send + Sync + 'static,
 {
     let root = registry_path
         .as_ref()
@@ -651,7 +656,6 @@ where
             root,
             oauth_agent_name.into(),
             Box::new(consent),
-            Box::new(verify_passphrase),
         )),
         Some(tls),
         None,
@@ -661,19 +665,17 @@ where
 /// Serves the local approval CLI API beside MCP and OAuth over loopback TLS.
 /// The queue is shared with the caller's agent runtimes; `secret` is the
 /// vault-directory ownership key used for the Go-compatible HMAC proof.
-pub fn serve_loopback_with_oauth_and_approval<F, C, V>(
+pub fn serve_loopback_with_oauth_and_approval<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
     handler_for_agent: F,
     oauth_agent_name: impl Into<String>,
     consent: C,
-    verify_passphrase: V,
     local_approval_api: LocalApprovalApi,
 ) -> Result<(), std::io::Error>
 where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
-    V: Fn(&str) -> bool + Send + Sync + 'static,
 {
     serve_loopback_with_oauth_and_approval_ttls(
         listener,
@@ -681,7 +683,6 @@ where
         handler_for_agent,
         oauth_agent_name,
         consent,
-        verify_passphrase,
         local_approval_api,
         OAuthTokenTtls::default(),
     )
@@ -760,13 +761,12 @@ impl HttpServerOptions {
 /// Cleartext retains the loopback restriction; TLS client verification stays
 /// in the supplied server config. This entry point preserves the older APIs.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_with_oauth_and_approval_options<F, C, V>(
+pub fn serve_with_oauth_and_approval_options<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
     handler_for_agent: F,
     oauth_agent_name: impl Into<String>,
     consent: C,
-    verify_passphrase: V,
     tls: Option<Arc<ServerConfig>>,
     local_approval_api: LocalApprovalApi,
     options: HttpServerOptions,
@@ -774,7 +774,6 @@ pub fn serve_with_oauth_and_approval_options<F, C, V>(
 where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
-    V: Fn(&str) -> bool + Send + Sync + 'static,
 {
     serve_with_oauth_and_approval_options_until(
         listener,
@@ -782,7 +781,6 @@ where
         handler_for_agent,
         oauth_agent_name,
         consent,
-        verify_passphrase,
         tls,
         local_approval_api,
         options,
@@ -795,13 +793,12 @@ where
 /// in flight finish and force-closes what remains at its deadline; the call
 /// returns once every worker has finished.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_with_oauth_and_approval_options_until<F, C, V>(
+pub fn serve_with_oauth_and_approval_options_until<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
     handler_for_agent: F,
     oauth_agent_name: impl Into<String>,
     consent: C,
-    verify_passphrase: V,
     tls: Option<Arc<ServerConfig>>,
     local_approval_api: LocalApprovalApi,
     options: HttpServerOptions,
@@ -810,7 +807,6 @@ pub fn serve_with_oauth_and_approval_options_until<F, C, V>(
 where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
-    V: Fn(&str) -> bool + Send + Sync + 'static,
 {
     let timeouts = options.timeouts()?;
     let rate_limiter =
@@ -825,13 +821,8 @@ where
         registry_path.as_ref(),
         handler_for_agent,
         Some(
-            crate::oauth::OAuthState::new(
-                root,
-                oauth_agent_name.into(),
-                Box::new(consent),
-                Box::new(verify_passphrase),
-            )
-            .with_token_ttls(options.token_ttls)?,
+            crate::oauth::OAuthState::new(root, oauth_agent_name.into(), Box::new(consent))
+                .with_token_ttls(options.token_ttls)?,
         ),
         tls,
         Some(Arc::new(local_approval_api)),
@@ -843,20 +834,18 @@ where
 
 /// Loopback MCP/OAuth/approval with explicit bounded token lifetimes.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_loopback_with_oauth_and_approval_ttls<F, C, V>(
+pub fn serve_loopback_with_oauth_and_approval_ttls<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
     handler_for_agent: F,
     oauth_agent_name: impl Into<String>,
     consent: C,
-    verify_passphrase: V,
     local_approval_api: LocalApprovalApi,
     token_ttls: OAuthTokenTtls,
 ) -> Result<(), std::io::Error>
 where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
-    V: Fn(&str) -> bool + Send + Sync + 'static,
 {
     let root = registry_path
         .as_ref()
@@ -868,13 +857,8 @@ where
         registry_path.as_ref(),
         handler_for_agent,
         Some(
-            crate::oauth::OAuthState::new(
-                root,
-                oauth_agent_name.into(),
-                Box::new(consent),
-                Box::new(verify_passphrase),
-            )
-            .with_token_ttls(token_ttls)?,
+            crate::oauth::OAuthState::new(root, oauth_agent_name.into(), Box::new(consent))
+                .with_token_ttls(token_ttls)?,
         ),
         None,
         Some(Arc::new(local_approval_api)),
@@ -883,20 +867,18 @@ where
 
 /// Serves MCP, OAuth, and the local approval CLI API over TLS.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_with_tls_oauth_and_approval<F, C, V>(
+pub fn serve_with_tls_oauth_and_approval<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
     handler_for_agent: F,
     oauth_agent_name: impl Into<String>,
     consent: C,
-    verify_passphrase: V,
     tls: Arc<ServerConfig>,
     local_approval_api: LocalApprovalApi,
 ) -> Result<(), std::io::Error>
 where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
-    V: Fn(&str) -> bool + Send + Sync + 'static,
 {
     serve_with_tls_oauth_and_approval_ttls(
         listener,
@@ -904,7 +886,6 @@ where
         handler_for_agent,
         oauth_agent_name,
         consent,
-        verify_passphrase,
         tls,
         local_approval_api,
         OAuthTokenTtls::default(),
@@ -913,13 +894,12 @@ where
 
 /// TLS MCP/OAuth/approval with explicit bounded token lifetimes.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_with_tls_oauth_and_approval_ttls<F, C, V>(
+pub fn serve_with_tls_oauth_and_approval_ttls<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
     handler_for_agent: F,
     oauth_agent_name: impl Into<String>,
     consent: C,
-    verify_passphrase: V,
     tls: Arc<ServerConfig>,
     local_approval_api: LocalApprovalApi,
     token_ttls: OAuthTokenTtls,
@@ -927,7 +907,6 @@ pub fn serve_with_tls_oauth_and_approval_ttls<F, C, V>(
 where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
-    V: Fn(&str) -> bool + Send + Sync + 'static,
 {
     let root = registry_path
         .as_ref()
@@ -939,13 +918,8 @@ where
         registry_path.as_ref(),
         handler_for_agent,
         Some(
-            crate::oauth::OAuthState::new(
-                root,
-                oauth_agent_name.into(),
-                Box::new(consent),
-                Box::new(verify_passphrase),
-            )
-            .with_token_ttls(token_ttls)?,
+            crate::oauth::OAuthState::new(root, oauth_agent_name.into(), Box::new(consent))
+                .with_token_ttls(token_ttls)?,
         ),
         Some(tls),
         Some(Arc::new(local_approval_api)),
@@ -4459,7 +4433,6 @@ mod tests {
             dir.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| OAuthConsentDecision::Approved),
-            Box::new(|_| false),
         );
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
@@ -4567,7 +4540,6 @@ mod tests {
                 oauth_root,
                 "default".into(),
                 Box::new(|_, _| OAuthConsentDecision::Denied),
-                Box::new(|_| false),
             );
             serve_connection_shared(
                 stream,
@@ -4843,8 +4815,7 @@ mod tests {
         let oauth_state = crate::oauth::OAuthState::new(
             dir.path().to_path_buf(),
             "default".into(),
-            Box::new(|_, _| OAuthConsentDecision::Browser),
-            Box::new(|_| false),
+            Box::new(|_, _| OAuthConsentDecision::Pending),
         );
         let server_registry = registry_path.clone();
         let server = thread::spawn(move || {
@@ -4881,9 +4852,12 @@ mod tests {
             .split('"')
             .next()
             .expect("flow ID value");
-        assert!(raw_body(&authorize_response).contains("Vault passphrase"));
+        // Design §5.12.4: no passphrase field on the page …
+        assert!(!raw_body(&authorize_response).contains("Vault passphrase"));
+        assert!(!raw_body(&authorize_response).contains("type=\"password\""));
 
-        let form = format!("flow_id={flow_id}&passphrase=wrong");
+        // … and an approve answer issues nothing at all.
+        let form = format!("flow_id={flow_id}&decision=approve&passphrase=wrong");
         let mut confirm_stream = TcpStream::connect(address).expect("connect confirm");
         confirm_stream
             .set_read_timeout(Some(Duration::from_secs(30)))
@@ -4896,9 +4870,10 @@ mod tests {
         )
         .expect("write confirmation request");
         let confirm_response = read_http_response(&mut BufReader::new(confirm_stream));
-        assert_eq!(raw_status(&confirm_response), 200, "{confirm_response}");
-        assert!(raw_body(&confirm_response).contains("Incorrect passphrase"));
+        assert_eq!(raw_status(&confirm_response), 403, "{confirm_response}");
+        assert!(raw_body(&confirm_response).contains("access_denied"));
         assert!(!confirm_response.starts_with("HTTP/1.1 302 Found"));
+        assert!(!raw_body(&confirm_response).contains("code="));
         server.join().expect("server thread");
     }
 
@@ -4944,7 +4919,6 @@ mod tests {
                     OAuthConsentDecision::Denied
                 }
             }),
-            Box::new(|_| false),
         ));
         let shared_state = Arc::clone(&state);
         let server = thread::spawn(move || {

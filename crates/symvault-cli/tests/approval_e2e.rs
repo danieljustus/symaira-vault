@@ -136,7 +136,6 @@ impl Listener {
                 |_agent: &str| Err("no MCP agent in the approval e2e".to_owned()),
                 "oauth",
                 |_client: &str, _redirect: &str| OAuthConsentDecision::Denied,
-                |_passphrase: &str| false,
                 Some(tls),
                 api,
                 HttpServerOptions::default(),

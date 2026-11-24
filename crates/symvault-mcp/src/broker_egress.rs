@@ -51,6 +51,73 @@ const BUILTINS: [&str; 17] = [
     "vercel",
 ];
 
+/// What a broker may do with one credential injection (design §5.8).
+///
+/// The broker is human-started and CLI-only: one approval covers the host and
+/// template set and every credential entry it may inject, for at most 15
+/// minutes, and every injection re-checks the entry it is about to decrypt.
+/// The trait lives here so the CLI can implement it over its `ApprovedCall`
+/// without the MCP crate depending on the CLI.
+pub trait BrokerAuthorization: Send + Sync {
+    /// Re-checks one credential entry immediately before its values are
+    /// decrypted into the upstream request. `ciphertext` is the bytes the
+    /// store holds now.
+    ///
+    /// # Errors
+    ///
+    /// A refusal: the entry changed since the approval, the approval expired,
+    /// or there is no approval at all.
+    fn authorize_injection(&self, path: &str, ciphertext: &[u8]) -> Result<(), BrokerRefusal>;
+
+    /// Records the injection that is about to happen, fail-closed: an error
+    /// aborts the request without injecting anything (design §6.5).
+    ///
+    /// # Errors
+    ///
+    /// The audit trail could not record the injection.
+    fn record_injection(&self, path: &str) -> Result<(), String>;
+}
+
+/// Why one injection was refused (design §5.8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrokerRefusal {
+    /// The credential entry changed after the approval.
+    Drift,
+    /// The 15-minute approval window is over.
+    Expired,
+    /// No approval covers this entry.
+    Unapproved,
+}
+
+impl BrokerRefusal {
+    /// The refusal text the proxy answers with (no value, no path).
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Drift => "credential changed since approval; injection stopped",
+            Self::Expired => "broker approval expired; restart the broker to approve again",
+            Self::Unapproved => "no approval covers this credential",
+        }
+    }
+}
+
+/// The authorization of a broker a caller did not approve: it injects nothing.
+///
+/// It is the default in [`EgressOptions`], so a broker constructed without an
+/// approval cannot inject a credential by accident.
+#[derive(Debug, Default)]
+pub struct DeniedBrokerAuthorization;
+
+impl BrokerAuthorization for DeniedBrokerAuthorization {
+    fn authorize_injection(&self, _: &str, _: &[u8]) -> Result<(), BrokerRefusal> {
+        Err(BrokerRefusal::Unapproved)
+    }
+
+    fn record_injection(&self, _: &str) -> Result<(), String> {
+        Err("no broker approval".into())
+    }
+}
+
 #[derive(Default)]
 pub struct EgressOptions {
     pub strict: bool,
@@ -65,6 +132,10 @@ pub struct EgressOptions {
     pub allow_private: bool,
     /// Adds only a fixture trust root to this runtime, never to installed trust.
     pub upstream_ca_pem: Option<Vec<u8>>,
+    /// The one approval this broker instance runs under. `None` injects
+    /// nothing: the broker is only ever started by the human CLI, which always
+    /// supplies an approval (design §5.8).
+    pub authorization: Option<std::sync::Arc<dyn BrokerAuthorization>>,
 }
 
 /// Borrows the unlocked store/identity until all service work has joined.
@@ -480,6 +551,18 @@ impl<'a> EgressBroker<'a> {
             let Ok(path) = api::api_entry_path(&definition.entry_ref) else {
                 return write_error(transport, 500, "invalid credential entry reference");
             };
+            // Design §5.8: every injection re-checks the credential entry
+            // against the one approval. A changed entry (or an expired
+            // approval) stops the injection instead of re-prompting, and an
+            // unapproved broker injects nothing.
+            let denied = DeniedBrokerAuthorization;
+            let authorization = self.options.authorization.as_deref().unwrap_or(&denied);
+            let Ok(Some(ciphertext)) = self.store.ciphertext(&path, self.identity) else {
+                return write_error(transport, 500, "cannot load credentials for host");
+            };
+            if let Err(refusal) = authorization.authorize_injection(&path, &ciphertext) {
+                return write_error(transport, 403, refusal.message());
+            }
             let Ok(mut entry) = self.store.read_session(self.identity).get(&path) else {
                 return write_error(transport, 500, "cannot load credentials for host");
             };
@@ -569,6 +652,10 @@ impl<'a> EgressBroker<'a> {
                     500,
                     "cannot resolve credentials or substitutions for host",
                 );
+            }
+            // Fail-closed: no audit row, no injection (design §5.8, §6.5).
+            if authorization.record_injection(&path).is_err() {
+                return write_error(transport, 503, "cannot record broker injection");
             }
         }
         strip_hop_headers(&mut request.headers);
@@ -738,6 +825,51 @@ fn load_catalog(root: &Path) -> Result<BTreeMap<String, String>, String> {
         }
     }
     Ok(catalog)
+}
+
+/// The credential entry paths a broker may inject for under one selection
+/// (design §5.8): each selected template's `entry_ref`, deduplicated.
+///
+/// This is what the CLI binds in the single `broker` approval, so a broker
+/// started with `--templates` covers exactly those credentials.
+///
+/// # Errors
+///
+/// The catalog's error text (an unknown template, an ambiguous host, an
+/// unreadable template file).
+pub fn credential_paths(root: &Path, templates: Option<&[String]>) -> Result<Vec<String>, String> {
+    let mut catalog = load_catalog(root)?;
+    if let Some(selected) = templates {
+        restrict_catalog(&mut catalog, selected)?;
+    }
+    let names: BTreeSet<&String> = catalog.values().collect();
+    let mut paths = Vec::new();
+    for name in names {
+        let definition =
+            api::load_api_template_definition(root, name).map_err(|_| "load broker template")?;
+        let path = api::api_entry_path(&definition.entry_ref)?;
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// The template names a broker selection covers (the prompt lists them).
+///
+/// # Errors
+///
+/// As [`credential_paths`].
+pub fn template_names(root: &Path, templates: Option<&[String]>) -> Result<Vec<String>, String> {
+    let mut catalog = load_catalog(root)?;
+    if let Some(selected) = templates {
+        restrict_catalog(&mut catalog, selected)?;
+    }
+    let mut names: Vec<String> = catalog.values().cloned().collect();
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
 }
 
 /// Keeps only the selected templates. An empty selection or an unknown name is

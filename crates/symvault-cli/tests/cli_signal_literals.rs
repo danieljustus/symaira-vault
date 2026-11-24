@@ -22,6 +22,9 @@
 #[path = "common/go_oracle_ext.rs"]
 mod go_oracle_ext;
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 use std::{
     io::Read,
     os::unix::process::ExitStatusExt,
@@ -114,6 +117,10 @@ fn sandbox(rust: &Path) -> Sandbox {
         .output()
         .expect("init");
     assert!(init.status.success(), "init: {:?}", init.stderr);
+    // `broker` is one approval before the listener exists (design §5.8); the
+    // recorded Go run had no gate, so the fixture declares the agent-vault
+    // policy (§8.1).
+    assert!(gate_off::apply(&vault), "gate-off fixture policy");
     Sandbox {
         _guard: guard,
         home,

@@ -644,6 +644,17 @@ pub fn rotate(
     Ok((record, raw_token))
 }
 
+/// The write check Go performs before it has anything to print: a vault
+/// directory that cannot hold `mcp-tokens.json` fails with the registry-write
+/// error, without asking for an approval (design §6.6). A token mint is an
+/// `access_grant`, so an argument- or state-level failure must surface first.
+pub fn precheck(root: &Path) -> Result<(), StoreError> {
+    if crate::open_registry_root(root)?.is_none() {
+        return Err(missing_root_write_error(root));
+    }
+    Ok(())
+}
+
 fn new_record(
     new: &NewToken<'_>,
     now: OffsetDateTime,

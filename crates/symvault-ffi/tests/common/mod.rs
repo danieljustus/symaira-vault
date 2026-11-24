@@ -31,27 +31,53 @@ pub fn isolate_backups() {
     );
 }
 
+/// The vault identity from `identity.age`, for tests that must write into a
+/// fixture vault. The library no longer exports the identity (field F16 left
+/// the ABI in slice S6, design §7.5.1), so the harness unlocks the file with
+/// the crypto crate directly instead of through the boundary under test.
+pub fn open_identity(dir: &Path, passphrase: &[u8]) -> String {
+    let raw = fs::read(dir.join("identity.age")).expect("identity file");
+    let identity =
+        symvault_crypto::decrypt_identity(&raw, &symvault_crypto::SecretBytes::new(passphrase))
+            .expect("decrypt identity");
+    let text = symvault_crypto::identity_string(&identity);
+    String::from_utf8(text.as_bytes().to_vec()).expect("identity is UTF-8")
+}
+
 /// Where the recorded fixture lives, relative to this crate.
 pub const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../testdata/port/ffi/mobilebind.json"
 );
 
-pub const FUNCTIONS: [&str; 13] = [
+/// The exports the harness replays (design §7.5.1): ABI v2 removed the four
+/// that returned decrypted data, a whole entry or the vault identity.
+pub const FUNCTIONS: [&str; 9] = [
     "GenerateIdentity",
     "IdentityPublicKey",
     "PublicKeyFingerprint",
     "EncryptWithPublicKey",
-    "DecryptWithIdentity",
     "EncryptWithPassphrase",
-    "DecryptWithPassphrase",
     "InitVault",
-    "OpenVaultWithPassphrase",
-    "ReadEntryJSON",
     "WriteEntryJSON",
     "ListEntriesJSON",
     "VerifyManifestIntegrity",
 ];
+
+/// Functions the recorded fixture still contains and the shipped library no
+/// longer exports. Their replay steps are skipped; the fixture is frozen, so
+/// this list is the record that the reduction happened.
+pub const REMOVED_FUNCTIONS: [&str; 4] = [
+    "DecryptWithIdentity",
+    "DecryptWithPassphrase",
+    "OpenVaultWithPassphrase",
+    "ReadEntryJSON",
+];
+
+/// Whether a recorded step exercises an export the library no longer has.
+pub fn is_removed_function(function: &str) -> bool {
+    REMOVED_FUNCTIONS.contains(&function)
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
@@ -196,7 +222,8 @@ pub fn call(function: &str, args: &Value, seed: &Value) -> Outcome {
     let recipient = s(args, "recipient").as_bytes();
     let pubkey = s(args, "pubkey").as_bytes();
     let plain = plaintext(args);
-    let cipher = ciphertext(args, seed);
+    // Only the removed decrypt exports took ciphertext (design §7.5.1).
+    let _cipher = ciphertext(args, seed);
     let mut out = Out::new();
     // SAFETY: every pointer/length pair borrows a live slice for the call.
     let (status, kind) = unsafe {
@@ -234,34 +261,12 @@ pub fn call(function: &str, args: &Value, seed: &Value) -> Outcome {
                 ),
                 "bytes",
             ),
-            "DecryptWithIdentity" => (
-                abi::symvault_decrypt_with_identity(
-                    identity.as_ptr(),
-                    identity.len(),
-                    cipher.as_ptr(),
-                    cipher.len(),
-                    &mut out.buf,
-                    &mut out.err,
-                ),
-                "bytes",
-            ),
             "EncryptWithPassphrase" => (
                 abi::symvault_encrypt_with_passphrase(
                     passphrase.as_ptr(),
                     passphrase.len(),
                     plain.as_ptr(),
                     plain.len(),
-                    &mut out.buf,
-                    &mut out.err,
-                ),
-                "bytes",
-            ),
-            "DecryptWithPassphrase" => (
-                abi::symvault_decrypt_with_passphrase(
-                    passphrase.as_ptr(),
-                    passphrase.len(),
-                    cipher.as_ptr(),
-                    cipher.len(),
                     &mut out.buf,
                     &mut out.err,
                 ),
@@ -276,30 +281,6 @@ pub fn call(function: &str, args: &Value, seed: &Value) -> Outcome {
                     &mut out.err,
                 ),
                 "none",
-            ),
-            "OpenVaultWithPassphrase" => (
-                abi::symvault_open_vault_with_passphrase(
-                    vault_dir.as_ptr(),
-                    vault_dir.len(),
-                    passphrase.as_ptr(),
-                    passphrase.len(),
-                    &mut out.buf,
-                    &mut out.err,
-                ),
-                "string",
-            ),
-            "ReadEntryJSON" => (
-                abi::symvault_read_entry_json(
-                    vault_dir.as_ptr(),
-                    vault_dir.len(),
-                    entry_path.as_ptr(),
-                    entry_path.len(),
-                    identity.as_ptr(),
-                    identity.len(),
-                    &mut out.buf,
-                    &mut out.err,
-                ),
-                "string",
             ),
             "WriteEntryJSON" => (
                 abi::symvault_write_entry_json(
@@ -616,6 +597,11 @@ fn check_step_shape(
     }
     if let Some(roundtrip) = shape.get("roundtrip") {
         let rt_function = roundtrip["function"].as_str().expect("roundtrip function");
+        if is_removed_function(rt_function) {
+            // The round trip used a decrypt export that no longer exists
+            // (design §7.5.1); the encrypting step is still checked.
+            return Ok(());
+        }
         let rt_args = expand_root(&substitute_out(&roundtrip["args"], outcome), root);
         let rt_outcome = call(rt_function, &rt_args, seed);
         match roundtrip["want"].get("shape") {
@@ -790,6 +776,14 @@ pub struct Divergence {
 
 /// The replay fails if an entry stops being needed, or if Rust's text for the
 /// case is anything other than `expected_rust`.
+/// The recorded divergences, as ids and expected Rust texts.
+pub fn known_divergence_ids() -> Vec<String> {
+    known_divergences()
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect()
+}
+
 fn known_divergences() -> Vec<Divergence> {
     let text = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -863,6 +857,11 @@ pub fn replay_matching(
         }
         for (index, step) in case["steps"].as_array().expect("steps").iter().enumerate() {
             let function = step["function"].as_str().expect("function").to_owned();
+            if is_removed_function(&function) {
+                // ABI v2 no longer exports this function (design §7.5.1): its
+                // recorded step is skipped; the rest of the case still runs.
+                continue;
+            }
             *counts.entry(function).or_insert(0) += 1;
             let (outcome, verdict) = run_step(step, seed, &root);
             if let Some(known) = divergences.iter().find(|known| known.id == id) {
@@ -889,7 +888,16 @@ pub fn replay_matching(
                 ));
             }
         }
-        if let Some(after) = case.get("after") {
+        // The recorded end state is a function of every step; a case that used
+        // an export ABI v2 removed cannot reach it (design §7.5.1).
+        let removed_used = case["steps"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .any(|step| is_removed_function(step["function"].as_str().unwrap_or("")));
+        if let Some(after) = case.get("after")
+            && !removed_used
+        {
             let base = expand_root(&case["steps"][0]["args"], &root);
             let base = Path::new(base["vaultDir"].as_str().unwrap_or("")).to_path_buf();
             if let Err(reason) = check_after(after, &base, &root) {

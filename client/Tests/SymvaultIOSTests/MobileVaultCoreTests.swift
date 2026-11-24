@@ -45,8 +45,10 @@ final class MobileVaultCoreTests: XCTestCase {
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o700)
 
         // Turn the vault into one a Go build created (no Rust marker), then
-        // let the app's next open point the core at the directory and write.
-        let identity = try core.open(passphrase: "correct horse")
+        // let the app's next write go through the directory. The library no
+        // longer exports the vault identity (design §7.5.1), so the write uses
+        // a fresh identity: it encrypts to the recipient registry.
+        let identity = try core.generateIdentity()
         try FileManager.default.removeItem(at: vault.appendingPathComponent(".symvault-rust"))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: chosen.path), [])
         try SymvaultFFI.withBackupDirectory(chosen.path) {
@@ -106,33 +108,22 @@ final class MobileVaultCoreTests: XCTestCase {
         XCTAssertEqual(core.fingerprint(of: pub), core.fingerprint(of: pub))
     }
 
-    func testInitOpenReadListVerify() throws {
+    /// ABI v2 (design §7.5.1) removed the whole-entry read and the identity
+    /// export; the app lists paths and writes entries. Field values are read
+    /// one per approval through `symvault_read_value_json` in slice S6b.
+    func testInitWriteListVerify() throws {
         let vault = directory.appendingPathComponent("vault")
         let core = MobileVaultCore(vaultDirectory: vault, backupDirectory: backups)
         try core.initVault(passphrase: "correct horse")
-        let identity = try core.open(passphrase: "correct horse")
+        let identity = try core.generateIdentity()
         XCTAssertTrue(identity.hasPrefix("AGE-SECRET-KEY-1"))
 
         try SymvaultFFI.writeEntryJSON(
             vaultDir: vault.path, entryPath: "site/example",
-            entryJSON: #"{"data":{"user":"alice","pin":42,"on":true,"account":1234567890123,"rate":1.25,"neg":-42,"negzero":-0.0,"p53":9007199254740992,"p54":18014398509481984}}"#,
-            identity: identity)
+            entryJSON: #"{"data":{"user":"alice"}}"#, identity: identity)
 
         XCTAssertEqual(try core.listEntries(identity: identity), ["site/example"])
         XCTAssertEqual(try core.listEntries(prefix: "other", identity: identity), [])
-        let entry = try core.readEntry(path: "site/example", identity: identity)
-        XCTAssertEqual(entry.id, "site/example")
-        XCTAssertEqual(entry.path, "site/example")
-        XCTAssertEqual(entry.fields["user"], "alice")
-        XCTAssertEqual(entry.fields["pin"], "42")
-        XCTAssertEqual(entry.fields["on"], "true")
-        // More than six significant digits must not collapse to "1.23457e+12".
-        XCTAssertEqual(entry.fields["account"], "1234567890123")
-        XCTAssertEqual(entry.fields["rate"], "1.25")
-        XCTAssertEqual(entry.fields["neg"], "-42")
-        XCTAssertEqual(entry.fields["negzero"], "-0.0")
-        XCTAssertEqual(entry.fields["p53"], "9007199254740992")
-        XCTAssertEqual(entry.fields["p54"], "18014398509481984")
         XCTAssertTrue(try core.verifyManifest(identity: identity))
     }
 
@@ -143,20 +134,11 @@ final class MobileVaultCoreTests: XCTestCase {
         let core = MobileVaultCore(vaultDirectory: vault, backupDirectory: backups)
         try core.initVault(passphrase: "right")
 
-        XCTAssertThrowsError(try core.open(passphrase: "wrong")) { error in
-            guard case MobileVaultCoreError.frameworkError(let text) = error else {
-                return XCTFail("expected frameworkError, got \(error)")
-            }
-            XCTAssertEqual(
-                text, "load identity: zero-key recovery requires a trusted recipients.txt")
-            XCTAssertEqual(error.localizedDescription, text)
-        }
         XCTAssertThrowsError(try core.publicKey(for: "not an identity")) { error in
             guard case MobileVaultCoreError.frameworkError(let text) = error else {
                 return XCTFail("expected frameworkError, got \(error)")
             }
             XCTAssertFalse(text.isEmpty)
         }
-        XCTAssertThrowsError(try core.readEntry(path: "missing", identity: "bad"))
     }
 }

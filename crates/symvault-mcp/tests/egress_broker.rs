@@ -11,9 +11,35 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use symvault_mcp::broker::{EgressBroker, EgressOptions};
+use symvault_mcp::broker::{BrokerAuthorization, BrokerRefusal, EgressBroker, EgressOptions};
 use symvault_store::EntryData;
 use symvault_store::{Entry, Store};
+
+/// The fixture's own approval.
+///
+/// A broker without an authorization is fail-closed by construction (design
+/// §5.8): the shipped CLI always supplies the `broker` approval it asked for.
+/// These cases exercise the proxy, not the prompt, so the fixture stands in for
+/// that approval and nothing else changes.
+struct FixtureApproval;
+
+impl BrokerAuthorization for FixtureApproval {
+    fn authorize_injection(&self, _: &str, _: &[u8]) -> Result<(), BrokerRefusal> {
+        Ok(())
+    }
+
+    fn record_injection(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// [`EgressOptions`] with the fixture approval filled in.
+fn fixture_options() -> EgressOptions {
+    EgressOptions {
+        authorization: Some(Arc::new(FixtureApproval)),
+        ..EgressOptions::default()
+    }
+}
 
 fn vault(root: &std::path::Path) -> (symvault_crypto::Identity, Store) {
     fs::create_dir(root.join("entries")).unwrap();
@@ -111,7 +137,7 @@ fn egress_preflight_denies_before_credential_read_or_upstream_contact() {
             EgressOptions {
                 strict,
                 allow_private: true, // In-process fixture only, never a CLI option.
-                ..EgressOptions::default()
+                ..fixture_options()
             },
         )
         .unwrap();
@@ -169,7 +195,7 @@ fn egress_decoded_path_acl_denies_before_entry_read_or_normalization() {
         &identity,
         EgressOptions {
             allow_private: true, // Explicit in-process fixture seam, never a CLI flag.
-            ..EgressOptions::default()
+            ..fixture_options()
         },
     )
     .unwrap();
@@ -291,7 +317,7 @@ fn egress_verified_mitm_injects_and_masks_real_encrypted_credentials() {
             EgressOptions {
                 allow_private: true,
                 upstream_ca_pem: Some(fs::read(fixture.join("tls-ca.pem")).unwrap()),
-                ..EgressOptions::default()
+                ..fixture_options()
             },
         )
         .unwrap();
@@ -382,7 +408,7 @@ fn egress_stop_cancels_owned_upstream_request_without_waiting_for_network_timeou
         &identity,
         EgressOptions {
             allow_private: true,
-            ..EgressOptions::default()
+            ..fixture_options()
         },
     )
     .unwrap();
@@ -520,7 +546,7 @@ fn egress_template_selection_limits_injection_to_the_named_templates() {
                 strict,
                 allow_private: true,
                 templates: selection.map(|names| names.iter().map(|n| (*n).to_owned()).collect()),
-                ..EgressOptions::default()
+                ..fixture_options()
             },
         )
         .unwrap();
@@ -599,7 +625,7 @@ fn egress_template_selection_rejects_unknown_and_empty_names() {
             &identity,
             EgressOptions {
                 templates: Some(names.iter().map(|n| (*n).to_owned()).collect()),
-                ..EgressOptions::default()
+                ..fixture_options()
             },
         )
         .err()

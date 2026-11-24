@@ -375,7 +375,6 @@ fn start(scenario: &StackScenario, server_name: &str, server_version: &str) -> R
             move |_agent| Ok(template.new_session()),
             "default",
             |_client, _redirect| OAuthConsentDecision::Denied,
-            |_passphrase| false,
             None,
             api,
             options,

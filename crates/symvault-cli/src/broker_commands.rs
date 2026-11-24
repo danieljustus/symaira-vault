@@ -1,22 +1,159 @@
 //! Standalone and child-owned broker share one runtime and credential boundary.
+//!
+//! The broker is human-started and CLI-only (design §5.8): one `broker`
+//! approval covers the host and template set and every credential entry that
+//! exists at grant time, for at most fifteen minutes. Every injection re-checks
+//! its entry against that approval — a changed entry stops the injection
+//! (`broker.drift`) instead of re-prompting — and writes `broker.injected`
+//! fail-closed, so an injection the audit trail cannot record never happens.
 
 use std::{
     collections::BTreeMap,
     io::{self, Write},
     net::{TcpListener, ToSocketAddrs},
-    path::Path,
-    sync::mpsc,
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
+use symvault_core::gate::ApprovedCall;
 use symvault_crypto::Identity;
-use symvault_mcp::broker::{EgressBroker, EgressOptions};
+use symvault_mcp::broker::{BrokerAuthorization, BrokerRefusal, EgressBroker, EgressOptions};
 use symvault_store::Store;
+
+/// The longest a broker approval stays valid (design §5.8).
+pub(crate) const BROKER_APPROVAL_TTL: Duration = Duration::from_secs(15 * 60);
 
 struct PreparedBroker<'a> {
     broker: EgressBroker<'a>,
     listener: TcpListener,
     environment: BTreeMap<String, String>,
     ca_directory: tempfile::TempDir,
+}
+
+/// One broker instance's approval: the call, its window and the audit rows.
+struct CliBrokerAuthorization {
+    vault: PathBuf,
+    call: ApprovedCall,
+    expires: Instant,
+}
+
+impl BrokerAuthorization for CliBrokerAuthorization {
+    fn authorize_injection(&self, path: &str, ciphertext: &[u8]) -> Result<(), BrokerRefusal> {
+        if Instant::now() > self.expires {
+            let _ = crate::value_gate::record_action(
+                &self.vault,
+                "broker.refused",
+                path,
+                false,
+                "approval expired",
+            );
+            return Err(BrokerRefusal::Expired);
+        }
+        match self.call.version_of(path) {
+            None => {
+                let _ = crate::value_gate::record_action(
+                    &self.vault,
+                    "broker.refused",
+                    path,
+                    false,
+                    "no approval for this credential",
+                );
+                Err(BrokerRefusal::Unapproved)
+            }
+            Some(token) if token.matches_ciphertext(ciphertext) => Ok(()),
+            Some(_) => {
+                let _ = crate::value_gate::record_action(
+                    &self.vault,
+                    "broker.drift",
+                    path,
+                    false,
+                    "credential changed since approval",
+                );
+                Err(BrokerRefusal::Drift)
+            }
+        }
+    }
+
+    fn record_injection(&self, path: &str) -> Result<(), String> {
+        crate::value_gate::record_action(&self.vault, "broker.injected", path, true, "")
+    }
+}
+
+/// Asks for the one `broker` approval and returns the broker's authorization.
+///
+/// The manifest binds the template selection and the strict/passthrough
+/// statements, plus every credential entry that exists now — an entry created
+/// later is not covered and is refused until the broker is restarted.
+fn authorize_broker<'a>(
+    root: &'a Path,
+    store: &'a Store,
+    identity: &'a Identity,
+    strict: bool,
+    passthrough: &[String],
+    templates: Option<Vec<String>>,
+) -> Result<Arc<CliBrokerAuthorization>, String> {
+    // Go validates the template selection before it starts anything, and its
+    // message is what the operator sees: no prefix here.
+    let names = symvault_mcp::broker::template_names(root, templates.as_deref())?;
+    let candidates = symvault_mcp::broker::credential_paths(root, templates.as_deref())?;
+    let mut entries = Vec::new();
+    for path in candidates {
+        if let Ok(Some(bytes)) = store.ciphertext(&path, identity) {
+            entries.push((path, bytes));
+        }
+    }
+    let template_text = names.join(",");
+    let passthrough_text = passthrough.join(",");
+    let strict_text = if strict { "strict" } else { "permissive" };
+    let mut statements: Vec<(&str, Vec<u8>)> = vec![
+        ("templates", template_text.clone().into_bytes()),
+        ("passthrough", passthrough_text.clone().into_bytes()),
+        ("mode", strict_text.as_bytes().to_vec()),
+    ];
+    if entries.is_empty() {
+        // A broker with no credential entry has nothing to approve; binding the
+        // statements alone still records which host set the person started.
+        statements.push(("credentials", b"none".to_vec()));
+    }
+    let signed: Vec<(&str, &[u8])> = statements
+        .iter()
+        .map(|(name, bytes)| (*name, bytes.as_slice()))
+        .collect();
+    let referenced: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let manifest = symvault_core::gate::access_grant(&symvault_core::gate::AccessGrant {
+        subject: symvault_core::gate::GrantSubject::AgentName("egress-broker"),
+        registry: None,
+        reencrypted: &referenced,
+        statements: &signed,
+    })
+    .map_err(|error| crate::value_gate::gate_failure(root, error))?;
+    let templates_note = format!("Templates: {template_text}");
+    let passthrough_note = format!("Passthrough: {passthrough_text}");
+    let mut prompt = crate::value_gate::PromptSpec::new()
+        .path("broker")
+        .reason("run the egress broker with these credentials for 15 minutes")
+        .note(templates_note.as_str())
+        .note(passthrough_note.as_str());
+    if entries.is_empty() {
+        prompt = prompt.note("No credential entry exists yet: nothing is injected");
+    }
+    let approval = crate::value_gate::ManifestApproval::new(root);
+    let mut snapshot = crate::value_gate::VaultSnapshot::entries(
+        store,
+        identity,
+        entries.iter().map(|(path, _)| path.clone()).collect(),
+    );
+    let call = approval
+        .authorize(&manifest, &mut snapshot, &prompt)
+        .map_err(|error| crate::value_gate::gate_failure(root, error))?;
+    Ok(Arc::new(CliBrokerAuthorization {
+        vault: root.to_path_buf(),
+        call,
+        expires: Instant::now() + BROKER_APPROVAL_TTL,
+    }))
 }
 
 /// Reads the repeatable, comma-separated template selection of `--templates` /
@@ -52,6 +189,16 @@ fn prepare<'a>(
     passthrough: &[String],
     templates: Option<Vec<String>>,
 ) -> Result<PreparedBroker<'a>, String> {
+    // One `broker` approval before the listener exists (design §5.8); the
+    // broker then re-checks every injection against it for at most 15 minutes.
+    let authorization = authorize_broker(
+        root,
+        store,
+        identity,
+        strict,
+        passthrough,
+        templates.clone(),
+    )?;
     let broker = EgressBroker::new(
         root,
         store,
@@ -60,6 +207,7 @@ fn prepare<'a>(
             strict,
             passthrough: passthrough.to_vec(),
             templates,
+            authorization: Some(authorization),
             ..EgressOptions::default()
         },
     )?;
@@ -152,7 +300,14 @@ pub(crate) fn with_broker<T: Send>(
         passthrough,
         templates,
     )
-    .map_err(|error| format!("start broker: {error}"))?;
+    .map_err(|error| {
+        // A gate refusal is already reported with its own exit class (§5.3).
+        if error.starts_with(crate::REPORTED_PREFIX) {
+            error
+        } else {
+            format!("start broker: {error}")
+        }
+    })?;
     // Go subscribes nothing here, so a signal ends `run --broker` by the signal;
     // only the per-instance CA directory must not outlive that death.
     crate::process_signals::install(Some(ca_directory.path().to_path_buf()), None)

@@ -72,6 +72,20 @@ fn assert_same_shape(go: &Output, rust: &Output, case: &str) {
     );
 }
 
+/// A token-store root with the agent-vault policy declared (design §8.1).
+///
+/// Minting a token is an `access_grant` now, so the fixture says what an
+/// unattended vault says; the Go side only reads the registry it writes.
+fn vault_root() -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("vault root");
+    fs::write(
+        root.path().join("config.yaml"),
+        "security:\n  value_approval: off\n",
+    )
+    .expect("gate-off config");
+    root
+}
+
 fn home_dir() -> tempfile::TempDir {
     let home = tempfile::tempdir().expect("home");
     for directory in ["config", "data", "cache"] {
@@ -107,13 +121,27 @@ fn agent_token_new_matches_go_summary_shape_and_exit_code() {
         &["agent", "token", "new", "", "--tools", "list_entries"][..],
         &["agent", "token", "new", "alpha", "--tools", ""][..],
     ] {
-        let go_root = tempfile::tempdir().expect("go vault root");
-        let rust_root = tempfile::tempdir().expect("rust vault root");
+        let go_root = vault_root();
+        let rust_root = vault_root();
         let go_home = home_dir();
         let rust_home = home_dir();
 
         let go = run(&go_binary, args, go_root.path(), go_home.path());
         let rust = run(&rust_binary, args, rust_root.path(), rust_home.path());
+        // ADR 0042 row 8: an unnamed agent has no identity a sheet could bind,
+        // so the grant's manifest is invalid (exit 9) instead of minting a
+        // token Go would print with an empty `Agent:` line.
+        if args.get(3).is_some_and(|name| name.is_empty()) {
+            assert_eq!(go.status.code(), Some(0), "Go mints an unnamed token");
+            assert_eq!(rust.status.code(), Some(9), "Rust refuses it");
+            assert!(rust.stdout.is_empty(), "no token is printed");
+            assert!(
+                String::from_utf8_lossy(&rust.stderr).contains("invalid approval manifest"),
+                "{}",
+                String::from_utf8_lossy(&rust.stderr)
+            );
+            continue;
+        }
         assert_same_shape(&go, &rust, &format!("agent token new {args:?}"));
     }
 }
@@ -133,8 +161,8 @@ fn agent_token_revoke_matches_go_not_found_and_success_text() {
     let go_binary = oracle.binary();
     let rust_binary = PathBuf::from(env!("CARGO_BIN_EXE_symvault"));
 
-    let go_root = tempfile::tempdir().expect("go vault root");
-    let rust_root = tempfile::tempdir().expect("rust vault root");
+    let go_root = vault_root();
+    let rust_root = vault_root();
     let go_home = home_dir();
     let rust_home = home_dir();
 
@@ -204,8 +232,8 @@ fn agent_token_rotate_matches_go_summary_shape_for_unknown_and_existing_agent() 
     let go_binary = oracle.binary();
     let rust_binary = PathBuf::from(env!("CARGO_BIN_EXE_symvault"));
 
-    let go_root = tempfile::tempdir().expect("go vault root");
-    let rust_root = tempfile::tempdir().expect("rust vault root");
+    let go_root = vault_root();
+    let rust_root = vault_root();
     let go_home = home_dir();
     let rust_home = home_dir();
 

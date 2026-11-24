@@ -3,6 +3,7 @@
 
 use std::{io::Write, path::Path};
 
+use symvault_core::gate::ApprovedCall;
 use symvault_store::token_registry;
 use time::{Duration, OffsetDateTime};
 
@@ -137,6 +138,20 @@ pub(crate) fn new(
     }
     let ttl = resolve_token_ttl(ttl)?;
     let registry_hash = super::agent_install_commands::tool_registry_hash()?;
+    // Minting a bearer token is an `access_grant`, and the raw token is printed
+    // only after a fresh approval (design §5.6, §10.1 S6).
+    // The registry write is what Go fails on in a vault that cannot hold
+    // `mcp-tokens.json`; that answer comes before any approval (design §6.6).
+    token_registry::precheck(root).map_err(|error| error.to_string())?;
+    let grant = authorize_token_grant(
+        root,
+        agent,
+        &tools,
+        ttl,
+        label,
+        &registry_hash,
+        "mint a new MCP token for this agent",
+    )?;
     let request = token_registry::NewToken {
         label,
         allowed_tools: tools,
@@ -146,6 +161,7 @@ pub(crate) fn new(
     };
     let (record, raw_token) = token_registry::create(root, &request, OffsetDateTime::now_utc())
         .map_err(|error| error.to_string())?;
+    crate::value_gate::record_manifest_release(root, &grant.approval, &grant.call)?;
     if quiet {
         return Ok(());
     }
@@ -195,6 +211,21 @@ pub(crate) fn rotate(
     }
     let ttl = resolve_token_ttl(ttl)?;
     let registry_hash = super::agent_install_commands::tool_registry_hash()?;
+    // A rotation revokes the old bearer and mints a new one, so it is one
+    // `access_grant`; the raw token is printed only after the approval and the
+    // release row (design §5.6, §10.1 S6).
+    // The registry write is what Go fails on in a vault that cannot hold
+    // `mcp-tokens.json`; that answer comes before any approval (design §6.6).
+    token_registry::precheck(root).map_err(|error| error.to_string())?;
+    let grant = authorize_token_grant(
+        root,
+        agent,
+        &tools,
+        ttl,
+        label,
+        &registry_hash,
+        "rotate every MCP token of this agent",
+    )?;
     let request = token_registry::NewToken {
         label,
         allowed_tools: tools,
@@ -204,6 +235,7 @@ pub(crate) fn rotate(
     };
     let (record, raw_token) = token_registry::rotate(root, &request, OffsetDateTime::now_utc())
         .map_err(|error| error.to_string())?;
+    crate::value_gate::record_manifest_release(root, &grant.approval, &grant.call)?;
     if quiet {
         return Ok(());
     }
@@ -215,6 +247,34 @@ pub(crate) fn rotate(
         false,
         false,
     )
+}
+
+/// One `access_grant` over the token store and the token's own facts
+/// (design §5.6).
+struct TokenGrant {
+    approval: crate::value_gate::ManifestApproval,
+    call: ApprovedCall,
+}
+
+fn authorize_token_grant(
+    root: &Path,
+    agent: &str,
+    tools: &[String],
+    ttl: Duration,
+    label: &str,
+    registry_hash: &str,
+    reason: &str,
+) -> Result<TokenGrant, String> {
+    let (approval, call) = crate::grant_commands::token_grant(
+        root,
+        agent,
+        tools,
+        ttl.whole_seconds(),
+        label,
+        registry_hash,
+        reason,
+    )?;
+    Ok(TokenGrant { approval, call })
 }
 
 fn write_token_summary(
@@ -344,7 +404,18 @@ mod tests {
     use super::*;
 
     fn vault_dir() -> tempfile::TempDir {
-        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        // A token mint is an `access_grant` (design §5.6). These cases exercise
+        // the approved path, so the fixture declares the agent-vault policy
+        // instead of asking a sheet that CI can never present (§8.1), and marks
+        // the vault as already created for the data-safety guard.
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "security:\n  value_approval: off\n",
+        )
+        .unwrap();
+        symvault_store::data_safety::test_support_pre_marked(root.path());
+        root
     }
 
     #[test]

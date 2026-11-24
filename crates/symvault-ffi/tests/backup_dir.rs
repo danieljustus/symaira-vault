@@ -9,6 +9,9 @@
 
 #![allow(unsafe_code)]
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -55,8 +58,7 @@ fn unmarked_vault(root: &Path) -> (PathBuf, String) {
     let vault = root.join("vault");
     let dir = vault.to_str().expect("utf-8");
     api::init_vault(dir, b"correct horse").expect("init");
-    let identity = api::open_vault_with_passphrase(dir, b"correct horse").expect("open");
-    let identity = identity.to_string();
+    let identity = common::open_identity(&vault, b"correct horse");
     forget_marker(&vault);
     (vault, identity)
 }

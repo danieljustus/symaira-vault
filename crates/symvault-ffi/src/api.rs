@@ -1,22 +1,21 @@
-//! The thirteen `pkg/mobilebind` functions as plain Rust.
+//! The `pkg/mobilebind` functions as plain Rust (nine of the original thirteen;
+//! the four that returned decrypted data, a whole entry or the vault identity
+//! are gone — design §7.5.1, §7.5.3).
 //!
 //! Errors are the exact texts the Go bridge returns (`Err(String)`); secrets
 //! are returned in zeroizing containers.
 
 use symvault_crypto::{
-    SecretBytes, decrypt, decrypt_scrypt, encrypt, encrypt_scrypt, fingerprint,
-    generate_identity as new_identity, recipient_string,
+    SecretBytes, encrypt, encrypt_scrypt, fingerprint, generate_identity as new_identity,
+    recipient_string,
 };
 use zeroize::Zeroizing;
 
-use crate::gotext::agehdr::{self, Identity as AgeIdentity};
 use crate::gotext::bech32::{validate_identity, validate_recipient};
-use crate::gotext::trim_space;
 use crate::vault::{self, R, secret_text};
 
 /// Go's default scrypt work factor for `EncryptWithPassphrase(…, 0)`.
 const DEFAULT_SCRYPT_WORK_FACTOR: u8 = 18;
-const PAYLOAD_PREFIX: &str = "read decrypted data";
 
 /// `GenerateIdentity`.
 pub fn generate_identity() -> R<Zeroizing<String>> {
@@ -46,28 +45,6 @@ pub fn encrypt_with_public_key(recipient: &str, plaintext: &[u8]) -> R<Vec<u8>> 
     encrypt(plaintext, &[recipient]).map_err(|error| error.to_string())
 }
 
-/// `DecryptWithIdentity`.
-pub fn decrypt_with_identity(identity: &str, ciphertext: &[u8]) -> R<Zeroizing<Vec<u8>>> {
-    let parsed =
-        validate_identity(identity).map_err(|reason| format!("validate identity: {reason}"))?;
-    if ciphertext.is_empty() {
-        return Err("ciphertext is empty".to_owned());
-    }
-    match decrypt(ciphertext, &parsed) {
-        Ok(plaintext) => Ok(Zeroizing::new(plaintext)),
-        Err(_) => {
-            let key = trim_space(identity)
-                .parse::<age::x25519::Identity>()
-                .map_err(|_| "decryption failed".to_owned())?;
-            Err(agehdr::explain(
-                ciphertext,
-                &AgeIdentity::X25519(&key),
-                PAYLOAD_PREFIX,
-            ))
-        }
-    }
-}
-
 /// `EncryptWithPassphrase`.
 pub fn encrypt_with_passphrase(passphrase: &[u8], plaintext: &[u8]) -> R<Vec<u8>> {
     if passphrase.is_empty() {
@@ -82,24 +59,6 @@ pub fn encrypt_with_passphrase(passphrase: &[u8], plaintext: &[u8]) -> R<Vec<u8>
         DEFAULT_SCRYPT_WORK_FACTOR,
     )
     .map_err(|error| error.to_string())
-}
-
-/// `DecryptWithPassphrase`.
-pub fn decrypt_with_passphrase(passphrase: &[u8], ciphertext: &[u8]) -> R<Zeroizing<Vec<u8>>> {
-    if passphrase.is_empty() {
-        return Err("passphrase is empty".to_owned());
-    }
-    if ciphertext.is_empty() {
-        return Err("ciphertext is empty".to_owned());
-    }
-    match decrypt_scrypt(ciphertext, &SecretBytes::new(passphrase)) {
-        Ok(plaintext) => Ok(Zeroizing::new(plaintext)),
-        Err(_) => Err(agehdr::explain(
-            ciphertext,
-            &AgeIdentity::Passphrase(passphrase),
-            PAYLOAD_PREFIX,
-        )),
-    }
 }
 
 /// `InitVault`.
@@ -120,16 +79,6 @@ pub fn set_backup_dir(dir: &str) -> R<()> {
     }
     symvault_sync::data_safety::set_backup_dir(dir);
     Ok(())
-}
-
-/// `OpenVaultWithPassphrase`.
-pub fn open_vault_with_passphrase(vault_dir: &str, passphrase: &[u8]) -> R<Zeroizing<String>> {
-    vault::open_with_passphrase(vault_dir, passphrase)
-}
-
-/// `ReadEntryJSON`.
-pub fn read_entry_json(vault_dir: &str, entry_path: &str, identity: &str) -> R<Zeroizing<String>> {
-    vault::read_entry_json(vault_dir, entry_path, identity)
 }
 
 /// `WriteEntryJSON`.

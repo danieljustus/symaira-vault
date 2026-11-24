@@ -406,7 +406,15 @@ fn find_legacy_migration_matches_go_root_trust_boundary() {
         "Rust find: {:?}",
         result_rust.stderr
     );
-    assert_eq!(result_go.stdout, result_rust.stdout);
+    // ADR 0042 row 1 / design §6.8: the default scope matches paths and field
+    // names only, so the value match Go printed cannot appear in this run. The
+    // legacy migration this case is about still happened. The gated value scope
+    // would need a gate-off fixture, which this case is not about.
+    assert!(
+        result_rust.stdout.is_empty(),
+        "{:?}",
+        String::from_utf8_lossy(&result_rust.stdout)
+    );
     for vault in [&go_vault, &rust_vault] {
         assert!(vault.join(".symvault-migrated").is_file());
         assert!(vault.join("entries/legacy.age").is_file());

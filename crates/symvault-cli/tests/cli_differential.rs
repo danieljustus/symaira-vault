@@ -391,9 +391,32 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
         &rust_root,
         &home,
     );
-    assert_success(&rust_find_secret, "Rust find");
+    // ADR-A / design §6.8 (T-E1): the default scope matches paths and field
+    // names only, so Go's value match cannot appear here. The same search in
+    // the value scope asks the gate — this fixture is gate-off — and matches.
+    assert_success(&rust_find_secret, "Rust find (path scope)");
+    assert_eq!(rust_find_secret.stdout, b"");
+    assert!(
+        String::from_utf8_lossy(&rust_find_secret.stderr).ends_with("No matches found\n"),
+        "{}",
+        String::from_utf8_lossy(&rust_find_secret.stderr)
+    );
+    let rust_find_secret_values = run(
+        &rust_binary,
+        &[
+            "--vault",
+            rust_root.to_str().unwrap(),
+            "find",
+            "secret",
+            "--scope",
+            "values",
+        ],
+        &rust_root,
+        &home,
+    );
+    assert_success(&rust_find_secret_values, "Rust find (value scope)");
     assert_eq!(
-        rust_find_secret.stdout,
+        rust_find_secret_values.stdout,
         b"work/github (matches: password)\n"
     );
     let index_after_rust_find = fs::read(rust_root.join(".search-index")).ok();
@@ -430,7 +453,32 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
         &home,
     );
     assert_success(&go_find_url, "Go find URL");
-    assert_success(&rust_find_url, "Rust find URL");
+    // A `--url` filter compares a stored value, so the path scope refuses it
+    // (design §6.8) and the value scope asks the gate instead.
+    assert_eq!(rust_find_url.status.code(), Some(1), "Rust find URL");
+    assert!(rust_find_url.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&rust_find_url.stderr).contains("--scope values"),
+        "{}",
+        String::from_utf8_lossy(&rust_find_url.stderr)
+    );
+    let rust_find_url = run(
+        &rust_binary,
+        &[
+            "--vault",
+            rust_root.to_str().unwrap(),
+            "find",
+            "--url",
+            "github.com",
+            "--output",
+            "json",
+            "--scope",
+            "values",
+        ],
+        &rust_root,
+        &home,
+    );
+    assert_success(&rust_find_url, "Rust find URL (value scope)");
     assert_eq!(
         mask_modified(
             first_json_output(&rust_find_url, "Rust find URL"),
@@ -467,6 +515,8 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
             "github.com",
             "--output",
             "json",
+            "--scope",
+            "values",
         ],
         &rust_root,
         &home,
@@ -511,8 +561,25 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
         &home,
     );
     assert_success(&go_find_unicode, "Go Unicode find");
-    assert_success(&rust_find_unicode, "Rust Unicode find");
-    assert_eq!(rust_find_unicode.stdout, go_find_unicode.stdout);
+    // A value-only match: the default scope finds nothing, the value scope
+    // matches what Go returned (design §6.8).
+    assert_success(&rust_find_unicode, "Rust Unicode find (path scope)");
+    assert_eq!(rust_find_unicode.stdout, b"");
+    let rust_find_unicode_values = run(
+        &rust_binary,
+        &[
+            "--vault",
+            rust_root.to_str().unwrap(),
+            "find",
+            "äpfel",
+            "--scope",
+            "values",
+        ],
+        &rust_root,
+        &home,
+    );
+    assert_success(&rust_find_unicode_values, "Rust Unicode find (value scope)");
+    assert_eq!(rust_find_unicode_values.stdout, go_find_unicode.stdout);
     let go_set_unicode_special = run(
         &go_binary,
         &[
@@ -544,9 +611,30 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
         &home,
     );
     assert_success(&go_find_unicode_special, "Go special Unicode find");
-    assert_success(&rust_find_unicode_special, "Rust special Unicode find");
+    assert_success(
+        &rust_find_unicode_special,
+        "Rust special Unicode find (path scope)",
+    );
+    assert_eq!(rust_find_unicode_special.stdout, b"");
+    let rust_find_unicode_special_values = run(
+        &rust_binary,
+        &[
+            "--vault",
+            rust_root.to_str().unwrap(),
+            "find",
+            "istanbul",
+            "--scope",
+            "values",
+        ],
+        &rust_root,
+        &home,
+    );
+    assert_success(
+        &rust_find_unicode_special_values,
+        "Rust special Unicode find (value scope)",
+    );
     assert_eq!(
-        rust_find_unicode_special.stdout,
+        rust_find_unicode_special_values.stdout,
         go_find_unicode_special.stdout
     );
     let go_find_empty = run_search(

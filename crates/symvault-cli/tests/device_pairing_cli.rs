@@ -35,8 +35,15 @@ impl TestVault {
         let passphrase = "correct-test-passphrase-123".to_owned();
 
         // Write config.yaml
+        // The pairing mechanics under test are not value reads: the fixture
+        // declares the agent-vault policy (design §8.1) so the `access_grant`
+        // that now guards `device pair/accept` resolves without a sheet.
         let config = symvault_core::config::Config {
             vault_dir: path.to_str().unwrap().to_owned(),
+            security: Some(symvault_core::config::SecurityConfig {
+                value_approval: Some(symvault_core::config::ValueApproval::Off),
+                ..Default::default()
+            }),
             ..Default::default()
         }
         .to_yaml_bytes()
@@ -455,14 +462,19 @@ fn environment_unlock_requires_explicit_opt_in() {
 
 #[test]
 fn explicit_disable_blocks_env_but_touchid_allows_opted_in_fallback() {
+    // Every case declares the agent-vault policy too: `device pair` is an
+    // `access_grant` now (§5.6) and a `required` gate in CI can never approve.
     for (index, (config, allowed)) in [
         (
-            "security:\n  disable_env_passphrase: true\n  allow_env_passphrase: true\n",
+            "security:\n  disable_env_passphrase: true\n  allow_env_passphrase: true\n  value_approval: off\n",
             false,
         ),
-        ("authMethod: touchid\n", true),
-        ("useTouchID: true\n", true),
-        ("vault:\n  authMethod: touchid\n", true),
+        ("authMethod: touchid\nsecurity:\n  value_approval: off\n", true),
+        ("useTouchID: true\nsecurity:\n  value_approval: off\n", true),
+        (
+            "vault:\n  authMethod: touchid\nsecurity:\n  value_approval: off\n",
+            true,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -491,7 +503,7 @@ fn configuration_can_explicitly_allow_environment_unlock() {
     let vault = TestVault::new("config-env-allowed");
     fs::write(
         vault.path.join("config.yaml"),
-        "security:\n  allow_env_passphrase: true\n",
+        "security:\n  allow_env_passphrase: true\n  value_approval: off\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_symvault"))

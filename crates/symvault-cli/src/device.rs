@@ -1062,6 +1062,18 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
     let token = generate_token().map_err(|e| format!("generate token: {e}"))?;
     let public_key = recipient_string(&identity);
 
+    // The pairing token is a grant of future access, so it is issued only
+    // after one `access_grant` approval and printed after the release row
+    // (design §5.6, §10.1 S6). Nothing is written to the pairing directory
+    // before the approval.
+    let (approval, call) = crate::grant_commands::device_pair_grant(
+        vault,
+        &identity,
+        &token,
+        &public_key,
+        "pair a new device with this vault",
+    )?;
+
     let pairing_data = PairingFile {
         token: token.clone(),
         public_key: public_key.clone(),
@@ -1074,6 +1086,8 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
         marshal_pairing_file(&pairing_data).map_err(|e| format!("save pairing file: {e}"))?;
     safeio::write_atomic(&pairing_dir.join(format!("{token}.json")), &encoded)
         .map_err(|e| format!("save pairing file: {e}"))?;
+
+    crate::value_gate::record_manifest_release(vault, &approval, &call)?;
 
     auto_commit_and_push(vault, &format!("Pairing token {token}"));
 
@@ -1338,6 +1352,12 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
         truncate_pubkey(&jf.public_key)
     );
 
+    // Adding the joining device's key and re-encrypting every entry is one
+    // `access_grant`: the sheet names the key, the registry and the entries it
+    // re-encrypts (design §5.6), and it runs before the registry changes.
+    let (approval, call) =
+        crate::grant_commands::device_accept_grant(vault, &identity, &jf.public_key, &jf.name)?;
+
     let rm = RecipientsFile::new(vault);
     rm.add(&jf.public_key)
         .map_err(|e| format!("add recipient: {e}"))?;
@@ -1349,6 +1369,8 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
     );
 
     reencrypt_all_entries(vault, &identity, &all_recipients)?;
+
+    crate::value_gate::record_manifest_release(vault, &approval, &call)?;
 
     let _ = std::fs::remove_file(vault.join(".symvault").join("pairing").join(&found_name));
 

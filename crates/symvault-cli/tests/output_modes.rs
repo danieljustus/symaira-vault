@@ -1869,6 +1869,90 @@ fn s5_path_only_search(
     Some(problems)
 }
 
+/// Cases whose recorded Go result is a **value** match of `find` (ADR 0042 row
+/// 1, design §6.8): the default scope matches paths and field names, so the
+/// native run prints nothing and the gated value scope is what reproduces the
+/// recording.
+const S6_FIND_VALUE_SCOPE: &[&str] = &["find", "find-url"];
+
+/// The native result for one `find` case, or `None` when the case is not one.
+fn s6_find_value_scope(
+    sandbox: &Sandbox,
+    case: &Case,
+    exit: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Option<Vec<String>> {
+    let base = case.id.split('.').next().unwrap_or_default();
+    if !S6_FIND_VALUE_SCOPE.contains(&base) {
+        return None;
+    }
+    let mut problems = Vec::new();
+    // Liveness: the recording must have found something the path scope cannot.
+    // `--quiet` suppresses the match itself, so only the non-quiet siblings can
+    // carry it; those are checked in the same run.
+    let quiet = case.argv.iter().any(|arg| arg == "--quiet");
+    if case.stdout.is_empty() && !quiet {
+        problems.push(format!("{}: recording is not a value match", case.id));
+    }
+    if !stdout.is_empty() {
+        problems.push(format!(
+            "{}: the default (path) scope printed a match: {:?}",
+            case.id,
+            String::from_utf8_lossy(stdout)
+        ));
+    }
+    let text = String::from_utf8_lossy(stderr);
+    if base == "find" {
+        if exit != case.exit {
+            problems.push(format!("{}: exit want {} got {exit}", case.id, case.exit));
+        }
+        if !text.ends_with("No matches found\n") {
+            problems.push(format!("{}: missing the no-matches line: {text}", case.id));
+        }
+    } else {
+        // A `--url` filter compares a stored value, so the path scope refuses
+        // it and names the value scope (design §6.8).
+        if exit != 1 {
+            problems.push(format!("{}: exit want 1 got {exit}", case.id));
+        }
+        if !text.contains("--scope values") {
+            problems.push(format!(
+                "{}: missing the value-scope pointer: {text}",
+                case.id
+            ));
+        }
+    }
+    // The gated scope reproduces the recorded result.
+    let mut scoped = case.argv.clone();
+    scoped.push("--scope".to_owned());
+    scoped.push("values".to_owned());
+    let observed = sandbox.run(&scoped, &BTreeMap::new(), "");
+    if observed.exit != case.exit {
+        problems.push(format!(
+            "{}: --scope values exit want {} got {}",
+            case.id, case.exit, observed.exit
+        ));
+    }
+    let want = expected_bytes(&case.stdout, &case.stdout_b64);
+    let got = volatile_strip(&observed.stdout);
+    if got != want {
+        problems.push(format!(
+            "{}: --scope values stdout want {:?} got {:?}",
+            case.id,
+            String::from_utf8_lossy(&want),
+            String::from_utf8_lossy(&got)
+        ));
+    }
+    Some(problems)
+}
+
+/// The sandbox already resolved the run directories; the recording carries
+/// `$ROOT`/`<TOKEN>` placeholders that are not part of a `find` result.
+fn volatile_strip(bytes: &[u8]) -> Vec<u8> {
+    bytes.to_vec()
+}
+
 fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<String> {
     let mut problems = Vec::new();
     let sandbox = Sandbox::new(binary);
@@ -1894,6 +1978,13 @@ fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<St
     // Path-only search fallback (ADR 0040 row 2): the projection replaces the
     // comparison for the recorded value-match cases.
     if let Some(mut projection) = s5_path_only_search(case, output.exit, &stdout, &stderr) {
+        problems.append(&mut projection);
+        return problems;
+    }
+    // S6 `find` scope (ADR 0042 row 1): the default scope prints no value
+    // match; the gated value scope reproduces the recording.
+    if let Some(mut projection) = s6_find_value_scope(&sandbox, case, output.exit, &stdout, &stderr)
+    {
         problems.append(&mut projection);
         return problems;
     }
@@ -1957,6 +2048,20 @@ fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<St
             Some(declared) => declared_problems(case, declared, &live),
             None => vec![format!("{}: no declaration in DECLARED", case.id)],
         };
+    }
+    // `device pair` is an `access_grant` now (ADR 0042 row 8), so the release
+    // appends its fail-closed `released` row and the vault gains the audit log.
+    // The recording predates the gate, so the log is the one declared addition.
+    let mut tree = tree;
+    if case.path == "device pair" && case.argv.first().map(String::as_str) == Some("device") {
+        let before_len = tree.len();
+        tree.retain(|entry| entry.path != "home/vault/audit-symvault.log");
+        if tree.len() == before_len {
+            problems.push(format!(
+                "{}: the release did not write its audit row",
+                case.id
+            ));
+        }
     }
     if tree != case.tree {
         problems.push(format!(

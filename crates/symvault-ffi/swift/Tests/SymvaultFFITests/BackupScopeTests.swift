@@ -27,7 +27,10 @@ final class BackupScopeTests: XCTestCase {
         vault = root.appendingPathComponent("vault")
         try SymvaultFFI.setThreadBackupDir(root.appendingPathComponent("setup").path)
         try SymvaultFFI.initVault(vaultDir: vault.path, passphrase: "correct horse")
-        identity = try SymvaultFFI.openVaultWithPassphrase(vaultDir: vault.path, passphrase: "correct horse")
+        // The library no longer exports the vault identity (design §7.5.1); a
+        // write encrypts to the recipient registry, so a fresh identity is
+        // enough to trigger the data-safety gate these tests observe.
+        identity = try SymvaultFFI.generateIdentity()
         try SymvaultFFI.setThreadBackupDir("")
     }
 

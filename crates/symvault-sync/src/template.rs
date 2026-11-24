@@ -103,6 +103,21 @@ impl CustomTemplates {
     pub fn contains(&self, kind: &str) -> bool {
         self.sources.contains_key(kind.as_bytes())
     }
+
+    /// The file a custom template came from (`.tmpl` under
+    /// `$HOME/.config/symvault/templates`), when one shadows the built-in.
+    ///
+    /// The S6 `template_render` manifest binds this file's bytes as a live
+    /// subject, so an edit during the approval prompt is `entry_changed`
+    /// (design §5.6).
+    #[must_use]
+    pub fn path(&self, kind: &str) -> Option<PathBuf> {
+        self.contains(kind).then(|| {
+            let mut name = kind.to_owned();
+            name.push_str(".tmpl");
+            custom_template_dir().join(name)
+        })
+    }
 }
 
 /// `Engine.getTemplateSource`: custom templates shadow the built-ins.

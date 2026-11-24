@@ -15,6 +15,9 @@ use std::{
 
 use serde_json::Value;
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 const BINARY: &str = env!("CARGO_BIN_EXE_symvault");
 const PASSPHRASE: &str = "synthetic-1554-passphrase";
 
@@ -57,6 +60,10 @@ fn sandbox() -> Sandbox {
         .output()
         .expect("init");
     assert!(init.status.success(), "init: {:?}", init.stderr);
+    // `broker` is one approval before the listener exists and the credential
+    // injection re-checks that manifest (design §5.8); the fixture declares the
+    // agent-vault policy (§8.1).
+    assert!(gate_off::apply(&vault), "gate-off fixture policy");
     // A vault-local template next to the built-in ones.
     fs::create_dir_all(vault.join("templates")).expect("templates");
     fs::write(

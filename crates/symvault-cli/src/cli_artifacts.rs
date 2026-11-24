@@ -64,6 +64,13 @@ pub struct RustOnlyFlag {
     /// Default shown by the manual page (`[]`, `\"\"`, ...).
     pub man_default: &'static str,
     pub usage: &'static str,
+    /// Whether the generated manual page carries the flag as well.
+    ///
+    /// The output-mode corpus freezes `generate manpages` byte for byte, so a
+    /// flag that is only documented where a person looks for it lives in
+    /// `--help` and completion while the frozen page keeps its shape (ADR 0042
+    /// row 4). Every other Rust-only flag is on both surfaces.
+    pub documented_in_man: bool,
 }
 
 pub const RUST_ONLY_FLAGS: &[RustOnlyFlag] = &[
@@ -74,6 +81,7 @@ pub const RUST_ONLY_FLAGS: &[RustOnlyFlag] = &[
         kind: "stringSlice",
         man_default: "=[]",
         usage: "With --broker: inject credentials only for these templates (comma-separated, built-in or vault-local names); other template hosts are treated as hosts without a template",
+        documented_in_man: true,
     },
     RustOnlyFlag {
         path: "symvault broker",
@@ -82,6 +90,7 @@ pub const RUST_ONLY_FLAGS: &[RustOnlyFlag] = &[
         kind: "stringSlice",
         man_default: "=[]",
         usage: "Inject credentials only for these templates (comma-separated, built-in or vault-local names); other template hosts are treated as hosts without a template",
+        documented_in_man: true,
     },
     RustOnlyFlag {
         path: "symvault intake",
@@ -90,6 +99,16 @@ pub const RUST_ONLY_FLAGS: &[RustOnlyFlag] = &[
         kind: "string",
         man_default: "=\"\"",
         usage: "Read one text source from stdin instead of files and stage it for this entry path (refused if the entry exists)",
+        documented_in_man: true,
+    },
+    RustOnlyFlag {
+        path: "symvault find",
+        name: "scope",
+        help_type: "string",
+        kind: "string",
+        man_default: "=\"paths\"",
+        usage: "Search scope: paths (paths and field names, ungated) or values (gated: matches stored values)",
+        documented_in_man: false,
     },
 ];
 
@@ -164,7 +183,10 @@ pub fn manpage(name: &str, page: &str) -> String {
         .map(|stem| stem.replace('-', " "))
         .unwrap_or_default();
     let mut page = page.to_owned();
-    for extra in RUST_ONLY_FLAGS.iter().filter(|f| f.path == path) {
+    for extra in RUST_ONLY_FLAGS
+        .iter()
+        .filter(|f| f.path == path && f.documented_in_man)
+    {
         let Some(head) = page.find("\n.SH OPTIONS\n") else {
             continue;
         };

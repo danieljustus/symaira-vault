@@ -98,9 +98,8 @@ fn make_state(
             crate::http::OAuthConsentDecision::Approved => {
                 crate::http::OAuthConsentDecision::Approved
             }
-            _ => crate::http::OAuthConsentDecision::Browser,
+            _ => crate::http::OAuthConsentDecision::Pending,
         }),
-        Box::new(|_| false),
     )
     .with_token_ttls(crate::http::OAuthTokenTtls {
         access_token_ttl: std::time::Duration::from_secs(3600),
@@ -432,7 +431,7 @@ fn assert_dcr(id: &str, got: serde_json::Value) {
 
 #[test]
 fn dcr_client_expiry_matches_the_go_recording() {
-    let browser = crate::http::OAuthConsentDecision::Browser;
+    let browser = crate::http::OAuthConsentDecision::Pending;
     for (id, expires_at, ttl, at) in [
         (
             "dcr-persisted-expires-in-future",

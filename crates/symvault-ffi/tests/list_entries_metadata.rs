@@ -21,10 +21,10 @@ fn vault(root: &Path) -> (String, String) {
     let dir = root.join("vault");
     let dir = dir.to_str().expect("utf-8");
     api::init_vault(dir, b"correct horse").expect("init");
-    let identity = api::open_vault_with_passphrase(dir, b"correct horse").expect("open");
+    let identity = common::open_identity(&root.join("vault"), b"correct horse");
     api::write_entry_json(dir, "alpha", ENTRY, &identity).expect("write");
     api::write_entry_json(dir, "nested/beta", ENTRY, &identity).expect("write nested");
-    (dir.to_owned(), identity.to_string())
+    (dir.to_owned(), identity)
 }
 
 #[test]

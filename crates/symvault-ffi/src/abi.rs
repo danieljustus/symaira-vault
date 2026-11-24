@@ -160,7 +160,11 @@ pub unsafe extern "C" fn symvault_buf_free(buf: SvBuf) {
 /// Returns the ABI revision; bump when any signature changes.
 #[unsafe(no_mangle)]
 pub extern "C" fn symvault_ffi_abi_version() -> u32 {
-    1
+    // ABI v2: the four exports that returned decrypted data, a whole entry or
+    // the vault identity are gone (design §7.5.1, §7.5.3). Slice S6b adds
+    // `entry_metadata_json` and `read_value_json`; the release set is the
+    // nine remaining exports plus those two.
+    2
 }
 
 /// `GenerateIdentity() (string, error)`.
@@ -240,29 +244,6 @@ pub unsafe extern "C" fn symvault_encrypt_with_public_key(
     }
 }
 
-/// `DecryptWithIdentity(identity, ciphertext) ([]byte, error)`.
-///
-/// # Safety
-/// Pointer/length pairs must be valid; out-parameters null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn symvault_decrypt_with_identity(
-    identity: *const u8,
-    identity_len: usize,
-    ciphertext: *const u8,
-    ciphertext_len: usize,
-    out: *mut SvBuf,
-    err: *mut SvBuf,
-) -> i32 {
-    // SAFETY: forwarded contract.
-    unsafe {
-        run(out, err, std::ptr::null_mut(), || {
-            let identity = text(identity, identity_len, "identity")?;
-            let ciphertext = bytes(ciphertext, ciphertext_len, "ciphertext")?;
-            ok_bytes(api::decrypt_with_identity(identity, ciphertext))
-        })
-    }
-}
-
 /// `EncryptWithPassphrase(passphrase, plaintext) ([]byte, error)`.
 ///
 /// # Safety
@@ -282,29 +263,6 @@ pub unsafe extern "C" fn symvault_encrypt_with_passphrase(
             let passphrase = bytes(passphrase, passphrase_len, "passphrase")?;
             let plaintext = bytes(plaintext, plaintext_len, "plaintext")?;
             ok_bytes(api::encrypt_with_passphrase(passphrase, plaintext))
-        })
-    }
-}
-
-/// `DecryptWithPassphrase(passphrase, ciphertext) ([]byte, error)`.
-///
-/// # Safety
-/// Pointer/length pairs must be valid; out-parameters null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn symvault_decrypt_with_passphrase(
-    passphrase: *const u8,
-    passphrase_len: usize,
-    ciphertext: *const u8,
-    ciphertext_len: usize,
-    out: *mut SvBuf,
-    err: *mut SvBuf,
-) -> i32 {
-    // SAFETY: forwarded contract.
-    unsafe {
-        run(out, err, std::ptr::null_mut(), || {
-            let passphrase = bytes(passphrase, passphrase_len, "passphrase")?;
-            let ciphertext = bytes(ciphertext, ciphertext_len, "ciphertext")?;
-            ok_bytes(api::decrypt_with_passphrase(passphrase, ciphertext))
         })
     }
 }
@@ -456,55 +414,6 @@ pub unsafe extern "C" fn symvault_unwind_thread_backup_dir(token: u64, err: *mut
     }
 }
 
-/// `OpenVaultWithPassphrase(vaultDir, passphrase) (string, error)`.
-///
-/// # Safety
-/// Pointer/length pairs must be valid; out-parameters null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn symvault_open_vault_with_passphrase(
-    vault_dir: *const u8,
-    vault_dir_len: usize,
-    passphrase: *const u8,
-    passphrase_len: usize,
-    out: *mut SvBuf,
-    err: *mut SvBuf,
-) -> i32 {
-    // SAFETY: forwarded contract.
-    unsafe {
-        run(out, err, std::ptr::null_mut(), || {
-            let vault_dir = text(vault_dir, vault_dir_len, "vaultDir")?;
-            let passphrase = bytes(passphrase, passphrase_len, "passphrase")?;
-            ok_text(api::open_vault_with_passphrase(vault_dir, passphrase))
-        })
-    }
-}
-
-/// `ReadEntryJSON(vaultDir, entryPath, identity) (string, error)`.
-///
-/// # Safety
-/// Pointer/length pairs must be valid; out-parameters null or writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn symvault_read_entry_json(
-    vault_dir: *const u8,
-    vault_dir_len: usize,
-    entry_path: *const u8,
-    entry_path_len: usize,
-    identity: *const u8,
-    identity_len: usize,
-    out: *mut SvBuf,
-    err: *mut SvBuf,
-) -> i32 {
-    // SAFETY: forwarded contract.
-    unsafe {
-        run(out, err, std::ptr::null_mut(), || {
-            let vault_dir = text(vault_dir, vault_dir_len, "vaultDir")?;
-            let entry_path = text(entry_path, entry_path_len, "entryPath")?;
-            let identity = text(identity, identity_len, "identity")?;
-            ok_text(api::read_entry_json(vault_dir, entry_path, identity))
-        })
-    }
-}
-
 /// `WriteEntryJSON(vaultDir, entryPath, entryJSON, identity) error`.
 ///
 /// # Safety
@@ -587,9 +496,12 @@ pub unsafe extern "C" fn symvault_verify_manifest_integrity(
 }
 
 /// Test hook: runs a closure that panics, proving containment.
-#[doc(hidden)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn symvault_ffi_selftest_panic(err: *mut SvBuf) -> i32 {
+///
+/// `cfg(test)` only: field F21 is the one inventory export that must never
+/// reach a release artefact (design §8.2 item 9), so it is not a C export at
+/// all — the panic path is exercised in-crate.
+#[cfg(test)]
+fn selftest_panic(err: *mut SvBuf) -> i32 {
     // SAFETY: forwarded contract.
     unsafe {
         run(
@@ -598,5 +510,34 @@ pub unsafe extern "C" fn symvault_ffi_selftest_panic(err: *mut SvBuf) -> i32 {
             std::ptr::null_mut(),
             || -> Result<Result<Payload, String>, BadArgs> { panic!("selftest panic") },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SvBuf, selftest_panic};
+
+    fn empty() -> SvBuf {
+        SvBuf {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+        }
+    }
+
+    /// A panic inside a call is contained and reported (the former F21 hook).
+    #[test]
+    fn a_panic_is_contained_and_reported() {
+        let mut err = empty();
+        assert_eq!(selftest_panic(&mut err), 2);
+        let text = if err.ptr.is_null() {
+            String::new()
+        } else {
+            // SAFETY: the library returned `len` initialized bytes at `ptr`.
+            let bytes = unsafe { std::slice::from_raw_parts(err.ptr, err.len) }.to_vec();
+            String::from_utf8(bytes).expect("UTF-8")
+        };
+        assert_eq!(text, "internal error: panic contained at the FFI boundary");
+        // SAFETY: `err` came from the library.
+        unsafe { super::symvault_buf_free(err) };
     }
 }

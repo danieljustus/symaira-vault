@@ -135,7 +135,7 @@ fn bare_completion_and_no_descriptions_follow_go_command_behavior() {
 /// candidate line the Rust CLI adds to the flag listing of the named case. It is
 /// removed (and must be present) before the byte comparison, so any other
 /// difference still fails. The same flags are pinned in `broker_templates.rs`.
-const DECLARED_ADDITIONS: [(&str, &str); 3] = [
+const DECLARED_ADDITIONS: [(&str, &str); 4] = [
     // #1605
     (
         "symvault intake/-",
@@ -148,6 +148,12 @@ const DECLARED_ADDITIONS: [(&str, &str); 3] = [
     (
         "symvault broker/-",
         "--templates\tInject credentials only for these templates (comma-separated, built-in or vault-local names); other template hosts are treated as hosts without a template\n",
+    ),
+    // `find --scope` (design §6.8) is a Rust-only local flag the frozen
+    // inventory predates.
+    (
+        "symvault find/-",
+        "--scope\tSearch scope: paths (paths and field names, ungated) or values (gated: matches stored values)\n",
     ),
 ];
 

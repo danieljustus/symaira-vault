@@ -193,7 +193,6 @@ fn start(address: &str, directory: &Path, mtls: bool) -> Result<Server, String> 
             move |_agent| Ok(template.new_session()),
             "default",
             |_client, _redirect| OAuthConsentDecision::Denied,
-            |_passphrase| false,
             Some(tls),
             api,
             HttpServerOptions::default(),

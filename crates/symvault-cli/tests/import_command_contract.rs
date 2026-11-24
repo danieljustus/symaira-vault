@@ -487,7 +487,7 @@ fn run_case(binary: &str, case: &Case) -> Vec<String> {
     );
     for (index, post) in case.post.iter().enumerate() {
         let output = sandbox.run(binary, &post.argv);
-        let post_stdout = sandbox.normalize(&output.stdout);
+        let mut post_stdout = sandbox.normalize(&output.stdout);
         let label = format!("post[{index}] {:?}", post.argv);
         if exit_code(&output) != post.exit {
             problems.push(format!(
@@ -498,6 +498,28 @@ fn run_case(binary: &str, case: &Case) -> Vec<String> {
         }
         let want = if post.argv.first().map(String::as_str) == Some("list") {
             project_recorded_list(&post.stdout).unwrap_or_else(|| post.stdout.clone())
+        } else if post.argv.first().map(String::as_str) == Some("find") && !post.stdout.is_empty() {
+            // ADR-A / design §6.8: `find` matches paths and field names by
+            // default, so a recorded **value** match cannot appear in the path
+            // scope. Keep the divergence live — the default run must print
+            // nothing — and compare the gated value scope with the recording.
+            if !post_stdout.is_empty() {
+                problems.push(format!(
+                    "{label}: the default (path) scope matched a value: {:?}",
+                    String::from_utf8_lossy(&post_stdout)
+                ));
+            }
+            let mut scoped = post.argv.clone();
+            scoped.push("--scope".to_owned());
+            scoped.push("values".to_owned());
+            let scoped_output = sandbox.run(binary, &scoped);
+            assert_eq!(
+                exit_code(&scoped_output),
+                post.exit,
+                "{label}: --scope values exit"
+            );
+            post_stdout = sandbox.normalize(&scoped_output.stdout);
+            post.stdout.clone()
         } else {
             post.stdout.clone()
         };

@@ -1,12 +1,23 @@
 //! `template generate`: built-in and custom (`~/.config/symvault/templates`)
 //! templates, executed by the Go `text/template`-compatible interpreter.
+//!
+//! A non-dry-run render is a value release: it is one `template_render`
+//! approval over the template digest and every entry it references, asked for
+//! before a single value is resolved, and the `released` row goes in before the
+//! rendered bytes are returned (design §5.6, §6.5).
 use std::{collections::BTreeMap, path::Path};
+use symvault_core::gate::{Manifest, TemplateSource};
 use symvault_core::go_quote;
 use symvault_crypto::Identity;
 use symvault_store::ReadSession;
 use symvault_sync::template::{CustomTemplates, render_source, template_source};
 
+use crate::value_gate::{self, ManifestApproval, PromptSpec, VaultSnapshot};
+
 /// The rendered template bytes, exactly as Go's `engine.Render` returns them.
+///
+/// `dry_run` renders `***` for every reference and asks for nothing; every
+/// other call is gated.
 pub fn generate_bytes(
     root: &Path,
     identity: &Identity,
@@ -25,6 +36,8 @@ pub fn generate_bytes(
             if !path.starts_with(prefix) {
                 continue;
             }
+            // Field *names* only: this decrypts the entry, but no value is
+            // compared, matched or kept (design §5.10 structural metadata).
             let entry = reader
                 .get(&path)
                 .map_err(|error| format!("read entry {}: {error}", go_quote(&path)))?;
@@ -57,6 +70,31 @@ pub fn generate_bytes(
     let custom = CustomTemplates::load_default();
     let src =
         template_source(kind, &custom).map_err(|error| format!("render template: {error}"))?;
+
+    // Every entry the template will read, resolved from the references without
+    // touching a value: the manifest binds those paths' ciphertext.
+    let mut referenced_paths: Vec<String> = Vec::new();
+    for reference in refs.values() {
+        let (path, _field) = split_reference(reference)?;
+        if !referenced_paths.contains(&path) {
+            referenced_paths.push(path);
+        }
+    }
+
+    let release = if dry_run {
+        None
+    } else {
+        Some(authorize_render(
+            root,
+            &store,
+            identity,
+            kind,
+            &custom,
+            &src,
+            &referenced_paths,
+        )?)
+    };
+
     let mut values = BTreeMap::new();
     for (alias, reference) in &refs {
         let value = if dry_run {
@@ -68,30 +106,102 @@ pub fn generate_bytes(
         };
         values.insert(alias.clone(), value);
     }
+    if let Some((approval, call)) = &release {
+        value_gate::record_manifest_release(root, approval, call)?;
+    }
     render_source(kind, &src, name, &refs, &values)
         .map_err(|error| format!("render template: {error}"))
 }
 
-fn resolve(reader: &ReadSession<'_>, reference: &str) -> Result<String, String> {
-    let (path, field) = if reference.is_empty() {
+/// One `template_render` approval over the template digest and every referenced
+/// entry (design §5.6).
+fn authorize_render(
+    root: &Path,
+    store: &symvault_store::Store,
+    identity: &Identity,
+    kind: &str,
+    custom: &CustomTemplates,
+    template: &[u8],
+    referenced_paths: &[String],
+) -> Result<(ManifestApproval, symvault_core::gate::ApprovedCall), String> {
+    // A custom template is a file on disk and is re-read after the grant; a
+    // built-in has no file, so its bytes are bound by digest.
+    let template_file = custom.path(kind);
+    let file_label = template_file
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let source = match file_label.as_deref() {
+        Some(label) => TemplateSource::File(label),
+        None => TemplateSource::Builtin(kind),
+    };
+    let mut referenced = Vec::new();
+    for path in referenced_paths {
+        let bytes = store
+            .ciphertext(path, identity)
+            .map_err(|error| format!("render template: read entry {path}: {error}"))?
+            .ok_or_else(|| format!("render template: read entry {path}: no such entry"))?;
+        referenced.push((path.clone(), bytes));
+    }
+    let referenced_refs: Vec<(&str, &[u8])> = referenced
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let manifest: Manifest =
+        symvault_core::gate::template_render(source, template, &referenced_refs)
+            .map_err(|error| value_gate::gate_failure(root, error))?;
+    let mut snapshot = VaultSnapshot::entries(store, identity, referenced_paths.to_vec());
+    if let (TemplateSource::File(label), Some(path)) = (source, template_file) {
+        snapshot = snapshot.subject(label, path);
+    }
+    let approval = ManifestApproval::new(root);
+    let reads = format!("Reads: {}", referenced_paths.join(", "));
+    let mut prompt = PromptSpec::new()
+        .path(kind)
+        .reason("render a template with this vault's values");
+    if !referenced_paths.is_empty() {
+        prompt = prompt.note(reads.as_str());
+    }
+    let call = approval
+        .authorize(&manifest, &mut snapshot, &prompt)
+        .map_err(|error| value_gate::gate_failure(root, error))?;
+    Ok((approval, call))
+}
+
+/// Splits `path.field` / `op://path/field` without reading a value.
+fn split_reference(reference: &str) -> Result<(String, String), String> {
+    if reference.is_empty() {
         return Err("invalid secret reference: empty reference".to_owned());
-    } else if let Some(rest) = reference.strip_prefix("op://") {
-        rest.rsplit_once('/')
+    }
+    if let Some(rest) = reference.strip_prefix("op://") {
+        let (path, field) = rest
+            .rsplit_once('/')
             .filter(|(_, field)| !field.is_empty())
             .ok_or_else(|| {
                 format!("invalid secret reference: missing field in op:// reference: {reference}")
-            })?
-    } else {
-        reference.rsplit_once('.').filter(|(path, field)| !path.is_empty() && !field.is_empty()).ok_or_else(|| format!("invalid secret reference: expected path.field or op://path/field syntax, got: {reference}"))?
-    };
+            })?;
+        return Ok((path.to_owned(), field.to_owned()));
+    }
+    match reference
+        .rsplit_once('.')
+        .filter(|(path, field)| !path.is_empty() && !field.is_empty())
+    {
+        Some((path, field)) => Ok((path.to_owned(), field.to_owned())),
+        None => Err(format!(
+            "invalid secret reference: expected path.field or op://path/field syntax, got: {reference}"
+        )),
+    }
+}
+
+fn resolve(reader: &ReadSession<'_>, reference: &str) -> Result<String, String> {
+    let (path, field) = split_reference(reference)?;
     let entry = reader
-        .get(path)
+        .get(&path)
         .map_err(|error| format!("resolve ref {}: {error}", go_quote(reference)))?;
-    let value = entry.data.get(field).ok_or_else(|| {
+    let value = entry.data.get(&field).ok_or_else(|| {
         format!(
             "resolve ref {}: field {} not found",
             go_quote(reference),
-            go_quote(field)
+            go_quote(&field)
         )
     })?;
     match value.expose_secret() {
@@ -115,7 +225,7 @@ mod tests {
         std::fs::create_dir(temp.path().join("entries")).unwrap();
         std::fs::write(
             temp.path().join("config.yaml"),
-            b"vault:\n  format_version: 2\n",
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
         )
         .unwrap();
         std::fs::write(

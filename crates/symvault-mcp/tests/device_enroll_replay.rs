@@ -257,7 +257,6 @@ impl Server {
                 |_| Err("no agent in the enrollment replay".to_owned()),
                 "default",
                 |_, _| OAuthConsentDecision::Denied,
-                |_| false,
                 None,
                 api,
                 // The Go recording drove the handlers on a bare mux, without

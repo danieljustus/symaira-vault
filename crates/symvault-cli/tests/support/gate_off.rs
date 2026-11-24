@@ -21,7 +21,23 @@ use std::path::Path;
 
 /// Commands whose run may release a value and therefore need the gate off in a
 /// replay harness.
-const GATED_COMMANDS: [&str; 6] = ["get", "export", "edit", "run", "ui", "file"];
+const GATED_COMMANDS: [&str; 14] = [
+    "get",
+    "export",
+    "edit",
+    "run",
+    "ui",
+    "file",
+    // S6: the second half of the CLI.
+    "find",
+    "search",
+    "template",
+    "recipients",
+    "device",
+    "agent",
+    "token",
+    "broker",
+];
 
 /// Whether this argv can release a value (first non-flag token).
 #[must_use]

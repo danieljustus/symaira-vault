@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use symvault_core::config::Config;
+pub use symvault_core::gate::GrantSubject;
 use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalStateStore, ApprovedCall, EffectiveGate,
     GateApprover, GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform, GateRequest,
@@ -564,6 +565,101 @@ pub trait ValueApproval {
     fn released(&self, call: &ApprovedCall) -> Result<(), GateError>;
 }
 
+/// A vault-backed [`ManifestSource`]: the ciphertext of a fixed path set, the
+/// bytes of the files the grant binds, and that same path set for a bulk
+/// scope re-check (design §5.6).
+///
+/// The builder classes of `symvault-core::gate::manifests` take the bytes the
+/// caller has already read; this type answers the gate's post-grant re-read
+/// from the same store the call site will decrypt from.
+pub struct VaultSnapshot<'a> {
+    store: &'a Store,
+    identity: &'a Identity,
+    paths: Vec<String>,
+    subjects: Vec<(String, PathBuf)>,
+}
+
+impl<'a> VaultSnapshot<'a> {
+    /// A snapshot of exactly `paths`, which is also what a bulk re-check
+    /// enumerates.
+    #[must_use]
+    pub fn entries(store: &'a Store, identity: &'a Identity, paths: Vec<String>) -> Self {
+        Self {
+            store,
+            identity,
+            paths,
+            subjects: Vec::new(),
+        }
+    }
+
+    /// Binds a file the manifest names as a subject (a registry, a template).
+    #[must_use]
+    pub fn subject(mut self, label: &str, path: impl Into<PathBuf>) -> Self {
+        self.subjects.push((label.to_owned(), path.into()));
+        self
+    }
+}
+
+impl ManifestSource for VaultSnapshot<'_> {
+    fn ciphertext(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.store.ciphertext(path, self.identity).ok().flatten()
+    }
+
+    fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
+        let (_, path) = self
+            .subjects
+            .iter()
+            .find(|(candidate, _)| candidate == label)?;
+        fs::read(path).ok()
+    }
+
+    fn paths(&mut self) -> Vec<String> {
+        self.paths.clone()
+    }
+}
+
+/// A [`ManifestSource`] for a grant that binds files only and no vault entries
+/// (a token registry, a pairing set): every target lookup is absent, the
+/// subjects are re-read from disk, and the bulk scope is exactly `paths`.
+#[derive(Debug, Default)]
+pub struct FileSnapshot {
+    paths: Vec<String>,
+    subjects: Vec<(String, PathBuf)>,
+}
+
+impl FileSnapshot {
+    /// An empty file-only snapshot.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds a file the manifest names as a subject.
+    #[must_use]
+    pub fn subject(mut self, label: &str, path: impl Into<PathBuf>) -> Self {
+        self.subjects.push((label.to_owned(), path.into()));
+        self
+    }
+}
+
+impl ManifestSource for FileSnapshot {
+    fn ciphertext(&mut self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
+        let (_, path) = self
+            .subjects
+            .iter()
+            .find(|(candidate, _)| candidate == label)?;
+        fs::read(path).ok()
+    }
+
+    fn paths(&mut self) -> Vec<String> {
+        self.paths.clone()
+    }
+}
+
 /// The production seam: builds the manifest from ciphertext, then runs
 /// `ValueGate::require` (design §5.1).
 pub struct VaultApproval<'a> {
@@ -768,6 +864,250 @@ impl ValueApproval for FileSubjectApproval {
     }
 }
 
+/// The prompt facts a prebuilt-manifest approval shows (design §5.3).
+#[derive(Clone, Debug, Default)]
+pub struct PromptSpec<'a> {
+    path: Option<&'a str>,
+    reason: Option<&'a str>,
+    notes: Vec<&'a str>,
+}
+
+impl<'a> PromptSpec<'a> {
+    /// An empty prompt spec for `operation`-specific facts.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The entry, file or registry the sheet names.
+    #[must_use]
+    pub fn path(mut self, path: &'a str) -> Self {
+        self.path = Some(path);
+        self
+    }
+
+    /// The context line under the headline.
+    #[must_use]
+    pub fn reason(mut self, reason: &'a str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
+    /// One further sheet line (a token id, a host list).
+    #[must_use]
+    pub fn note(mut self, note: &'a str) -> Self {
+        self.notes.push(note);
+        self
+    }
+}
+
+/// An approval over a manifest a class builder produced (design §5.6, S16).
+///
+/// [`VaultApproval`] builds the single-entry manifest itself; the classes with
+/// their own shape — `access_grant`, `template_render`, `oauth_grant` — build
+/// theirs with `symvault_core::gate::manifests` and hand it here, so every call
+/// site of one class goes through the same manifest and the same prompt.
+pub struct ManifestApproval {
+    gate: ValueGate,
+}
+
+impl ManifestApproval {
+    /// The gate of `vault` with the production approver, audit sink and limiter.
+    #[must_use]
+    pub fn new(vault: &Path) -> Self {
+        Self {
+            gate: build_gate(vault),
+        }
+    }
+
+    /// Asks for the approval the manifest describes.
+    ///
+    /// # Errors
+    ///
+    /// [`GateError`] for a refusal, exactly as [`ValueApproval::authorize`].
+    pub fn authorize(
+        &self,
+        manifest: &Manifest,
+        source: &mut dyn ManifestSource,
+        prompt: &PromptSpec<'_>,
+    ) -> Result<ApprovedCall, GateError> {
+        if manifest.is_empty() {
+            return Err(GateError::InvalidManifest);
+        }
+        let requester = symvault_platform::requester::parent_requester().requester();
+        let mut request = GateRequest::new(manifest.operation(), manifest, &requester, source);
+        if let Some(path) = prompt.path {
+            request = request.path(path);
+        }
+        if let Some(reason) = prompt.reason {
+            request = request.reason(reason);
+        }
+        for note in &prompt.notes {
+            request = request.note(note);
+        }
+        self.gate.require(request)
+    }
+
+    /// Appends the fail-closed `released` row.
+    ///
+    /// # Errors
+    ///
+    /// [`GateError::AuditUnavailable`] when the row cannot be appended.
+    pub fn released(&self, call: &ApprovedCall) -> Result<(), GateError> {
+        self.gate.release(call)
+    }
+}
+
+/// One `access_grant` a command asks for (design §5.6).
+///
+/// The registry is the file the grant writes (its bytes are read before the
+/// prompt and re-read after); `entries` is every entry the grant re-encrypts
+/// with the ciphertext seen now, and `statements` binds the facts a token or a
+/// pairing carries (its id, tool list, TTL).
+pub struct GrantRequest<'a> {
+    /// Who receives (or loses) access.
+    pub subject: GrantSubject<'a>,
+    /// The registry file: label, path and current bytes.
+    pub registry: Option<(&'a str, &'a Path, Vec<u8>)>,
+    /// Every entry the grant re-encrypts.
+    pub entries: Vec<(String, Vec<u8>)>,
+    /// Facts bound by digest only.
+    pub statements: Vec<(&'a str, Vec<u8>)>,
+    /// The path the sheet names.
+    pub path: Option<&'a str>,
+    /// The context line of the sheet.
+    pub reason: Option<&'a str>,
+}
+
+impl<'a> GrantRequest<'a> {
+    /// A grant to `subject` that binds nothing yet.
+    #[must_use]
+    pub fn new(subject: GrantSubject<'a>) -> Self {
+        Self {
+            subject,
+            registry: None,
+            entries: Vec::new(),
+            statements: Vec::new(),
+            path: None,
+            reason: None,
+        }
+    }
+
+    /// Binds the registry file the grant writes (label, path, current bytes).
+    #[must_use]
+    pub fn registry(mut self, label: &'a str, path: &'a Path, bytes: Vec<u8>) -> Self {
+        self.registry = Some((label, path, bytes));
+        self
+    }
+
+    /// Binds every entry the grant re-encrypts.
+    #[must_use]
+    pub fn entries(mut self, entries: Vec<(String, Vec<u8>)>) -> Self {
+        self.entries = entries;
+        self
+    }
+
+    /// Binds one fact by digest only.
+    #[must_use]
+    pub fn statement(mut self, label: &'a str, bytes: Vec<u8>) -> Self {
+        self.statements.push((label, bytes));
+        self
+    }
+
+    /// The path the sheet names.
+    #[must_use]
+    pub fn path(mut self, path: &'a str) -> Self {
+        self.path = Some(path);
+        self
+    }
+
+    /// The context line of the sheet.
+    #[must_use]
+    pub fn reason(mut self, reason: &'a str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+}
+
+/// Asks for one `access_grant` approval and returns the capability the grant
+/// site needs (design §5.6, §10.1 S6).
+///
+/// # Errors
+///
+/// [`GateError`] for a refusal (`approval_unavailable` before anything is read,
+/// `entry_changed` for drift), or [`GateError::InvalidManifest`] for a grant
+/// that binds nothing.
+pub fn authorize_access_grant(
+    vault: &Path,
+    store: &Store,
+    identity: &Identity,
+    request: GrantRequest<'_>,
+) -> Result<(ManifestApproval, ApprovedCall), GateError> {
+    let GrantRequest {
+        subject,
+        registry,
+        entries,
+        statements,
+        path,
+        reason,
+    } = request;
+    let referenced: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let statement_refs: Vec<(&str, &[u8])> = statements
+        .iter()
+        .map(|(label, bytes)| (*label, bytes.as_slice()))
+        .collect();
+    let manifest = symvault_core::gate::access_grant(&symvault_core::gate::AccessGrant {
+        subject,
+        registry: registry
+            .as_ref()
+            .map(|(label, _, bytes)| (*label, bytes.as_slice())),
+        reencrypted: &referenced,
+        statements: &statement_refs,
+    })?;
+    let paths: Vec<String> = entries.into_iter().map(|(path, _)| path).collect();
+    let mut snapshot = VaultSnapshot::entries(store, identity, paths);
+    if let Some((label, registry_path, _)) = registry {
+        snapshot = snapshot.subject(label, registry_path);
+    }
+    let mut prompt = PromptSpec::new();
+    if let Some(path) = path {
+        prompt = prompt.path(path);
+    }
+    if let Some(reason) = reason {
+        prompt = prompt.reason(reason);
+    }
+    let approval = ManifestApproval::new(vault);
+    let call = approval.authorize(&manifest, &mut snapshot, &prompt)?;
+    Ok((approval, call))
+}
+
+/// The `(path, ciphertext)` list of every entry in `store` (the bulk drift set
+/// of `search_values`, `access_grant` and `template_render`).
+///
+/// # Errors
+///
+/// The store's error text when an entry cannot be enumerated or read.
+pub fn entry_ciphertexts(
+    store: &Store,
+    identity: &Identity,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let paths = store
+        .list(identity)
+        .map_err(|error| format!("list entries: {error}"))?;
+    let mut entries = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = store
+            .ciphertext(&path, identity)
+            .map_err(|error| format!("read entry {path}: {error}"))?
+            .ok_or_else(|| format!("read entry {path}: no such entry"))?;
+        entries.push((path, bytes));
+    }
+    Ok(entries)
+}
+
 /// The refusal sentence for a gate error (design §5.3 for unavailability).
 ///
 /// The path is the vault, never a value, and the unavailability message names
@@ -811,9 +1151,69 @@ pub fn record_release(
     approval: &dyn ValueApproval,
     call: &ApprovedCall,
 ) -> Result<(), String> {
-    approval
-        .released(call)
-        .map_err(|error| gate_failure(vault, error))
+    release_row(vault, approval.released(call))
+}
+
+/// Records the release of a prebuilt-manifest approval (design §6.5).
+///
+/// # Errors
+///
+/// The already-reported refusal string, carrying the §6.6 exit class.
+pub fn record_manifest_release(
+    vault: &Path,
+    approval: &ManifestApproval,
+    call: &ApprovedCall,
+) -> Result<(), String> {
+    release_row(vault, approval.released(call))
+}
+
+fn release_row(vault: &Path, released: Result<(), GateError>) -> Result<(), String> {
+    released.map_err(|error| gate_failure(vault, error))
+}
+
+/// Appends one named, value-free audit row (design §6.5).
+///
+/// The gate's own rows come from [`AuditSink`]'s `GateAudit` implementation;
+/// the rows a command has to write for itself — `broker.injected|drift|refused`
+/// — use this, so they are sealed and fail closed the same way. A failure is
+/// returned to the caller, which refuses the action (exit 1
+/// `audit_unavailable`).
+///
+/// # Errors
+///
+/// The already-reported refusal string for an unappendable row.
+pub fn record_action(
+    vault: &Path,
+    action: &str,
+    path: &str,
+    ok: bool,
+    reason: &str,
+) -> Result<(), String> {
+    let runtime = crate::runtime_session_manager();
+    let Some(keyring) = runtime.keyring.as_deref() else {
+        return Err(gate_failure(vault, GateError::AuditUnavailable));
+    };
+    let mut logger = symvault_store::audit::open_with_keyring(
+        "symvault",
+        vault,
+        keyring,
+        symvault_store::audit::RotationConfig::default(),
+    )
+    .map_err(|_| gate_failure(vault, GateError::AuditUnavailable))?;
+    let entry = symvault_store::audit::LogEntry {
+        timestamp: crate::export_commands::go_timestamp_seconds(),
+        agent: String::new(),
+        action: action.to_owned(),
+        path: path.to_owned(),
+        field: String::new(),
+        request_id: String::new(),
+        reason: reason.to_owned(),
+        ok,
+        ..symvault_store::audit::LogEntry::default()
+    };
+    logger
+        .append(entry)
+        .map_err(|_| gate_failure(vault, GateError::AuditUnavailable))
 }
 
 #[cfg(test)]

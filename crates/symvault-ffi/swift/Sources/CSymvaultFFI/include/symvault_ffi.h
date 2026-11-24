@@ -56,6 +56,8 @@ enum {
 };
 
 /* ABI revision; bumped when any signature changes. Currently 1. */
+/* 2: the four exports that returned decrypted data, a whole entry or the vault
+ * identity are gone (Symaira Vault design §7.5.1). */
 uint32_t symvault_ffi_abi_version(void);
 
 /* Zeroizes and releases a buffer returned by this library. Empty is a no-op. */
@@ -77,19 +79,9 @@ int32_t symvault_encrypt_with_public_key(const uint8_t *recipient, size_t recipi
                                          const uint8_t *plaintext, size_t plaintext_len,
                                          SvBuf *out, SvBuf *err);
 
-/* DecryptWithIdentity(identity, ciphertext) ([]byte, error) */
-int32_t symvault_decrypt_with_identity(const uint8_t *identity, size_t identity_len,
-                                       const uint8_t *ciphertext, size_t ciphertext_len,
-                                       SvBuf *out, SvBuf *err);
-
 /* EncryptWithPassphrase(passphrase, plaintext) ([]byte, error) */
 int32_t symvault_encrypt_with_passphrase(const uint8_t *passphrase, size_t passphrase_len,
                                          const uint8_t *plaintext, size_t plaintext_len,
-                                         SvBuf *out, SvBuf *err);
-
-/* DecryptWithPassphrase(passphrase, ciphertext) ([]byte, error) */
-int32_t symvault_decrypt_with_passphrase(const uint8_t *passphrase, size_t passphrase_len,
-                                         const uint8_t *ciphertext, size_t ciphertext_len,
                                          SvBuf *out, SvBuf *err);
 
 /* InitVault(vaultDir, passphrase) error */
@@ -119,17 +111,6 @@ int32_t symvault_pop_thread_backup_dir(uint64_t token, SvBuf *err);
  * and closes every scope leaked inside it. A token that names no open scope of this
  * thread is refused (status 1) and changes nothing. */
 int32_t symvault_unwind_thread_backup_dir(uint64_t token, SvBuf *err);
-
-/* OpenVaultWithPassphrase(vaultDir, passphrase) (string, error) */
-int32_t symvault_open_vault_with_passphrase(const uint8_t *vault_dir, size_t vault_dir_len,
-                                            const uint8_t *passphrase, size_t passphrase_len,
-                                            SvBuf *out, SvBuf *err);
-
-/* ReadEntryJSON(vaultDir, entryPath, identity) (string, error) */
-int32_t symvault_read_entry_json(const uint8_t *vault_dir, size_t vault_dir_len,
-                                 const uint8_t *entry_path, size_t entry_path_len,
-                                 const uint8_t *identity, size_t identity_len,
-                                 SvBuf *out, SvBuf *err);
 
 /* WriteEntryJSON(vaultDir, entryPath, entryJSON, identity) error */
 int32_t symvault_write_entry_json(const uint8_t *vault_dir, size_t vault_dir_len,

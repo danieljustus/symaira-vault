@@ -1,17 +1,21 @@
-//! The six vault-level bridge functions, orchestrated over `symvault-store`
-//! and `symvault-crypto`, with Go's checks performed in Go's order so the
-//! first failure (and its text) is the same.
+//! The vault-level bridge functions, orchestrated over `symvault-store` and
+//! `symvault-crypto`, with Go's checks performed in Go's order so the first
+//! failure (and its text) is the same.
+//!
+//! Slice S6 removed the two functions that returned decrypted data —
+//! `OpenVaultWithPassphrase` (the vault identity) and `ReadEntryJSON` (a whole
+//! entry) — from the ABI (design §7.5.1, §7.5.3); S6b replaces the entry read
+//! with a metadata projection and a single approved value.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use symvault_core::config::{Config, VaultConfig};
+use symvault_core::config::Config;
 use symvault_crypto::{
-    Argon2idParams, EnvelopeFormat, Identity, SecretBytes, decrypt, decrypt_identity,
-    detect_envelope, encrypt_identity_argon2id, generate_identity, identity_string,
+    Argon2idParams, Identity, SecretBytes, decrypt, encrypt_identity_argon2id, generate_identity,
+    identity_string,
 };
-use symvault_store::zero_key::{heal_zero_key_identity, is_argon2_resource_error};
 use symvault_store::{Store, StoreError};
 use zeroize::Zeroizing;
 
@@ -20,19 +24,12 @@ use crate::gotext::bech32::validate_identity;
 use crate::gotext::entryjson::{ScrubbedEntry, decode_entry};
 use crate::gotext::timefmt::now_rfc3339_nano;
 use crate::gotext::{errno_text, path_error, trim_space};
-use crate::marshal::marshal_entry;
 
 pub(crate) type R<T> = Result<T, String>;
 
-const DIR_EMPTY: &str = "vault directory is empty";
-const DIR_ESCAPES: &str = "vault directory path escapes intended directory";
 const RESOURCE_LIMIT: &str = "vault resource limit exceeded";
 const BOUNDED_PAYLOAD: &str = "read decrypted entry";
 const MAX_ENTRY_PATH_DEPTH: usize = 64;
-
-fn has_traversal(path: &str) -> bool {
-    path.split('/').any(|segment| segment == "..")
-}
 
 // ---------------------------------------------------------------------------
 // Filesystem helpers with Go's error spelling.
@@ -118,16 +115,6 @@ fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     result
 }
 
-/// `os.ReadFile`.
-fn go_read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let shown = path.display().to_string();
-    let mut file = fs::File::open(path).map_err(|error| path_error("open", &shown, &error))?;
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .map_err(|error| path_error("read", &shown, &error))?;
-    Ok(data)
-}
-
 fn config_path(dir: &str) -> PathBuf {
     Path::new(dir).join("config.yaml")
 }
@@ -207,59 +194,8 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// OpenVaultWithPassphrase
-// ---------------------------------------------------------------------------
-
-pub(crate) fn open_with_passphrase(dir: &str, passphrase: &[u8]) -> R<Zeroizing<String>> {
-    if dir.is_empty() {
-        return Err("vaultDir is empty".to_owned());
-    }
-    if passphrase.is_empty() {
-        return Err("passphrase is empty".to_owned());
-    }
-    if has_traversal(dir) {
-        return Err(DIR_ESCAPES.to_owned());
-    }
-    let identity_path = Path::new(dir).join("identity.age");
-    let raw =
-        go_read_file(&identity_path).map_err(|reason| format!("read identity file: {reason}"))?;
-    let secret = SecretBytes::new(passphrase);
-    let identity = match decrypt_identity(&raw, &secret) {
-        Ok(identity) => identity,
-        Err(error) => {
-            let reason = if detect_envelope(&raw) == EnvelopeFormat::Argon2id {
-                if is_argon2_resource_error(error) {
-                    error.to_string()
-                } else {
-                    match heal_zero_key_identity(Path::new(dir), &raw, passphrase) {
-                        Ok(identity) => return finish_open(dir, identity),
-                        Err(reason) => reason,
-                    }
-                }
-            } else {
-                scrypt_identity_error(&raw, passphrase)
-            };
-            return Err(format!("load identity: {reason}"));
-        }
-    };
-    finish_open(dir, identity)
-}
-
-/// What `vaultcrypto.LoadIdentity` returns for a non-Argon2id identity file.
-fn scrypt_identity_error(raw: &[u8], passphrase: &[u8]) -> String {
-    agehdr::explain(
-        raw,
-        &AgeIdentity::Passphrase(passphrase),
-        "read decrypted data",
-    )
-}
-
-fn finish_open(dir: &str, identity: Identity) -> R<Zeroizing<String>> {
-    open_store(dir, &identity)?;
-    Ok(secret_text(&identity))
-}
-
+/// The identity string in a buffer that zeroizes on drop (only the
+/// generated-identity path returns it to a host).
 pub(crate) fn secret_text(identity: &Identity) -> Zeroizing<String> {
     let bytes = identity_string(identity);
     Zeroizing::new(String::from_utf8_lossy(bytes.as_bytes()).into_owned())
@@ -281,84 +217,6 @@ fn map_store_error(error: &StoreError) -> String {
         }
         other => other.to_string(),
     }
-}
-
-/// `detectLegacyMode`: a config that does not record `legacy_mode` gets it
-/// written, which makes Go rewrite `config.yaml` as the full merged config on
-/// the first open.
-fn detect_legacy_mode(dir: &str, mut config: Config) -> R<()> {
-    if config
-        .vault
-        .as_ref()
-        .is_some_and(|vault| vault.legacy_mode.is_some())
-    {
-        return Ok(());
-    }
-    // A symlinked config.yaml is refused by the store open that follows
-    // (D-SYMLINK); rewriting first would replace the link with a regular file
-    // and turn that refusal into a success, so leave it untouched.
-    if fs::symlink_metadata(config_path(dir)).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Ok(());
-    }
-    let legacy = has_legacy_top_level_age_files(dir)
-        .map_err(|reason| format!("detect legacy mode: {reason}"))?;
-    match config.vault.as_mut() {
-        Some(vault) => vault.legacy_mode = Some(legacy),
-        None => {
-            config.vault = Some(VaultConfig {
-                legacy_mode: Some(legacy),
-                ..VaultConfig::default()
-            });
-        }
-    }
-    config
-        .save_to(config_path(dir))
-        .map_err(|error| format!("detect legacy mode: {error}"))
-}
-
-/// `hasLegacyTopLevelAgeFiles`: any non-directory `*.age` besides the identity.
-fn has_legacy_top_level_age_files(dir: &str) -> R<bool> {
-    let entries = fs::read_dir(dir).map_err(|error| path_error("open", dir, &error))?;
-    for (visited, entry) in entries.enumerate() {
-        let entry = entry.map_err(|error| path_error("readdirent", dir, &error))?;
-        if visited + 1 > symvault_store::MAX_VAULT_ENTRY_COUNT {
-            return Err(RESOURCE_LIMIT.to_owned());
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if !is_dir && name.ends_with(".age") && name != "identity.age" {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The part of Go `vault.Open` that decides success or the error text.
-fn open_store(dir: &str, identity: &Identity) -> R<Store> {
-    if dir.is_empty() {
-        return Err(DIR_EMPTY.to_owned());
-    }
-    if has_traversal(dir) {
-        return Err(DIR_ESCAPES.to_owned());
-    }
-    // recoverReencryptJournal takes the write lock, which creates the directory.
-    let absolute = std::path::absolute(dir).unwrap_or_else(|_| PathBuf::from(dir));
-    go_mkdir_all(&absolute, 0o700).map_err(|reason| {
-        format!("recover re-encryption: create vault directory for lock: {reason}")
-    })?;
-    let path = config_path(dir);
-    let bytes = go_read_file(&path).map_err(|reason| format!("load config: {reason}"))?;
-    let config =
-        Config::load_from_bytes(&bytes).map_err(|error| format!("load config: {error}"))?;
-    detect_legacy_mode(dir, config)?;
-    symvault_sync::data_safety::install();
-    let store = Store::open_lenient_with_legacy_migration(dir, identity)
-        .map_err(|error| map_store_error(&error))?;
-    // mobilebind opens through `vault.Open`, whose manifest consistency block
-    // rebuilds a missing, stale or incomplete manifest (best effort).
-    store.reconcile_manifest_on_open(identity);
-    Ok(store)
 }
 
 // ---------------------------------------------------------------------------
@@ -409,80 +267,9 @@ fn validate_entry_path(path: &str) -> R<()> {
     Ok(())
 }
 
-/// The text of Go's legacy-layout `statat` failure for a missing entry: the
-/// first component of `<path>.age` that does not exist below the vault root.
-fn statat_message(dir: &str, path: &str) -> String {
-    let relative = format!("{path}.age");
-    let parts: Vec<&str> = relative.split('/').collect();
-    let mut walked = PathBuf::from(dir);
-    let mut shown = String::new();
-    for (index, part) in parts.iter().enumerate() {
-        walked.push(part);
-        if !shown.is_empty() {
-            shown.push('/');
-        }
-        shown.push_str(part);
-        match fs::symlink_metadata(&walked) {
-            Ok(_) => {}
-            Err(error) => {
-                let _ = index;
-                return format!("statat {shown}: {}", errno_text(&error));
-            }
-        }
-    }
-    format!("statat {shown}: no such file or directory")
-}
-
-fn entry_ciphertext(store: &Store, identity: &Identity, path: &str) -> Option<Vec<u8>> {
-    let target = store.configured_entry_path(path, identity).ok()?;
-    fs::read(target).ok()
-}
-
-fn describe_entry_error(
-    store: &Store,
-    identity: &Identity,
-    id_text: &str,
-    dir: &str,
-    path: &str,
-    error: &StoreError,
-) -> String {
-    match error {
-        StoreError::EntryNotFound(_) => statat_message(dir, path),
-        StoreError::Decryption(_) => {
-            let Some(bytes) = entry_ciphertext(store, identity, path) else {
-                return error.to_string();
-            };
-            if bytes.is_empty() {
-                return "ciphertext is empty".to_owned();
-            }
-            match trim_space(id_text).parse::<age::x25519::Identity>() {
-                Ok(key) => agehdr::explain(&bytes, &AgeIdentity::X25519(&key), BOUNDED_PAYLOAD),
-                Err(_) => error.to_string(),
-            }
-        }
-        other => map_store_error(other),
-    }
-}
-
 // ---------------------------------------------------------------------------
-// ReadEntryJSON / WriteEntryJSON / ListEntriesJSON
+// WriteEntryJSON / ListEntriesJSON
 // ---------------------------------------------------------------------------
-
-pub(crate) fn read_entry_json(dir: &str, path: &str, id_text: &str) -> R<Zeroizing<String>> {
-    let identity =
-        validate_identity(id_text).map_err(|reason| format!("validate identity: {reason}"))?;
-    let store = open_store(dir, &identity).map_err(|reason| format!("open vault: {reason}"))?;
-    validate_entry_path(path).map_err(|reason| format!("read entry: {reason}"))?;
-    let entry = store.get(path, &identity).map_err(|error| {
-        format!(
-            "read entry: {}",
-            describe_entry_error(&store, &identity, id_text, dir, path, &error)
-        )
-    })?;
-    marshal_entry(&entry)
-        .map(Zeroizing::new)
-        .map_err(|reason| format!("marshal entry: {reason}"))
-}
 
 pub(crate) fn write_entry_json(dir: &str, path: &str, json: &str, id_text: &str) -> R<()> {
     let identity =
@@ -634,43 +421,6 @@ mod tests {
             .map(|entry| entry.file_name())
             .collect();
         assert_eq!(leftovers, vec![std::ffi::OsString::from("config.yaml")]);
-    }
-
-    /// `vault.Open` (and so every mobilebind call) rebuilds a manifest that does
-    /// not list an `.age` file dropped into `entries/` out of band, and one that
-    /// is missing; it used to be only the missing case here.
-    #[test]
-    fn every_open_reconciles_the_manifest_like_go() {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let dir = directory.path().to_str().expect("utf-8 path");
-        init_vault(dir, b"correct horse battery staple").expect("init");
-        let id_text = open_with_passphrase(dir, b"correct horse battery staple").expect("open");
-        write_entry_json(dir, "one", r#"{"data":{"k":"v"}}"#, &id_text).expect("write");
-        let identity = validate_identity(&id_text).expect("identity");
-        let listed = |dir: &str| -> Vec<String> {
-            let store = Store::open(dir, &identity).expect("store");
-            store
-                .load_manifest(&identity)
-                .expect("manifest")
-                .entries
-                .into_keys()
-                .collect()
-        };
-        assert_eq!(listed(dir), vec!["one".to_owned()]);
-
-        // A git pull / rsync drops a second entry in; the manifest is stale.
-        fs::copy(
-            directory.path().join("entries/one.age"),
-            directory.path().join("entries/two.age"),
-        )
-        .expect("copy");
-        read_entry_json(dir, "one", &id_text).expect("read");
-        assert_eq!(listed(dir), vec!["one".to_owned(), "two".to_owned()]);
-
-        // A missing manifest is rebuilt too.
-        fs::remove_file(directory.path().join("manifest.age")).expect("remove");
-        read_entry_json(dir, "one", &id_text).expect("read");
-        assert_eq!(listed(dir), vec!["one".to_owned(), "two".to_owned()]);
     }
 
     #[test]

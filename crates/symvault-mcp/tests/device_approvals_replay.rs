@@ -217,7 +217,6 @@ impl Server {
                 |_| Err("no agent in the approval replay".to_owned()),
                 "default",
                 |_, _| OAuthConsentDecision::Denied,
-                |_| false,
                 None,
                 api,
                 // The Go recording drove the handler on a bare mux, without the

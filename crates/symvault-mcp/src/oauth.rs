@@ -32,7 +32,7 @@ pub(super) struct OAuthState {
     codes: Mutex<HashMap<String, PendingCode>>,
     browser_requests: Mutex<HashMap<String, BrowserRequest>>,
     consent: Box<ConsentFn>,
-    verify_passphrase: Box<dyn Fn(&str) -> bool + Send + Sync>,
+
     access_token_ttl: Duration,
     refresh_token_ttl: Duration,
 }
@@ -42,6 +42,8 @@ struct BrowserRequest {
     client_id: String,
     redirect_uri: String,
     state: String,
+    /// Redeemed by `issue_code`, which only the S19 approval route reaches.
+    #[allow(dead_code)]
     code_challenge: String,
     expires_at: OffsetDateTime,
 }
@@ -52,19 +54,13 @@ pub(super) enum OAuthResponse {
 }
 
 impl OAuthState {
-    pub(super) fn new(
-        root: PathBuf,
-        agent_name: String,
-        consent: Box<ConsentFn>,
-        verify_passphrase: Box<dyn Fn(&str) -> bool + Send + Sync>,
-    ) -> Self {
+    pub(super) fn new(root: PathBuf, agent_name: String, consent: Box<ConsentFn>) -> Self {
         Self {
             root,
             agent_name,
             codes: Mutex::new(HashMap::new()),
             browser_requests: Mutex::new(HashMap::new()),
             consent,
-            verify_passphrase,
             access_token_ttl: ACCESS_TOKEN_TTL,
             refresh_token_ttl: REFRESH_TOKEN_TTL,
         }
@@ -268,26 +264,30 @@ fn authorize_request(
     if head_only {
         return OAuthResponse::Http(html_response(200, ""));
     }
-    let decision = (state.consent)(client_id, redirect_uri);
-    match decision {
+    // The consent hook can deny or hand the request to the browser page; it
+    // cannot approve, so this path never issues a code (design §5.12.2).
+    match (state.consent)(client_id, redirect_uri) {
         crate::http::OAuthConsentDecision::Denied => {
-            return OAuthResponse::Http(error(403, "access_denied"));
+            OAuthResponse::Http(error(403, "access_denied"))
         }
-        crate::http::OAuthConsentDecision::Browser => {
-            return start_browser_consent(
-                state,
-                client_id,
-                redirect_uri,
-                state_value,
-                challenge,
-                now,
-            );
+        crate::http::OAuthConsentDecision::Pending => {
+            start_browser_consent(state, client_id, redirect_uri, state_value, challenge, now)
         }
-        crate::http::OAuthConsentDecision::Approved => {}
+        // Test-only: stands in for the S19 approval route so the token
+        // endpoint keeps a code to redeem (see `OAuthConsentDecision`).
+        #[cfg(test)]
+        crate::http::OAuthConsentDecision::Approved => {
+            issue_code(state, client_id, redirect_uri, state_value, challenge, now)
+        }
     }
-    issue_code(state, client_id, redirect_uri, state_value, challenge, now)
 }
 
+/// Issues one authorization code for an approved flow.
+///
+/// Slice S6 removed every consent path that reached this function: it is
+/// called only from the `#[cfg(test)]` stand-in today, and S19 wires it to the
+/// `GrantApproved` capability of `ValueGate::require(oauth_grant, …)`.
+#[allow(dead_code)]
 fn issue_code(
     state: &OAuthState,
     client_id: &str,
@@ -366,7 +366,6 @@ fn confirm(
         return OAuthResponse::Http(error(400, "invalid_request"));
     };
     let flow_id = parameters.get("flow_id").map_or("", String::as_str);
-    let passphrase = parameters.get("passphrase").map_or("", String::as_str);
     let decision = parameters.get("decision").map(String::as_str);
     if decision.is_some_and(|decision| !matches!(decision, "approve" | "deny")) {
         return OAuthResponse::Http(error(400, "invalid_request"));
@@ -401,32 +400,16 @@ fn confirm(
             &request.state,
         ));
     }
-    if !(state.verify_passphrase)(passphrase) {
-        return OAuthResponse::Http(html_response(
-            200,
-            &consent_page(
-                flow_id,
-                &request.client_id,
-                &request.redirect_uri,
-                &state.agent_name,
-                "Incorrect passphrase.",
-            ),
-        ));
-    }
-    let Ok(mut requests) = state.browser_requests.lock() else {
-        return OAuthResponse::Http(error(500, "server_error"));
-    };
-    if requests.remove(flow_id).is_none() {
-        return OAuthResponse::Http(error(400, "invalid_request"));
-    }
-    issue_code(
-        state,
-        &request.client_id,
-        &request.redirect_uri,
-        &request.state,
-        &request.code_challenge,
-        now,
-    )
+    // Design §5.12.2/§5.12.3: this route can never approve. The passphrase
+    // field and its verifier are gone, and the only approval route is the OS
+    // prompt of `ValueGate::require(oauth_grant, …)` in a separate CLI process
+    // (slice S19). Until that route exists, an `approve` answer issues nothing:
+    // the flow stays pending until it expires, and no code or token exists.
+    OAuthResponse::Http(error_description(
+        403,
+        "access_denied",
+        "grant approval requires the Symaira Vault approval prompt; no code is issued",
+    ))
 }
 
 fn consent_page(
@@ -436,8 +419,10 @@ fn consent_page(
     agent_name: &str,
     error_text: &str,
 ) -> String {
+    // No passphrase field: only the vault's own approval prompt may approve a
+    // grant (design §5.12.4), so this page can only deny.
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Symaira Vault consent</title></head><body><main><h1>Authorize MCP client</h1><p>Client: {}</p><p>Redirect URI: {}</p><p>Agent: {}</p><p>This client requests full access to this agent's tools.</p><p>{}</p><form method=\"POST\" action=\"/mcp/oauth/authorize/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"{}\"><label>Vault passphrase <input type=\"password\" name=\"passphrase\" autocomplete=\"current-password\" required></label><button type=\"submit\" name=\"decision\" value=\"approve\">Approve</button><button type=\"submit\" name=\"decision\" value=\"deny\" formnovalidate>Deny</button></form></main></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Symaira Vault consent</title></head><body><main><h1>Authorize MCP client</h1><p>Client: {}</p><p>Redirect URI: {}</p><p>Agent: {}</p><p>This client requests full access to this agent's tools.</p><p>{}</p><p>Approving needs the Symaira Vault approval prompt (Touch ID or your account password), which this server cannot show. Ask the vault owner to approve the request; this page can only deny it.</p><form method=\"POST\" action=\"/mcp/oauth/authorize/confirm\"><input type=\"hidden\" name=\"flow_id\" value=\"{}\"><button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button></form></main></body></html>",
         html_escape(client_id),
         html_escape(redirect_uri),
         html_escape(agent_name),
@@ -779,6 +764,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+#[allow(dead_code)] // reached only with `issue_code` (S19)
 fn redirect_uri_with_code(uri: &str, code: &str, state: &str) -> String {
     let mut parameters = vec![("code", code)];
     if !state.is_empty() {
@@ -894,7 +880,6 @@ mod tests {
                 directory.path().to_path_buf(),
                 "default".into(),
                 Box::new(|_, _| crate::http::OAuthConsentDecision::Approved),
-                Box::new(|_| false),
             )
             .with_token_ttls(crate::http::OAuthTokenTtls {
                 access_token_ttl,
@@ -913,7 +898,6 @@ mod tests {
             directory.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| crate::http::OAuthConsentDecision::Approved),
-            Box::new(|_| false),
         )
         .with_token_ttls(crate::http::OAuthTokenTtls {
             access_token_ttl: std::time::Duration::from_secs(42),
@@ -1024,7 +1008,6 @@ mod tests {
             directory.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| crate::http::OAuthConsentDecision::Denied),
-            Box::new(|_| false),
         );
         let client_id = register(&denied);
         let authorization = format!(
@@ -1045,7 +1028,6 @@ mod tests {
             directory.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| crate::http::OAuthConsentDecision::Approved),
-            Box::new(|_| false),
         );
         let OAuthResponse::Redirect(location) =
             authorize(&approved, &authorization, OffsetDateTime::now_utc())
@@ -1076,8 +1058,7 @@ mod tests {
         let state = OAuthState::new(
             directory.path().to_path_buf(),
             "default".into(),
-            Box::new(|_, _| crate::http::OAuthConsentDecision::Browser),
-            Box::new(|passphrase| passphrase == "approved-passphrase"),
+            Box::new(|_, _| crate::http::OAuthConsentDecision::Pending),
         );
         let client_id = register(&state);
         let authorization = format!(
@@ -1087,7 +1068,6 @@ mod tests {
             directory.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| panic!("HEAD must not request human consent")),
-            Box::new(|_| panic!("HEAD must not verify a passphrase")),
         );
         assert!(matches!(
             handle(
@@ -1120,23 +1100,31 @@ mod tests {
             .split('"')
             .next()
             .unwrap();
-        let wrong = confirm(
+        // Design §5.12.4: the page carries no passphrase field, and an
+        // `approve` answer issues no code — only the S19 approval prompt may.
+        assert!(!html.contains("type=\"password\""), "{html}");
+        assert!(!html.contains("Vault passphrase"), "{html}");
+        let approve = confirm(
             &state,
             "application/x-www-form-urlencoded",
-            &format!("flow_id={flow_id}&passphrase=wrong"),
-            OffsetDateTime::now_utc(),
-        );
-        assert!(matches!(wrong, OAuthResponse::Http(response) if response.status == 200));
-        let approved = confirm(
-            &state,
-            "application/x-www-form-urlencoded",
-            &format!("flow_id={flow_id}&passphrase=approved-passphrase"),
+            &format!("flow_id={flow_id}&decision=approve&passphrase=approved-passphrase"),
             OffsetDateTime::now_utc(),
         );
         assert!(
-            matches!(approved, OAuthResponse::Redirect(location) if location.contains("state=browser-state") && location.contains("code="))
+            matches!(&approve, OAuthResponse::Http(response) if response.status == 403),
+            "an approve answer must not issue a grant"
         );
-        assert!(!html.contains("approved-passphrase"));
+        assert!(state.codes.lock().unwrap().is_empty(), "no code exists");
+        // The flow is still pending and can be denied normally.
+        let denied = confirm(
+            &state,
+            "application/x-www-form-urlencoded",
+            &format!("flow_id={flow_id}&decision=deny"),
+            OffsetDateTime::now_utc(),
+        );
+        assert!(
+            matches!(denied, OAuthResponse::Redirect(location) if location.contains("state=browser-state") && location.contains("access_denied"))
+        );
     }
 
     #[test]
@@ -1146,7 +1134,6 @@ mod tests {
             directory.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| crate::http::OAuthConsentDecision::Approved),
-            Box::new(|_| false),
         );
         let response = super::register(
             &state,
@@ -1164,7 +1151,6 @@ mod tests {
             directory.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| crate::http::OAuthConsentDecision::Approved),
-            Box::new(|_| false),
         );
         let client_id = register(&state);
         let authorization = format!(
@@ -1237,7 +1223,6 @@ mod tests {
             directory.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| crate::http::OAuthConsentDecision::Approved),
-            Box::new(|_| false),
         );
         let body =
             serde_json::json!({"redirect_uris": [format!("symvault:{}", "a".repeat(32_768))]})
@@ -1286,7 +1271,6 @@ mod tests {
             directory.to_path_buf(),
             "default".into(),
             Box::new(|_, _| crate::http::OAuthConsentDecision::Approved),
-            Box::new(|_| false),
         )
     }
 
@@ -1345,8 +1329,7 @@ mod tests {
         OAuthState::new(
             directory.to_path_buf(),
             "default".into(),
-            Box::new(|_, _| crate::http::OAuthConsentDecision::Browser),
-            Box::new(|passphrase| passphrase == "approved-passphrase"),
+            Box::new(|_, _| crate::http::OAuthConsentDecision::Pending),
         )
     }
 
@@ -1374,9 +1357,11 @@ mod tests {
     }
 
     #[test]
-    fn browser_ticket_is_valid_at_exactly_its_ttl_and_expired_one_nanosecond_later() {
+    fn browser_ticket_is_live_at_exactly_its_ttl_and_gone_one_nanosecond_later() {
+        // Without the S19 approval route a live ticket can only be denied; the
+        // test pins the ticket's own lifetime, which is what expiry governs.
         let t0 = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
-        for (offset, redirect) in [
+        for (offset, live) in [
             (Duration::ZERO, true),
             (AUTH_CODE_TTL, true),
             (AUTH_CODE_TTL + Duration::nanoseconds(1), false),
@@ -1388,12 +1373,12 @@ mod tests {
             let response = confirm(
                 &state,
                 "application/x-www-form-urlencoded",
-                &format!("flow_id={flow_id}&passphrase=approved-passphrase"),
+                &format!("flow_id={flow_id}&decision=deny"),
                 t0 + offset,
             );
-            match (redirect, response) {
+            match (live, response) {
                 (true, OAuthResponse::Redirect(location)) => {
-                    assert!(location.contains("code="), "{location}");
+                    assert!(location.contains("access_denied"), "{location}");
                 }
                 (false, OAuthResponse::Http(response)) => {
                     assert_eq!(response.status, 400);

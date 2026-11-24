@@ -79,14 +79,12 @@ final class VaultStore: ObservableObject {
                 id = try DeviceIdentityStore.read()
             }
             let paths = try core.listEntries(identity: id)
-            // Read each entry header (read-only). Paths are the identity here.
-            var result: [MobileVaultEntry] = []
-            for path in paths {
-                if let entry = try? core.readEntry(path: path, identity: id) {
-                    result.append(entry)
-                }
+            // Paths only: the whole-entry read left the ABI in slice S6
+            // (design §7.5.5 step 2 — no value is read at list time). Field
+            // values arrive with the per-value read export in slice S6b.
+            self.entries = paths.map { path in
+                MobileVaultEntry(id: path, path: path, fields: [:], metadata: [:])
             }
-            self.entries = result
         } catch {
             self.error = error.localizedDescription
         }

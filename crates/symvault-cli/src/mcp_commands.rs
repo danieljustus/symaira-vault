@@ -316,8 +316,6 @@ pub fn run(
             );
         }
         let approval_queue = Arc::new(symvault_mcp::approval::ApprovalQueue::default());
-        let expected_recipient = symvault_crypto::recipient_string(&identity);
-        let encrypted_identity = fs::read(root.join("identity.age")).ok();
         let identity_text = symvault_crypto::identity_string(&identity);
         let auth_method = config.effective_auth_method().as_str().to_owned();
         let oauth_agent_name = oauth_agent(&config).to_owned();
@@ -379,24 +377,14 @@ pub fn run(
         let consent = move |client_id: &str, redirect_uri: &str| {
             oauth_consent(client_id, redirect_uri, &consent_agent_name)
         };
-        let verify_passphrase = move |passphrase: &str| {
-            encrypted_identity.as_deref().is_some_and(|encrypted| {
-                symvault_crypto::decrypt_identity(
-                    encrypted,
-                    &SecretBytes::new(passphrase.as_bytes()),
-                )
-                .is_ok_and(|candidate| {
-                    symvault_crypto::recipient_string(&candidate) == expected_recipient
-                })
-            })
-        };
+        // There is no passphrase verifier any more (design §5.12.4): a grant is
+        // approved only by the S19 approval prompt, never by typed text here.
         let result = symvault_mcp::http::serve_with_oauth_and_approval_options_until(
             listener,
             registry_path,
             handler_for_agent,
             oauth_agent_name,
             consent,
-            verify_passphrase,
             tls,
             symvault_mcp::http::LocalApprovalApi::new(approval_queue, enroll_secret)
                 .with_device_sessions(device_sessions)
@@ -887,7 +875,7 @@ fn oauth_consent(
     agent_name: &str,
 ) -> symvault_mcp::http::OAuthConsentDecision {
     if browser_consent_selected(io::stdin().is_terminal()) {
-        return symvault_mcp::http::OAuthConsentDecision::Browser;
+        return symvault_mcp::http::OAuthConsentDecision::Pending;
     }
     #[cfg(unix)]
     {
@@ -895,9 +883,11 @@ fn oauth_consent(
         let Ok(_input_guard) = TTY_CONSENT_LOCK.get_or_init(|| Mutex::new(())).try_lock() else {
             return symvault_mcp::http::OAuthConsentDecision::Denied;
         };
+        // The prompt only announces the browser flow: no answer here can
+        // authorize a grant (design §5.12.4).
         let _ = write!(
             io::stderr(),
-            "OAuth client {client_id:?} requests full tool access for agent {agent_name:?} at {redirect_uri}. Approve? [y/N] "
+            "OAuth client {client_id:?} requests full tool access for agent {agent_name:?} at {redirect_uri}. Approval needs the Symaira Vault approval prompt; press enter to open the consent page, or answer n to deny. "
         );
         let _ = io::stderr().flush();
         let timeout = Duration::from_secs(60);
@@ -906,7 +896,7 @@ fn oauth_consent(
     #[cfg(not(unix))]
     {
         let _ = (client_id, redirect_uri, agent_name);
-        symvault_mcp::http::OAuthConsentDecision::Browser
+        symvault_mcp::http::OAuthConsentDecision::Pending
     }
 }
 
@@ -921,19 +911,18 @@ fn read_tty_approval(timeout: Duration) -> symvault_mcp::http::OAuthConsentDecis
     match wait_for_fd_readable(&reader, timeout) {
         Some(true) => {
             let mut answer = String::new();
-            if reader.read_line(&mut answer).is_ok()
-                && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-            {
-                symvault_mcp::http::OAuthConsentDecision::Approved
-            } else {
-                symvault_mcp::http::OAuthConsentDecision::Denied
-            }
+            // Every answer, `y` included, only moves the request to the
+            // browser page: the TTY cannot approve a grant (design §5.12.4).
+            let _ = reader.read_line(&mut answer);
+            symvault_mcp::http::OAuthConsentDecision::Pending
         }
+        // A failed poll ends the flow.
         Some(false) => {
             let _ = rustix::termios::tcflush(&reader, rustix::termios::QueueSelector::IFlush);
             symvault_mcp::http::OAuthConsentDecision::Denied
         }
-        None => symvault_mcp::http::OAuthConsentDecision::Browser,
+        // A timed-out read maps to Deny (design §5.12.4).
+        None => symvault_mcp::http::OAuthConsentDecision::Denied,
     }
 }
 

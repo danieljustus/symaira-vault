@@ -25,7 +25,10 @@ fn text(buf: &SvBuf) -> String {
 
 #[test]
 fn abi_version_is_stable() {
-    assert_eq!(abi::symvault_ffi_abi_version(), 1);
+    // ABI v2 (design §7.5.1): the four exports that returned decrypted data, a
+    // whole entry or the vault identity were removed; slice S6b adds the two
+    // iOS read exports on top of the nine that remain.
+    assert_eq!(abi::symvault_ffi_abi_version(), 2);
 }
 
 #[test]
@@ -51,20 +54,6 @@ fn the_host_chooses_the_backup_directory() {
         Some(chosen),
         "the empty path must clear the host's choice"
     );
-}
-
-#[test]
-fn a_panic_is_contained_and_reported() {
-    let mut err = empty();
-    // SAFETY: `err` is writable.
-    let status = unsafe { abi::symvault_ffi_selftest_panic(&mut err) };
-    assert_eq!(status, 2);
-    assert_eq!(
-        text(&err),
-        "internal error: panic contained at the FFI boundary"
-    );
-    // SAFETY: `err` came from the library.
-    unsafe { abi::symvault_buf_free(err) };
 }
 
 #[test]

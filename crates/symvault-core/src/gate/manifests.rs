@@ -9,10 +9,10 @@
 //!
 //! | Operation | Live subjects (re-read after the grant) | Statements (digest only) |
 //! |---|---|---|
-//! | `access_grant` | target identity, an optional registry label + bytes, every entry the grant re-encrypts | — |
+//! | `access_grant` | target identity, an optional registry label + bytes, every entry the grant re-encrypts | the token id, tool list, TTL or pairing token of the grant |
 //! | `config_downgrade`, `auth_change` | `config.yaml` | the changed key, its old and its new value |
 //! | `hardening_purge` | — | the Keychain item name |
-//! | `template_render` | the template file | every referenced `(path, ciphertext)` |
+//! | `template_render` | the template file (a compiled-in template is a statement) | every referenced `(path, ciphertext)` |
 //! | `oauth_grant` | the persisted flow record (canonical envelope) | the client, agent, redirect and scope text as one request digest |
 //!
 //! The protocol is unchanged from S2 — hash, prompt, re-hash — with one
@@ -101,9 +101,14 @@ pub struct AccessGrant<'a> {
     /// set nobody approved.
     pub registry: Option<(&'a str, &'a [u8])>,
     /// Every entry the grant re-encrypts, with the ciphertext seen at hash
-    /// time. Empty is refused: a grant that re-encrypts nothing has no
-    /// approved data.
+    /// time. Empty is allowed when the grant binds a registry or a statement
+    /// (a recipient or token that is registered but re-encrypts nothing yet,
+    /// §5.6 "registry or recipient digest"); a grant that binds neither has no
+    /// approved data and is refused.
     pub reencrypted: &'a [(&'a str, &'a [u8])],
+    /// Further facts the grant binds by digest only: the token id, the tool
+    /// list and TTL of a minted token, the pairing token of a device.
+    pub statements: &'a [(&'a str, &'a [u8])],
 }
 
 /// One configuration change: the compare-and-set triple of design §5.6.
@@ -181,10 +186,11 @@ fn canonical_parts(parts: &[Option<&str>]) -> Vec<u8> {
 /// # Errors
 ///
 /// [`GateError::InvalidManifest`] for an empty target identity, an empty
-/// registry label, an empty re-encrypted set or an empty path.
+/// registry label, an empty path, or a grant that binds neither a registry, a
+/// statement nor a re-encrypted entry.
 pub fn access_grant(grant: &AccessGrant<'_>) -> Result<Manifest, GateError> {
     require_text(grant.subject.value())?;
-    if grant.reencrypted.is_empty() {
+    if grant.reencrypted.is_empty() && grant.registry.is_none() && grant.statements.is_empty() {
         return Err(GateError::InvalidManifest);
     }
     let mut manifest = Manifest::new(super::operation::GateOperation::AccessGrant);
@@ -192,6 +198,10 @@ pub fn access_grant(grant: &AccessGrant<'_>) -> Result<Manifest, GateError> {
     if let Some((label, bytes)) = grant.registry {
         require_text(label)?;
         manifest.bind_subject(label, SubjectKind::Entry, bytes);
+    }
+    for (label, bytes) in grant.statements {
+        require_text(label)?;
+        manifest.bind_statement((*label).to_owned(), bytes);
     }
     for (path, ciphertext) in grant.reencrypted {
         require_text(path)?;
@@ -258,27 +268,49 @@ pub fn hardening_purge(item: &str) -> Result<Manifest, GateError> {
     Ok(manifest)
 }
 
-/// Builds the `template_render` manifest: the template file and every entry it
+/// Where a template came from, which decides how `template_render` binds it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TemplateSource<'a> {
+    /// A template file on disk: bound as a live subject and re-read after the
+    /// grant, so an edit during the prompt is `entry_changed`.
+    File(&'a str),
+    /// A compiled-in template: bound by digest only (there is no file to
+    /// re-read), which is still part of the manifest the person approves.
+    Builtin(&'a str),
+}
+
+/// Builds the `template_render` manifest: the template and every entry it
 /// references, each bound to the ciphertext seen before the prompt
 /// (design §5.6).
 ///
 /// # Errors
 ///
-/// [`GateError::InvalidManifest`] for an empty template path or content, or an
+/// [`GateError::InvalidManifest`] for an empty template label or content, or an
 /// empty referenced path.
 pub fn template_render(
-    template_path: &str,
+    source: TemplateSource<'_>,
     template: &[u8],
     referenced: &[(&str, &[u8])],
 ) -> Result<Manifest, GateError> {
-    require_text(template_path)?;
+    let label = match source {
+        TemplateSource::File(path) | TemplateSource::Builtin(path) => path,
+    };
+    require_text(label)?;
     if template.is_empty() {
         return Err(GateError::InvalidManifest);
     }
     let mut manifest = Manifest::new(super::operation::GateOperation::TemplateRender);
-    // `SubjectKind::Entry` keeps the refusal an entry-side one, so a template
-    // edited during the prompt is `entry_changed` like every other re-hash.
-    manifest.bind_subject(template_path, SubjectKind::Entry, template);
+    match source {
+        // `SubjectKind::Entry` keeps the refusal an entry-side one, so a
+        // template edited during the prompt is `entry_changed` like every
+        // other re-hash.
+        TemplateSource::File(path) => {
+            manifest.bind_subject(path, SubjectKind::Entry, template);
+        }
+        TemplateSource::Builtin(name) => {
+            manifest.bind_statement(format!("template:{name}"), template);
+        }
+    }
     for (path, ciphertext) in referenced {
         require_text(path)?;
         manifest.expect_bytes(*path, ciphertext);
@@ -347,8 +379,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        AccessGrant, ConfigChange, GrantSubject, OAuthGrant, access_grant, auth_change,
-        commit_check, config_downgrade, hardening_purge, oauth_grant, template_render,
+        AccessGrant, ConfigChange, GrantSubject, OAuthGrant, TemplateSource, access_grant,
+        auth_change, commit_check, config_downgrade, hardening_purge, oauth_grant, template_render,
     };
     use crate::gate::{
         FlowId, GateError, GateOperation, Manifest, ManifestDigest, ManifestSource, OAuthRequest,
@@ -409,6 +441,7 @@ mod tests {
                 ("entries/github", b"cipher-a"),
                 ("entries/aws", b"cipher-b"),
             ],
+            statements: &[],
         })
         .expect("manifest");
         assert_eq!(manifest.operation(), GateOperation::AccessGrant);
@@ -468,6 +501,7 @@ mod tests {
                 subject: GrantSubject::AgentName(""),
                 registry: None,
                 reencrypted: &[("entries/a", b"a")],
+                statements: &[],
             }),
             Err(GateError::InvalidManifest)
         );
@@ -476,6 +510,7 @@ mod tests {
                 subject: GrantSubject::TokenId("tok-1"),
                 registry: None,
                 reencrypted: &[],
+                statements: &[],
             }),
             Err(GateError::InvalidManifest)
         );
@@ -484,6 +519,7 @@ mod tests {
                 subject: GrantSubject::RecipientKey("age1xyz"),
                 registry: None,
                 reencrypted: &[("", b"a")],
+                statements: &[],
             }),
             Err(GateError::InvalidManifest)
         );
@@ -494,6 +530,74 @@ mod tests {
         assert_eq!(GrantSubject::DeviceId("d1").label(), "device_id:d1");
         assert_eq!(GrantSubject::OAuthClient("cli").kind(), "oauth_client");
         assert_eq!(GrantSubject::RecipientKey("age1x").value(), "age1x");
+    }
+
+    #[test]
+    fn a_registry_only_grant_binds_the_registry_and_its_statements() {
+        // A recipient or token registration re-encrypts nothing yet; the
+        // registry bytes and the statements are the approved data (§5.6).
+        let manifest = access_grant(&AccessGrant {
+            subject: GrantSubject::TokenId("tok-7"),
+            registry: Some(("mcp-tokens.json", b"[]")),
+            reencrypted: &[],
+            statements: &[("agent", b"hermes"), ("tools", b"*"), ("ttl", b"24h")],
+        })
+        .expect("registry-only manifest");
+        assert!(manifest.targets().is_empty());
+        assert_eq!(manifest.subjects().len(), 1);
+        assert_eq!(
+            manifest.verify(&mut Source::default().subject("mcp-tokens.json", b"[]")),
+            Ok(())
+        );
+        // Each statement is part of the digest: a different TTL is a
+        // different approval.
+        let other = access_grant(&AccessGrant {
+            subject: GrantSubject::TokenId("tok-7"),
+            registry: Some(("mcp-tokens.json", b"[]")),
+            reencrypted: &[],
+            statements: &[("agent", b"hermes"), ("tools", b"*"), ("ttl", b"720h")],
+        })
+        .expect("other manifest");
+        assert_ne!(manifest.digest(), other.digest());
+        // A statement-only grant is possible (a device pairing token with no
+        // registry file yet) and still binds something.
+        assert!(
+            access_grant(&AccessGrant {
+                subject: GrantSubject::DeviceId("pair-1"),
+                registry: None,
+                reencrypted: &[],
+                statements: &[("pairing_token", b"pair-1")],
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_builtin_template_is_bound_by_digest_not_re_read() {
+        let manifest = template_render(
+            TemplateSource::Builtin("env"),
+            b"{{ .password }}",
+            &[("entries/github", b"cipher-a")],
+        )
+        .expect("builtin manifest");
+        // No subject, so nothing to re-read for the template; the entry is
+        // still a live target.
+        assert_eq!(manifest.subjects().len(), 0);
+        assert_eq!(
+            manifest.verify(&mut Source::default().entry("entries/github", b"cipher-a")),
+            Ok(())
+        );
+        assert_ne!(
+            manifest.digest(),
+            template_render(
+                TemplateSource::Builtin("env"),
+                b"{{ .username }}",
+                &[("entries/github", b"cipher-a")],
+            )
+            .expect("other template")
+            .digest(),
+            "the template bytes are part of the approval"
+        );
     }
 
     #[test]
@@ -620,7 +724,7 @@ mod tests {
     #[test]
     fn template_render_rehashes_the_template_and_every_reference() {
         let manifest = template_render(
-            "templates/hello.md",
+            TemplateSource::File("templates/hello.md"),
             b"# {{ .password }}",
             &[("entries/github", b"cipher-a")],
         )
@@ -650,15 +754,15 @@ mod tests {
         );
 
         assert_eq!(
-            template_render("", b"x", &[]),
+            template_render(TemplateSource::File(""), b"x", &[]),
             Err(GateError::InvalidManifest)
         );
         assert_eq!(
-            template_render("templates/x", b"", &[]),
+            template_render(TemplateSource::File("templates/x"), b"", &[]),
             Err(GateError::InvalidManifest)
         );
         assert!(
-            template_render("templates/x", b"const", &[]).is_ok(),
+            template_render(TemplateSource::File("templates/x"), b"const", &[]).is_ok(),
             "a template without references still binds its own digest"
         );
     }
@@ -732,6 +836,7 @@ mod tests {
                 subject: GrantSubject::OAuthClient("cli"),
                 registry: None,
                 reencrypted: &[("entries/a", b"a")],
+                statements: &[],
             })
             .expect("access grant"),
             config_downgrade(
@@ -744,7 +849,7 @@ mod tests {
             )
             .expect("downgrade"),
             hardening_purge("item").expect("purge"),
-            template_render("t", b"tpl", &[]).expect("template"),
+            template_render(TemplateSource::File("t"), b"tpl", &[]).expect("template"),
             oauth_grant(&OAuthGrant {
                 flow_id: &flow,
                 created_at: 1,

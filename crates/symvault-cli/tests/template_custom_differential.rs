@@ -7,6 +7,9 @@
 #[path = "common/go_oracle.rs"]
 mod go_oracle;
 
+#[path = "support/gate_off.rs"]
+mod gate_off;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -168,6 +171,12 @@ fn seed(native: &Path, root: &Path, home: &Path) {
         ),
         "set totp",
     );
+    // `template generate` is one `template_render` approval now (design §5.6).
+    // The recorded Go binary had no gate, so the fixture declares the
+    // agent-vault policy (§8.1). The helper is re-applied before every native
+    // run below, because replaying the Go step installs the recorded vault tree.
+    assert!(gate_off::apply(root), "gate-off fixture policy");
+    gate_off::assert_gate_off(root);
 }
 
 fn comparable_stderr(raw: &[u8], home: &Path) -> String {
@@ -232,6 +241,7 @@ fn custom_templates_match_go_cli() {
                 let go_refs: Vec<&str> = go_args.iter().map(String::as_str).collect();
                 let native_refs: Vec<&str> = native_args.iter().map(String::as_str).collect();
                 let go_out = command(&go, &go_refs, &root, &home);
+                gate_off::apply(&root);
                 let native_out = command(&native, &native_refs, &root, &home);
                 let label = format!("{} refs#{index} {mode}", scenario.name);
                 let sanitize = |raw: &[u8], file: &Path| {
@@ -243,7 +253,9 @@ fn custom_templates_match_go_cli() {
                 assert_eq!(
                     sanitize(&native_out.stdout, &out_native),
                     sanitize(&go_out.stdout, &out_go),
-                    "{label}: stdout"
+                    "{label}: stdout (native stderr: {}, exit {:?})",
+                    comparable_stderr(&native_out.stderr, &home),
+                    native_out.status.code()
                 );
                 assert_eq!(
                     comparable_stderr(&native_out.stderr, &home),
@@ -292,6 +304,7 @@ fn unreadable_custom_template_directory_matches_go() {
         "TOKEN=work/item.password",
     ];
     let go_out = command(&go, &args, &root, &home);
+    gate_off::apply(&root);
     let native_out = command(&native, &args, &root, &home);
     assert_eq!(native_out.stdout, go_out.stdout, "stdout");
     assert_eq!(

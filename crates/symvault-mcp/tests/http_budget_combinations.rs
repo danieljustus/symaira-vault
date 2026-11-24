@@ -125,7 +125,6 @@ fn start(profile: &Profile) -> Server {
             move |_agent| Ok(template.new_session()),
             "default",
             |_client, _redirect| OAuthConsentDecision::Denied,
-            |_passphrase| false,
             None,
             api,
             options,

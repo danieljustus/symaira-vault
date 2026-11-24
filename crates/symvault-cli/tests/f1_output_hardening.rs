@@ -492,12 +492,15 @@ fn template_generate_and_run_record_their_releases() {
     let rows = exposure_rows(&fixture);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["path"], "vault/rich.password");
-    // `run` appends its own fail-closed `released` row before the child starts
-    // (design §6.5, S5-I1).
+    // `template generate` (S6) and `run` (S5) each append their own fail-closed
+    // `released` row before the bytes leave (design §6.5, S5-I1).
     let released = released_rows(&fixture);
-    assert_eq!(released.len(), 1, "{released:?}");
-    assert_eq!(released[0]["action"], "run.released");
+    assert_eq!(released.len(), 2, "{released:?}");
+    assert_eq!(released[0]["action"], "template_render.released");
     assert_eq!(released[0]["ok"], true);
+    assert_eq!(released[0]["path"], "vault/rich");
+    assert_eq!(released[1]["action"], "run.released");
+    assert_eq!(released[1]["ok"], true);
 }
 
 // ---------------------------------------------------------------------------

@@ -123,6 +123,40 @@ fn validate_for_list(raw: &str) -> Result<String, String> {
         })
 }
 
+/// The facts Go reports **before** it touches the registry, checked before the
+/// `access_grant` (design §5.6): an unparsable key is `invalid` (exit 9), a key
+/// that is already present is `already exists` (exit 1) and a key that is not
+/// there on `remove` is `not found` (exit 2). Without this precheck a `required`
+/// gate would report `approval_unavailable` for an argument error that needs no
+/// approval at all, and a registry read is metadata, not a value read.
+pub fn precheck(root: &Path, recipient: &str, action: &str) -> Result<(), String> {
+    let parsed = if recipient.is_empty() || !recipient.starts_with("age1") {
+        None
+    } else {
+        symvault_crypto::parse_recipient(recipient).ok()
+    };
+    let Some(parsed) = parsed else {
+        return Err(mutation_error(RecipientsError::Invalid, recipient, action));
+    };
+    let canonical = parsed.to_string();
+    let existing = RecipientsFile::new(root)
+        .load_strings()
+        .map_err(|error| mutation_error(error, recipient, action))?
+        .unwrap_or_default();
+    match action {
+        "add" if existing.contains(&canonical) => Err(mutation_error(
+            RecipientsError::AlreadyExists,
+            recipient,
+            action,
+        )),
+        "remove" if !existing.contains(&canonical) => {
+            Err(mutation_error(RecipientsError::NotFound, recipient, action))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Appends one recipient and optionally re-encrypts every entry.
 pub fn add(
     root: &Path,
     identity: &Identity,

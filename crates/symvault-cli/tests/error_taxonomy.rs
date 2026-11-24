@@ -838,7 +838,10 @@ fn run_case_full(case: &ScenarioCase, seed: &[SeedFile]) -> RunOutput {
         && gate_off::releases_a_value(&case.observation.args)
     {
         for entry in &mut seed {
-            if entry.kind == "file" && entry.path.ends_with("/config.yaml") {
+            if entry.kind == "file"
+                && entry.path.ends_with("/config.yaml")
+                && !entry.data.contains("security:")
+            {
                 entry.data.push_str("\nsecurity:\n  value_approval: off\n");
             }
         }

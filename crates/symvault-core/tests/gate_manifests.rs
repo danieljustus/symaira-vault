@@ -23,8 +23,9 @@ use symvault_core::gate::{
     EffectiveGate, ErrorJson, FlowId, GateApprover, GateAudit, GateAuditRow, GateError, GateMacKey,
     GateOperation, GatePlatform, GateRequest, GrantSubject, Manifest, ManifestDigest,
     ManifestSource, MemoryApprovalState, OAuthGrant, OAuthPendingRecord, OAuthRequest, PromptText,
-    Requester, SealCheck, ValueGate, VerifiedGrantHandoff, access_grant, auth_change, commit_check,
-    config_downgrade, handoff_mac, hardening_purge, oauth_grant, template_render,
+    Requester, SealCheck, TemplateSource, ValueGate, VerifiedGrantHandoff, access_grant,
+    auth_change, commit_check, config_downgrade, handoff_mac, hardening_purge, oauth_grant,
+    template_render,
 };
 
 const NOW_UNIX: u64 = 1_700_000_000;
@@ -130,7 +131,7 @@ fn record() -> OAuthPendingRecord {
 fn a_template_render_manifest_passes_the_real_gate_and_is_rehashed_afterwards() {
     let template = b"# {{ .password }}";
     let manifest = template_render(
-        "templates/hello.md",
+        TemplateSource::File("templates/hello.md"),
         template,
         &[("entries/github", b"cipher-a")],
     )
@@ -222,6 +223,7 @@ fn an_access_grant_binds_the_target_the_registry_and_every_reencrypted_entry() {
         subject: GrantSubject::RecipientKey("age1recipient"),
         registry: Some(("recipients.json", b"{\"keys\":[]}")),
         reencrypted: &[("entries/a", b"a"), ("entries/b", b"b")],
+        statements: &[],
     })
     .expect("manifest");
     let mut vault = Vault::new()
@@ -270,6 +272,7 @@ fn every_s16_class_digest_is_distinct_and_covers_its_operation() {
             subject: GrantSubject::AgentName("hermes"),
             registry: None,
             reencrypted: &[("entries/a", b"a")],
+            statements: &[],
         })
         .expect("access grant"),
         config_downgrade(
@@ -291,7 +294,7 @@ fn every_s16_class_digest_is_distinct_and_covers_its_operation() {
         )
         .expect("auth change"),
         hardening_purge("item").expect("purge"),
-        template_render("templates/x", b"tpl", &[]).expect("template"),
+        template_render(TemplateSource::File("templates/x"), b"tpl", &[]).expect("template"),
         oauth_grant(&OAuthGrant {
             flow_id: &flow,
             created_at: NOW_UNIX,
@@ -380,7 +383,7 @@ fn an_invalid_oauth_flow_is_an_input_error_with_its_own_code() {
 fn a_manifest_builder_refuses_a_part_that_would_bind_nothing() {
     assert_eq!(hardening_purge(""), Err(GateError::InvalidManifest));
     assert_eq!(
-        template_render("", b"tpl", &[]),
+        template_render(TemplateSource::File(""), b"tpl", &[]),
         Err(GateError::InvalidManifest)
     );
     assert_eq!(
@@ -388,6 +391,7 @@ fn a_manifest_builder_refuses_a_part_that_would_bind_nothing() {
             subject: GrantSubject::TokenId("tok"),
             registry: None,
             reencrypted: &[],
+            statements: &[],
         }),
         Err(GateError::InvalidManifest)
     );

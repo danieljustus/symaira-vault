@@ -265,6 +265,10 @@ fn parse(data: &[u8]) -> Result<Parsed, Fail> {
 /// Which identity the failing decryption used.
 pub(crate) enum Identity<'a> {
     X25519(&'a age::x25519::Identity),
+    /// Kept for the passphrase-sealed identity file that the remaining
+    /// exports no longer decrypt (`OpenVaultWithPassphrase` left the ABI in
+    /// slice S6); the arm keeps `explain` complete for a future caller.
+    #[allow(dead_code)]
     Passphrase(&'a [u8]),
 }
 

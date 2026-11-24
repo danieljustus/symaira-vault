@@ -53,8 +53,9 @@ pub use manifest::{
 };
 pub use manifests::{
     AccessGrant, CHANGE_STATEMENT, CONFIG_SUBJECT, ConfigChange, GrantSubject,
-    OAUTH_REQUEST_STATEMENT, OAUTH_SUBJECT, OAuthGrant, PURGE_ITEM_STATEMENT, access_grant,
-    auth_change, commit_check, config_downgrade, hardening_purge, oauth_grant, template_render,
+    OAUTH_REQUEST_STATEMENT, OAUTH_SUBJECT, OAuthGrant, PURGE_ITEM_STATEMENT, TemplateSource,
+    access_grant, auth_change, commit_check, config_downgrade, hardening_purge, oauth_grant,
+    template_render,
 };
 pub use oauth_flow::{
     CODE_CHALLENGE_METHOD, CodeChallengeMethod, FLOW_ID_HEX_LEN, FlowId, GateMacKey,

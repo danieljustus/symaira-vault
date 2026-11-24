@@ -57,10 +57,15 @@ final class FixtureReplayTests: XCTestCase {
         var error = ""
     }
 
+    /// Recorded fixture functions the shipped library no longer exports.
+    static let removedFunctions: Set<String> = [
+        "DecryptWithIdentity", "DecryptWithPassphrase",
+        "OpenVaultWithPassphrase", "ReadEntryJSON",
+    ]
+
     static let functions = [
         "GenerateIdentity", "IdentityPublicKey", "PublicKeyFingerprint",
-        "EncryptWithPublicKey", "DecryptWithIdentity", "EncryptWithPassphrase",
-        "DecryptWithPassphrase", "InitVault", "OpenVaultWithPassphrase", "ReadEntryJSON",
+        "EncryptWithPublicKey", "EncryptWithPassphrase", "InitVault",
         "WriteEntryJSON", "ListEntriesJSON", "VerifyManifestIntegrity",
     ]
 
@@ -115,25 +120,12 @@ final class FixtureReplayTests: XCTestCase {
             case "EncryptWithPublicKey":
                 outcome.bytes = try SymvaultFFI.encryptWithPublicKey(
                     recipient: s(args, "recipient"), plaintext: plaintext(args))
-            case "DecryptWithIdentity":
-                outcome.bytes = try SymvaultFFI.decryptWithIdentity(
-                    identity: s(args, "identity"), ciphertext: ciphertext(args, seed))
             case "EncryptWithPassphrase":
                 outcome.bytes = try SymvaultFFI.encryptWithPassphrase(
                     passphrase: s(args, "passphrase"), plaintext: plaintext(args))
-            case "DecryptWithPassphrase":
-                outcome.bytes = try SymvaultFFI.decryptWithPassphrase(
-                    passphrase: s(args, "passphrase"), ciphertext: ciphertext(args, seed))
             case "InitVault":
                 try SymvaultFFI.initVault(
                     vaultDir: s(args, "vaultDir"), passphrase: s(args, "passphrase"))
-            case "OpenVaultWithPassphrase":
-                outcome.string = try SymvaultFFI.openVaultWithPassphrase(
-                    vaultDir: s(args, "vaultDir"), passphrase: s(args, "passphrase"))
-            case "ReadEntryJSON":
-                outcome.string = try SymvaultFFI.readEntryJSON(
-                    vaultDir: s(args, "vaultDir"), entryPath: s(args, "entryPath"),
-                    identity: s(args, "identity"))
             case "WriteEntryJSON":
                 try SymvaultFFI.writeEntryJSON(
                     vaultDir: s(args, "vaultDir"), entryPath: s(args, "entryPath"),
@@ -517,6 +509,9 @@ final class FixtureReplayTests: XCTestCase {
             let steps = testCase["steps"] as? [JSON] ?? []
             for (index, step) in steps.enumerated() {
                 let function = step["function"] as? String ?? ""
+                // ABI v2 no longer exports the four data-returning functions
+                // (design §7.5.1): their recorded steps are skipped.
+                if Self.removedFunctions.contains(function) { continue }
                 counts[function, default: 0] += 1
                 let (problem, outcome) = runStep(step, seed, root)
                 if let (reason, expectedRust) = known[id] {
@@ -564,7 +559,6 @@ final class FixtureReplayTests: XCTestCase {
         let recipient = try SymvaultFFI.identityPublicKey(identity: secret)
         let message = Data((0..<70_000).map { UInt8($0 % 251) })
         let sealed = try SymvaultFFI.encryptWithPublicKey(recipient: recipient, plaintext: message)
-        XCTAssertEqual(try SymvaultFFI.decryptWithIdentity(identity: secret, ciphertext: sealed), message)
         XCTAssertThrowsError(try SymvaultFFI.identityPublicKey(identity: "nope")) { error in
             guard case SymvaultFFIError.go(let text) = error else { return XCTFail("\(error)") }
             XCTAssertTrue(text.hasPrefix("validate identity: "), text)

@@ -15,7 +15,13 @@ public enum SymvaultFFIError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-/// Swift surface over the C ABI; one method per `pkg/mobilebind` function.
+/// Swift surface over the C ABI; one method per exported `pkg/mobilebind`
+/// function.
+///
+/// ABI v2 (Symaira Vault design §7.5.1) removed `decryptWithIdentity`,
+/// `decryptWithPassphrase`, `openVaultWithPassphrase` and `readEntryJSON`: no
+/// export returns decrypted data, a whole entry or the vault identity. The
+/// per-value read exports arrive with slice S6b.
 public enum SymvaultFFI {
     /// ABI revision of the linked library.
     public static var abiVersion: UInt32 { symvault_ffi_abi_version() }
@@ -45,21 +51,9 @@ public enum SymvaultFFI {
         }
     }
 
-    public static func decryptWithIdentity(identity: String, ciphertext: Data) throws -> Data {
-        try call([.text(identity), .data(ciphertext)]) { a, out, err in
-            symvault_decrypt_with_identity(a[0].0, a[0].1, a[1].0, a[1].1, out, err)
-        }
-    }
-
     public static func encryptWithPassphrase(passphrase: String, plaintext: Data) throws -> Data {
         try call([.text(passphrase), .data(plaintext)]) { a, out, err in
             symvault_encrypt_with_passphrase(a[0].0, a[0].1, a[1].0, a[1].1, out, err)
-        }
-    }
-
-    public static func decryptWithPassphrase(passphrase: String, ciphertext: Data) throws -> Data {
-        try call([.text(passphrase), .data(ciphertext)]) { a, out, err in
-            symvault_decrypt_with_passphrase(a[0].0, a[0].1, a[1].0, a[1].1, out, err)
         }
     }
 
@@ -137,24 +131,6 @@ public enum SymvaultFFI {
         _ = try call([.text(dir)]) { a, _, err in
             symvault_set_thread_backup_dir(a[0].0, a[0].1, err)
         }
-    }
-
-    public static func openVaultWithPassphrase(vaultDir: String, passphrase: String) throws
-        -> String
-    {
-        try text(
-            call([.text(vaultDir), .text(passphrase)]) { a, out, err in
-                symvault_open_vault_with_passphrase(a[0].0, a[0].1, a[1].0, a[1].1, out, err)
-            })
-    }
-
-    public static func readEntryJSON(vaultDir: String, entryPath: String, identity: String) throws
-        -> String
-    {
-        try text(
-            call([.text(vaultDir), .text(entryPath), .text(identity)]) { a, out, err in
-                symvault_read_entry_json(a[0].0, a[0].1, a[1].0, a[1].1, a[2].0, a[2].1, out, err)
-            })
     }
 
     public static func writeEntryJSON(

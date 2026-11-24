@@ -1,11 +1,36 @@
 //! Private native fixture launcher. It is not part of the installed CLI.
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::{
     fs,
     io::{self, Read, Write},
     net::TcpListener,
     path::PathBuf,
 };
-use symvault_mcp::broker::{EgressBroker, EgressOptions};
+
+use symvault_mcp::broker::{BrokerAuthorization, BrokerRefusal, EgressBroker, EgressOptions};
+
+/// The probe's own approval, equivalent to the CLI's: the ciphertext of every
+/// credential entry at startup. It uses the fixture identity directly instead
+/// of a system sheet, because this launcher only ever runs against the private
+/// fixture vault.
+struct FixtureApproval {
+    versions: BTreeMap<String, Vec<u8>>,
+}
+
+impl BrokerAuthorization for FixtureApproval {
+    fn authorize_injection(&self, path: &str, ciphertext: &[u8]) -> Result<(), BrokerRefusal> {
+        match self.versions.get(path) {
+            Some(approved) if approved == ciphertext => Ok(()),
+            Some(_) => Err(BrokerRefusal::Drift),
+            None => Err(BrokerRefusal::Unapproved),
+        }
+    }
+
+    fn record_injection(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 fn main() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -30,6 +55,12 @@ fn main() -> Result<(), String> {
         &identity,
     )
     .map_err(|_| "open private fixture")?;
+    let mut versions = BTreeMap::new();
+    for path in store.list(&identity).map_err(|_| "list fixture entries")? {
+        if let Ok(Some(bytes)) = store.ciphertext(&path, &identity) {
+            versions.insert(path, bytes);
+        }
+    }
     let broker = EgressBroker::new(
         &root,
         &store,
@@ -45,6 +76,7 @@ fn main() -> Result<(), String> {
                 .map(fs::read)
                 .transpose()
                 .map_err(|_| "read fixture root")?,
+            authorization: Some(Arc::new(FixtureApproval { versions })),
         },
     )?;
     symvault_sync::safeio::write_atomic(&root.join("probe-ca.pem"), broker.ca_pem().as_bytes())

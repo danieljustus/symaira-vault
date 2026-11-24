@@ -43,6 +43,7 @@ mod dynamic_commands;
 mod edit_commands;
 mod export_commands;
 mod file_commands;
+mod grant_commands;
 mod help_commands;
 mod history_commands;
 mod identity_error;
@@ -351,6 +352,10 @@ enum Command {
         query: Option<String>,
         #[arg(long)]
         url: Option<String>,
+        /// What to match: `paths` (path and field-name matches, no approval) or
+        /// `values` (one `search_values` approval).
+        #[arg(long, value_name = "SCOPE", default_value = "paths")]
+        scope: String,
     },
     /// Generate a secure password.
     #[command(alias = "gen")]
@@ -1662,11 +1667,12 @@ fn run_cli() -> ExitCode {
                 print_arg_count_error("1", 1 + extra.len())
             }
         }
-        Some(Command::Find { query, url }) => run_find(
+        Some(Command::Find { query, url, scope }) => run_find(
             cli.vault.as_deref(),
             cli._profile.as_deref(),
             query.as_deref(),
             url.as_deref(),
+            &scope,
             cli.output.as_deref().unwrap_or("text"),
             cli.json,
             cli.quiet,
@@ -1813,6 +1819,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2066,6 +2074,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2102,6 +2112,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2144,6 +2156,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2173,6 +2187,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2194,6 +2210,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2231,6 +2249,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2249,6 +2269,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2281,6 +2303,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2305,6 +2329,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2337,6 +2363,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2366,6 +2394,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2386,6 +2416,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2421,6 +2453,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2468,6 +2502,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2506,6 +2542,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2535,6 +2573,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2571,6 +2611,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2826,6 +2868,8 @@ fn run_cli() -> ExitCode {
             if let Err(error) = &result
                 && !is_not_initialized(error)
                 && !is_config_invalid(error)
+                // A gate refusal printed its own sentence (slice S5/S6).
+                && !is_reported(error)
             {
                 let _ = writeln!(io::stderr(), "Error: {error}");
             }
@@ -2898,7 +2942,15 @@ fn run_cli() -> ExitCode {
                 let rendered = template_commands::generate_bytes(
                     &vault, &identity, &kind, &name, &prefix, &refs, dry_run,
                 )
-                .map_err(|error| reported(1, &error, None))?;
+                .map_err(|error| {
+                    // A gate refusal is already reported with its own exit class
+                    // (§5.3); every other failure is Go's plain exit 1.
+                    if error.starts_with(REPORTED_PREFIX) {
+                        error
+                    } else {
+                        reported(1, &error, None)
+                    }
+                })?;
                 // The rendered template carries the referenced values (F1 item e).
                 if !dry_run {
                     emit_exposure_audit(&vault, "", "");
@@ -4560,11 +4612,13 @@ fn copy_get_field_to_clipboard(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_find(
     explicit_vault: Option<&Path>,
     profile: Option<&str>,
     query: Option<&str>,
     url_filter: Option<&str>,
+    scope: &str,
     output: &str,
     json: bool,
     quiet: bool,
@@ -4574,10 +4628,13 @@ fn run_find(
         if query.is_empty() && url_filter.unwrap_or("").is_empty() {
             return Err("accepts 1 arg(s), received 0".to_owned());
         }
+        let scope = search_commands::SearchScope::parse(scope).ok_or_else(|| {
+            format!("invalid --scope {scope:?}: expected \"paths\" or \"values\"")
+        })?;
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
         let identity = device::unlock_vault(&vault)?;
-        let matches = search_commands::find(&vault, &identity, query, url_filter)?;
+        let matches = search_commands::find(&vault, &identity, query, url_filter, scope)?;
         if matches.is_empty() {
             eprintln!("No matches found");
             return Ok::<(), String>(());
@@ -4652,6 +4709,12 @@ fn run_find(
         Ok(())
     })();
     finish_vault_result_doubled_exit3(result)
+}
+
+/// Whether the error is a `reported` marker: its sentence is already on stderr
+/// and only its exit class is left to apply (design §5.3, §6.6).
+fn is_reported(error: &(impl std::fmt::Display + ?Sized)) -> bool {
+    error.to_string().starts_with(REPORTED_PREFIX)
 }
 
 /// Go's root executor prints every error twice and, for exit 3, the init hint
@@ -4880,6 +4943,19 @@ fn run_recipients(
                 reencrypt,
             } => {
                 let identity = device::unlock_vault(&vault)?;
+                // Argument and registry facts first: an invalid key (9), an
+                // existing one (1) or a missing one on removal (2) is Go's
+                // answer and needs no approval at all.
+                recipients_commands::precheck(&vault, &recipient, "add")
+                    .map_err(recipient_failure)?;
+                // One `access_grant` before the registry changes (design §5.6).
+                let call = grant_commands::recipient_grant(
+                    &vault,
+                    &identity,
+                    &recipient,
+                    reencrypt,
+                    "add a recipient to this vault",
+                )?;
                 recipients_commands::add(
                     &vault,
                     &identity,
@@ -4888,7 +4964,9 @@ fn run_recipients(
                     quiet,
                     &mut io::stdout().lock(),
                 )
-                .map_err(recipient_failure)
+                .map_err(recipient_failure)?;
+                drop(call);
+                Ok(())
             }
             RecipientsCommand::Remove {
                 recipient,
@@ -4917,6 +4995,15 @@ fn run_recipients(
                         return Ok::<(), String>(());
                     }
                 }
+                recipients_commands::precheck(&vault, &recipient, "remove")
+                    .map_err(recipient_failure)?;
+                let call = grant_commands::recipient_grant(
+                    &vault,
+                    &identity,
+                    &recipient,
+                    !no_reencrypt,
+                    "remove a recipient from this vault",
+                )?;
                 recipients_commands::remove(
                     &vault,
                     &identity,
@@ -4925,7 +5012,9 @@ fn run_recipients(
                     quiet,
                     &mut io::stdout().lock(),
                 )
-                .map_err(recipient_failure)
+                .map_err(recipient_failure)?;
+                drop(call);
+                Ok(())
             }
         }
     })();

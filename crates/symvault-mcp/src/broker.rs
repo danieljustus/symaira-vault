@@ -16,7 +16,10 @@ mod egress;
 #[cfg(test)]
 #[path = "api_transport_tests.rs"]
 mod transport_tests;
-pub use egress::{EgressBroker, EgressOptions};
+pub use egress::{
+    BrokerAuthorization, BrokerRefusal, DeniedBrokerAuthorization, EgressBroker, EgressOptions,
+    credential_paths, template_names,
+};
 
 use crate::RequestContext;
 #[cfg(test)]
