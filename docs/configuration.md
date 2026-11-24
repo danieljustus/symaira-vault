@@ -129,7 +129,11 @@ symvault config get mcp.perplexity.api_key --reveal   # one config_reveal approv
 symvault config list                                  # references as-is, `***` for any plaintext secret
 ```
 
-`config list` never resolves a reference and has no reveal mode. An unresolvable
+`config list` never resolves a reference and has no reveal mode. It masks every
+plaintext secret-bearing leaf of the document — including values nested in
+sequences (`providers[0].api_key`, or a list of values under a secret-bearing
+key) — with the same traversal the migration uses, so a value cannot be masked
+for one consumer and printed for another. An unresolvable
 reference is `config_reference_unresolved` (exit `1`) — never an empty value. A
 reference is resolved only behind that one `config_reveal` approval, whatever the
 key is called: a hand-written `symvault://` value under a non-secret key name is

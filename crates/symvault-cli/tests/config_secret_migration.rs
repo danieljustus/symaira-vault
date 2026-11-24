@@ -233,11 +233,17 @@ impl Fixture {
 
     /// Waits for the crash marker, then `SIGKILL`s the child (a real kill, not
     /// a handled error).
+    ///
+    /// `crash_point` creates the marker and then writes the step into it, so an
+    /// empty read is the file's intermediate state and not the step name: the
+    /// wait continues until the marker carries a step.
     fn kill_at(&self, child: &mut Child) -> String {
         let marker = self.vault.join(MARKER);
         let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
-            if let Ok(step) = fs::read_to_string(&marker) {
+            if let Ok(step) = fs::read_to_string(&marker)
+                && !step.is_empty()
+            {
                 child.kill().expect("kill -9");
                 child.wait().expect("reap");
                 return step;
