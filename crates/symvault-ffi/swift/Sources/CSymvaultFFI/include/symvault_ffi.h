@@ -55,7 +55,7 @@ enum {
     SYMVAULT_BAD_ARGS = 3,
 };
 
-/* ABI revision; bumped when any signature changes. Currently 1. */
+/* ABI revision; bumped when any signature changes. */
 /* 2: the four exports that returned decrypted data, a whole entry or the vault
  * identity are gone (Symaira Vault design §7.5.1). */
 uint32_t symvault_ffi_abi_version(void);

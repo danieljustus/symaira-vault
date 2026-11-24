@@ -92,23 +92,13 @@ pub fn find(
 
     let is_value_scope = scope == SearchScope::Values;
     let needle = go_to_lower(query);
-    let mut paths_in_scope = paths;
-
-    if let Some(host) = normalized_url.as_deref() {
-        let mut filtered = Vec::new();
-        for path in paths_in_scope {
-            match reader.get(&path) {
-                Ok(entry) if entry_has_host(&entry, host) => filtered.push(path),
-                Err(error) if error.is_resource_failure() => return Err(error.to_string()),
-                _ => {}
-            }
-        }
-        paths_in_scope = filtered;
-    }
+    let paths_in_scope = paths;
 
     // The value scope is one approval over every entry it will look at; it
     // runs before the first decrypted value is compared, and the release row
-    // goes in before the matches leave this function.
+    // goes in before the matches leave this function. The `--url` filter
+    // compares the stored `url` field, so it is answered *inside* that gated
+    // pass: nothing narrows the set before the grant (review S6-I1).
     let approval = is_value_scope.then(|| VaultApproval::new(root, &store, identity));
     let call = match &approval {
         Some(approval) => Some(
@@ -127,27 +117,14 @@ pub fn find(
         return Ok(path_and_name_matches(&reader, &paths_in_scope, &needle));
     }
 
-    let mut matches = value_matches(&reader, &paths_in_scope, &needle)?;
-    if normalized_url.is_some() {
-        // A `--url` filter matched the `url` field, and that is what Go reports
-        // for the entry; the path pseudo-field of a value scan is not a URL
-        // match. With no query the filter alone decides the result set.
-        if needle.is_empty() {
-            matches = paths_in_scope
-                .iter()
-                .map(|path| SearchMatch {
-                    path: path.clone(),
-                    fields: vec!["url".to_owned()],
-                })
-                .collect();
-            matches.sort_by(|left, right| left.path.cmp(&right.path));
-        } else {
-            for item in &mut matches {
-                item.fields.retain(|field| field != "path");
-            }
-            matches.retain(|item| !item.fields.is_empty());
-        }
-    }
+    // One decrypt per entry, from the same snapshot: the `--url` filter and the
+    // query are answered together (design §5.6, decrypt each target once).
+    let matches = value_matches(
+        |path| reader.get(path),
+        &paths_in_scope,
+        &needle,
+        normalized_url.as_deref(),
+    )?;
     if let (Some(approval), Some(call)) = (&approval, &call) {
         value_gate::record_release(root, approval, call)?;
     }
@@ -196,27 +173,45 @@ fn path_and_name_matches(
 }
 
 /// Value substring matches (the gated `values` scope).
-fn value_matches(
-    reader: &symvault_store::ReadSession<'_>,
+///
+/// `read` is the session's decrypt, passed in so the pass is one call per entry
+/// the caller cannot accidentally duplicate, and so a test can count them.
+/// A `--url` host filter is answered from the same decrypted entry: it compares
+/// the stored `url` field, which is a value (design §6.8, row 20).
+fn value_matches<F>(
+    mut read: F,
     paths: &[String],
     needle: &str,
-) -> Result<Vec<SearchMatch>, String> {
+    host: Option<&str>,
+) -> Result<Vec<SearchMatch>, String>
+where
+    F: FnMut(&str) -> Result<Entry, symvault_store::StoreError>,
+{
     let mut path_matches = BTreeSet::new();
-    for path in paths {
-        if go_to_lower(path).contains(needle) {
-            path_matches.insert(path.clone());
-        }
-    }
-    // ponytail: O(n) decrypt scan until the shared index can prove freshness
-    // after external Go writes. Entry count alone misses same-path updates.
     let mut field_matches = Vec::new();
     for path in paths {
-        if path_matches.contains(path) {
+        // A path match is structural metadata and needs no decrypt — unless a
+        // `--url` filter still has to be answered from the entry itself.
+        if host.is_none() && go_to_lower(path).contains(needle) {
+            path_matches.insert(path.clone());
             continue;
         }
-        let entry = reader
-            .get(path)
-            .map_err(|error| format!("search entry {path}: {error}"))?;
+        // ponytail: O(n) decrypt scan until the shared index can prove freshness
+        // after external Go writes. Entry count alone misses same-path updates.
+        let entry = read(path).map_err(|error| format!("search entry {path}: {error}"))?;
+        if host.is_some_and(|host| !entry_has_host(&entry, host)) {
+            continue;
+        }
+        if host.is_some() && needle.is_empty() {
+            // The filter alone decides the result set, and the `url` field it
+            // matched is what Go reports for the entry. The path pseudo-field
+            // is not a URL match.
+            field_matches.push(SearchMatch {
+                path: path.clone(),
+                fields: vec!["url".to_owned()],
+            });
+            continue;
+        }
         let mut fields = Vec::new();
         for (field, value) in &entry.data {
             collect_field_matches(value.expose_secret(), field, needle, &mut fields);
@@ -471,6 +466,126 @@ mod tests {
         )
         .expect_err("a url filter compares values");
         assert!(error.contains("--scope values"), "{error}");
+        std::fs::remove_dir_all(root.path()).expect("cleanup");
+    }
+
+    /// Review S6-I1: the `--url` filter compares the stored `url` value, so it
+    /// is answered from the one decrypted snapshot the gated value pass already
+    /// holds — never by a decrypt of its own before the approval, and never by a
+    /// second decrypt of the same entry.
+    #[test]
+    fn a_url_filter_decrypts_each_entry_once_inside_the_value_pass() {
+        let (root, identity) = fixture_vault();
+        let store = Store::open(
+            symvault_store::data_safety::test_support_pre_marked(root.path()),
+            &identity,
+        )
+        .expect("open");
+        for (path, url, note) in [
+            ("mail/github", "https://github.com/login", "sealed-canary"),
+            ("mail/other", "https://example.test/login", "irrelevant"),
+        ] {
+            let mut entry = Entry {
+                path: path.into(),
+                ..Entry::default()
+            };
+            entry.data.insert("url".into(), url.into());
+            entry.data.insert("note".into(), note.into());
+            store
+                .write_entry(path, &entry, &identity)
+                .expect("write entry");
+        }
+
+        let reader = store.read_session(&identity);
+        let paths = reader.list().expect("list");
+        let reads = std::cell::RefCell::new(Vec::new());
+        let counted = |path: &str| {
+            reads.borrow_mut().push(path.to_owned());
+            reader.get(path)
+        };
+        let assert_one_decrypt_per_entry = |label: &str| {
+            let reads = reads.borrow();
+            assert_eq!(reads.len(), paths.len(), "{label}: {reads:?}");
+            let mut unique = reads.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                reads.len(),
+                "{label}: an entry was decrypted twice: {reads:?}"
+            );
+        };
+
+        // The filter alone decides the result set (no query).
+        assert_eq!(
+            value_matches(&counted, &paths, "", Some("github.com")).expect("url filter"),
+            vec![SearchMatch {
+                path: "mail/github".into(),
+                fields: vec!["url".into()],
+            }]
+        );
+        assert_one_decrypt_per_entry("url filter");
+
+        // A query and the filter are answered from the same snapshot.
+        reads.borrow_mut().clear();
+        assert_eq!(
+            value_matches(&counted, &paths, "canary", Some("github.com")).expect("url + query"),
+            vec![SearchMatch {
+                path: "mail/github".into(),
+                fields: vec!["note".into()],
+            }]
+        );
+        assert_one_decrypt_per_entry("url + query");
+        std::fs::remove_dir_all(root.path()).expect("cleanup");
+    }
+
+    /// The same filter through the command entry point: the gate-off fixture
+    /// releases it, and the result names the `url` field (ADR 0042 row 20).
+    #[test]
+    fn the_value_scope_reports_the_url_field_the_filter_matched() {
+        let (root, identity) = fixture_vault();
+        let store = Store::open(
+            symvault_store::data_safety::test_support_pre_marked(root.path()),
+            &identity,
+        )
+        .expect("open");
+        let mut entry = Entry {
+            path: "mail/github".into(),
+            ..Entry::default()
+        };
+        entry
+            .data
+            .insert("url".into(), "https://github.com/login".into());
+        store
+            .write_entry("mail/github", &entry, &identity)
+            .expect("write entry");
+
+        assert_eq!(
+            find(
+                root.path(),
+                &identity,
+                "",
+                Some("github.com"),
+                SearchScope::Values
+            )
+            .expect("url filter"),
+            vec![SearchMatch {
+                path: "mail/github".into(),
+                fields: vec!["url".into()],
+            }]
+        );
+        // A non-matching host matches no entry, and the search still succeeds.
+        assert_eq!(
+            find(
+                root.path(),
+                &identity,
+                "",
+                Some("nope.test"),
+                SearchScope::Values
+            )
+            .expect("url filter"),
+            Vec::new()
+        );
         std::fs::remove_dir_all(root.path()).expect("cleanup");
     }
 

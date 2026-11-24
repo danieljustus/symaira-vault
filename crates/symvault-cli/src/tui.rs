@@ -474,7 +474,11 @@ impl<'a> Model<'a> {
 
     /// `r`: reveal the selected entry's fields, or mask them again.
     ///
-    /// One `tui_display` approval per reveal (design §7.3); the decrypted
+    /// One `tui_display` approval per **entry** reveal, covering all of that
+    /// entry's fields at once: §5.6's manifest class for a reveal is the entry
+    /// `(path, token)`, so the design §7.3 wording "per field" is recorded as a
+    /// deviation (ADR 0042 row 6, review S6-M1) rather than implemented as one
+    /// prompt per field. The decrypted
     /// snapshot is wiped when the reveal ends, the selection moves or the model
     /// is dropped. The pane holds nothing to show before the grant.
     fn toggle_reveal(&mut self) {
@@ -706,8 +710,9 @@ impl<'a> Model<'a> {
         let Some(path) = self.path().map(str::to_owned) else {
             return;
         };
-        // One `tui_copy` approval per copy (design §7.3); a reveal that is
-        // already on screen does not stand in for it.
+        // One `tui_copy` approval per copy, bound to the entry (§5.6); one
+        // field leaves the pane per copy. A reveal that is already on screen
+        // does not stand in for it (design §7.3).
         let request = ApprovalRequest::single(GateOperation::TuiCopy, &path)
             .path(&path)
             .reason("copy from details pane");

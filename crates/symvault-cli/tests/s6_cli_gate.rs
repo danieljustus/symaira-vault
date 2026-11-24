@@ -178,6 +178,34 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// The fixture vault's identity, read the way the fixture built it.
+fn identity_of(vault: &Path) -> Identity {
+    let encrypted = fs::read(vault.join("identity.age")).expect("identity.age");
+    let passphrase = SecretBytes::new(PASSPHRASE.as_bytes());
+    decrypt_identity(&encrypted, &passphrase).expect("decrypt identity")
+}
+
+/// An entry whose *decryption* is observable: the plaintext exceeds the
+/// structural nesting budget, so any read of it aborts with a resource failure.
+/// A test that expects a gate refusal can therefore prove that nothing
+/// decrypted the vault before the approval.
+fn write_decrypt_canary(vault: &Path, identity: &Identity, path: &str) {
+    let mut data = serde_json::json!({"note": "canary"});
+    for _ in 0..symvault_store::MAX_ENTRY_DEPTH + 4 {
+        data = serde_json::json!({"a": data});
+    }
+    let plaintext = serde_json::json!({"data": data}).to_string();
+    let recipient = symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(identity))
+        .expect("canary recipient");
+    let ciphertext =
+        symvault_crypto::encrypt(plaintext.as_bytes(), &[recipient]).expect("canary ciphertext");
+    fs::write(
+        vault.join("entries").join(format!("{path}.age")),
+        ciphertext,
+    )
+    .expect("canary entry");
+}
+
 /// The refusal every gated S6 command must produce in a `required` vault: exit
 /// 5, nothing on stdout, the §5.3 sentence, and no value in stderr.
 fn assert_refused(label: &str, output: &Output) {
@@ -280,6 +308,46 @@ fn find_by_url_in_the_path_scope_points_at_the_value_scope() {
 
     let refused = fixture.run(&["find", "--url", "example.test", "--scope", "values"]);
     assert_refused("find --url --scope values", &refused);
+}
+
+#[test]
+fn find_by_url_refuses_before_the_url_filter_decrypts_anything() {
+    let fixture = fixture(false);
+    // Review S6-I1: the `--url` filter compares the stored `url` value, so it
+    // must be answered *inside* the gated value pass. A canary entry that
+    // aborts on decryption makes a pre-grant read visible: had the filter
+    // decrypted the vault first, the search would fail with the canary's
+    // structural error instead of the §5.3 refusal.
+    write_decrypt_canary(&fixture.vault, &identity_of(&fixture.vault), "canary");
+
+    let refused = fixture.run(&["find", "--url", "example.test", "--scope", "values"]);
+    assert_refused("find --url --scope values", &refused);
+    let stderr = stderr_of(&refused);
+    assert!(
+        !stderr.contains("nesting depth") && !stderr.contains("canary"),
+        "the url filter decrypted before the approval: {stderr}"
+    );
+    assert_no_release_row(&fixture.vault);
+}
+
+#[test]
+fn find_by_url_with_a_query_refuses_before_the_url_filter_decrypts_anything() {
+    let fixture = fixture(false);
+    write_decrypt_canary(&fixture.vault, &identity_of(&fixture.vault), "canary");
+    let refused = fixture.run(&[
+        "find",
+        "S6-Canary",
+        "--url",
+        "example.test",
+        "--scope",
+        "values",
+    ]);
+    assert_refused("find <query> --url --scope values", &refused);
+    let stderr = stderr_of(&refused);
+    assert!(
+        !stderr.contains("nesting depth") && !stderr.contains("canary"),
+        "the url filter decrypted before the approval: {stderr}"
+    );
 }
 
 #[test]

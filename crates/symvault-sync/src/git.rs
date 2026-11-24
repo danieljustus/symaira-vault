@@ -451,17 +451,32 @@ impl GitRepository {
     }
 
     /// Parses `git log --name-only -z --format=%x00%H` into deny-list hits.
+    ///
+    /// The parse is positional, not shape-based (review S15-M2): every record
+    /// opens with `%x00` (an empty token) followed by the commit id, and every
+    /// following token up to the next empty one is a path. A directory named
+    /// `cafebabe` is therefore a path, not a commit id.
     fn collect_hits(&self, stdout: &[u8]) -> Vec<HistoryHit> {
         let mut hits = Vec::new();
         let mut commit = String::new();
+        let mut expect_commit = true;
         for token in stdout.split(|byte| *byte == 0) {
             let text = String::from_utf8_lossy(token);
-            let text = text.trim_matches(['\n', '\r']);
-            if text.is_empty() {
+            if expect_commit {
+                let id = text.trim();
+                if is_commit_id(id) {
+                    commit = id.to_owned();
+                    expect_commit = false;
+                }
                 continue;
             }
-            if text.len() >= 7 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                commit = text.to_owned();
+            if text.is_empty() {
+                expect_commit = true;
+                continue;
+            }
+            // The first path of a record carries the format string's newline.
+            let text = text.trim_start_matches(['\n', '\r']);
+            if text.is_empty() {
                 continue;
             }
             let Some(class) = gitpolicy::deny_class(text) else {
@@ -708,10 +723,10 @@ impl GitRepository {
         // The pre-pull scan (design §5.9.1; addendum r9.1 A4): fetch first, so
         // the scan sees what the pull would write, and refuse a secret-bearing
         // config or a token change before it can reach the worktree. The local
-        // file stays byte-identical and nothing is materialised.
-        if self.head().is_ok()
-            && let Some(branch) = branch.as_deref()
-        {
+        // file stays byte-identical and nothing is materialised. The scan runs
+        // whenever the remote has the branch — an unborn HEAD is exactly the
+        // fresh-vault restore case, so it must not skip it (review S15-I1).
+        if let Some(branch) = branch.as_deref() {
             if let Err(error) = self.command(&["fetch", name]) {
                 return PullResult {
                     remote_url,
@@ -797,9 +812,13 @@ impl GitRepository {
     /// quarantined"; addendum r9.1 A4: the local secret is kept and never
     /// written into the tree root).
     ///
-    /// The caller has fetched, so `remote_branch` is current. A `config.yaml`
-    /// without a plaintext value is not refused — references are not secrets —
-    /// and a document that cannot be parsed counts as secret-bearing.
+    /// The caller has fetched, so `remote_branch` is current. An unborn HEAD has
+    /// no local commit to diff against, and a fresh `symvault init` is exactly
+    /// that state: the whole remote tree is incoming, so the scan reads the
+    /// branch's own tree instead of skipping the check (review S15-I1). A
+    /// `config.yaml` without a plaintext value is not refused — references are
+    /// not secrets — and a document that cannot be parsed counts as
+    /// secret-bearing.
     fn incoming_refusal(&self, remote_branch: &str) -> Result<Option<String>, GitError> {
         // An empty (or never-fetched) remote has no branch to compare against:
         // there is nothing to materialise, so there is nothing to refuse.
@@ -812,9 +831,15 @@ impl GitRepository {
         // Three-dot: the paths the *remote* side changed since the merge base.
         // A local-only change is not something a pull materialises, and a
         // two-dot diff would report the local token store as an incoming one.
-        let spec = format!("HEAD...{remote_branch}");
-        let output = self.command(&["diff", "--name-only", "-z", &spec])?;
-        let incoming: Vec<String> = paths_from_z(&output.stdout);
+        // With an unborn HEAD every path of the remote tree arrives.
+        let incoming: Vec<String> = if self.head().is_ok() {
+            let spec = format!("HEAD...{remote_branch}");
+            let output = self.command(&["diff", "--name-only", "-z", &spec])?;
+            paths_from_z(&output.stdout)
+        } else {
+            let output = self.command(&["ls-tree", "-r", "--name-only", "-z", remote_branch])?;
+            paths_from_z(&output.stdout)
+        };
         for path in incoming {
             let Some(class) = gitpolicy::deny_class(&path) else {
                 continue;
@@ -987,23 +1012,23 @@ impl GitRepository {
         let remote_branch = format!("{name}/{branch}");
         // The same pre-materialisation scan as `pull`: a force reset must not
         // write a secret-bearing config or a token change into the worktree.
-        if before.is_some() {
-            match self.incoming_refusal(&remote_branch) {
-                Ok(None) => {}
-                Ok(Some(refusal)) => {
-                    return PullResult {
-                        remote_url,
-                        error: Some(refusal),
-                        ..Default::default()
-                    };
-                }
-                Err(error) => {
-                    return PullResult {
-                        remote_url,
-                        error: Some(classify_pull_error(&error)),
-                        ..Default::default()
-                    };
-                }
+        // It runs for an unborn HEAD too — the fresh-vault restore of a legacy
+        // remote is the case it exists for (review S15-I1).
+        match self.incoming_refusal(&remote_branch) {
+            Ok(None) => {}
+            Ok(Some(refusal)) => {
+                return PullResult {
+                    remote_url,
+                    error: Some(refusal),
+                    ..Default::default()
+                };
+            }
+            Err(error) => {
+                return PullResult {
+                    remote_url,
+                    error: Some(classify_pull_error(&error)),
+                    ..Default::default()
+                };
             }
         }
         let mut paths = BTreeSet::new();
@@ -1029,6 +1054,18 @@ impl GitRepository {
                     };
                 }
             }
+        }
+        // `config.yaml` is never committed by a Rust vault, so no index entry
+        // describes the local document and none of the sets above can hold it:
+        // an incoming tree that carries one would replace the vault's own
+        // configuration during the reset without a copy. Preserve it first
+        // (§5.9.1, addendum A4: a local secret is never overwritten and the
+        // copy lives in `.quarantine/`). An identical document is skipped by
+        // the comparison below, and a drift copy that already exists is
+        // reported rather than replaced.
+        if self.exists_at(&remote_branch, "config.yaml") && self.root.join("config.yaml").is_file()
+        {
+            paths.insert("config.yaml".to_owned());
         }
         let device = self.device_identity();
         let mut backups = Vec::new();
@@ -1447,6 +1484,11 @@ fn paths_from_z(stdout: &[u8]) -> Vec<String> {
         .filter(|path| !path.is_empty())
         .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect()
+}
+
+/// Whether a `--format=%H` token is a commit id (SHA-1 or SHA-256 length).
+fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn normalize_device_name(value: &str) -> String {

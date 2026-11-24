@@ -35,7 +35,12 @@ fn run_cli(vault: &Path, home: &Path, args: &[&str], input: Option<&[u8]>) -> Ou
         .env("SYMVAULT_VAULT", vault)
         .env("CI", "1")
         .env("SYMVAULT_TEST_KEYRING", "memory")
-        .env("NO_COLOR", "1");
+        .env("NO_COLOR", "1")
+        // Hermetic: an ambient passphrase in the developer's shell would make
+        // `init` take the environment rather than the piped passphrase, and the
+        // vault would then not open with the passphrase this file uses.
+        .env_remove("SYMVAULT_PASSPHRASE")
+        .env_remove("SYMVAULT_ALLOW_ENV_PASSPHRASE");
     if let Some(data) = input {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
@@ -445,4 +450,98 @@ fn doctor_reports_the_four_exposure_rows() {
     let stdout = String::from_utf8_lossy(&copies.stdout);
     assert!(stdout.contains("git.conflict_copies"), "{stdout}");
     assert!(stdout.contains("1 (.quarantine/)"), "{stdout}");
+}
+
+/// Review S15-I1 at the CLI boundary: `symvault init` leaves an unborn HEAD, and
+/// `sync --force` from a legacy remote whose `config.yaml` holds a plaintext
+/// value must scan it and refuse before the reset writes anything. Before the
+/// fix this printed "Pulled from remote" and replaced the fresh vault's own
+/// config with the remote document.
+#[test]
+fn sync_force_onto_a_fresh_vault_refuses_the_legacy_secret_config() {
+    let home = TempDir::new("force-unborn");
+    let vault = home.0.join("vault");
+    let remote = bare_remote(&home.0, "remote.git");
+    init_vault(&vault, &home.0, "correct horse battery staple");
+    assert!(
+        !head_exists(&vault),
+        "a fresh init must have an unborn HEAD"
+    );
+
+    // A legacy vault's remote: a Go-era `config.yaml` with a plaintext key.
+    let seed = home.0.join("seed");
+    fs::create_dir_all(&seed).expect("seed directory");
+    git(&seed, &["init", "--quiet"]);
+    git(&seed, &["config", "user.name", "Legacy"]);
+    git(&seed, &["config", "user.email", "legacy@example.invalid"]);
+    fs::write(
+        seed.join("config.yaml"),
+        b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n",
+    )
+    .expect("legacy config");
+    git(&seed, &["add", "-A", "-f"]);
+    git(&seed, &["commit", "--quiet", "-m", "legacy vault"]);
+    git(
+        &seed,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.to_str().expect("remote path"),
+        ],
+    );
+    git(
+        &seed,
+        &["push", "--quiet", "origin", "HEAD:refs/heads/master"],
+    );
+
+    let local_config = fs::read(vault.join("config.yaml")).expect("local config");
+    // `symvault` has no `remote add`; the vault's git remote is the git one.
+    git(
+        &vault,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.to_str().expect("remote path"),
+        ],
+    );
+
+    let out = run_with_passphrase(&vault, &home.0, &["sync", "--force"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "the sync must fail: {stderr}");
+    assert!(stderr.contains("pull blocked"), "{stderr}");
+    assert!(stderr.contains("config.yaml"), "{stderr}");
+    assert!(
+        !stderr.contains("p-not-a-real-key"),
+        "the refusal must never name the value: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("Pulled from remote"),
+        "a refused pull must not report success: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Nothing was written: still unborn, local config byte-identical, and no
+    // remote entry materialised.
+    assert!(!head_exists(&vault), "the reset must not have run");
+    assert_eq!(
+        fs::read(vault.join("config.yaml")).expect("local config kept"),
+        local_config
+    );
+    assert!(
+        !vault.join("entries").join("login.age").exists(),
+        "an incoming entry was materialised"
+    );
+}
+
+fn head_exists(dir: &Path) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git")
+        .status
+        .success()
 }

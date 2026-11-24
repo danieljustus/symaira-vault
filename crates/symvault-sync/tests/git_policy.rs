@@ -532,3 +532,219 @@ fn a_documented_non_secret_leaf_is_not_secret_bearing() {
             .is_empty()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Unborn HEAD (review S15-I1): a fresh `symvault init` never commits, so the
+// incoming scan must not be gated on a local HEAD. The force path is the one
+// that materialises a legacy remote into a fresh vault.
+// ---------------------------------------------------------------------------
+
+/// A fresh vault exactly as `symvault init` leaves it: `git init` plus a branch,
+/// no commit at all.
+fn unborn_vault(name: &str) -> (TempDir, GitRepository) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("symvault-s15-{name}-"))
+        .tempdir()
+        .expect("temporary vault");
+    let repo = GitRepository::init(dir.path()).expect("init repository");
+    symvault_store::data_safety::test_support_pre_marked(dir.path());
+    git(dir.path(), &["config", "user.name", "S15 Fixture"]);
+    git(dir.path(), &["config", "user.email", "s15@example.invalid"]);
+    (dir, repo)
+}
+
+/// Seeds a bare remote through a throwaway clone, so the remote carries exactly
+/// the paths a legacy vault would have pushed.
+fn seed_remote(root: &Path, remote: &Path, files: &[(&str, &[u8])]) {
+    let seed = root.join("seed");
+    fs::create_dir_all(&seed).expect("seed directory");
+    git(&seed, &["init", "--quiet"]);
+    git(&seed, &["config", "user.name", "Legacy"]);
+    git(&seed, &["config", "user.email", "legacy@example.invalid"]);
+    for (relative, bytes) in files {
+        let path = seed.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("seed parent");
+        }
+        fs::write(path, bytes).expect("seed file");
+    }
+    git(&seed, &["add", "-A", "-f"]);
+    git(&seed, &["commit", "--quiet", "-m", "legacy vault"]);
+    git(
+        &seed,
+        &["remote", "add", "origin", remote.to_str().expect("remote")],
+    );
+    git(
+        &seed,
+        &["push", "--quiet", "origin", "HEAD:refs/heads/master"],
+    );
+}
+
+fn head_exists(dir: &Path) -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git")
+        .status
+        .success()
+}
+
+fn quarantine_members(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir.join(".quarantine"))
+        .map(|entries| {
+            entries
+                .map(|entry| {
+                    entry
+                        .expect("quarantine entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The demonstrated finding: `sync --force` onto a fresh vault wrote a legacy
+/// remote's secret-bearing `config.yaml` over the vault's own document. The
+/// scan now runs before the reset and refuses, so nothing is written.
+#[test]
+fn a_force_pull_onto_an_unborn_head_refuses_the_secret_config() {
+    let (dir, repo) = unborn_vault("unborn-force-refusal");
+    let remote = bare_remote(dir.path(), "remote.git");
+    let local = b"vault:\n  format_version: 2\n";
+    seed_remote(
+        dir.path(),
+        &remote,
+        &[
+            (
+                "config.yaml",
+                b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n",
+            ),
+            ("entries/login.age", b"ciphertext"),
+        ],
+    );
+    fs::write(dir.path().join("config.yaml"), local).expect("local config");
+    repo.add_remote("origin", remote.to_str().expect("remote"))
+        .expect("add remote");
+
+    let pull = repo.force_pull("origin");
+    assert!(!pull.success, "{pull:?}");
+    let error = pull.error.expect("a refusal message");
+    assert!(error.contains("pull blocked"), "{error}");
+    assert!(error.contains("config.yaml"), "{error}");
+    assert!(
+        !error.contains("p-not-a-real-key"),
+        "the refusal must never name the value: {error}"
+    );
+
+    // Nothing was written: no remote commit, the local document byte-identical,
+    // and the remote entry never materialised.
+    assert!(!head_exists(dir.path()), "the reset must not have run");
+    assert_eq!(
+        fs::read(dir.path().join("config.yaml")).expect("local config kept"),
+        local
+    );
+    assert!(!dir.path().join("entries/login.age").exists());
+}
+
+/// The same vault and the same remote through the ordinary pull path: the scan
+/// runs there too, instead of leaving only a git-level error behind.
+#[test]
+fn a_pull_onto_an_unborn_head_scans_the_remote_tree() {
+    let (dir, repo) = unborn_vault("unborn-pull-refusal");
+    let remote = bare_remote(dir.path(), "remote.git");
+    let local = b"vault:\n  format_version: 2\n";
+    seed_remote(
+        dir.path(),
+        &remote,
+        &[("mcp-tokens.json", b"{\"tokens\":[]}")],
+    );
+    fs::write(dir.path().join("config.yaml"), local).expect("local config");
+    repo.add_remote("origin", remote.to_str().expect("remote"))
+        .expect("add remote");
+
+    let pull = repo.pull("origin");
+    assert!(!pull.success, "{pull:?}");
+    let error = pull.error.expect("a refusal message");
+    assert!(error.contains("pull blocked"), "{error}");
+    assert!(error.contains("mcp-tokens.json"), "{error}");
+    assert!(!head_exists(dir.path()), "the merge must not have run");
+    assert_eq!(
+        fs::read(dir.path().join("config.yaml")).expect("local config kept"),
+        local
+    );
+}
+
+/// A reference-only remote config is not refused, so the reset runs — but the
+/// fresh vault's own `config.yaml` is preserved in `.quarantine/` instead of
+/// being overwritten with nothing left behind.
+#[test]
+fn a_force_pull_onto_an_unborn_head_quarantines_the_local_config() {
+    let (dir, repo) = unborn_vault("unborn-force-quarantine");
+    let remote = bare_remote(dir.path(), "remote.git");
+    let local = b"vault:\n  format_version: 2\nsecurity:\n  value_approval: required\n";
+    let remote_config = b"vault:\n  format_version: 2\n";
+    seed_remote(
+        dir.path(),
+        &remote,
+        &[
+            ("config.yaml", remote_config),
+            ("entries/login.age", b"ciphertext"),
+        ],
+    );
+    fs::write(dir.path().join("config.yaml"), local).expect("local config");
+    repo.add_remote("origin", remote.to_str().expect("remote"))
+        .expect("add remote");
+
+    let pull = repo.force_pull("origin");
+    assert!(pull.success, "{pull:?}");
+
+    let copies = quarantine_members(dir.path());
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert!(
+        copies[0].starts_with("config.conflict-") && copies[0].ends_with(".yaml"),
+        "{copies:?}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(".quarantine").join(&copies[0])).expect("quarantined copy"),
+        local,
+        "the local document must be preserved byte-for-byte"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("config.yaml")).expect("incoming config"),
+        remote_config
+    );
+}
+
+/// Review S15-M2: the log parse is positional, so a root file whose name is all
+/// hex digits is a path and not a commit id; the config hit keeps its real
+/// commit.
+#[test]
+fn a_hex_named_path_does_not_steal_the_commit_attribution() {
+    let vault = Vault::new("hex-path");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_key: p-not-a-real-key\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(vault.path(), &["commit", "--quiet", "-m", "secret config"]);
+    let secret_commit = vault.head();
+    // A later commit that adds a path which looks like a short commit id.
+    vault.write("cafebabe", b"not a commit id\n");
+    vault.write("entries/later.age", b"ciphertext");
+    git(vault.path(), &["add", "-A", "-f"]);
+    git(vault.path(), &["commit", "--quiet", "-m", "hex path"]);
+
+    let hits = vault.repo.history_denied_paths(50).expect("history scan");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].path, "config.yaml");
+    assert_eq!(hits[0].commit, secret_commit);
+    assert_eq!(
+        hits[0].keys,
+        vec!["mcp.perplexity.api_key".to_owned()],
+        "{hits:?}"
+    );
+}

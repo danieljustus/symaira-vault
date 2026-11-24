@@ -109,9 +109,11 @@ fn normalise(relative: &str) -> (String, String) {
 
 /// The deny-list rule of design §5.9.1 plus the addendum r9.1 names.
 ///
-/// The rule is structural: root artifacts are matched by their exact name or
-/// prefix, everything else by its base name, so a copy of `config.yaml` in a
-/// subdirectory is still a config document rather than an allow-listed entry.
+/// The rule is structural: root artifacts are matched by their exact name, a
+/// dotted prefix (`.rotation.`, `.runtime-access.`) by base name as well, and
+/// everything else by its base name, so a copy of `config.yaml` in a
+/// subdirectory is still a config document rather than an allow-listed entry,
+/// and `sub/.runtime-access.json` is runtime state.
 #[must_use]
 pub fn deny_class(relative: &str) -> Option<DenyClass> {
     let (path, base) = normalise(relative);
@@ -146,10 +148,10 @@ pub fn deny_class(relative: &str) -> Option<DenyClass> {
         "identity.age.prev" | "identity.age.new" => return Some(DenyClass::IdentityVariant),
         _ => {}
     }
-    if path.starts_with(".rotation.") {
+    if path.starts_with(".rotation.") || base.starts_with(".rotation.") {
         return Some(DenyClass::Rotation);
     }
-    if path.starts_with(".runtime-access.") {
+    if path.starts_with(".runtime-access.") || base.starts_with(".runtime-access.") {
         return Some(DenyClass::RuntimeAccess);
     }
     if base == "mcp-token" || base.starts_with("mcp-token.") || base == "mcp-tokens.json" {
@@ -205,11 +207,14 @@ const COMMIT_ALLOW_ROOTS: [&str; 3] = ["entries", "versions", "templates"];
 ///
 /// The members are the encrypted content plus the control files that have to
 /// travel with the repository, and the rule also admits a bare `*.age` file
-/// outside `entries/`: a pre-v4 vault stores its entries at their ascii path in
-/// the vault root (`Store::entry_candidates` reads both layouts), and refusing
-/// those would silently stop committing a legacy vault's entries. The
-/// deny-list still wins, so `identity.age.prev`, a conflict copy, a token store
-/// and runtime state are refused in either layout.
+/// outside `entries/`, **at any depth**: a pre-v4 vault stores an entry at its
+/// ascii path plus `.age` (`Store::entry_candidates` reads both layouts), so a
+/// nested entry path `legacy/banking` is `legacy/banking.age` in that layout.
+/// Narrowing the rule to the vault root would silently stop committing a nested
+/// legacy entry; the file is still ciphertext and the deny-list still wins, so
+/// `identity.age.prev`, a conflict copy, a token store and runtime state are
+/// refused in either layout. The deny-list also runs first, so a plaintext
+/// `legacy/notes.txt` stays refused.
 #[must_use]
 pub fn is_commit_allowed(relative: &str) -> bool {
     let (path, _) = normalise(relative);
@@ -397,6 +402,12 @@ mod tests {
             ("github.token", DenyClass::Token),
             (".runtime-access.json", DenyClass::RuntimeAccess),
             (".runtime-port", DenyClass::RuntimeAccess),
+            // Review S15-M4: the dotted prefixes are base-name scoped like
+            // `config.yaml` and `*.token`, so a nested copy is denied too.
+            ("sub/.runtime-access.json", DenyClass::RuntimeAccess),
+            ("sub/.runtime-access.lock", DenyClass::RuntimeAccess),
+            ("sub/.rotation.json", DenyClass::Rotation),
+            ("sub/.rotation.lock", DenyClass::Rotation),
             (".hk-migration.json", DenyClass::MigrationJournal),
             (".config-secret-migration.json", DenyClass::MigrationJournal),
             (".rotation.json", DenyClass::Rotation),

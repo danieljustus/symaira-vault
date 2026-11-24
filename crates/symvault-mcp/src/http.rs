@@ -593,12 +593,13 @@ where
     )
 }
 
-/// Serves MCP HTTP and the complete consent-gated OAuth code/PKCE/refresh
-/// flow. OAuth-issued tokens are bound to `oauth_agent_name`. The caller must
-/// provide a human-consent callback and a passphrase verifier. Browser consent
-/// approves only after that verifier accepts the submitted vault passphrase.
-/// Approval grants the agent's full tool scope, which the consent callback
-/// should state clearly.
+/// Serves MCP HTTP and the consent-gated OAuth code/PKCE/refresh flow. OAuth
+/// tokens are bound to `oauth_agent_name`. The caller supplies the
+/// human-consent callback; there is no passphrase verifier and browser consent
+/// cannot approve: `/confirm` answers `403 access_denied` and issues no code
+/// until S19 wires the `oauth_grant` approval (design §5.12.3, ADR 0042 row 10).
+/// A grant, when it exists, covers the agent's full tool scope, which the
+/// consent callback should state clearly.
 pub fn serve_loopback_with_oauth<F, C>(
     listener: TcpListener,
     registry_path: impl AsRef<Path>,
