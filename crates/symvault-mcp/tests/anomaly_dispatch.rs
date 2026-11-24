@@ -364,10 +364,16 @@ fn daytime_access_to_an_ordinary_entry_is_silent() {
 
 #[test]
 fn canary_access_is_critical_and_only_the_first_alert_is_audited() {
-    // Off-hours and canary fire on the same call; Go's hooks log both, but the
-    // dispatch audits, logs and invalidates for `alerts[0]` only (canary first).
+    // The canary is classified from the approved release only (design §5.4
+    // step 7): a metadata `get_entry` of the honey pot no longer decrypts it.
+    // Drive the canary through an approved value read — a clipboard copy in
+    // this gate-off fixture — so off-hours and canary fire on the same call
+    // and the dispatch audits, logs and invalidates for `alerts[0]` only
+    // (canary first).
     let mut s = session(Options { hour: 3, ..DAY });
-    s.call("get_entry", json!({"path": "honey/pot"}));
+    let response = s.call("copy_to_clipboard", json!({"path": "honey/pot"}));
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert_eq!(s.prompts(), 1, "the approved read prompted once");
     let rows = s.anomaly_rows();
     assert_eq!(rows.len(), 1, "{:?}", s.rows());
     assert_go_anomaly_row(&rows[0], "canary_access", "honey/pot");
@@ -384,11 +390,17 @@ fn canary_access_is_critical_and_only_the_first_alert_is_audited() {
 
 #[test]
 fn canary_flag_off_is_the_negative_control() {
+    // The released read is still taken (the copy succeeds and prompts), but
+    // the entry's canary flag is false, so no canary alert exists. This is
+    // the control for the released classification, not for the old
+    // pre-dispatch decrypt, which an ungated `get_entry` exercised.
     let mut s = session(Options {
         canary_flag: false,
         ..DAY
     });
-    s.call("get_entry", json!({"path": "honey/pot"}));
+    let response = s.call("copy_to_clipboard", json!({"path": "honey/pot"}));
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert_eq!(s.prompts(), 1);
     assert!(s.anomaly_rows().is_empty(), "{:?}", s.rows());
     assert!(s.log_lines().is_empty());
 }
@@ -427,17 +439,22 @@ fn an_anomaly_invalidates_the_approval_cache_so_the_next_call_is_reapproved() {
     assert_eq!(s.prompts(), 1, "second call is served from the cache");
     assert!(s.anomaly_rows().is_empty());
 
-    // The canary read raises an anomaly: the cache is cleared.
-    s.call("get_entry", json!({"path": "honey/pot"}));
+    // The canary read is itself an approved release (design §5.4 step 7), so
+    // it prompts once and raises the anomaly that clears the remember cache.
+    // An ungated `get_entry` of the honey pot can no longer trigger it: an
+    // unapproved call records `canary: unknown` and decrypts nothing.
+    let canary = s.call("copy_to_clipboard", json!({"path": "honey/pot"}));
+    assert_eq!(canary["result"]["isError"], false, "{canary}");
+    assert_eq!(s.prompts(), 2, "the canary read itself prompted once");
     assert_eq!(s.anomaly_rows().len(), 1);
     s.call("copy_to_clipboard", copy());
     assert_eq!(
         s.prompts(),
-        2,
+        3,
         "the next call after an anomaly is re-approved"
     );
     s.call("copy_to_clipboard", copy());
-    assert_eq!(s.prompts(), 2, "and is remembered again");
+    assert_eq!(s.prompts(), 3, "and is remembered again");
 }
 
 #[test]
@@ -532,7 +549,10 @@ fn tool_result_errors_are_observed_like_go() {
 
 /// A log sink that fails (panics) on its first line must not be able to undo
 /// or pre-empt the durable effects: the audit row is appended and the approval
-/// cache cleared before any warning line is written.
+/// cache cleared before any warning line is written. The canary observation
+/// comes from an approved release (design §5.4 step 7), so the call that
+/// raises the anomaly is itself a prompted, remembered clipboard copy — the
+/// invalidation is what makes the *next* call prompt again.
 #[test]
 fn a_failing_log_sink_cannot_suppress_the_audit_row_or_the_cache_invalidation() {
     let mut s = session_with_sink(DAY, Some(Arc::new(|_| panic!("sink failed"))));
@@ -541,7 +561,7 @@ fn a_failing_log_sink_cannot_suppress_the_audit_row_or_the_cache_invalidation() 
     assert_eq!(s.prompts(), 1);
 
     let canary = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        s.call("get_entry", json!({"path": "honey/pot"}))
+        s.call("copy_to_clipboard", json!({"path": "honey/pot"}))
     }));
     assert!(
         canary.is_err(),
@@ -554,7 +574,11 @@ fn a_failing_log_sink_cannot_suppress_the_audit_row_or_the_cache_invalidation() 
     assert!(s.chain_valid(|text| text));
 
     s.call("copy_to_clipboard", copy());
-    assert_eq!(s.prompts(), 2, "cache was invalidated before the sink ran");
+    assert_eq!(
+        s.prompts(),
+        3,
+        "cache was invalidated before the sink ran (github, honey, github again)"
+    );
 }
 
 /// The sink only ever observes state that already includes the audit row.

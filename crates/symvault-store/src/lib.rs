@@ -650,6 +650,26 @@ impl ReadSession<'_> {
         let entry = self.get(path)?;
         Ok(metadata_view_of(entry, path))
     }
+
+    /// Decrypts one entry only from the ciphertext an approval bound (design
+    /// §5.6, §5.10), charging this session's shared read allowance — the
+    /// released counterpart of [`ReadSession::get`], so one operation that
+    /// resolves many references cannot exceed the batch budget by splitting
+    /// its reads.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::release`], plus [`StoreError::ResourceLimit`] when the
+    /// session's shared allowance is exhausted.
+    pub fn release(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+        path: &str,
+    ) -> Result<Entry, StoreError> {
+        self.batch.consume(0)?;
+        self.store
+            .release_with_batch(call, path, self.identity, &self.batch)
+    }
 }
 
 impl StoreError {
@@ -1123,6 +1143,11 @@ impl Store {
     /// [`StoreError::ApprovedEntryChanged`] with no plaintext, so a release site
     /// cannot turn an approval into a read of different content.
     ///
+    /// The read runs under its own fresh read allowance; a caller that resolves
+    /// several references for one operation shares one allowance through
+    /// [`Store::read_session`] and [`ReadSession::release`] instead, so one
+    /// call cannot exceed the batch budget by splitting its reads.
+    ///
     /// # Errors
     ///
     /// [`StoreError::ApprovedEntryChanged`] when the path is not in the call's
@@ -1134,16 +1159,34 @@ impl Store {
         path: &str,
         identity: &Identity,
     ) -> Result<Entry, StoreError> {
+        let batch = read_admission::Batch::default();
+        self.release_with_batch(call, path, identity, &batch)
+    }
+
+    /// [`Store::release`] under a caller-owned read allowance: one tool call
+    /// that resolves many references shares one batch, exactly as a
+    /// [`ReadSession`] shares one across its reads.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::release`], plus [`StoreError::ResourceLimit`] when the
+    /// shared allowance is exhausted before this read.
+    pub(crate) fn release_with_batch(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+        path: &str,
+        identity: &Identity,
+        batch: &read_admission::Batch,
+    ) -> Result<Entry, StoreError> {
         let approved = call
             .version_of(path)
             .ok_or_else(|| StoreError::ApprovedEntryChanged(path.to_owned()))?;
         validate_entry_path(path)?;
-        let batch = read_admission::Batch::default();
         for candidate in self.candidates_for(path, identity)? {
             if self.regular_exists_path(&candidate.path)? {
                 let _lease = read_admission::acquire()?;
                 batch.consume(0)?;
-                let mut raw = self.read_candidate_bytes(&candidate, Some(&batch))?;
+                let mut raw = self.read_candidate_bytes(&candidate, Some(batch))?;
                 if symvault_core::gate::VersionToken::from_ciphertext(&raw) != approved {
                     raw.zeroize();
                     return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
@@ -1162,7 +1205,7 @@ impl Store {
                     Err(error) => return Err(StoreError::Decryption(error.to_string())),
                 };
                 let result =
-                    entry_budget::validate_with_batch(&plaintext, &candidate.logical, None)
+                    entry_budget::validate_with_batch(&plaintext, &candidate.logical, Some(batch))
                         .and_then(|()| decode_entry_plaintext(&plaintext, &candidate.logical));
                 plaintext.zeroize();
                 return result;

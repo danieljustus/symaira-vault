@@ -943,17 +943,48 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         name: &str,
         arguments: &Value,
     ) -> Result<Option<ApprovedCall>, PlanStop> {
-        let Some(operation) = crate::value_gate::value_operation(name) else {
+        let Some(mut operation) = crate::value_gate::value_operation(name) else {
             return Ok(None);
         };
+        // A field-less `get_entry_value` reveals the whole entry: the prompt
+        // phrase carries the entry path with no field, exactly as the CLI
+        // reveal (main.rs, S5). A named field keeps `reveal` and its phrase
+        // names the field. Without this the prompt composer would refuse a
+        // well-formed call as `invalid_manifest`, because `reveal`'s phrase
+        // requires a field.
+        if name == "get_entry_value" {
+            operation = if arguments.get("field").and_then(Value::as_str).is_some() {
+                GateOperation::Reveal
+            } else {
+                GateOperation::RevealEntry
+            };
+        }
         let plan = self.plan_manifest(name, operation, arguments)?;
         let Some(plan) = plan else {
             return Ok(None);
         };
 
         // (3) The profile's `approvalMode` is the handlers' own business: each
-        // gated tool keeps Go's mode refusal (zero prompts for `deny`), and the
-        // gate only runs for a call that already passed it.
+        // gated tool keeps Go's mode refusal, and the gate only runs for a
+        // call that already passed it. A `deny` profile is a zero-prompt veto
+        // (design §5.4 step 3): when this gate would otherwise ask, defer to
+        // the handler — its own mode refusal answers with no prompt, no read
+        // and no value. With the gate off nothing changes: the handler
+        // reaches its refusal with the capability either way, so Go's texts
+        // and audit rows are untouched. The bulk search is the one exception:
+        // its `Missing` answer is a legitimate empty scope, so a `deny`
+        // profile must refuse here instead of claiming an empty success.
+        if self
+            .value_gate
+            .as_ref()
+            .is_some_and(|gate| gate.requires_approval())
+            && self.effective_approval_mode() == "deny"
+        {
+            if operation.is_bulk() {
+                return Err(plan_tool(format!("{name} denied: approval mode is 'deny'")));
+            }
+            return Ok(None);
+        }
 
         // A bulk operation over no in-scope entry has nothing to approve and
         // nothing to release; the handler returns its empty result.
@@ -1025,6 +1056,19 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 }
                 reason = "read a secret value over MCP".into();
                 path = Some(entry.to_owned());
+                // The named field is part of what the person approves (the
+                // `reveal` phrase names it); a field-less call reveals the
+                // entry and plans no field.
+                field = arguments
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                // A field-less reveal is the bulk-classified `reveal_entry`
+                // operation, whose post-grant check re-enumerates the scope:
+                // the scope of one entry is that entry.
+                if operation == GateOperation::RevealEntry {
+                    scope_paths.push(entry.to_owned());
+                }
             }
             "fetch" => {
                 let Ok(id) = required_string(arguments, "id") else {
@@ -1079,6 +1123,10 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 }
                 reason = "copy a secret to the clipboard over MCP".into();
                 path = Some(preflight.path);
+                // The handler copies the `password` field
+                // ([`Self::clipboard_password`]); the prompt names that field,
+                // as the copy phrase requires one.
+                field = Some("password".into());
             }
             "autotype" => {
                 let preflight =
@@ -2171,7 +2219,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         json_text(Value::Array(summaries))
     }
 
-    fn find_entries(
+    pub(crate) fn find_entries(
         &self,
         arguments: &Value,
         release: ValueRelease<'_>,
@@ -2254,7 +2302,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         Ok(matches)
     }
 
-    fn search_openai(
+    pub(crate) fn search_openai(
         &self,
         arguments: &Value,
         release: ValueRelease<'_>,
@@ -2291,7 +2339,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         Ok(ToolCallResult::structured(text, structured))
     }
 
-    fn fetch_openai(
+    pub(crate) fn fetch_openai(
         &self,
         arguments: &Value,
         release: ValueRelease<'_>,
@@ -2464,7 +2512,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         json_text(Value::Object(result))
     }
 
-    fn get_entry_value(
+    pub(crate) fn get_entry_value(
         &self,
         arguments: &Value,
         release: ValueRelease<'_>,

@@ -57,7 +57,25 @@ pub fn load_api_template_definition(
     vault_root: &Path,
     name: &str,
 ) -> Result<ApiTemplateDefinition, String> {
+    load_api_template_definition_with(vault_root, name, || {}).map(|(definition, _)| definition)
+}
+
+/// [`load_api_template_definition`] plus the exact file bytes it parsed, when
+/// the template came from disk. The value gate binds those bytes as a live
+/// manifest subject (design §5.6), so the template the handler re-loads after
+/// the grant is the one the person approved. A builtin template returns
+/// `None`: it is compiled in and cannot drift.
+pub fn load_api_template_definition_and_bytes(
+    vault_root: &Path,
+    name: &str,
+) -> Result<(ApiTemplateDefinition, Option<Vec<u8>>), String> {
     load_api_template_definition_with(vault_root, name, || {})
+}
+
+/// The manifest-subject label of one API template file, resolved by
+/// [`AdapterGateSource::subject`] when the gate re-reads it after the grant.
+fn api_template_subject(name: &str) -> String {
+    format!("template:{name}")
 }
 
 /// `after_check` runs between the path checks and the open; production passes a
@@ -66,7 +84,7 @@ fn load_api_template_definition_with(
     vault_root: &Path,
     name: &str,
     after_check: impl FnOnce(),
-) -> Result<ApiTemplateDefinition, String> {
+) -> Result<(ApiTemplateDefinition, Option<Vec<u8>>), String> {
     if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
         return Err(format!("invalid template name: {name:?}"));
     }
@@ -76,7 +94,7 @@ fn load_api_template_definition_with(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return match fs::symlink_metadata(root.join("templates")) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    load_builtin_api_template(name)
+                    load_builtin_api_template(name).map(|definition| (definition, None))
                 }
                 _ => Err("template directory is unavailable".into()),
             };
@@ -90,7 +108,7 @@ fn load_api_template_definition_with(
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return load_builtin_api_template(name);
+            return load_builtin_api_template(name).map(|definition| (definition, None));
         }
         Err(error) => return Err(format!("read template: {error}")),
     };
@@ -123,7 +141,9 @@ fn load_api_template_definition_with(
     if bytes.len() as u64 > MAX_API_TEMPLATE_BYTES {
         return Err("template exceeds the 65536-byte limit".into());
     }
-    serde_yaml_ng::from_slice(&bytes).map_err(|error| format!("parse template: {error}"))
+    let definition =
+        serde_yaml_ng::from_slice(&bytes).map_err(|error| format!("parse template: {error}"))?;
+    Ok((definition, Some(bytes)))
 }
 
 #[cfg(unix)]
@@ -268,17 +288,62 @@ impl MinuteRateLimiter {
 pub struct StoreReadOnlyAdapter {
     store: Store,
     identity: Identity,
+    /// The gate whose fail-closed `released` rows this adapter's value reads
+    /// record (design §6.5). The owning runtime installs it once it has built
+    /// the gate; a capability carrying `ApprovalMethod::None` (a gate-off
+    /// vault) audits nothing, so the row is skipped.
+    release_gate: Mutex<Option<Arc<ValueGate>>>,
 }
 
 impl StoreReadOnlyAdapter {
     pub fn open(root: impl AsRef<Path>, identity: Identity) -> Result<Self, String> {
         symvault_sync::data_safety::install();
         let store = Store::open(root, &identity).map_err(store_error)?;
-        Ok(Self { store, identity })
+        Ok(Self {
+            store,
+            identity,
+            release_gate: Mutex::new(None),
+        })
     }
 
     pub fn root(&self) -> &Path {
         self.store.root()
+    }
+
+    /// Installs the gate that owns the `released` rows of this adapter's
+    /// value reads (design §6.5). The runtime calls this once per gate, so
+    /// [`StoreReadOnlyRuntime::with_value_gate`] keeps the release rows on
+    /// the gate the caller installed.
+    pub fn set_release_gate(&self, gate: Arc<ValueGate>) {
+        if let Ok(mut slot) = self.release_gate.lock() {
+            *slot = Some(gate);
+        }
+    }
+
+    /// The fail-closed `released` row of one value read (design §6.5): no row,
+    /// no plaintext. A gate-off capability audits nothing, and an adapter
+    /// without a gate (a runtime that was never given one) has no sink to
+    /// fail against.
+    fn record_release(&self, call: &ApprovedCall) -> Result<(), String> {
+        if call.method() == symvault_core::gate::ApprovalMethod::None {
+            return Ok(());
+        }
+        let slot = self
+            .release_gate
+            .lock()
+            .map_err(|_| "audit unavailable: release gate lock poisoned".to_owned())?;
+        let Some(gate) = slot.as_ref() else {
+            return Ok(());
+        };
+        gate.release(call)
+            .map_err(|error| format!("audit unavailable: {}", error.reason()))
+    }
+
+    /// One bounded read session for a handler call (design §5.5): every
+    /// released reference of one tool call shares the same read allowance,
+    /// as the pre-gate `ReadSession` thread did.
+    fn read_session(&self) -> symvault_store::ReadSession<'_> {
+        self.store.read_session(&self.identity)
     }
 
     fn ref_at_path(
@@ -331,9 +396,17 @@ impl StoreReadOnlyAdapter {
         Ok(reference.to_owned())
     }
 
-    /// The entry one approved call bound, released (design §5.10): used by the
-    /// command tools, whose references must be resolved from approved bytes.
-    fn released_entry(&self, call: &ApprovedCall, path: &str) -> Result<Option<Entry>, String> {
+    /// The entry one approved call bound, released through one bounded read
+    /// session (design §5.6, §5.10): the fail-closed `released` row is
+    /// recorded before anything is decrypted (§6.5), and the read charges the
+    /// session's shared allowance so one call that resolves many references
+    /// cannot split its budget.
+    fn released_entry(
+        &self,
+        reader: &symvault_store::ReadSession<'_>,
+        call: &ApprovedCall,
+        path: &str,
+    ) -> Result<Option<Entry>, String> {
         // A path the approval never bound is "no such entry", not a TOCTOU
         // failure: a reference that vanished before the prompt resolves to the
         // handler's not-found answer. A bound path whose bytes moved is the
@@ -341,7 +414,8 @@ impl StoreReadOnlyAdapter {
         if call.version_of(path).is_none() {
             return Ok(None);
         }
-        match self.store.release(call, path, &self.identity) {
+        self.record_release(call)?;
+        match reader.release(call, path) {
             Ok(entry) => Ok(Some(entry)),
             Err(StoreError::EntryNotFound(_)) => Ok(None),
             Err(error) => Err(store_error(error)),
@@ -351,6 +425,7 @@ impl StoreReadOnlyAdapter {
     /// [`Self::ref_at_path`] over the approved snapshot.
     fn ref_at_path_released(
         &self,
+        reader: &symvault_store::ReadSession<'_>,
         call: &ApprovedCall,
         reference: &str,
         expected_path: &str,
@@ -358,7 +433,7 @@ impl StoreReadOnlyAdapter {
         if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
             let candidate_path = &reference[..index];
             let candidate_field = &reference[index + 1..];
-            if let Some(entry) = self.released_entry(call, candidate_path)?
+            if let Some(entry) = self.released_entry(reader, call, candidate_path)?
                 && let Some(value) = entry.data.get(candidate_field)
             {
                 if candidate_path != expected_path {
@@ -374,17 +449,22 @@ impl StoreReadOnlyAdapter {
             return Err("secret ref target changed during resolution".into());
         }
         let entry = self
-            .released_entry(call, reference)?
+            .released_entry(reader, call, reference)?
             .ok_or_else(|| format!("entry not found: {reference}"))?;
         Ok(format_go_secret_map(&entry.data))
     }
 
     /// [`Self::ref_path`] over the approved snapshot.
-    fn ref_path_released(&self, call: &ApprovedCall, reference: &str) -> Result<String, String> {
+    fn ref_path_released(
+        &self,
+        reader: &symvault_store::ReadSession<'_>,
+        call: &ApprovedCall,
+        reference: &str,
+    ) -> Result<String, String> {
         if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
             let candidate_path = &reference[..index];
             let candidate_field = &reference[index + 1..];
-            if let Some(entry) = self.released_entry(call, candidate_path)?
+            if let Some(entry) = self.released_entry(reader, call, candidate_path)?
                 && entry.data.contains_key(candidate_field)
             {
                 return Ok(candidate_path.to_owned());
@@ -483,8 +563,17 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
 
     /// A value read released by an approved call (design §5.10): the store
     /// compares the approved version token before it decrypts, so an entry that
-    /// changed after the prompt is never released.
+    /// changed after the prompt is never released. The fail-closed `released`
+    /// row is recorded first (§6.5).
     fn release(&self, call: &ApprovedCall, path: &str) -> Result<Option<ReadOnlyEntry>, String> {
+        if call.version_of(path).is_none() {
+            return Ok(None);
+        }
+        // The released read replaced the pre-gate `get` this counter measured:
+        // one increment is one decrypt of the target entry.
+        #[cfg(test)]
+        tests::API_REVIEW_READS.with(|count| count.set(count.get() + 1));
+        self.record_release(call)?;
         match self.store.release(call, path, &self.identity) {
             Ok(entry) => Ok(Some(Self::project(path, entry))),
             Err(StoreError::EntryNotFound(_)) => Ok(None),
@@ -492,12 +581,15 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
         }
     }
 
-    /// Every entry the approved call bound, released (bulk `search_values`).
+    /// Every entry the approved call bound, released (bulk `search_values`):
+    /// one shared read allowance for the whole scan (design §5.6), with the
+    /// fail-closed `released` row recorded per entry (§6.5).
     fn release_list(&self, call: &ApprovedCall) -> Result<Vec<ReadOnlyEntry>, String> {
+        let reader = self.read_session();
         let mut entries = Vec::new();
         for target in call.targets() {
-            if let Some(entry) = self.release(call, target.path())? {
-                entries.push(entry);
+            if let Some(entry) = self.released_entry(&reader, call, target.path())? {
+                entries.push(Self::project(target.path(), entry));
             }
         }
         Ok(entries)
@@ -789,7 +881,8 @@ impl StoreReadOnlyRuntime {
         let auth_status_snapshot = AuthStatusSnapshot::of(&config);
         // One gate per runtime: the adapter and the inner runtime share it, so
         // the prompt budget, the single-flight lock and the audit rows are the
-        // same whichever layer dispatches a gated tool (design §5.4).
+        // same whichever layer dispatches a gated tool (design §5.4). The
+        // adapter records its fail-closed `released` rows through it (§6.5).
         let session_id = crate::audit_identity::generate_session_id();
         let value_gate = Arc::new(crate::value_gate::build_gate(
             &root,
@@ -798,6 +891,7 @@ impl StoreReadOnlyRuntime {
             &transport,
             &session_id,
         ));
+        adapter.set_release_gate(Arc::clone(&value_gate));
         Ok(Self {
             inner: ReadOnlyRuntime::new(adapter, config).with_value_gate(Arc::clone(&value_gate)),
             share_store: Mutex::new(share_store),
@@ -859,7 +953,11 @@ impl StoreReadOnlyRuntime {
         if config.available_tools.is_empty() {
             return Err("MCP runtime tool registry is empty".into());
         }
-        let adapter = StoreReadOnlyAdapter { store, identity };
+        let adapter = StoreReadOnlyAdapter {
+            store,
+            identity,
+            release_gate: Mutex::new(None),
+        };
         let share_store = ShareStore::read(adapter.root().join(SHARE_STORE_FILE))
             .map_err(|error| format!("load share store: {error}"))?;
         config.vault_dir = runtime_vault_dir(adapter.root());
@@ -890,6 +988,7 @@ impl StoreReadOnlyRuntime {
             &transport,
             &session_id,
         ));
+        adapter.set_release_gate(Arc::clone(&value_gate));
         Ok(Self {
             inner: ReadOnlyRuntime::new(adapter, config).with_value_gate(Arc::clone(&value_gate)),
             share_store: Mutex::new(share_store),
@@ -955,7 +1054,10 @@ impl StoreReadOnlyRuntime {
     #[must_use]
     pub fn with_value_gate(mut self, gate: Arc<ValueGate>) -> Self {
         self.value_gate = Arc::clone(&gate);
-        self.inner.set_value_gate(gate);
+        self.inner.set_value_gate(Arc::clone(&gate));
+        // The fail-closed `released` rows of the adapter's value reads stay on
+        // the gate the caller installed (design §6.5).
+        self.inner.store().set_release_gate(gate);
         self
     }
 
@@ -1270,6 +1372,10 @@ impl StoreReadOnlyRuntime {
             Err(result) => return Ok(result),
         };
         let adapter = self.inner.store();
+        // One bounded read session for the whole call: every reference this
+        // command resolves shares one read allowance, as the pre-gate
+        // `ReadSession` thread did (design §5.5).
+        let reader = adapter.read_session();
         let Some(executor) = &self.command_executor else {
             return Err("run_command has no configured command executor".into());
         };
@@ -1376,7 +1482,7 @@ impl StoreReadOnlyRuntime {
                 }
             }
             let path = adapter
-                .ref_path_released(call, reference)
+                .ref_path_released(&reader, call, reference)
                 .map_err(|error| {
                     format!("cannot resolve secret ref path {reference:?}: {error}")
                 })?;
@@ -1404,7 +1510,8 @@ impl StoreReadOnlyRuntime {
             let expected_path = resolved_paths
                 .get(name)
                 .expect("every validated command secret has a resolved path");
-            let value = match adapter.ref_at_path_released(call, reference, expected_path) {
+            let value = match adapter.ref_at_path_released(&reader, call, reference, expected_path)
+            {
                 Ok(value) => value,
                 Err(error) => {
                     return Ok(ToolCallResult::error(format!(
@@ -1415,7 +1522,7 @@ impl StoreReadOnlyRuntime {
             };
             environment.insert(name.clone(), value);
         }
-        let files = match self.resolve_run_command_files(call, arguments.get("files")) {
+        let files = match self.resolve_run_command_files(&reader, call, arguments.get("files")) {
             Ok(files) => files,
             Err(RunFilesError::Tool(message)) => return Ok(ToolCallResult::error(message)),
             Err(RunFilesError::Denied(message)) => return Err(message),
@@ -1608,6 +1715,9 @@ impl StoreReadOnlyRuntime {
             Err(result) => return Ok(result),
         };
         let adapter = self.inner.store();
+        // One bounded read session for the whole call (design §5.5): every
+        // `secret_refs` entry resolves under one shared read allowance.
+        let reader = adapter.read_session();
         let Some(executor) = &self.command_executor else {
             return Err("execute_with_secret has no configured command executor".into());
         };
@@ -1710,12 +1820,12 @@ impl StoreReadOnlyRuntime {
                     format!("{entry_path}.{field}")
                 };
                 let resolved_path = adapter
-                    .ref_path_released(call, &resolver_ref)
+                    .ref_path_released(&reader, call, &resolver_ref)
                     .map_err(|error| format!("cannot resolve secret ref {reference:?}: {error}"))?;
                 self.authorize_run_secret_path(&resolved_path)
                     .map_err(run_files_error)?;
                 let value = adapter
-                    .ref_at_path_released(call, &resolver_ref, &resolved_path)
+                    .ref_at_path_released(&reader, call, &resolver_ref, &resolved_path)
                     .map_err(|error| {
                         self.append_audit("execute_with_secret", reference, false);
                         format!("cannot resolve secret ref {reference:?}: {error}")
@@ -2289,6 +2399,7 @@ impl StoreReadOnlyRuntime {
 
     fn resolve_run_command_files(
         &self,
+        reader: &symvault_store::ReadSession<'_>,
         call: &ApprovedCall,
         raw: Option<&Value>,
     ) -> Result<ResolvedRunFiles, RunFilesError> {
@@ -2311,13 +2422,13 @@ impl StoreReadOnlyRuntime {
             self.authorize_run_secret_path(&candidate_path)?;
             let adapter = self.inner.store();
             let path = adapter
-                .ref_path_released(call, &reference)
+                .ref_path_released(reader, call, &reference)
                 .map_err(|error| {
                     RunFilesError::Tool(format!("cannot resolve secret ref {reference:?}: {error}"))
                 })?;
             self.authorize_run_secret_path(&path)?;
             let source = adapter
-                .ref_at_path_released(call, &reference, &path)
+                .ref_at_path_released(reader, call, &reference, &path)
                 .map_err(|error| {
                     RunFilesError::Tool(format!(
                         "cannot resolve secret ref {reference:?}: {}",
@@ -2503,9 +2614,11 @@ impl StoreReadOnlyRuntime {
         arguments: &Value,
         release: ValueRelease<'_>,
     ) -> Result<ToolCallResult, String> {
-        if let Err(result) = release.require("approve_share") {
-            return Ok(result);
-        }
+        // Go's handler order: argument decoding, the grant lookup and the
+        // self-approval check all answer before any approval could be
+        // consulted, so the plan defers every one of these refusals here
+        // with its own audit rows and texts (design §5.4: no prompt for a
+        // call that cannot be approved).
         let grant_id = match crate::call::required_string(arguments, "grant_id") {
             Ok(value) => value,
             Err(error) => {
@@ -2548,6 +2661,12 @@ impl StoreReadOnlyRuntime {
             return Ok(ToolCallResult::error(
                 "the requesting agent cannot approve its own share request",
             ));
+        }
+        // The approval action itself: the gate asked once for an actionable
+        // grant, so the capability is present; a call the plan deferred never
+        // reaches this point.
+        if let Err(result) = release.require("approve_share") {
+            return Ok(result);
         }
         // Without a human approval the pre-gate TTY confirmation stays in force
         // (design §5.4: only an approval a method granted replaces it).
@@ -3573,9 +3692,16 @@ impl StoreReadOnlyRuntime {
             self.generate_totp(arguments, release)
         } else if name == "run_command" {
             self.run_command(arguments, release)
+        } else if name == "get_entry_value" {
+            self.inner.get_entry_value(arguments, release)
+        } else if name == "fetch" {
+            self.inner.fetch_openai(arguments, release)
+        } else if name == "find_entries" {
+            self.inner.find_entries(arguments, release)
+        } else if name == "search" {
+            self.inner.search_openai(arguments, release)
         } else {
-            // The inner runtime owns the gate for the tools it dispatches
-            // (`get_entry_value`, `fetch`, `find_entries`, `search`).
+            // The ungated tools the inner runtime dispatches on its own.
             self.inner.call_with_context(name, arguments, context)
         };
         match name {
@@ -3924,6 +4050,28 @@ impl StoreReadOnlyRuntime {
             self.append_audit("payment.requested", path, false);
             return Err(error);
         }
+        // Existence is a metadata read (§5.10: value-free), so the Go-recorded
+        // `Entry "" not found` answer needs no approval; the plan defers a
+        // missing entry here instead of prompting for one.
+        if !matches!(self.inner.store().metadata(path), Ok(Some(_))) {
+            self.append_audit("payment.requested", path, false);
+            return Ok(ToolCallResult::error("Entry \"\" not found"));
+        }
+        // The payment policy precedes any approval — the fixture's own
+        // `policy_denial_precedes_approval` row — and it is pure, so it runs
+        // before the capability too.
+        let request = crate::payment::PaymentRequest {
+            entry_path: path,
+            merchant,
+            amount,
+            currency,
+        };
+        if let Some(enforcer) = &self.payment
+            && let Err(error) = enforcer.check(&request)
+        {
+            self.append_audit("payment.policy_denied", path, false);
+            return Ok(ToolCallResult::error(error));
+        }
         let call = match release.require("prepare_payment") {
             Ok(call) => call,
             Err(result) => return Ok(result),
@@ -3950,19 +4098,6 @@ impl StoreReadOnlyRuntime {
         let mut summary = format!("Allow payment of {currency} {amount} to {merchant}?");
         if !description.is_empty() {
             summary.push_str(&format!("\nDescription: {description}"));
-        }
-
-        let request = crate::payment::PaymentRequest {
-            entry_path: path,
-            merchant,
-            amount,
-            currency,
-        };
-        if let Some(enforcer) = &self.payment
-            && let Err(error) = enforcer.check(&request)
-        {
-            self.append_audit("payment.policy_denied", path, false);
-            return Ok(ToolCallResult::error(error));
         }
 
         // The gate asked once before dispatch; without a human method the
@@ -4687,6 +4822,35 @@ impl StoreReadOnlyRuntime {
     ) -> Result<Option<ApprovedCall>, crate::call::PlanStop> {
         if matches!(
             name,
+            "get_entry_value" | "fetch" | "find_entries" | "search"
+        ) {
+            // The adapter owns the approval of the value reads (design §5.4,
+            // T-M6): the inner runtime plans and prompts once, and the adapter
+            // holds the capability — so the canary classification of step (7)
+            // sees the call the person approved, and the value read is never
+            // planned twice. A plan-phase refusal (arguments, scope,
+            // quarantine, the profile's mode veto) defers to the dispatch,
+            // where the handler repeats it with Go's text, response shape and
+            // audit row; a gate refusal keeps `gate_refusal`'s protocol text
+            // and is answered by the gate's own §6.5 rows.
+            return match self.inner.plan_gated_call(name, arguments) {
+                Ok(approval) => Ok(approval),
+                Err(PlanStop::Internal(_)) => Ok(None),
+                Err(PlanStop::Tool(result))
+                    if !result.text.contains(" refused: ")
+                        && !result.text.contains("needs approval at this Mac")
+                        && !result.text.ends_with("denied: approval mode is 'deny'")
+                        && !result
+                            .text
+                            .contains("requires approval but no TTY or GUI dialog available") =>
+                {
+                    Ok(None)
+                }
+                Err(stop) => Err(stop),
+            };
+        }
+        if matches!(
+            name,
             "copy_to_clipboard" | "autotype" | "generate_totp" | "secret_unseal"
         ) {
             return self.inner.plan_gated_call(name, arguments);
@@ -4694,18 +4858,40 @@ impl StoreReadOnlyRuntime {
         let Some(operation) = crate::value_gate::value_operation(name) else {
             return Ok(None);
         };
+        // A `deny` profile is a zero-prompt veto (design §5.4 step 3): when
+        // this gate would otherwise ask, defer to the handler, whose own mode
+        // refusal answers with no prompt and no value. With the gate off the
+        // handler reaches its refusal with the capability anyway, so the
+        // Go-recorded texts and audit rows are unchanged.
+        if self.value_gate.requires_approval() && self.effective_mode() == "deny" {
+            return Ok(None);
+        }
         let mut manifest = Manifest::new(operation);
         let mut path: Option<String> = None;
+        // The scope a bulk operation enumerates (design §5.6): `approve_share`
+        // grants one entry, so its post-grant check re-enumerates exactly that
+        // entry.
+        let mut scope_paths: Vec<String> = Vec::new();
         let reason;
         match name {
             "run_command" | "execute_with_secret" => {
-                // Every dotted reference binds both candidates (`PATH.FIELD`
-                // and `PATH`, design §5.6), and the argv enters the digest.
-                let refs = command_secret_refs(arguments);
+                // Every reference binds in the handler's own resolver form
+                // (design §5.6): a dotted `env`/`files` reference hashes both
+                // `PATH.FIELD` and `PATH` candidates, and an `op://` reference
+                // hashes the `entry.field` form the handler resolves. The argv
+                // enters the digest.
+                let refs = command_resolver_refs(name, arguments);
                 for reference in &refs {
                     for candidate in secret_ref_candidates(reference) {
                         if let Ok(Some(bytes)) = self.inner.store().ciphertext(&candidate) {
                             let key = candidate.clone();
+                            // The prompt's path is the first resolved vault
+                            // entry (the run phrase requires one); the manifest
+                            // still binds every reference, so the approval
+                            // covers all of them.
+                            if path.is_none() {
+                                path = Some(candidate.clone());
+                            }
                             manifest.expect_bytes(key.as_str(), &bytes);
                         }
                     }
@@ -4722,6 +4908,21 @@ impl StoreReadOnlyRuntime {
                     })
                     .unwrap_or_default();
                 manifest.bind_statement("argv", command.as_bytes());
+                if path.is_none() {
+                    // A run whose references resolve to no entry (missing
+                    // entries, literal-only secrets) still approves the argv:
+                    // the phrase displays the command name, and the manifest
+                    // binds no entry target, so no entry can drift under the
+                    // grant. The handler's own policy and validation refusals
+                    // answer a run nothing binds for.
+                    path = Some(
+                        command
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("command")
+                            .to_owned(),
+                    );
+                }
                 reason = format!(
                     "run {} with {} vault reference(s)",
                     if name == "run_command" {
@@ -4746,51 +4947,91 @@ impl StoreReadOnlyRuntime {
                     .and_then(Value::as_str)
                     .unwrap_or("GET")
                     .to_ascii_uppercase();
-                match load_api_template_definition(&self.share_root, template) {
-                    Ok(definition) => {
-                        if let Ok(entry_path) = api_entry_path(&definition.entry_ref)
-                            && let Ok(Some(bytes)) = self.inner.store().ciphertext(&entry_path)
-                        {
-                            manifest.expect_bytes(entry_path.as_str(), &bytes);
-                            path = Some(entry_path);
-                        }
-                    }
-                    Err(_) => {
-                        // The handler reports the template error without a
-                        // prompt; an unbindable template approves nothing.
-                        return Err(PlanStop::Tool(ToolCallResult::error(format!(
-                            "cannot load template {template:?}: template is unavailable"
-                        ))));
-                    }
+                // A template that cannot load approves nothing, but the
+                // refusal is the handler's own (Go's `cannot load template`
+                // text and audit row): defer instead of inventing one here.
+                let Ok((definition, template_bytes)) =
+                    load_api_template_definition_and_bytes(&self.share_root, template)
+                else {
+                    return Ok(None);
+                };
+                // The template file is a live subject (§5.6): it is re-read
+                // and compared after the grant, so the request the handler
+                // sends is the one the person saw — a template that changed
+                // in between is refused, not sent. A builtin template has no
+                // file and cannot drift.
+                if let Some(bytes) = template_bytes {
+                    manifest.bind_subject(
+                        api_template_subject(template),
+                        symvault_core::gate::SubjectKind::Config,
+                        &bytes,
+                    );
                 }
-                manifest.bind_statement("request", format!("{method} {endpoint}").as_bytes());
-                reason = format!("send a {method} request to {endpoint} with a vault credential");
+                if let Ok(entry_path) = api_entry_path(&definition.entry_ref)
+                    && let Ok(Some(bytes)) = self.inner.store().ciphertext(&entry_path)
+                {
+                    manifest.expect_bytes(entry_path.as_str(), &bytes);
+                    path = Some(entry_path);
+                }
+                // The fully resolved request (§5.6): the method and the host
+                // this call sends to, bound from the definition and the
+                // arguments. Secret-derived URL segments cannot be bound here
+                // without a decrypt; they are pinned by the credential entry
+                // target instead.
+                manifest.bind_statement(
+                    "request",
+                    format!("{} {}{}", method, definition.base_url, endpoint).as_bytes(),
+                );
+                reason = format!(
+                    "send a {method} request to {} with a vault credential",
+                    definition.base_url
+                );
             }
             "prepare_payment" => {
-                let entry_path = arguments
-                    .get("entry_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if let Ok(Some(bytes)) = self.inner.store().ciphertext(entry_path) {
-                    manifest.expect_bytes(entry_path, &bytes);
-                } else {
-                    return Err(PlanStop::Tool(ToolCallResult::error(format!(
-                        "entry not found: {entry_path}"
-                    ))));
+                // Go's handler order, mirrored without a prompt: arguments,
+                // scope, path validation, then existence and the payment
+                // policy. Every refusal below is the handler's own, with
+                // Go's text and audit row; only a real, policy-allowed
+                // payment entry binds.
+                let strings = ["entry_path", "merchant", "amount", "currency"]
+                    .map(|key| arguments.get(key).and_then(Value::as_str));
+                let [
+                    Some(entry_path),
+                    Some(merchant),
+                    Some(amount),
+                    Some(currency),
+                ] = strings
+                else {
+                    return Ok(None);
+                };
+                if !self.inner.scope_allows(entry_path) {
+                    return Ok(None);
                 }
+                if crate::payment::validate_entry_path(entry_path).is_err() {
+                    return Ok(None);
+                }
+                let Ok(Some(bytes)) = self.inner.store().ciphertext(entry_path) else {
+                    // The handler answers `Entry "" not found` with its own
+                    // audit row; there is nothing to approve.
+                    return Ok(None);
+                };
+                // "Policy denial precedes approval" is the recorded Go order:
+                // the enforcer check is pure, so a policy-denied payment
+                // never reaches a prompt.
+                if let Some(enforcer) = &self.payment
+                    && enforcer
+                        .check(&crate::payment::PaymentRequest {
+                            entry_path,
+                            merchant,
+                            amount,
+                            currency,
+                        })
+                        .is_err()
+                {
+                    return Ok(None);
+                }
+                manifest.expect_bytes(entry_path, &bytes);
                 path = Some(entry_path.to_owned());
-                let merchant = arguments
-                    .get("merchant")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let amount = arguments
-                    .get("amount")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let currency = arguments
-                    .get("currency")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
                 manifest.bind_statement(
                     "payment",
                     format!("{currency} {amount} to {merchant}").as_bytes(),
@@ -4798,21 +5039,18 @@ impl StoreReadOnlyRuntime {
                 reason = format!("prepare a payment of {currency} {amount} to {merchant}");
             }
             "perplexity_search" | "perplexity_ask" => {
-                // The credential is `mcp.perplexity.api_key` in config.yaml or a
-                // vault entry; the config bytes are the subject that is shown
-                // and re-read after the grant.
+                // The credential is `mcp.perplexity.api_key` in config.yaml or
+                // a vault entry; the config bytes are the subject that is
+                // shown and re-read after the grant.
                 let config_path = self.share_root.join("config.yaml");
                 let bytes = fs::read(&config_path).unwrap_or_default();
-                if bytes.is_empty() {
-                    return Err(PlanStop::Tool(ToolCallResult::error(
-                        "perplexity: no configuration to bind for this request",
-                    )));
+                if !bytes.is_empty() {
+                    manifest.bind_subject(
+                        symvault_core::gate::CONFIG_SUBJECT,
+                        symvault_core::gate::SubjectKind::Config,
+                        &bytes,
+                    );
                 }
-                manifest.bind_subject(
-                    symvault_core::gate::CONFIG_SUBJECT,
-                    symvault_core::gate::SubjectKind::Config,
-                    &bytes,
-                );
                 // The credential may live in the `perplexity` entry instead of
                 // the config; bind it too so the release can read it.
                 if let Ok(Some(key_bytes)) = self
@@ -4821,39 +5059,60 @@ impl StoreReadOnlyRuntime {
                     .ciphertext(crate::perplexity::API_KEY_ENTRY)
                 {
                     manifest.expect_bytes(crate::perplexity::API_KEY_ENTRY, &key_bytes);
+                    // The send phrase's path: the credential entry when one
+                    // exists, otherwise the config subject the key was read
+                    // from.
+                    path = Some(crate::perplexity::API_KEY_ENTRY.to_owned());
                 }
-                manifest.bind_statement("request", name.as_bytes());
+                if path.is_none() && !manifest.is_empty() {
+                    path = Some(symvault_core::gate::CONFIG_SUBJECT.to_owned());
+                }
+                if manifest.is_empty() {
+                    // No configured credential: the handler answers the
+                    // missing-key error without a prompt.
+                    return Ok(None);
+                }
+                // The fully resolved send (§5.6): the host and the method
+                // exactly as the handler sends them — the runtime's own
+                // Perplexity configuration or the production default.
+                let base_url = self
+                    .perplexity
+                    .as_ref()
+                    .map(|config| config.base_url.as_str())
+                    .filter(|base_url| !base_url.is_empty())
+                    .unwrap_or(crate::perplexity::DEFAULT_BASE_URL);
+                manifest.bind_statement(
+                    "request",
+                    format!("POST {base_url}/chat/completions").as_bytes(),
+                );
                 reason = format!("send {name} to Perplexity with the configured API key");
             }
             "approve_share" => {
-                let grant_id = arguments
-                    .get("grant_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                // Only an actionable approval reaches a prompt (design
+                // §5.4): a malformed `grant_id`, an unknown or non-pending
+                // grant and a self-approval are all the handler's own
+                // refusals, with Go's audit rows and texts.
+                let Some(grant_id) = arguments.get("grant_id").and_then(Value::as_str) else {
+                    return Ok(None);
+                };
                 let grant =
                     self.share_store.lock().ok().and_then(|store| {
                         store.grants().iter().find(|g| g.id == grant_id).cloned()
                     });
                 let Some(grant) = grant else {
-                    return Err(PlanStop::Tool(ToolCallResult::error(format!(
-                        "share grant \"{grant_id}\" not found"
-                    ))));
+                    return Ok(None);
                 };
                 if grant.status != "pending" {
-                    return Err(PlanStop::Tool(ToolCallResult::error(format!(
-                        "share grant \"{grant_id}\" is not pending (status: {})",
-                        grant.status
-                    ))));
+                    return Ok(None);
                 }
                 if self.agent_name == grant.from_agent {
-                    return Err(PlanStop::Tool(ToolCallResult::error(
-                        "the requesting agent cannot approve its own share request",
-                    )));
+                    return Ok(None);
                 }
                 manifest.bind_statement("target", grant.to_agent.as_bytes());
                 manifest.bind_statement("grant", grant.id.as_bytes());
                 if let Ok(Some(bytes)) = self.inner.store().ciphertext(&grant.secret_path) {
                     manifest.expect_bytes(grant.secret_path.as_str(), &bytes);
+                    scope_paths.push(grant.secret_path.clone());
                 }
                 path = Some(grant.secret_path.clone());
                 reason = format!(
@@ -4872,6 +5131,7 @@ impl StoreReadOnlyRuntime {
         let mut source = AdapterGateSource {
             inner: &self.inner,
             config: &self.share_root,
+            paths: scope_paths,
         };
         let mut request =
             GateRequest::new(operation, &manifest, &requester, &mut source).reason(&reason);
@@ -4906,10 +5166,14 @@ impl StoreReadOnlyRuntime {
             return CanaryObservation::Unknown;
         }
         // The release path re-checks the version token, so reading the flag
-        // here cannot observe anything the person did not approve.
-        match self.inner.store().released_entry(call, path) {
-            Ok(Some(entry)) => CanaryObservation::Known(entry.canary),
-            _ => CanaryObservation::Unknown,
+        // here cannot observe anything the person did not approve. The read
+        // shares the handler's approved snapshot but not its audit row: the
+        // fail-closed `released` row is the handler's to record, exactly once.
+        let adapter = self.inner.store();
+        let reader = adapter.read_session();
+        match reader.release(call, path) {
+            Ok(entry) => CanaryObservation::Known(entry.canary),
+            Err(_) => CanaryObservation::Unknown,
         }
     }
 }
@@ -4919,6 +5183,9 @@ impl StoreReadOnlyRuntime {
 struct AdapterGateSource<'a> {
     inner: &'a ReadOnlyRuntime<StoreReadOnlyAdapter>,
     config: &'a Path,
+    /// The in-scope path set a bulk manifest enumerated (design §5.6): the
+    /// gate re-checks it after the grant.
+    paths: Vec<String>,
 }
 
 impl ManifestSource for AdapterGateSource<'_> {
@@ -4926,34 +5193,66 @@ impl ManifestSource for AdapterGateSource<'_> {
         self.inner.store().ciphertext(path).ok().flatten()
     }
 
-    fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
-        if label == symvault_core::gate::CONFIG_SUBJECT {
-            fs::read(self.config.join("config.yaml")).ok()
-        } else {
-            None
-        }
+    fn paths(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.paths)
     }
 
-    fn paths(&mut self) -> Vec<String> {
-        Vec::new()
+    fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
+        if label == symvault_core::gate::CONFIG_SUBJECT {
+            return fs::read(self.config.join("config.yaml")).ok();
+        }
+        // A template subject is only bound after the loader accepted the
+        // name (no separators, no traversal), so the prefix cannot name a
+        // path outside `templates/`.
+        if let Some(name) = label.strip_prefix("template:") {
+            return fs::read(self.config.join("templates").join(format!("{name}.yaml"))).ok();
+        }
+        None
     }
 }
 
-/// Every secret reference string in a command tool's arguments.
-fn command_secret_refs(arguments: &Value) -> Vec<String> {
+/// Every vault reference a command tool will resolve, in the handler's own
+/// resolver form (design §5.6): the manifest must bind exactly the paths the
+/// handler will release through, or the capability the gate issues cannot
+/// cover the resolution.
+///
+/// `run_command` carries raw dotted references in its `env` map and
+/// file-reference specs in `files`; `execute_with_secret` carries `op://`
+/// references in `secret_refs`, which the handler parses to `entry.field`.
+/// `env_vars` literals are not vault references and bind nothing.
+fn command_resolver_refs(name: &str, arguments: &Value) -> Vec<String> {
     let mut refs = Vec::new();
-    for key in ["env", "files", "secret_refs", "env_vars"] {
-        let Some(value) = arguments.get(key) else {
-            continue;
-        };
-        match value {
-            Value::Object(map) => {
-                refs.extend(map.values().filter_map(Value::as_str).map(str::to_owned));
+    if name == "run_command" {
+        if let Some(env) = arguments.get("env").filter(|value| !value.is_null())
+            && let Some(env) = env.as_object()
+        {
+            refs.extend(env.values().filter_map(Value::as_str).map(str::to_owned));
+        }
+        if let Some(files) = arguments.get("files").filter(|value| !value.is_null())
+            && let Some(files) = files.as_object()
+        {
+            for spec in files.values() {
+                if let Ok((reference, _)) = parse_run_file_spec(spec) {
+                    refs.push(reference);
+                }
             }
-            Value::Array(items) => {
-                refs.extend(items.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+    } else if let Some(list) = arguments
+        .get("secret_refs")
+        .filter(|value| !value.is_null())
+        && let Some(list) = list.as_array()
+    {
+        for item in list {
+            let Some(reference) = item.as_str() else {
+                continue;
+            };
+            if let Ok((entry_path, field)) = parse_op_ref(reference) {
+                refs.push(if field.is_empty() {
+                    entry_path
+                } else {
+                    format!("{entry_path}.{field}")
+                });
             }
-            _ => {}
         }
     }
     refs.sort();

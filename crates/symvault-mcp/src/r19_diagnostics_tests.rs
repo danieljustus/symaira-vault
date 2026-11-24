@@ -223,14 +223,15 @@ fn r19_gate_policy(action: symvault_core::policy::Action) -> symvault_core::poli
     }])
 }
 
-/// The challenge texts carry the tool name and are Go's byte for byte. Go's
-/// dispatcher then ignores a failed or unavailable challenge and lets the tool
-/// run (recorded: one upstream request in every `biometry-rule-*` case, also
-/// for `prompt`/`deny` rules on the caller's `path`); Rust denies with the
-/// challenge text. That stricter divergence predates this item and is pinned in
-/// `policy_biometry_challenge` and `tests/authguard_require_biometry.rs`.
+/// ADR 0044 row 6: a gated operation's approval is the value gate's own
+/// prompt, so the dispatcher's `require_biometry` challenge is suppressed for
+/// it — whatever the Touch ID seam would have answered, it is never
+/// consulted. A policy `deny` is still enforced with zero prompts. The
+/// challenge texts themselves (Go's `policy_biometry_*` errors carrying the
+/// tool name) stay pinned by the non-gated counterpart in
+/// `tests/value_gate_matrix.rs` (T-M8).
 #[test]
-fn biometry_diagnostics_carry_the_tool_name_like_go() {
+fn biometry_challenge_is_suppressed_for_the_gated_api_tool_and_deny_is_kept() {
     use symvault_core::platform::PlatformErrorKind;
     use symvault_core::policy::Action;
     let gated = json!({"template": "fixture", "endpoint": "/v1/status", "path": "gate"});
@@ -249,14 +250,16 @@ fn biometry_diagnostics_carry_the_tool_name_like_go() {
         runtime.policy = Some(r19_gate_policy(action));
         (root, runtime)
     };
-    for (id, touch, expected_error) in [
+    // The Go recording (`challenge-text-*`) pinned the dispatcher challenge
+    // for these three states; for a gated tool the gate replaces it, so all
+    // three authorize without touching the Touch ID seam.
+    for (id, touch) in [
         (
             "challenge-text-unavailable",
             R19Touch {
                 available: false,
                 outcome: Ok(()),
             },
-            true,
         ),
         (
             "challenge-text-failed",
@@ -264,7 +267,6 @@ fn biometry_diagnostics_carry_the_tool_name_like_go() {
                 available: true,
                 outcome: Err(PlatformErrorKind::Failed),
             },
-            true,
         ),
         (
             "challenge-text-passed",
@@ -272,20 +274,16 @@ fn biometry_diagnostics_carry_the_tool_name_like_go() {
                 available: true,
                 outcome: Ok(()),
             },
-            false,
         ),
     ] {
-        let go = r19_case(id);
         let (_root, runtime) = build(Action::RequireBiometry, touch);
-        let denied = runtime.authorize("execute_api_request", &gated);
-        if expected_error {
-            assert_eq!(denied.unwrap_err().text, go["error"].as_str().unwrap(), "{id}");
-        } else {
-            assert!(go.get("error").is_none());
-            denied.expect("a passing challenge allows the call");
-        }
+        runtime
+            .authorize("execute_api_request", &gated)
+            .unwrap_or_else(|error| panic!("{id}: the gate's prompt is the challenge: {}", error.text));
     }
     // Go proceeds in all of these; Rust denies except for a passing challenge.
+    // The recording pins that the gated tool still reaches the upstream in
+    // every one of these states once the gate (here: off) has answered.
     for id in [
         "biometry-rule-unavailable",
         "biometry-rule-challenge-fails",
@@ -297,6 +295,7 @@ fn biometry_diagnostics_carry_the_tool_name_like_go() {
         assert_eq!(go["upstream_requests"], 1, "{id}");
         assert_eq!(go["tool_text"], "<api response status_code=200>", "{id}");
     }
+    // A policy deny is not suppressed: zero prompts, Go's denial text.
     let (_root, runtime) = build(
         Action::Deny,
         R19Touch {
