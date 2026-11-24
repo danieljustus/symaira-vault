@@ -800,6 +800,11 @@ pub struct StoreReadOnlyRuntime {
     /// `get_auth_status` reflects the new method for the rest of the session.
     auth_method_override: Mutex<Option<String>>,
     auth_status_snapshot: AuthStatusSnapshot,
+    /// An observation point between the gate's grant and the value read the
+    /// plan performs after it (review S7-fix High: a config edit that lands in
+    /// exactly that window). Production installs none; a test uses it to make
+    /// the window deterministic instead of racing the filesystem.
+    post_grant_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Go `config.NormalizeAuthMethod` with Go's error text (the quoted argument
@@ -949,6 +954,7 @@ impl StoreReadOnlyRuntime {
             vault_dir,
             auth_method_override: Mutex::new(None),
             auth_status_snapshot,
+            post_grant_hook: None,
         })
     }
 
@@ -1046,6 +1052,7 @@ impl StoreReadOnlyRuntime {
             vault_dir,
             auth_method_override: Mutex::new(None),
             auth_status_snapshot,
+            post_grant_hook: None,
         })
     }
 
@@ -1163,6 +1170,21 @@ impl StoreReadOnlyRuntime {
         self
     }
 
+    /// Installs the observation point a test uses to act between the gate's
+    /// grant and the value read that follows it (review S7-fix High).
+    ///
+    /// Production never installs one: it exists so the post-grant window can be
+    /// driven deterministically instead of raced, and so a test can prove the
+    /// read is verified rather than trusted.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn with_post_grant_hook(self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            post_grant_hook: Some(hook),
+            ..self
+        }
+    }
+
     #[must_use]
     pub fn with_secure_input_seam(mut self, seam: Arc<dyn SecureInputSeam>) -> Self {
         self.secure_input = seam;
@@ -1264,6 +1286,29 @@ impl StoreReadOnlyRuntime {
         };
         if let Ok(mut logger) = audit.lock() {
             let _ = logger.append(entry);
+        }
+    }
+
+    /// Answers a `run`-family preflight refusal exactly as the handler that
+    /// used to own these checks did (design §5.4, review S7-fix M1): Go's audit
+    /// row when it writes one and Go's tool-result text, or the allowlist
+    /// protocol error for the one refusal Go reports that way.
+    fn run_refusal(&self, tool: &str, refusal: RunRefusal) -> Result<ToolCallResult, String> {
+        match refusal {
+            RunRefusal::Tool { audit, text } => {
+                if let Some(audit) = audit {
+                    self.append_audit(tool, &audit, false);
+                }
+                Ok(ToolCallResult::error(text))
+            }
+            RunRefusal::Executable { executable, audit } => {
+                if let Some(audit) = audit {
+                    self.append_audit(tool, &audit, false);
+                }
+                Err(format!(
+                    "command execution denied: executable {executable:?} not in agent allowlist"
+                ))
+            }
         }
     }
 
@@ -1391,90 +1436,22 @@ impl StoreReadOnlyRuntime {
         let Some(executor) = &self.command_executor else {
             return Err("run_command has no configured command executor".into());
         };
-        // Design §5.4 / review S7-int4 M1: the argument-shape refusals precede
-        // the capability, so a malformed call answers with Go's text and audit
-        // row and never reaches a prompt.
-        if arguments
-            .get("working_dir")
-            .is_some_and(|value| !value.is_null() && !value.is_string())
-        {
-            self.append_audit("run_command", "<invalid:working_dir>", false);
-            return Ok(ToolCallResult::error(
-                "argument \"working_dir\" must be a string",
-            ));
-        }
-        let Some(command_value) = arguments.get("command") else {
-            self.append_audit("run_command", "<invalid>", false);
-            return Ok(ToolCallResult::error(
-                "missing required argument \"command\"",
-            ));
-        };
-        let Some(command_values) = command_value.as_array() else {
-            self.append_audit("run_command", "<invalid>", false);
-            return Ok(ToolCallResult::error(
-                "argument \"command\" must be an array",
-            ));
-        };
-        if command_values.is_empty() {
-            self.append_audit("run_command", "<invalid>", false);
-            return Ok(ToolCallResult::error("command array must not be empty"));
-        }
-        let mut command = Vec::with_capacity(command_values.len());
-        for (index, value) in command_values.iter().enumerate() {
-            let Some(value) = value.as_str() else {
-                self.append_audit("run_command", "<invalid>", false);
-                return Ok(ToolCallResult::error(format!(
-                    "command[{index}] must be a string"
-                )));
+        // Design §5.4 / review S7-int4 M1, review S7-fix M1: the shared
+        // argument preflight runs here exactly as the planner ran it, so a
+        // malformed call answers with Go's text and audit row and never reaches
+        // a prompt.
+        let parsed =
+            match preflight_run_arguments("run_command", arguments, &self.allowed_executables) {
+                Ok(parsed) => parsed,
+                Err(refusal) => return self.run_refusal("run_command", refusal),
             };
-            command.push(value.to_owned());
-        }
-        if !self.allowed_executables.is_empty() {
-            let executable = Path::new(&command[0])
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            if !self
-                .allowed_executables
-                .iter()
-                .any(|allowed| allowed == &executable)
-            {
-                return Err(format!(
-                    "command execution denied: executable {executable:?} not in agent allowlist"
-                ));
-            }
-        }
-        let timeout_seconds = match parse_command_timeout(arguments.get("timeout")) {
-            Ok(timeout) => timeout,
-            Err(error) => {
-                self.append_audit("run_command", "<invalid:timeout>", false);
-                return Ok(ToolCallResult::error(error));
-            }
-        };
-        let env_value = arguments.get("env").filter(|value| !value.is_null());
-        let mut env_refs = BTreeMap::new();
-        if let Some(value) = env_value {
-            let Some(env) = value.as_object() else {
-                self.append_audit("run_command", "<invalid>", false);
-                return Ok(ToolCallResult::error("argument \"env\" must be an object"));
-            };
-            for (name, reference) in env {
-                let Some(reference) = reference.as_str() else {
-                    return Ok(ToolCallResult::error(format!(
-                        "env.{name} value must be a string secret reference"
-                    )));
-                };
-                env_refs.insert(name.clone(), reference.to_owned());
-            }
-        }
-        let denied = denied_env_names(env_refs.keys());
-        if !denied.is_empty() {
-            self.append_audit("run_command", "<validation-denied-env>", false);
-            return Ok(ToolCallResult::error(format!(
-                "env contains denied keys: {}",
-                denied.join(", ")
-            )));
-        }
+        let RunArguments {
+            command,
+            timeout_seconds,
+            env_refs,
+            files: file_specs,
+            ..
+        } = parsed;
         // Every argument the handler refuses for its shape is answered above,
         // before the capability (design §5.4, review S7-int4 M1).
         let call = match release.require("run_command") {
@@ -1548,7 +1525,7 @@ impl StoreReadOnlyRuntime {
             };
             environment.insert(name.clone(), value);
         }
-        let files = match self.resolve_run_command_files(&reader, call, arguments.get("files")) {
+        let files = match self.resolve_run_command_files(&reader, call, &file_specs) {
             Ok(files) => files,
             Err(RunFilesError::Tool(message)) => return Ok(ToolCallResult::error(message)),
             Err(RunFilesError::Denied(message)) => return Err(message),
@@ -1739,97 +1716,25 @@ impl StoreReadOnlyRuntime {
         let Some(executor) = &self.command_executor else {
             return Err("execute_with_secret has no configured command executor".into());
         };
-        let Some(command_value) = arguments.get("command") else {
-            self.append_audit("execute_with_secret", "<invalid:missing-command>", false);
-            return Ok(ToolCallResult::error(
-                "missing required argument \"command\"",
-            ));
+        // Design §5.4 / review S7-int4 M1, review S7-fix M1: the shared
+        // argument preflight runs here exactly as the planner ran it, so a
+        // malformed call answers with Go's text and audit row and never reaches
+        // a prompt.
+        let parsed = match preflight_run_arguments(
+            "execute_with_secret",
+            arguments,
+            &self.allowed_executables,
+        ) {
+            Ok(parsed) => parsed,
+            Err(refusal) => return self.run_refusal("execute_with_secret", refusal),
         };
-        let Some(command_values) = command_value.as_array() else {
-            self.append_audit("execute_with_secret", "<invalid:command-not-array>", false);
-            return Ok(ToolCallResult::error(
-                "argument \"command\" must be an array",
-            ));
-        };
-        if command_values.is_empty() {
-            self.append_audit("execute_with_secret", "<invalid:empty-command>", false);
-            return Ok(ToolCallResult::error("command array must not be empty"));
-        }
-        let mut command = Vec::with_capacity(command_values.len());
-        for (index, value) in command_values.iter().enumerate() {
-            let Some(value) = value.as_str() else {
-                self.append_audit("execute_with_secret", "<invalid:command-type>", false);
-                return Ok(ToolCallResult::error(format!(
-                    "command[{index}] must be a string"
-                )));
-            };
-            command.push(value.to_owned());
-        }
-        if !self.allowed_executables.is_empty() {
-            let executable = Path::new(&command[0])
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            if !self
-                .allowed_executables
-                .iter()
-                .any(|allowed| allowed == &executable)
-            {
-                self.append_audit("execute_with_secret", &command[0], false);
-                return Err(format!(
-                    "command execution denied: executable {executable:?} not in agent allowlist"
-                ));
-            }
-        }
-        let timeout_seconds = match parse_command_timeout(arguments.get("timeout")) {
-            Ok(timeout) => timeout,
-            Err(error) => {
-                self.append_audit("execute_with_secret", "<invalid:timeout>", false);
-                return Ok(ToolCallResult::error(error));
-            }
-        };
-        // Design §5.4 / review S7-int4 M1: a missing or malformed reference
-        // list is the handler's own refusal, answered before the capability so
-        // it never reaches a prompt.
-        let Some(refs_value) = arguments.get("secret_refs") else {
-            self.append_audit(
-                "execute_with_secret",
-                "<invalid:missing-secret_refs>",
-                false,
-            );
-            return Ok(ToolCallResult::error(
-                "missing required argument \"secret_refs\"",
-            ));
-        };
-        if let Some(refs) = arguments
-            .get("secret_refs")
-            .filter(|value| !value.is_null())
-        {
-            let Some(items) = refs.as_array() else {
-                self.append_audit(
-                    "execute_with_secret",
-                    "<invalid:secret_refs-not-array>",
-                    false,
-                );
-                return Ok(ToolCallResult::error(
-                    "argument \"secret_refs\" must be an array",
-                ));
-            };
-            for (index, item) in items.iter().enumerate() {
-                let Some(reference) = item.as_str() else {
-                    self.append_audit("execute_with_secret", "<invalid:secret_ref-type>", false);
-                    return Ok(ToolCallResult::error(format!(
-                        "secret_refs[{index}] must be a string"
-                    )));
-                };
-                if let Err(error) = parse_op_ref(reference) {
-                    self.append_audit("execute_with_secret", reference, false);
-                    return Ok(ToolCallResult::error(format!(
-                        "invalid secret ref {reference:?}: {error}"
-                    )));
-                }
-            }
-        }
+        let RunArguments {
+            command,
+            timeout_seconds,
+            env_vars,
+            secret_refs: references,
+            ..
+        } = parsed;
         let call = match release.require("execute_with_secret") {
             Ok(call) => call,
             Err(result) => return Ok(result),
@@ -1841,113 +1746,51 @@ impl StoreReadOnlyRuntime {
         let mut environment = BTreeMap::new();
         let mut secret_values = BTreeMap::new();
         let mut secret_refs = Vec::new();
-        let mut ref_names = HashSet::new();
-        if !refs_value.is_null() {
-            let Some(refs) = refs_value.as_array() else {
-                self.append_audit(
-                    "execute_with_secret",
-                    "<invalid:secret_refs-not-array>",
-                    false,
-                );
-                return Ok(ToolCallResult::error(
-                    "argument \"secret_refs\" must be an array",
-                ));
+        for (reference, entry_path, field) in &references {
+            let generated_name = generate_env_var_name(entry_path, field);
+            self.authorize_run_secret_path(entry_path)
+                .map_err(run_files_error)?;
+            let resolver_ref = if field.is_empty() {
+                entry_path.clone()
+            } else {
+                format!("{entry_path}.{field}")
             };
-            for (index, value) in refs.iter().enumerate() {
-                let Some(reference) = value.as_str() else {
-                    self.append_audit("execute_with_secret", "<invalid:secret_ref-type>", false);
-                    return Ok(ToolCallResult::error(format!(
-                        "secret_refs[{index}] must be a string"
-                    )));
-                };
-                let (entry_path, field) = match parse_op_ref(reference) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        self.append_audit("execute_with_secret", reference, false);
-                        return Ok(ToolCallResult::error(format!(
-                            "invalid secret ref {reference:?}: {error}"
-                        )));
-                    }
-                };
-                let generated_name = generate_env_var_name(&entry_path, &field);
-                self.authorize_run_secret_path(&entry_path)
-                    .map_err(run_files_error)?;
-                let resolver_ref = if field.is_empty() {
-                    entry_path.clone()
-                } else {
-                    format!("{entry_path}.{field}")
-                };
-                let resolved_path = adapter
-                    .ref_path_released(&reader, call, &resolver_ref)
-                    .map_err(|error| format!("cannot resolve secret ref {reference:?}: {error}"))?;
-                self.authorize_run_secret_path(&resolved_path)
-                    .map_err(run_files_error)?;
-                let value = adapter
-                    .ref_at_path_released(&reader, call, &resolver_ref, &resolved_path)
-                    .map_err(|error| {
-                        self.append_audit("execute_with_secret", reference, false);
-                        format!("cannot resolve secret ref {reference:?}: {error}")
-                    });
-                let value = match value {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let detail = error
-                            .strip_prefix("cannot resolve secret ref ")
-                            .and_then(|rest| rest.split_once(": ").map(|(_, detail)| detail))
-                            .unwrap_or(&error);
-                        let detail = detail.strip_prefix("entry not found: ").map_or_else(
-                            || detail.to_owned(),
-                            |path| format!("secret ref not found: {path}"),
-                        );
-                        return Ok(ToolCallResult::error(format!(
-                            "cannot resolve secret ref {reference:?}: {detail}"
-                        )));
-                    }
-                };
-                if !ref_names.insert(generated_name.clone()) {
+            let resolved_path = adapter
+                .ref_path_released(&reader, call, &resolver_ref)
+                .map_err(|error| format!("cannot resolve secret ref {reference:?}: {error}"))?;
+            self.authorize_run_secret_path(&resolved_path)
+                .map_err(run_files_error)?;
+            let value = adapter
+                .ref_at_path_released(&reader, call, &resolver_ref, &resolved_path)
+                .map_err(|error| {
                     self.append_audit("execute_with_secret", reference, false);
-                    return Ok(ToolCallResult::error(format!(
-                        "duplicate environment variable name {generated_name:?} from secret ref {reference:?}"
-                    )));
-                }
-                environment.insert(generated_name.clone(), value.clone());
-                secret_values.insert(generated_name, value);
-                secret_refs.push(reference.to_owned());
-            }
-        }
-        secret_refs.sort();
-        if let Some(value) = arguments.get("env_vars").filter(|value| !value.is_null()) {
-            let Some(env_vars) = value.as_object() else {
-                self.append_audit(
-                    "execute_with_secret",
-                    "<invalid:env_vars-not-object>",
-                    false,
-                );
-                return Ok(ToolCallResult::error(
-                    "argument \"env_vars\" must be an object",
-                ));
-            };
-            for (name, value) in env_vars {
-                let Some(value) = value.as_str() else {
-                    self.append_audit(
-                        "execute_with_secret",
-                        "<invalid:env_vars-value-type>",
-                        false,
+                    format!("cannot resolve secret ref {reference:?}: {error}")
+                });
+            let value = match value {
+                Ok(value) => value,
+                Err(error) => {
+                    let detail = error
+                        .strip_prefix("cannot resolve secret ref ")
+                        .and_then(|rest| rest.split_once(": ").map(|(_, detail)| detail))
+                        .unwrap_or(&error);
+                    let detail = detail.strip_prefix("entry not found: ").map_or_else(
+                        || detail.to_owned(),
+                        |path| format!("secret ref not found: {path}"),
                     );
                     return Ok(ToolCallResult::error(format!(
-                        "env_vars.{name} value must be a string"
+                        "cannot resolve secret ref {reference:?}: {detail}"
                     )));
-                };
-                environment.insert(name.clone(), value.to_owned());
-            }
+                }
+            };
+            environment.insert(generated_name.clone(), value.clone());
+            secret_values.insert(generated_name, value);
+            secret_refs.push(reference.clone());
         }
-        let denied = denied_env_names(environment.keys());
-        if !denied.is_empty() {
-            self.append_audit("execute_with_secret", "<validation-denied-env>", false);
-            return Ok(ToolCallResult::error(format!(
-                "env_vars contains denied keys: {}",
-                denied.join(", ")
-            )));
+        secret_refs.sort();
+        // The literal overlay is applied after the vault references, exactly as
+        // the `env_vars` block did before the preflight took it over.
+        for (name, value) in env_vars {
+            environment.insert(name, value);
         }
         // The `run` approval is the gate's when a person approved the call. A
         // gate-off vault issues a capability with `ApprovalMethod::None`, which
@@ -2459,34 +2302,23 @@ impl StoreReadOnlyRuntime {
         &self,
         reader: &symvault_store::ReadSession<'_>,
         call: &ApprovedCall,
-        raw: Option<&Value>,
+        specs: &[(String, String, String)],
     ) -> Result<ResolvedRunFiles, RunFilesError> {
         let mut files = ResolvedRunFiles::default();
-        let Some(raw) = raw.filter(|value| !value.is_null()) else {
-            return Ok(files);
-        };
-        let Some(file_map) = raw.as_object() else {
-            self.append_audit("run_command", "<invalid>", false);
-            return Err(RunFilesError::Tool(
-                "argument \"files\" must be an object".into(),
-            ));
-        };
 
-        let mut audit = Vec::with_capacity(file_map.len());
-        for (name, spec) in file_map {
-            let (reference, encoding) = parse_run_file_spec(spec)
-                .map_err(|message| RunFilesError::Tool(format!("files.{name}: {message}")))?;
-            let candidate_path = extract_path_from_secret_ref(&reference);
+        let mut audit = Vec::with_capacity(specs.len());
+        for (name, reference, encoding) in specs {
+            let candidate_path = extract_path_from_secret_ref(reference);
             self.authorize_run_secret_path(&candidate_path)?;
             let adapter = self.inner.store();
             let path = adapter
-                .ref_path_released(reader, call, &reference)
+                .ref_path_released(reader, call, reference)
                 .map_err(|error| {
                     RunFilesError::Tool(format!("cannot resolve secret ref {reference:?}: {error}"))
                 })?;
             self.authorize_run_secret_path(&path)?;
             let source = adapter
-                .ref_at_path_released(reader, call, &reference, &path)
+                .ref_at_path_released(reader, call, reference, &path)
                 .map_err(|error| {
                     RunFilesError::Tool(format!(
                         "cannot resolve secret ref {reference:?}: {}",
@@ -3676,12 +3508,16 @@ impl ToolCallRuntime for StoreReadOnlyRuntime {
                 );
                 return Err(message);
             }
-            Ok(approval) => approval,
+            Ok(planned) => planned,
+        };
+        let (approval, send) = match approval {
+            Some(planned) => (Some(planned.approval), planned.send),
+            None => (None, None),
         };
         let release = approval
             .as_ref()
             .map_or(ValueRelease::Missing, ValueRelease::Approved);
-        let result = self.dispatch_tool(name, arguments, context, release);
+        let result = self.dispatch_tool(name, arguments, context, release, send.as_ref());
         // (7) The canary is classified after the approval, from the entry the
         // approved call bound, and never by an early decrypt (design §5.4).
         let canary = self.canary_after_approval(arguments, approval.as_ref(), &result);
@@ -3700,6 +3536,7 @@ impl StoreReadOnlyRuntime {
         arguments: &Value,
         context: &crate::RequestContext,
         release: ValueRelease<'_>,
+        send: Option<&PerplexitySend>,
     ) -> Result<ToolCallResult, String> {
         let mut approval_failed = false;
         let result = if matches!(name, "set_entry_field" | "delete_entry" | "symaira_delete")
@@ -3739,9 +3576,9 @@ impl StoreReadOnlyRuntime {
         } else if name == "prepare_payment" {
             self.prepare_payment(arguments, context, release)
         } else if name == "perplexity_search" {
-            self.perplexity_search(arguments, context, release)
+            self.perplexity_search(arguments, context, release, send)
         } else if name == "perplexity_ask" {
-            self.perplexity_ask(arguments, context, release)
+            self.perplexity_ask(arguments, context, release, send)
         } else if name == "copy_to_clipboard" {
             self.copy_to_clipboard(arguments, release)
         } else if name == "autotype" {
@@ -4215,13 +4052,6 @@ impl StoreReadOnlyRuntime {
         Ok(ToolCallResult::text("{\"success\": true}"))
     }
 
-    /// The `config.yaml` bytes of this vault as they are now: the same bytes the
-    /// value gate binds as its subject and re-reads after the grant, and the
-    /// only source of the Perplexity credential and host (review S7-int4 I2).
-    fn perplexity_config_bytes(&self) -> Option<Vec<u8>> {
-        fs::read(self.share_root.join("config.yaml")).ok()
-    }
-
     /// The Perplexity transport for these exact config bytes: the file's values
     /// win, and the injected seam fills only what the file leaves empty — a
     /// test's loopback target and its private-target allowance, never a
@@ -4241,24 +4071,67 @@ impl StoreReadOnlyRuntime {
         effective
     }
 
-    /// The effective Perplexity transport of one call, read after the grant from
-    /// the bytes the gate verified.
-    fn effective_perplexity_config(&self) -> crate::perplexity::PerplexityRuntimeConfig {
-        self.perplexity_config_from(&self.perplexity_config_bytes().unwrap_or_default())
+    /// The one `config.yaml` snapshot one send is built from (review S7-fix
+    /// High): the credential and the transport come from a single byte vector,
+    /// so a request can never take its key from one version of the file and its
+    /// host from another.
+    fn perplexity_send_from(&self, bytes: &[u8]) -> PerplexitySend {
+        PerplexitySend {
+            api_key: crate::perplexity::api_key_from_config_bytes(bytes),
+            transport: self.perplexity_config_from(bytes),
+        }
     }
 
-    /// `resolvePerplexityAPIKey`: the config key from the approved `config.yaml`
-    /// bytes first, then the `perplexity` entry, read only from the bytes the
-    /// approved `third_party_send` call bound (design §5.6, review S7-int4 I2).
+    /// The snapshot one planned call may send with (review S7-fix High).
+    ///
+    /// The gate re-hashes the config subject before it returns the capability;
+    /// this re-reads the file once *after* that authorization and refuses it
+    /// unless it still hashes to the approved subject, so an edit that lands in
+    /// the window between the gate's check and the send is `config_changed`
+    /// instead of a silently redirected credential. The bytes read here are
+    /// then the only source of the credential and the host.
+    ///
+    /// When the manifest bound no config subject (the file was empty when the
+    /// manifest was built) there is no approved digest to compare against and
+    /// none may be consulted: the send uses the plan's own — empty — bytes, so
+    /// a config written after the grant cannot choose the host either.
+    fn verified_perplexity_send(
+        &self,
+        manifest: &Manifest,
+        plan_bytes: &[u8],
+    ) -> Result<PerplexitySend, symvault_core::gate::GateError> {
+        if !manifest
+            .subjects()
+            .iter()
+            .any(|subject| subject.label() == symvault_core::gate::CONFIG_SUBJECT)
+        {
+            return Ok(self.perplexity_send_from(plan_bytes));
+        }
+        let mut source = AdapterGateSource {
+            inner: &self.inner,
+            config: &self.share_root,
+            paths: Vec::new(),
+            config_bytes: None,
+        };
+        manifest.verify_subjects(&mut source)?;
+        // A verified manifest has read the subject; a missing capture would mean
+        // the source ignored it, which must never reach a send.
+        let bytes = source
+            .config_bytes
+            .ok_or(symvault_core::gate::GateError::ConfigChanged)?;
+        Ok(self.perplexity_send_from(&bytes))
+    }
+
+    /// `resolvePerplexityAPIKey`: the credential of the verified snapshot — the
+    /// `mcp.perplexity.api_key` of the approved `config.yaml` bytes first, then
+    /// the `perplexity` entry released from the approved version (design §5.6,
+    /// review S7-int4 I2, review S7-fix High).
     fn resolve_perplexity_api_key(
         &self,
         call: &ApprovedCall,
+        send: &PerplexitySend,
     ) -> Result<PerplexityCredential, String> {
-        if let Some(key) = self
-            .perplexity_config_bytes()
-            .as_deref()
-            .and_then(crate::perplexity::api_key_from_config_bytes)
-        {
+        if let Some(key) = send.api_key.clone() {
             return Ok(PerplexityCredential::Config(key));
         }
         let missing = || {
@@ -4292,15 +4165,15 @@ impl StoreReadOnlyRuntime {
         api_key: &str,
         messages: &[(&str, &str)],
         context: &crate::RequestContext,
+        transport: &crate::perplexity::PerplexityRuntimeConfig,
     ) -> Result<crate::perplexity::ChatResponse, String> {
-        let config = self.effective_perplexity_config();
-        let base_url = if config.base_url.is_empty() {
+        let base_url = if transport.base_url.is_empty() {
             crate::perplexity::DEFAULT_BASE_URL
         } else {
-            config.base_url.as_str()
+            transport.base_url.as_str()
         };
-        let rate_limit = if config.rate_limit_per_min > 0 {
-            config.rate_limit_per_min
+        let rate_limit = if transport.rate_limit_per_min > 0 {
+            transport.rate_limit_per_min
         } else {
             crate::perplexity::DEFAULT_RATE_LIMIT
         };
@@ -4308,7 +4181,7 @@ impl StoreReadOnlyRuntime {
             api_key,
             base_url,
             messages,
-            config.allow_private,
+            transport.allow_private,
             rate_limit,
             &self.api_transport_options,
             context,
@@ -4320,6 +4193,7 @@ impl StoreReadOnlyRuntime {
         arguments: &Value,
         context: &crate::RequestContext,
         release: ValueRelease<'_>,
+        send: Option<&PerplexitySend>,
     ) -> Result<ToolCallResult, String> {
         // Design §5.4 / review S7-int4 M1: a malformed call answers with Go's
         // text and audit row before the capability, so it never prompts.
@@ -4335,7 +4209,17 @@ impl StoreReadOnlyRuntime {
             Err(result) => return Ok(result),
         };
         context.check()?;
-        let api_key = match self.resolve_perplexity_api_key(call) {
+        // The verified snapshot the plan carried. A planned call always has
+        // one; without a plan there is no capability either, so this cannot be
+        // reached — and it must never fall back to an unverified live read
+        // (review S7-fix High).
+        let Some(send) = send else {
+            return Ok(ToolCallResult::error(
+                "perplexity_search has no verified config snapshot: value access on this vault \
+                 needs an approval (design §5.4)",
+            ));
+        };
+        let api_key = match self.resolve_perplexity_api_key(call, send) {
             Ok(credential) => {
                 if matches!(&credential, PerplexityCredential::Config(_)) {
                     // A config-backed key is released by this send, not by an
@@ -4357,19 +4241,20 @@ impl StoreReadOnlyRuntime {
             ("system", crate::perplexity::SEARCH_SYSTEM_PROMPT),
             ("user", query),
         ];
-        let response = match self.perplexity_chat(api_key.key(), &messages, context) {
-            Ok(response) => response,
-            Err(error) => {
-                self.append_audit(
-                    "perplexity_search",
-                    &format!("query={}, error={error}", symvault_core::go_quote(query)),
-                    false,
-                );
-                return Ok(ToolCallResult::error(format!(
-                    "Perplexity search failed: {error}"
-                )));
-            }
-        };
+        let response =
+            match self.perplexity_chat(api_key.key(), &messages, context, &send.transport) {
+                Ok(response) => response,
+                Err(error) => {
+                    self.append_audit(
+                        "perplexity_search",
+                        &format!("query={}, error={error}", symvault_core::go_quote(query)),
+                        false,
+                    );
+                    return Ok(ToolCallResult::error(format!(
+                        "Perplexity search failed: {error}"
+                    )));
+                }
+            };
         let Some(answer) = response.first_answer.as_deref() else {
             self.append_audit(
                 "perplexity_search",
@@ -4408,6 +4293,7 @@ impl StoreReadOnlyRuntime {
         arguments: &Value,
         context: &crate::RequestContext,
         release: ValueRelease<'_>,
+        send: Option<&PerplexitySend>,
     ) -> Result<ToolCallResult, String> {
         // Design §5.4 / review S7-int4 M1: a malformed call answers with Go's
         // text and audit row before the capability, so it never prompts.
@@ -4423,7 +4309,17 @@ impl StoreReadOnlyRuntime {
             Err(result) => return Ok(result),
         };
         context.check()?;
-        let api_key = match self.resolve_perplexity_api_key(call) {
+        // The verified snapshot the plan carried. A planned call always has
+        // one; without a plan there is no capability either, so this cannot be
+        // reached — and it must never fall back to an unverified live read
+        // (review S7-fix High).
+        let Some(send) = send else {
+            return Ok(ToolCallResult::error(
+                "perplexity_ask has no verified config snapshot: value access on this vault needs \
+                 an approval (design §5.4)",
+            ));
+        };
+        let api_key = match self.resolve_perplexity_api_key(call, send) {
             Ok(credential) => {
                 if matches!(&credential, PerplexityCredential::Config(_)) {
                     // A config-backed key is released by this send, not by an
@@ -4462,22 +4358,23 @@ impl StoreReadOnlyRuntime {
             )
         };
         let messages = [("system", system_prompt), ("user", user_message.as_str())];
-        let response = match self.perplexity_chat(api_key.key(), &messages, context) {
-            Ok(response) => response,
-            Err(error) => {
-                self.append_audit(
-                    "perplexity_ask",
-                    &format!(
-                        "question={}, error={error}",
-                        symvault_core::go_quote(question)
-                    ),
-                    false,
-                );
-                return Ok(ToolCallResult::error(format!(
-                    "Perplexity ask failed: {error}"
-                )));
-            }
-        };
+        let response =
+            match self.perplexity_chat(api_key.key(), &messages, context, &send.transport) {
+                Ok(response) => response,
+                Err(error) => {
+                    self.append_audit(
+                        "perplexity_ask",
+                        &format!(
+                            "question={}, error={error}",
+                            symvault_core::go_quote(question)
+                        ),
+                        false,
+                    );
+                    return Ok(ToolCallResult::error(format!(
+                        "Perplexity ask failed: {error}"
+                    )));
+                }
+            };
         let Some(answer) = response.first_answer.as_deref() else {
             self.append_audit(
                 "perplexity_ask",
@@ -4954,6 +4851,39 @@ impl PerplexityCredential {
     }
 }
 
+/// The one `config.yaml` snapshot a Perplexity send is built from (review
+/// S7-fix High).
+///
+/// The credential and the transport (host, rate limit, private-target
+/// allowance) are derived from the same byte vector. That vector is the one the
+/// gate's config subject was verified against after the grant, and the one the
+/// plan re-reads and re-verifies before it hands the snapshot over — so a
+/// config edit can be refused (`config_changed`) or be invisible to the request,
+/// but it can never move an approved credential to an unapproved host or mix
+/// two versions of the file into one request.
+struct PerplexitySend {
+    api_key: std::option::Option<String>,
+    transport: crate::perplexity::PerplexityRuntimeConfig,
+}
+
+/// One planned gated call: the capability plus the value snapshot the handler
+/// must use instead of reading the live file again (review S7-fix High).
+struct PlannedCall {
+    approval: ApprovedCall,
+    /// `Some` only for a Perplexity send, whose credential and host come from
+    /// one verified `config.yaml` snapshot.
+    send: Option<PerplexitySend>,
+}
+
+impl PlannedCall {
+    fn plain(approval: ApprovedCall) -> Self {
+        Self {
+            approval,
+            send: None,
+        }
+    }
+}
+
 impl StoreReadOnlyRuntime {
     /// The adapter's side of the single owner (design §5.4).
     ///
@@ -4965,7 +4895,7 @@ impl StoreReadOnlyRuntime {
         &self,
         name: &str,
         arguments: &Value,
-    ) -> Result<Option<ApprovedCall>, crate::call::PlanStop> {
+    ) -> Result<Option<PlannedCall>, crate::call::PlanStop> {
         if matches!(
             name,
             "get_entry_value" | "fetch" | "find_entries" | "search"
@@ -4980,7 +4910,8 @@ impl StoreReadOnlyRuntime {
             // audit row; a gate refusal keeps `gate_refusal`'s protocol text
             // and is answered by the gate's own §6.5 rows.
             return match self.inner.plan_gated_call(name, arguments) {
-                Ok(approval) => Ok(approval),
+                Ok(Some(approval)) => Ok(Some(PlannedCall::plain(approval))),
+                Ok(None) => Ok(None),
                 Err(PlanStop::Internal(_)) => Ok(None),
                 Err(PlanStop::Tool(result))
                     if !result.text.contains(" refused: ")
@@ -4999,7 +4930,11 @@ impl StoreReadOnlyRuntime {
             name,
             "copy_to_clipboard" | "autotype" | "generate_totp" | "secret_unseal"
         ) {
-            return self.inner.plan_gated_call(name, arguments);
+            return match self.inner.plan_gated_call(name, arguments) {
+                Ok(Some(approval)) => Ok(Some(PlannedCall::plain(approval))),
+                Ok(None) => Ok(None),
+                Err(stop) => Err(stop),
+            };
         }
         let Some(operation) = crate::value_gate::value_operation(name) else {
             return Ok(None);
@@ -5021,22 +4956,33 @@ impl StoreReadOnlyRuntime {
         // The prompt's further caller lines: the sanitised argv and the resolved
         // references of a `run` (design §5.6, review S7-int4 I3).
         let mut notes: Vec<String> = Vec::new();
+        // The `config.yaml` bytes the manifest bound for a Perplexity send: the
+        // snapshot the send falls back to when no subject was bound, and the
+        // version the post-grant re-read is compared against (review S7-fix
+        // High).
+        let mut plan_config: Vec<u8> = Vec::new();
         let reason;
         match name {
             "run_command" | "execute_with_secret" => {
-                // Design §5.4: argument validation precedes the gate, so a call
-                // the handler would refuse for its shape never reaches a prompt
-                // (review S7-int4 M1). The handler repeats the same refusal with
-                // Go's text and audit row.
-                let Some(command) = run_command_arguments(name, arguments) else {
+                // Design §5.4: the same pure preflight the handler runs before
+                // it asks for a capability, so a call the handler would refuse
+                // for its shape never reaches a prompt (review S7-int4 M1,
+                // review S7-fix M1). It covers the whole argument surface —
+                // argv, working_dir, timeout, env/env_vars, files, references
+                // and the denied environment names — and the handler repeats the
+                // refusals from the same function with Go's text and audit row.
+                let Ok(parsed) =
+                    preflight_run_arguments(name, arguments, &self.allowed_executables)
+                else {
                     return Ok(None);
                 };
+                let command = parsed.command;
                 // Every reference binds in the handler's own resolver form
                 // (design §5.6): a dotted `env`/`files` reference hashes both
                 // `PATH.FIELD` and `PATH` candidates, and an `op://` reference
                 // hashes the `entry.field` form the handler resolves. The argv
                 // enters the digest.
-                let refs = command_resolver_refs(name, arguments);
+                let refs = parsed.resolver_refs;
                 let mut bound: Vec<String> = Vec::new();
                 for reference in &refs {
                     for candidate in secret_ref_candidates(reference) {
@@ -5302,6 +5248,7 @@ impl StoreReadOnlyRuntime {
                     format!("POST {base_url}/chat/completions").as_bytes(),
                 );
                 reason = format!("send {name} to Perplexity with the configured API key");
+                plan_config = bytes;
             }
             "approve_share" => {
                 // Only an actionable approval reaches a prompt (design
@@ -5348,6 +5295,7 @@ impl StoreReadOnlyRuntime {
             inner: &self.inner,
             config: &self.share_root,
             paths: scope_paths,
+            config_bytes: None,
         };
         let mut request =
             GateRequest::new(operation, &manifest, &requester, &mut source).reason(&reason);
@@ -5357,10 +5305,30 @@ impl StoreReadOnlyRuntime {
         for note in &notes {
             request = request.note(note);
         }
-        self.value_gate
+        let approval = self
+            .value_gate
             .require(request)
-            .map(Some)
-            .map_err(|error| PlanStop::Tool(adapter_gate_refusal(name, error, &self.vault_dir)))
+            .map_err(|error| PlanStop::Tool(adapter_gate_refusal(name, error, &self.vault_dir)))?;
+        // The observation point between the gate's own post-grant re-hash and
+        // the value read: a test rewrites a subject exactly here to prove the
+        // read that follows is verified, not trusted (review S7-fix High).
+        if let Some(hook) = &self.post_grant_hook {
+            hook();
+        }
+        // A Perplexity send takes its credential and its host from one
+        // `config.yaml` snapshot, re-read and re-verified after the grant
+        // (review S7-fix High). Every other tool's handler reads its values
+        // through the entry targets the gate just verified.
+        let send = match name {
+            "perplexity_search" | "perplexity_ask" => Some(
+                self.verified_perplexity_send(&manifest, &plan_config)
+                    .map_err(|error| {
+                        PlanStop::Tool(adapter_gate_refusal(name, error, &self.vault_dir))
+                    })?,
+            ),
+            _ => None,
+        };
+        Ok(Some(PlannedCall { approval, send }))
     }
 
     /// The canary classification of one call, computed only from the approved
@@ -5405,6 +5373,11 @@ struct AdapterGateSource<'a> {
     /// The in-scope path set a bulk manifest enumerated (design §5.6): the
     /// gate re-checks it after the grant.
     paths: Vec<String>,
+    /// The exact `config.yaml` bytes this source last returned for the config
+    /// subject. The caller that re-verifies the subject before a send takes its
+    /// credential and host from these bytes, not from another read (review
+    /// S7-fix High).
+    config_bytes: Option<Vec<u8>>,
 }
 
 impl ManifestSource for AdapterGateSource<'_> {
@@ -5418,7 +5391,9 @@ impl ManifestSource for AdapterGateSource<'_> {
 
     fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
         if label == symvault_core::gate::CONFIG_SUBJECT {
-            return fs::read(self.config.join("config.yaml")).ok();
+            let bytes = fs::read(self.config.join("config.yaml")).ok()?;
+            self.config_bytes = Some(bytes.clone());
+            return Some(bytes);
         }
         // A template subject is only bound after the loader accepted the
         // name (no separators, no traversal), so the prefix cannot name a
@@ -5428,55 +5403,6 @@ impl ManifestSource for AdapterGateSource<'_> {
         }
         None
     }
-}
-
-/// Every vault reference a command tool will resolve, in the handler's own
-/// resolver form (design §5.6): the manifest must bind exactly the paths the
-/// handler will release through, or the capability the gate issues cannot
-/// cover the resolution.
-///
-/// `run_command` carries raw dotted references in its `env` map and
-/// file-reference specs in `files`; `execute_with_secret` carries `op://`
-/// references in `secret_refs`, which the handler parses to `entry.field`.
-/// `env_vars` literals are not vault references and bind nothing.
-fn command_resolver_refs(name: &str, arguments: &Value) -> Vec<String> {
-    let mut refs = Vec::new();
-    if name == "run_command" {
-        if let Some(env) = arguments.get("env").filter(|value| !value.is_null())
-            && let Some(env) = env.as_object()
-        {
-            refs.extend(env.values().filter_map(Value::as_str).map(str::to_owned));
-        }
-        if let Some(files) = arguments.get("files").filter(|value| !value.is_null())
-            && let Some(files) = files.as_object()
-        {
-            for spec in files.values() {
-                if let Ok((reference, _)) = parse_run_file_spec(spec) {
-                    refs.push(reference);
-                }
-            }
-        }
-    } else if let Some(list) = arguments
-        .get("secret_refs")
-        .filter(|value| !value.is_null())
-        && let Some(list) = list.as_array()
-    {
-        for item in list {
-            let Some(reference) = item.as_str() else {
-                continue;
-            };
-            if let Ok((entry_path, field)) = parse_op_ref(reference) {
-                refs.push(if field.is_empty() {
-                    entry_path
-                } else {
-                    format!("{entry_path}.{field}")
-                });
-            }
-        }
-    }
-    refs.sort();
-    refs.dedup();
-    refs
 }
 
 /// The two candidate paths of a dotted reference (design §5.6: `PATH.FIELD`
@@ -5508,34 +5434,336 @@ fn encode_argv(command: &[String]) -> Vec<u8> {
     bytes
 }
 
-/// The argv of a `run` tool, or `None` when the handler's own argument
-/// validation would refuse the call (design §5.4: argument validation precedes
-/// the gate, review S7-int4 M1).
+/// Go's audit rows and refusal texts for one `run`-family tool's argument
+/// preflight.
 ///
-/// A malformed call never reaches a prompt; the handler answers with Go's text
-/// and audit row.
-fn run_command_arguments(name: &str, arguments: &Value) -> Option<Vec<String>> {
-    let command = arguments
-        .get("command")?
-        .as_array()?
-        .iter()
-        .map(|part| part.as_str().map(str::to_owned))
-        .collect::<Option<Vec<String>>>()?;
-    if command.is_empty() {
-        return None;
+/// The rows differ per tool (Go records `<invalid>` for `run_command` and a
+/// specific `<invalid:…>` for `execute_with_secret`), so the table is what keeps
+/// the shared preflight byte-compatible with each handler's recorded corpus.
+struct RunAuditSpec {
+    working_dir: &'static str,
+    missing_command: &'static str,
+    command_not_array: &'static str,
+    empty_command: &'static str,
+    command_element: &'static str,
+    timeout: &'static str,
+    env_not_object: &'static str,
+    env_value: Option<&'static str>,
+    env_vars_not_object: &'static str,
+    env_vars_value: &'static str,
+    files_invalid: &'static str,
+    secret_refs_missing: &'static str,
+    secret_refs_not_array: &'static str,
+    secret_ref_type: &'static str,
+    denied_env: &'static str,
+    denied_label: &'static str,
+}
+
+const RUN_COMMAND_AUDIT: RunAuditSpec = RunAuditSpec {
+    working_dir: "<invalid:working_dir>",
+    missing_command: "<invalid>",
+    command_not_array: "<invalid>",
+    empty_command: "<invalid>",
+    command_element: "<invalid>",
+    timeout: "<invalid:timeout>",
+    env_not_object: "<invalid>",
+    env_value: None,
+    env_vars_not_object: "<invalid>",
+    env_vars_value: "<invalid>",
+    files_invalid: "<invalid>",
+    secret_refs_missing: "<invalid>",
+    secret_refs_not_array: "<invalid>",
+    secret_ref_type: "<invalid>",
+    denied_env: "<validation-denied-env>",
+    denied_label: "env",
+};
+
+const EXECUTE_WITH_SECRET_AUDIT: RunAuditSpec = RunAuditSpec {
+    working_dir: "<invalid:working_dir>",
+    missing_command: "<invalid:missing-command>",
+    command_not_array: "<invalid:command-not-array>",
+    empty_command: "<invalid:empty-command>",
+    command_element: "<invalid:command-type>",
+    timeout: "<invalid:timeout>",
+    env_not_object: "<invalid>",
+    env_value: None,
+    env_vars_not_object: "<invalid:env_vars-not-object>",
+    env_vars_value: "<invalid:env_vars-value-type>",
+    files_invalid: "<invalid>",
+    secret_refs_missing: "<invalid:missing-secret_refs>",
+    secret_refs_not_array: "<invalid:secret_refs-not-array>",
+    secret_ref_type: "<invalid:secret_ref-type>",
+    denied_env: "<validation-denied-env>",
+    denied_label: "env_vars",
+};
+
+/// One `run`-family argument-shape refusal the handler answers before it asks
+/// for a capability (design §5.4, review S7-fix M1).
+enum RunRefusal {
+    /// Go's answer: an optional audit row (`None` = the handler writes none)
+    /// and the tool-result text.
+    Tool { audit: Option<String>, text: String },
+    /// The executable allowlist veto, which the handler reports as a protocol
+    /// error after writing `audit` (only `execute_with_secret` writes one).
+    Executable {
+        executable: String,
+        audit: Option<String>,
+    },
+}
+
+impl RunRefusal {
+    fn tool(audit: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::Tool {
+            audit: Some(audit.into()),
+            text: text.into(),
+        }
     }
-    if name != "run_command" {
-        // `execute_with_secret` requires its references and parses every one of
-        // them (`op://entry[#field]`); the handler refuses anything else before
-        // it asks for the capability.
-        let refs = arguments.get("secret_refs")?;
-        if !refs.is_null() {
-            for reference in refs.as_array()? {
-                parse_op_ref(reference.as_str()?).ok()?;
+}
+
+/// The arguments a `run` handler may use once the preflight accepted them,
+/// parsed without a decrypt or a network call (design §5.4, review S7-fix M1).
+struct RunArguments {
+    command: Vec<String>,
+    timeout_seconds: u64,
+    /// `run_command`: environment name → secret reference.
+    env_refs: BTreeMap<String, String>,
+    /// `execute_with_secret`: literal environment overlay.
+    env_vars: BTreeMap<String, String>,
+    /// `execute_with_secret`: reference, entry path and field, in call order.
+    secret_refs: Vec<(String, String, String)>,
+    /// `run_command`: file name, reference and encoding, in object order.
+    files: Vec<(String, String, String)>,
+    /// Every vault reference the manifest binds (design §5.6), in the handler's
+    /// resolver form and sorted, so the planner and the handler name the same
+    /// entries.
+    resolver_refs: Vec<String>,
+}
+
+/// The one pure argument preflight of `run_command` and `execute_with_secret`,
+/// shared by the planner and the handler (design §5.4, review S7-fix M1).
+///
+/// The checks, their order and their audit rows are Go's handler order: every
+/// refusal here needs neither a decrypt nor a network call, so the planner can
+/// run it before it builds a manifest — a call the handler would refuse for the
+/// shape of its arguments never reaches a prompt — and the handler runs the same
+/// function instead of a private copy, so the two layers cannot drift.
+///
+/// The reference, scope and policy refusals stay in the handler: they need the
+/// store (`ref_path_released`) or the engine, and they run before any value is
+/// read.
+fn preflight_run_arguments(
+    name: &str,
+    arguments: &Value,
+    allowed_executables: &[String],
+) -> Result<RunArguments, RunRefusal> {
+    let run_command = name == "run_command";
+    let audit = if run_command {
+        &RUN_COMMAND_AUDIT
+    } else {
+        &EXECUTE_WITH_SECRET_AUDIT
+    };
+
+    // `run_command` checks `working_dir` first; `execute_with_secret` never
+    // reads a non-string one (its own `.and_then(Value::as_str)` ignores it), so
+    // tightening it there would refuse a call Go executes.
+    if run_command
+        && arguments
+            .get("working_dir")
+            .is_some_and(|value| !value.is_null() && !value.is_string())
+    {
+        return Err(RunRefusal::tool(
+            audit.working_dir,
+            "argument \"working_dir\" must be a string",
+        ));
+    }
+    let Some(command_value) = arguments.get("command") else {
+        return Err(RunRefusal::tool(
+            audit.missing_command,
+            "missing required argument \"command\"",
+        ));
+    };
+    let Some(command_values) = command_value.as_array() else {
+        return Err(RunRefusal::tool(
+            audit.command_not_array,
+            "argument \"command\" must be an array",
+        ));
+    };
+    if command_values.is_empty() {
+        return Err(RunRefusal::tool(
+            audit.empty_command,
+            "command array must not be empty",
+        ));
+    }
+    let mut command = Vec::with_capacity(command_values.len());
+    for (index, value) in command_values.iter().enumerate() {
+        let Some(value) = value.as_str() else {
+            return Err(RunRefusal::tool(
+                audit.command_element,
+                format!("command[{index}] must be a string"),
+            ));
+        };
+        command.push(value.to_owned());
+    }
+    if !allowed_executables.is_empty() {
+        let executable = Path::new(&command[0])
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if !allowed_executables
+            .iter()
+            .any(|allowed| allowed == &executable)
+        {
+            return Err(RunRefusal::Executable {
+                executable,
+                // Go records the raw first argument, and only on this tool.
+                audit: (!run_command).then(|| command[0].clone()),
+            });
+        }
+    }
+    let timeout_seconds = parse_command_timeout(arguments.get("timeout"))
+        .map_err(|error| RunRefusal::tool(audit.timeout, error))?;
+
+    let mut env_refs = BTreeMap::new();
+    let mut env_vars = BTreeMap::new();
+    let mut secret_refs = Vec::new();
+    let mut files = Vec::new();
+    let mut resolver_refs = Vec::new();
+    // Every environment name the child would receive; both handlers refuse a
+    // denied one.
+    let mut environment: Vec<String> = Vec::new();
+
+    if run_command {
+        // `env` maps a name to a string secret reference.
+        if let Some(value) = arguments.get("env").filter(|value| !value.is_null()) {
+            let Some(env) = value.as_object() else {
+                return Err(RunRefusal::tool(
+                    audit.env_not_object,
+                    "argument \"env\" must be an object",
+                ));
+            };
+            for (name, reference) in env {
+                let Some(reference) = reference.as_str() else {
+                    // Go answers this one without an audit row.
+                    return Err(RunRefusal::Tool {
+                        audit: audit.env_value.map(str::to_owned),
+                        text: format!("env.{name} value must be a string secret reference"),
+                    });
+                };
+                env_refs.insert(name.clone(), reference.to_owned());
+                resolver_refs.push(reference.to_owned());
+                environment.push(name.clone());
+            }
+        }
+        // `files` maps a name to a reference or a `{ref, encoding}` object.
+        if let Some(value) = arguments.get("files").filter(|value| !value.is_null()) {
+            let Some(file_map) = value.as_object() else {
+                return Err(RunRefusal::tool(
+                    audit.files_invalid,
+                    "argument \"files\" must be an object",
+                ));
+            };
+            for (name, spec) in file_map {
+                let (reference, encoding) = parse_run_file_spec(spec).map_err(|message| {
+                    RunRefusal::tool(audit.files_invalid, format!("files.{name}: {message}"))
+                })?;
+                resolver_refs.push(reference.clone());
+                files.push((name.clone(), reference, encoding.to_owned()));
+            }
+        }
+    } else {
+        let Some(refs_value) = arguments.get("secret_refs") else {
+            return Err(RunRefusal::tool(
+                audit.secret_refs_missing,
+                "missing required argument \"secret_refs\"",
+            ));
+        };
+        if !refs_value.is_null() {
+            let Some(items) = refs_value.as_array() else {
+                return Err(RunRefusal::tool(
+                    audit.secret_refs_not_array,
+                    "argument \"secret_refs\" must be an array",
+                ));
+            };
+            let mut generated_names: HashSet<String> = HashSet::new();
+            for (index, item) in items.iter().enumerate() {
+                let Some(reference) = item.as_str() else {
+                    return Err(RunRefusal::tool(
+                        audit.secret_ref_type,
+                        format!("secret_refs[{index}] must be a string"),
+                    ));
+                };
+                let (entry_path, field) = match parse_op_ref(reference) {
+                    Ok(parsed) => parsed,
+                    // Go names the offending reference as the audit target.
+                    Err(error) => {
+                        return Err(RunRefusal::Tool {
+                            audit: Some(reference.to_owned()),
+                            text: format!("invalid secret ref {reference:?}: {error}"),
+                        });
+                    }
+                };
+                let generated = generate_env_var_name(&entry_path, &field);
+                if !generated_names.insert(generated.clone()) {
+                    return Err(RunRefusal::Tool {
+                        audit: Some(reference.to_owned()),
+                        text: format!(
+                            "duplicate environment variable name {generated:?} from secret ref \
+                             {reference:?}"
+                        ),
+                    });
+                }
+                environment.push(generated);
+                resolver_refs.push(if field.is_empty() {
+                    entry_path.clone()
+                } else {
+                    format!("{entry_path}.{field}")
+                });
+                secret_refs.push((reference.to_owned(), entry_path, field));
+            }
+        }
+        // `env_vars` maps a name to a literal string.
+        if let Some(value) = arguments.get("env_vars").filter(|value| !value.is_null()) {
+            let Some(literals) = value.as_object() else {
+                return Err(RunRefusal::tool(
+                    audit.env_vars_not_object,
+                    "argument \"env_vars\" must be an object",
+                ));
+            };
+            for (name, value) in literals {
+                let Some(value) = value.as_str() else {
+                    return Err(RunRefusal::tool(
+                        audit.env_vars_value,
+                        format!("env_vars.{name} value must be a string"),
+                    ));
+                };
+                env_vars.insert(name.clone(), value.to_owned());
+                environment.push(name.clone());
             }
         }
     }
-    Some(command)
+    let denied = denied_env_names(environment.iter());
+    if !denied.is_empty() {
+        return Err(RunRefusal::tool(
+            audit.denied_env,
+            format!(
+                "{} contains denied keys: {}",
+                audit.denied_label,
+                denied.join(", ")
+            ),
+        ));
+    }
+    resolver_refs.sort();
+    resolver_refs.dedup();
+    Ok(RunArguments {
+        command,
+        timeout_seconds,
+        env_refs,
+        env_vars,
+        secret_refs,
+        files,
+        resolver_refs,
+    })
 }
 
 fn adapter_gate_refusal(
