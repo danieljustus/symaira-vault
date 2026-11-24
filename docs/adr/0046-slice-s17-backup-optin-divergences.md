@@ -118,6 +118,15 @@ produced by `backup --include-secrets` still restores its vault content.
   tokens) of the source vault travel only when asked for. A restore into a fresh
   directory therefore starts at `value_approval: required` on macOS unless
   `--with-config` is given — the fail-closed default, not an omission.
+- **A pre-S17 (Go-era) archive is refused.** Such an archive carries `.git/`,
+  `.lock`, `.symvault-migrated`, `*.log`, `.search-index`, `recipients.txt` and
+  entry paths outside `entries`/`versions`/`templates`, i.e. members no current
+  backup can produce and several that steer later commands. Restoring one with
+  this build fails with the refusal report. The migration path is the Go binary
+  (or a fresh `init` plus `import`), not a widened allow-list; a deliberate
+  legacy-restore escape hatch would need its own reviewed decision, because it
+  re-opens exactly the surface review S17-C1 closed. `cli_differential`'s round
+  trip consequently backs the vault up with the Rust writer.
 - `backup` acquires a system sheet on a gate-required vault when an opt-in switch
   is used, and costs nothing otherwise. Scripts that only need the encrypted
   content are unaffected.

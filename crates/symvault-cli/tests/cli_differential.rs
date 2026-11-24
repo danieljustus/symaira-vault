@@ -1072,18 +1072,45 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
     assert!(archive.is_file(), "Go backup did not create {:?}", archive);
 
     let rust_restore_root = temporary_root("rust-restore");
+    // S17 (ADR 0046 rows 11–12): the Rust restore is an allow-list, and a
+    // Go-era archive carries `.lock`, `.symvault-migrated`, `.search-index`,
+    // audit logs and `recipients.txt` — members no current backup can produce —
+    // so the Rust command refuses it by contract. The round trip therefore backs
+    // the vault up with the Rust writer (allow-listed by construction); the Go
+    // restore of that archive below still proves cross-compatibility in the
+    // direction Go supports.
+    let rust_roundtrip_base = temporary_root("rust-backup-roundtrip");
+    let rust_backup_for_restore = run(
+        &rust_binary,
+        &[
+            "--vault",
+            rust_root.to_str().unwrap(),
+            "backup",
+            rust_roundtrip_base.to_str().unwrap(),
+            "--exclude-git",
+        ],
+        &rust_root,
+        &home,
+    );
+    assert_success(&rust_backup_for_restore, "Rust backup for the restore leg");
+    let rust_roundtrip = PathBuf::from(format!("{}.tar.gz", rust_roundtrip_base.display()));
+    assert!(
+        rust_roundtrip.is_file(),
+        "Rust backup did not create {:?}",
+        rust_roundtrip
+    );
     let rust_restore = run(
         &rust_binary,
         &[
             "--vault",
             rust_restore_root.to_str().unwrap(),
             "restore",
-            archive.to_str().unwrap(),
+            rust_roundtrip.to_str().unwrap(),
         ],
         &rust_restore_root,
         &home,
     );
-    assert_success(&rust_restore, "Rust restore of Go backup");
+    assert_success(&rust_restore, "Rust restore of Rust backup");
     // The restored archive carries the Go vault configuration, so the gate-off
     // fixture marker has to be reinstated before the value reads below.
     assert!(gate_off::apply(&rust_restore_root));
@@ -1166,6 +1193,7 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
     fs::remove_dir_all(rust_restore_root).expect("cleanup Rust restore vault");
     fs::remove_dir_all(go_restore_root).expect("cleanup Go restore vault");
     fs::remove_file(archive).expect("cleanup backup archive");
+    fs::remove_file(rust_roundtrip).expect("cleanup Rust roundtrip archive");
 }
 
 #[test]
