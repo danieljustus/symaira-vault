@@ -1,6 +1,7 @@
 # ADR 0041: V1 slice S16 — per-class manifests, the OAuth flow record and remote URL sanitisation
 
-Status: **Accepted** 2026-11-23 (V1 slice S16 of design r9, `design.md` §5.6,
+Status: **Accepted** 2026-11-23, amended 2026-11-24 after the independent
+review `v1/review-s5-s16.md` (V1 slice S16 of design r9, `design.md` §5.6,
 §5.9.1, §5.12.3 and §10.1 row S16, plus the S16-owned row A8 of
 `design-addendum-r9.1.md` and the review r9 minors M1/M2 of
 `rereview8.md`). This ADR records the divergence rows for the manifest and
@@ -35,9 +36,13 @@ and sweeping trust.
 | 7 | Server-side OAuth approval proof (review r9 M1) | `issue_code` accepts only the CLI's process-local `GrantApproved`, which cannot cross the process boundary | `VerifiedGrantHandoff`, constructed only by `VerifiedFlow::accept_handoff` after the record MAC, the posted `flow_id`, the approved manifest digest and the handoff MAC all verify; no public constructor, no file-backed flag | the serving process needs *some* value to pass to `issue_code`; making the only constructor the verified handoff keeps "a code exists only after an OS prompt" a property of the type graph, and the handoff MAC still proves the caller could read `K_gate` | `oauth_flow.rs`, `gate_manifests.rs` (`the_only_server_side_proof_is_the_verified_handoff`), two `compile_fail` doctests on the type |
 | 8 | Reason code `oauth_flow_invalid` | did not exist; the r9 record had no code for "this was never a valid pending flow" | new `GateError::OAuthFlowInvalid` (`oauth_flow_invalid`, exit 9) used for every record-shape, flow-id, expiry and MAC failure; `oauth_flow_changed` stays the post-prompt drift code | §5.12.3 names both codes; exit 9 (invalid input) is the class the other malformed-input refusals use, and keeping the two codes apart lets a caller retry an invalid flow with a new one while a changed flow must be restarted | `crates/symvault-core/src/gate/error.rs`, `gate_contract.rs` |
 
+| 9 | Commit-time compare-and-set at `set_auth_method` (review S16-I1) | the gate's post-prompt re-hash was the only check; the `auth_change` manifest was built, approved and then the config was re-loaded and written unchecked | `commit_check(&manifest, &mut ConfigFileSource { … })` runs after the biometric challenge and **before** the Touch ID/passphrase Keychain write and the `config.yaml` write; a mismatch returns `config_changed` (`nothing was written`), audits `auth_config_changed` and leaves both the config and the Keychain item untouched | the window between `require` returning and `save_to` includes a second challenge and Keychain I/O; without the check a concurrent edit was silently overwritten and the `old` value shown on the sheet could be stale. Refusing before the Keychain write also keeps the approved state and the written state in step | `crates/symvault-mcp/src/store_adapter.rs` (`set_auth_method`), `crates/symvault-mcp/tests/authguard_set_auth_method.rs` (`a_config_edit_after_the_grant_is_refused_before_the_write`), `crates/symvault-core/src/gate/manifests.rs` (`commit_check`) |
+
 ## Consequences
 
-- The builders are pure: they take bytes the caller already read, never decrypt,
+- `commit_check` is no longer an API waiting for its first consumer: every
+  `auth_change` over MCP compares the config bytes immediately before it writes,
+  and a stale approval cannot clear the Touch ID item. The builders are pure: they take bytes the caller already read, never decrypt,
   never prompt and never touch the limiter or the audit trail. Every class
   manifest is non-empty by construction, so `ValueGate::require` cannot be
   reached with a manifest that binds nothing.
