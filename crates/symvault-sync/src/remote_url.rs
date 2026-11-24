@@ -79,14 +79,21 @@ fn host_of(rest: &str) -> &str {
 /// be missed: git and `url.Parse` treat `user%3Apass@host` as a user name and a
 /// password, so masking only the literal form would print that password.
 fn split_password(userinfo: &str) -> Option<(&str, usize)> {
-    if let Some(colon) = userinfo.find(':') {
-        return Some((&userinfo[..colon], colon + 1));
-    }
-    // Lower-casing ASCII keeps every byte offset, so the index found in `lower`
+    // Lower-casing ASCII keeps every byte offset, so an index found in `lower`
     // addresses the same position in `userinfo`.
     let lower = userinfo.to_ascii_lowercase();
-    let index = lower.rfind("%3a")?;
-    Some((&userinfo[..index], index + 3))
+    // A decoded userinfo splits at its **first** colon, so the first of the two
+    // spellings in raw order is the separator: `u%3Ap1:p2` is the user `u` and
+    // the password `p1:p2` to curl and git, and a last-match rule would print
+    // `p1` as part of the user name (review S16-M1).
+    let literal = userinfo.find(':');
+    let encoded = lower.find("%3a");
+    match (literal, encoded) {
+        (Some(colon), Some(index)) if index < colon => Some((&userinfo[..index], index + 3)),
+        (Some(colon), _) => Some((&userinfo[..colon], colon + 1)),
+        (None, Some(index)) => Some((&userinfo[..index], index + 3)),
+        (None, None) => None,
+    }
 }
 
 /// Returns whether the URL stores a password in its userinfo.
@@ -225,6 +232,38 @@ mod tests {
                 format!("https://cli:{PASSWORD_MASK}@example.invalid/repo.git")
             );
         }
+    }
+
+    #[test]
+    fn the_first_encoded_separator_wins_like_curl_decoding() {
+        // `u%3Ap1%3Ap2@host` decodes to `u:p1:p2@host`: git and curl split at the
+        // **first** colon, so `p1` is password material and must never be
+        // rendered as part of the user name (review S16-M1). A last-match rule
+        // printed `u%3Ap1:***`, leaking a password fragment into `remote status`.
+        let raw = format!("https://u%3Ap1%3A{SECRET}@example.invalid/repo.git");
+        assert!(carries_password(&raw));
+        let masked = mask_password(&raw);
+        assert_eq!(
+            masked.as_ref(),
+            format!("https://u:{PASSWORD_MASK}@example.invalid/repo.git")
+        );
+        assert!(!masked.contains("p1"), "{masked}");
+        assert!(!masked.contains(SECRET), "{masked}");
+
+        // A literal colon **before** the encoded one is still the separator.
+        let mixed = format!("https://u:p1%3A{SECRET}@example.invalid/repo.git");
+        assert_eq!(
+            mask_password(&mixed).as_ref(),
+            format!("https://u:{PASSWORD_MASK}@example.invalid/repo.git")
+        );
+
+        // Three encoded separators, mixed case, and the mask still starts at the
+        // first one.
+        let many = format!("https://u%3Aa%3Ab%3A{SECRET}@example.invalid/repo.git");
+        assert_eq!(
+            mask_password(&many).as_ref(),
+            format!("https://u:{PASSWORD_MASK}@example.invalid/repo.git")
+        );
     }
 
     #[test]
