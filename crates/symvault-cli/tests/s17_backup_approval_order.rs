@@ -130,7 +130,7 @@ fn a_refused_approval_reads_no_member_content() {
         "approve was not reached"
     );
     assert!(
-        !approval.released.borrow().clone(),
+        !*approval.released.borrow(),
         "a refusal wrote a release row"
     );
     assert!(
@@ -201,10 +201,7 @@ fn the_members_are_read_once_after_the_grant_and_archived() {
         approval.approved.borrow().clone(),
         vec!["config.yaml", "mcp-token.work", "mcp-tokens.json"]
     );
-    assert!(
-        approval.released.borrow().clone(),
-        "no release row was written"
-    );
+    assert!(*approval.released.borrow(), "no release row was written");
     let listed = report.archive.members.join(",");
     for member in ["config.yaml", "mcp-token.work", "mcp-tokens.json"] {
         assert!(listed.contains(member), "{member} missing from {listed}");
@@ -280,7 +277,7 @@ fn an_audit_failure_writes_no_archive() {
     let error = run(&vault_dir, &destination, &approval).expect_err("the audit failure must fail");
     assert!(error.contains("approval_audit_unavailable"), "{error}");
     assert!(!archive_path(temp.path(), "audit").exists());
-    assert!(!approval.released.borrow().clone());
+    assert!(!*approval.released.borrow());
 }
 
 /// `config_has_secrets` is a content decision, so it runs after the grant and
@@ -311,7 +308,7 @@ fn a_plaintext_secret_config_is_refused_after_the_grant_without_an_archive() {
     );
     assert!(!archive_path(temp.path(), "plaintext").exists());
     assert!(
-        !approval.released.borrow().clone(),
+        !*approval.released.borrow(),
         "a refusal wrote a release row"
     );
 }
