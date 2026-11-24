@@ -651,7 +651,11 @@ fn run_reveal(
     let request = value_gate::ApprovalRequest::single(GateOperation::Reveal, path)
         .path(path)
         .field(field_name);
-    let approval = value_gate::VaultApproval::with_timeout(&vault, &store, &identity, timeout);
+    // The `access` prompt channel: on Linux `passphrase_tty` asks on
+    // `/dev/tty` instead of stderr, because this group answers with one JSON
+    // document on stdout and an empty stderr even when the approval is denied
+    // (ADR 0045 row 2, review-s7fix-s8 B).
+    let approval = value_gate::VaultApproval::for_access(&vault, &store, &identity, timeout);
     let call = approval
         .authorize(&request)
         .map_err(|error| AccessError::from_gate(&vault, error))?;
@@ -727,7 +731,11 @@ fn run_totp(
     let request = value_gate::ApprovalRequest::single(GateOperation::Totp, path)
         .path(path)
         .field(TOTP_FIELD);
-    let approval = value_gate::VaultApproval::with_timeout(&vault, &store, &identity, timeout);
+    // The `access` prompt channel: on Linux `passphrase_tty` asks on
+    // `/dev/tty` instead of stderr, because this group answers with one JSON
+    // document on stdout and an empty stderr even when the approval is denied
+    // (ADR 0045 row 2, review-s7fix-s8 B).
+    let approval = value_gate::VaultApproval::for_access(&vault, &store, &identity, timeout);
     let call = approval
         .authorize(&request)
         .map_err(|error| AccessError::from_gate(&vault, error))?;

@@ -36,6 +36,7 @@ use symvault_core::gate::{
 };
 use symvault_crypto::Identity;
 use symvault_store::Store;
+use zeroize::Zeroizing;
 
 use crate::session_commands::gui_session_available;
 
@@ -217,19 +218,138 @@ impl GateApprover for UnavailableApprover {
 /// a decrypt failure and not a silent release. Without a controlling terminal
 /// the method is unavailable and the gate refuses with `approval_unavailable`
 /// before any read.
-#[derive(Debug, Default)]
-pub struct PassphraseTtyApprover;
+///
+/// Where the prompt *prose* goes is a per-caller decision ([`PromptChannel`]):
+/// the normal CLI keeps it on stderr, the hidden `access` group talks to the
+/// terminal only, so its stderr stays empty (ADR 0045 row 2a).
+#[derive(Debug)]
+pub struct PassphraseTtyApprover {
+    channel: PromptChannel,
+    /// `/dev/tty` in production. A test supplies its own file so the channel can
+    /// be exercised on a host that has no terminal to type into.
+    terminal: PathBuf,
+}
+
+impl Default for PassphraseTtyApprover {
+    fn default() -> Self {
+        Self {
+            channel: PromptChannel::Stderr,
+            terminal: PathBuf::from(PROMPT_TERMINAL),
+        }
+    }
+}
+
+/// The controlling terminal a `passphrase_tty` prompt asks on (design D7).
+const PROMPT_TERMINAL: &str = "/dev/tty";
+
+/// The one line `rpassword` prints on the terminal before it reads the answer.
+const PASSPHRASE_PROMPT: &str = "Vault passphrase: ";
+
+/// Which stream carries the prompt *prose*: the headline and the caller line.
+///
+/// That prose is a conversation with the person at the keyboard, not part of any
+/// machine-readable answer. The normal CLI writes it to process stderr, next to
+/// the command's other diagnostics. The hidden `access` group promises exactly
+/// one JSON document on stdout and an **empty** stderr (§6.6, ADR 0045 row 2),
+/// so its prompt goes to `/dev/tty` directly and a refusal leaves no prose
+/// behind (review-s7fix-s8 B).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PromptChannel {
+    /// Process stderr — the unchanged CLI behaviour.
+    #[default]
+    Stderr,
+    /// `/dev/tty` only: process stdout and stderr stay clean.
+    Tty,
+}
 
 impl PassphraseTtyApprover {
+    /// The normal CLI method: prose on process stderr.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The `access` method: prose on `/dev/tty`, stderr left untouched.
+    #[must_use]
+    pub fn on_tty() -> Self {
+        Self {
+            channel: PromptChannel::Tty,
+            terminal: PathBuf::from(PROMPT_TERMINAL),
+        }
+    }
+
+    /// The `access` channel against a caller-supplied terminal file.
+    ///
+    /// A CI host has no `/dev/tty` to prompt on, and reaching a real one would
+    /// block the suite on an attended host, so the channel test drives the same
+    /// open-then-converse path against a plain file. Production is always
+    /// [`PROMPT_TERMINAL`].
+    #[cfg(test)]
+    fn on_tty_at(terminal: impl Into<PathBuf>) -> Self {
+        Self {
+            channel: PromptChannel::Tty,
+            terminal: terminal.into(),
+        }
+    }
+
     /// Whether a controlling terminal can be opened.
     #[must_use]
     pub fn tty_available() -> bool {
-        File::open("/dev/tty").is_ok()
+        File::open(PROMPT_TERMINAL).is_ok()
     }
+
+    /// The whole conversation on this approver's channel, without the
+    /// availability guard.
+    ///
+    /// Split out of [`GateApprover::approve`] so a child process whose stderr is
+    /// a pipe can drive the `/dev/tty` branch — and its fail-closed open.
+    fn ask(&self, prompt: &PromptText) -> ApprovalDecision {
+        // `prompt_password` reads the controlling terminal in raw mode (no
+        // echo) and writes its own `Vault passphrase: ` line there; the typed
+        // value never reaches stdout, stderr or a log.
+        self.ask_with(prompt, || {
+            Zeroizing::new(rpassword::prompt_password(PASSPHRASE_PROMPT).unwrap_or_default())
+        })
+    }
+
+    /// [`ask`](Self::ask) with the typed answer supplied by the caller.
+    ///
+    /// The seam exists for the channel test: an unattended host has nothing to
+    /// type into, and the real `/dev/tty` read would block the suite.
+    fn ask_with(
+        &self,
+        prompt: &PromptText,
+        read: impl FnOnce() -> Zeroizing<String>,
+    ) -> ApprovalDecision {
+        match self.channel {
+            PromptChannel::Stderr => converse(prompt, &mut std::io::stderr(), read),
+            // No prose elsewhere: a prompt that cannot be shown is an
+            // unavailable method, not a quiet fallback onto stderr, which the
+            // `access` contract does not allow.
+            PromptChannel::Tty => match open_prompt_terminal(&self.terminal) {
+                Ok(mut terminal) => converse(prompt, &mut terminal, read),
+                Err(_) => ApprovalDecision::Refused(RefusalClass::Unavailable),
+            },
+        }
+    }
+}
+
+/// Opens the terminal for a prompt: read and write, no fallback.
+///
+/// A process without a controlling terminal gets `ENXIO` here and is refused as
+/// [`RefusalClass::Unavailable`] before any byte is written and before the
+/// passphrase read is attempted — the `access` group must not turn a missing
+/// terminal into prose somewhere else (ADR 0045 row 2a).
+fn open_prompt_terminal(path: &Path) -> std::io::Result<File> {
+    File::options().read(true).write(true).open(path)
 }
 
 impl GateApprover for PassphraseTtyApprover {
     fn availability(&self) -> ApprovalAvailability {
+        // The availability predicate is the same for both channels: it answers
+        // "is there a terminal to ask on". A terminal that can be read but not
+        // written is refused at prompt time rather than silently rerouted to
+        // stderr, which the `access` contract does not allow.
         if Self::tty_available() {
             ApprovalAvailability::PassphraseTty
         } else {
@@ -241,16 +361,36 @@ impl GateApprover for PassphraseTtyApprover {
         if !Self::tty_available() {
             return ApprovalDecision::Refused(RefusalClass::Unavailable);
         }
-        eprintln!("{}", prompt.headline());
-        eprintln!("{}", prompt.caller_line());
-        // `prompt_password` reads the TTY in raw mode (no echo); the typed value
-        // never reaches stdout, stderr or a log.
-        let entered = rpassword::prompt_password("Vault passphrase: ").unwrap_or_default();
-        if entered.is_empty() {
-            return ApprovalDecision::Refused(RefusalClass::Denied);
-        }
-        ApprovalDecision::Granted(symvault_core::gate::ApprovalMethod::PassphraseTty)
+        self.ask(prompt)
     }
+}
+
+/// The `passphrase_tty` conversation on an explicit prompt sink.
+///
+/// Split out of [`PassphraseTtyApprover::approve`] so the Linux path can be
+/// driven without a terminal: the prose goes to `sink` and nowhere else, an
+/// empty (or unreadable) answer is a denial, and every other answer is the
+/// granted `passphrase_tty` method.
+fn converse(
+    prompt: &PromptText,
+    sink: &mut dyn Write,
+    read: impl FnOnce() -> Zeroizing<String>,
+) -> ApprovalDecision {
+    // One write for both lines: `eprintln!` twice is the same bytes on a
+    // terminal, and a sink that cannot take them is a refusal, never a silent
+    // release.
+    let prose = format!("{}\n{}\n", prompt.headline(), prompt.caller_line());
+    if sink
+        .write_all(prose.as_bytes())
+        .and_then(|()| sink.flush())
+        .is_err()
+    {
+        return ApprovalDecision::Refused(RefusalClass::Unavailable);
+    }
+    if read().is_empty() {
+        return ApprovalDecision::Refused(RefusalClass::Denied);
+    }
+    ApprovalDecision::Granted(symvault_core::gate::ApprovalMethod::PassphraseTty)
 }
 
 /// The §5.3 availability of the gate in this process, with a `doctor` reason.
@@ -288,7 +428,7 @@ pub fn availability() -> (ApprovalAvailability, Option<&'static str>) {
             (availability, None)
         }
         GatePlatform::Linux => {
-            let approver = PassphraseTtyApprover;
+            let approver = PassphraseTtyApprover::new();
             let availability = GateApprover::availability(&approver);
             if matches!(availability, ApprovalAvailability::Unavailable) {
                 return (
@@ -312,13 +452,30 @@ pub fn availability() -> (ApprovalAvailability, Option<&'static str>) {
 /// gate can never raise a system sheet from an automated run.
 #[must_use]
 pub fn approver() -> Arc<dyn GateApprover> {
+    approver_for(PromptChannel::Stderr)
+}
+
+/// [`approver`] with the prompt prose on `channel`.
+///
+/// The method, the §5.3 predicates and the availability answer are identical;
+/// only the hidden `access` group asks for [`PromptChannel::Tty`], so on Linux
+/// the `passphrase_tty` prose goes to `/dev/tty` instead of process stderr and a
+/// refusal leaves exactly one JSON document on stdout with an empty stderr
+/// (ADR 0045 row 2a, review-s7fix-s8 B). macOS keeps its native sheet on both
+/// channels, and every other platform stays unavailable.
+fn approver_for(channel: PromptChannel) -> Arc<dyn GateApprover> {
     let (availability, _reason) = availability();
     if matches!(availability, ApprovalAvailability::Unavailable) {
         return Arc::new(UnavailableApprover);
     }
     match GatePlatform::current() {
+        // The macOS sheet is the same on both channels: `access` reserves
+        // nothing on stdout or stderr there either.
         GatePlatform::MacOs => symvault_platform::native_gate_approver(),
-        GatePlatform::Linux => Arc::new(PassphraseTtyApprover),
+        GatePlatform::Linux => match channel {
+            PromptChannel::Stderr => Arc::new(PassphraseTtyApprover::new()),
+            PromptChannel::Tty => Arc::new(PassphraseTtyApprover::on_tty()),
+        },
         GatePlatform::Other => Arc::new(UnavailableApprover),
     }
 }
@@ -377,19 +534,30 @@ pub fn passphrase_env_present() -> bool {
 #[must_use]
 #[allow(dead_code)] // wired by S5 (CLI values), S7 (MCP) and S8 (`access`)
 pub fn build_gate(vault: &Path) -> ValueGate {
+    assemble_gate(vault, approver())
+}
+
+/// The one construction shared by every gate path: the vault's resolved state,
+/// the approver, the fail-closed audit sink and the limiter file.
+fn assemble_gate(vault: &Path, approver: Arc<dyn GateApprover>) -> ValueGate {
     ValueGate::new(
         effective_gate(vault),
-        approver(),
+        approver,
         Arc::new(AuditSink::new(vault)),
         Arc::new(LimiterFile::new(vault)),
     )
 }
 
-/// [`build_gate`] with an explicit prompt deadline (design §6.1: `--timeout`,
-/// default 60 s).
-#[must_use]
-pub fn build_gate_with_timeout(vault: &Path, timeout: Option<Duration>) -> ValueGate {
-    let gate = build_gate(vault);
+/// The gate for the hidden `access` group, with an explicit prompt deadline
+/// (design §6.1: `--timeout`, default 60 s from the gate).
+///
+/// Everything else — the resolved gate state, the audit sink, the limiter and
+/// the approval order — is the gate `get`/`export` use. Only the Linux
+/// `passphrase_tty` prose moves to `/dev/tty`, so a refusal leaves exactly one
+/// JSON document on stdout and an empty stderr (ADR 0045 row 2a,
+/// review-s7fix-s8 B).
+fn build_access_gate(vault: &Path, timeout: Option<Duration>) -> ValueGate {
+    let gate = assemble_gate(vault, approver_for(PromptChannel::Tty));
     match timeout {
         Some(timeout) => gate.with_timeout(timeout),
         None => gate,
@@ -690,10 +858,16 @@ impl<'a> VaultApproval<'a> {
         }
     }
 
-    /// [`VaultApproval::new`] with an explicit prompt deadline (design §6.1,
-    /// `access reveal --timeout`).
+    /// The hidden `access` group's approval: the production gate with an
+    /// explicit prompt deadline.
+    ///
+    /// The approval is the production one — same order, same manifest, same
+    /// audit and limiter — over [`build_access_gate`], so on Linux the
+    /// `passphrase_tty` prose goes to `/dev/tty` and a refusal leaves exactly
+    /// one JSON document on stdout with an empty stderr (ADR 0045 row 2a,
+    /// review-s7fix-s8 B). macOS is unchanged: the same native sheet.
     #[must_use]
-    pub fn with_timeout(
+    pub fn for_access(
         vault: &Path,
         store: &'a Store,
         identity: &'a Identity,
@@ -702,7 +876,7 @@ impl<'a> VaultApproval<'a> {
         Self {
             store,
             identity,
-            gate: build_gate_with_timeout(vault, timeout),
+            gate: build_access_gate(vault, timeout),
         }
     }
 
@@ -1260,6 +1434,7 @@ mod tests {
     };
     use symvault_crypto::Identity;
     use symvault_store::Store;
+    use zeroize::Zeroizing;
 
     fn test_vault() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("temp vault");
@@ -1272,16 +1447,7 @@ mod tests {
     fn the_unavailable_approver_never_prompts() {
         let approver = UnavailableApprover;
         assert_eq!(approver.availability(), ApprovalAvailability::Unavailable);
-        let prompt = symvault_core::gate::PromptRequest::new(
-            GateOperation::Reveal,
-            symvault_core::gate::Requester::AgentProfile {
-                name: "hermes".into(),
-            },
-        )
-        .path("entries/github.age")
-        .field("password")
-        .compose()
-        .expect("prompt");
+        let prompt = reveal_prompt();
         assert_eq!(
             approver.approve(&prompt, Duration::from_secs(1), true),
             ApprovalDecision::Refused(RefusalClass::Unavailable)
@@ -1303,13 +1469,167 @@ mod tests {
 
     #[test]
     fn the_passphrase_tty_method_reports_itself_by_the_controlling_terminal() {
-        let approver = PassphraseTtyApprover;
+        let approver = PassphraseTtyApprover::new();
         let availability = GateApprover::availability(&approver);
         if PassphraseTtyApprover::tty_available() {
             assert_eq!(availability, ApprovalAvailability::PassphraseTty);
         } else {
             assert_eq!(availability, ApprovalAvailability::Unavailable);
         }
+        // The `access` channel answers the same availability question: it is
+        // about a terminal to ask on, not about where the prose goes.
+        assert_eq!(
+            GateApprover::availability(&PassphraseTtyApprover::on_tty()),
+            availability
+        );
+    }
+
+    /// A reveal prompt, as `access reveal` composes one.
+    fn reveal_prompt() -> PromptText {
+        symvault_core::gate::PromptRequest::new(
+            GateOperation::Reveal,
+            symvault_core::gate::Requester::AgentProfile {
+                name: "hermes".into(),
+            },
+        )
+        .path("entries/github.age")
+        .field("password")
+        .compose()
+        .expect("prompt")
+    }
+
+    /// Env marker that turns each prompt-channel case into its own child.
+    const PROMPT_CHILD: &str = "SYMVAULT_SIMULATED_LINUX_PROMPT";
+
+    /// Runs one case in a fresh test process and returns its output.
+    ///
+    /// The child filter is the test's own unique name, so libtest selects
+    /// exactly one case; its stderr is a pipe, which is what makes "empty
+    /// stderr" an assertion about a real stream instead of about this process's
+    /// shared fd 2.
+    fn prompt_child(filter: &str, mode: &str) -> std::process::Output {
+        std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg(filter)
+            .env(PROMPT_CHILD, mode)
+            .output()
+            .expect("spawn the simulated Linux prompt")
+    }
+
+    /// The Linux `passphrase_tty` conversation on the `access` channel: the
+    /// prose goes to the terminal, an empty answer is a denial, and the
+    /// process's stderr receives nothing (review-s7fix-s8 B, ADR 0045 row 2a).
+    ///
+    /// Platform-independent on purpose: the terminal file and the typed answer
+    /// are injected into the same `ask_with` that `approve` runs, so the open,
+    /// the prose bytes and the denial are exercised on a host with no terminal
+    /// to type into. The second run is the control — the normal CLI channel must
+    /// still produce prose on stderr, so a green result cannot come from
+    /// capturing nothing at all.
+    #[test]
+    fn the_access_prompt_channel_keeps_process_stderr_empty() {
+        if let Some(mode) = std::env::var_os(PROMPT_CHILD) {
+            let prompt = reveal_prompt();
+            let denied = ApprovalDecision::Refused(RefusalClass::Denied);
+            if mode == "tty" {
+                // Stands in for `/dev/tty`: the prompt prose must land in that
+                // file, byte for byte the two `eprintln!` lines it replaces.
+                let dir = tempfile::tempdir().expect("temp dir");
+                let terminal = dir.path().join("tty");
+                std::fs::write(&terminal, b"").expect("terminal file");
+                let decision = PassphraseTtyApprover::on_tty_at(&terminal)
+                    .ask_with(&prompt, || Zeroizing::new(String::new()));
+                assert_eq!(decision, denied, "an empty answer is a denial");
+                assert_eq!(
+                    std::fs::read_to_string(&terminal).expect("prompt prose"),
+                    format!("{}\n{}\n", prompt.headline(), prompt.caller_line()),
+                    "the access prompt must be written to the terminal, once"
+                );
+            } else {
+                let decision = PassphraseTtyApprover::new()
+                    .ask_with(&prompt, || Zeroizing::new(String::new()));
+                assert_eq!(decision, denied, "an empty answer is a denial");
+            }
+            return;
+        }
+
+        let filter = "the_access_prompt_channel_keeps_process_stderr_empty";
+        let access = prompt_child(filter, "tty");
+        assert!(
+            access.status.success(),
+            "the simulated access prompt failed: {}",
+            String::from_utf8_lossy(&access.stderr)
+        );
+        assert!(
+            access.stderr.is_empty(),
+            "the access prompt reached stderr: {:?}",
+            String::from_utf8_lossy(&access.stderr)
+        );
+
+        let control = prompt_child(filter, "stderr");
+        assert!(
+            control.status.success(),
+            "the control run failed: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+        let prose = String::from_utf8_lossy(&control.stderr).into_owned();
+        assert!(
+            prose.contains("github.age"),
+            "the control run must show the normal channel wrote to stderr: {prose:?}"
+        );
+    }
+
+    /// A terminal-less `access` refusal writes nothing to stderr.
+    ///
+    /// The child leaves its session, so `open("/dev/tty")` fails with `ENXIO` —
+    /// the state `access reveal` has under a service manager or after the
+    /// terminal window that started it is gone. The refusal must be the
+    /// `approval_unavailable` envelope class with no prose anywhere else: an
+    /// empty stderr is part of the contract, not a detail (ADR 0045 row 2a).
+    #[test]
+    fn a_missing_terminal_refuses_without_a_prompt() {
+        if std::env::var_os(PROMPT_CHILD).is_some() {
+            // Leave the session: a process that is not a session leader may
+            // `setsid`, and the new session has no controlling terminal. No
+            // `unsafe` (`#![deny(unsafe_code)]`): `rustix` wraps the call.
+            rustix::process::setsid().expect("leave the session");
+            // The child's own premise: it really is terminal-less. Without this
+            // the case would pass on an attended host while proving nothing.
+            assert!(
+                super::open_prompt_terminal(std::path::Path::new(super::PROMPT_TERMINAL)).is_err(),
+                "the child still has a controlling terminal"
+            );
+            let decision = PassphraseTtyApprover::on_tty().ask(&reveal_prompt());
+            assert_eq!(
+                decision,
+                ApprovalDecision::Refused(RefusalClass::Unavailable),
+                "a missing terminal is an unavailable method, never a grant"
+            );
+            return;
+        }
+
+        let output = prompt_child("a_missing_terminal_refuses_without_a_prompt", "absent");
+        assert!(
+            output.status.success(),
+            "the terminal-less child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "a refusal without a terminal reached stderr: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The refusal reaches the caller as this §6.6 envelope: one JSON
+        // document, `approval_unavailable`, exit 5 — and, per the case above,
+        // an empty stderr.
+        assert_eq!(
+            RefusalClass::Unavailable.gate_error(),
+            GateError::ApprovalUnavailable
+        );
+        assert_eq!(
+            GateError::ApprovalUnavailable.reason(),
+            "approval_unavailable"
+        );
+        assert_eq!(GateError::ApprovalUnavailable.exit_status(), 5);
     }
 
     #[test]
