@@ -47,6 +47,25 @@ impl ErrorJson {
         }
     }
 
+    /// Builds the envelope for a refusal that is not a [`GateError`].
+    ///
+    /// The `access` group refuses argument and vault-state failures before a
+    /// gate exists (design §6.6: "parser-level JSON for `access`, exit 9 with
+    /// empty stderr"), and it must use the same envelope as the gate so the
+    /// reader parses one document shape. `code` is the stable reason and
+    /// `exit_code` the process class.
+    #[must_use]
+    pub fn new(code: impl Into<String>, exit_code: u8, message: impl Into<String>) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            error: ErrorBodyJson {
+                code: code.into(),
+                exit_code,
+                message: message.into(),
+            },
+        }
+    }
+
     /// The stable reason code.
     #[must_use]
     pub fn code(&self) -> &str {
@@ -394,6 +413,17 @@ mod tests {
             invalid.to_json(),
             r#"{"schema_version":1,"error":{"code":"field_not_revealable","exit_code":9,"message":"the requested field cannot be revealed"}}"#
         );
+    }
+
+    #[test]
+    fn the_error_envelope_accepts_a_state_refusal_with_the_same_shape() {
+        let envelope = ErrorJson::new("invalid_value", 9, "--field is required");
+        assert_eq!(
+            envelope.to_json(),
+            r#"{"schema_version":1,"error":{"code":"invalid_value","exit_code":9,"message":"--field is required"}}"#
+        );
+        assert_eq!(envelope.code(), "invalid_value");
+        assert_eq!(envelope.exit_code(), 9);
     }
 
     #[test]

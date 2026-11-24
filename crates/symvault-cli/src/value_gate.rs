@@ -385,6 +385,17 @@ pub fn build_gate(vault: &Path) -> ValueGate {
     )
 }
 
+/// [`build_gate`] with an explicit prompt deadline (design §6.1: `--timeout`,
+/// default 60 s).
+#[must_use]
+pub fn build_gate_with_timeout(vault: &Path, timeout: Option<Duration>) -> ValueGate {
+    let gate = build_gate(vault);
+    match timeout {
+        Some(timeout) => gate.with_timeout(timeout),
+        None => gate,
+    }
+}
+
 /// Which entries one approval covers (design §5.6, manifest classes).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum ApprovalScope {
@@ -676,6 +687,22 @@ impl<'a> VaultApproval<'a> {
             store,
             identity,
             gate: build_gate(vault),
+        }
+    }
+
+    /// [`VaultApproval::new`] with an explicit prompt deadline (design §6.1,
+    /// `access reveal --timeout`).
+    #[must_use]
+    pub fn with_timeout(
+        vault: &Path,
+        store: &'a Store,
+        identity: &'a Identity,
+        timeout: Option<Duration>,
+    ) -> Self {
+        Self {
+            store,
+            identity,
+            gate: build_gate_with_timeout(vault, timeout),
         }
     }
 
