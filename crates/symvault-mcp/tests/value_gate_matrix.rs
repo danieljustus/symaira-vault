@@ -2024,6 +2024,81 @@ fn template_drift_between_approval_and_send_is_refused() {
     assert_eq!(approver.calls(), 1);
 }
 
+/// The credential entry is a version-bound manifest target of the send
+/// (design §5.6: `third_party_send` binds host and credential
+/// (path, field, token)): rewriting the credential entry while the prompt is
+/// open refuses the call — the person approved a credential that no longer
+/// exists in those bytes, and no request is sent with the new one.
+#[test]
+fn api_credential_drift_between_approval_and_send_is_refused() {
+    let (matrix, identity) = vault();
+    let rewriter = {
+        let root = matrix.root.path().to_path_buf();
+        // Identity is zeroizing key material, not Clone: re-parse a copy from
+        // the identity string so the hook can write while the prompt is open.
+        let identity_text = String::from_utf8(
+            symvault_crypto::identity_string(&identity)
+                .as_bytes()
+                .to_vec(),
+        )
+        .expect("identity string");
+        Arc::new(move || {
+            let identity =
+                symvault_crypto::parse_identity(&identity_text).expect("re-parse identity");
+            let store = Store::open(
+                symvault_store::data_safety::test_support_pre_marked(&root),
+                &identity,
+            )
+            .expect("rewriter store");
+            store
+                .delete_entry_with_identity("api-fixture", &identity)
+                .expect("remove api-fixture");
+            store
+                .write_new_entry(
+                    "api-fixture",
+                    &Entry {
+                        path: "api-fixture".into(),
+                        data: EntryData::from([(
+                            "credential".into(),
+                            json!("rewritten-api-token"),
+                        )]),
+                        ..Entry::default()
+                    },
+                    &identity,
+                )
+                .expect("rewrite api-fixture");
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+    let approver = ScriptedApprover::granting_after(rewriter);
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            RecordingAudit::new(),
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime);
+    let response = call(
+        &runtime,
+        "execute_api_request",
+        json!({"template": "fixture", "endpoint": "/v1/status"}),
+    );
+    assert!(is_error(&response), "{response}");
+    assert!(
+        text_of(&response).contains("entry changed while approval was pending"),
+        "credential drift must refuse the release: {}",
+        text_of(&response)
+    );
+    assert!(
+        !response.to_string().contains("rewritten-api-token"),
+        "the drifted credential was used anyway"
+    );
+    assert!(!response.to_string().contains("fixture-api-token"));
+    assert_eq!(approver.calls(), 1);
+}
+
 /// The Perplexity configuration is a live subject: rewriting `config.yaml`
 /// while the prompt is open refuses the call before any send.
 #[test]
@@ -2063,5 +2138,73 @@ fn perplexity_config_drift_between_approval_and_send_is_refused() {
         text_of(&response)
     );
     assert!(!text_of(&response).contains("perplexity-api-token"));
+    assert_eq!(approver.calls(), 1);
+}
+
+/// The Perplexity credential entry is a version-bound manifest target too
+/// (design §5.6: the send binds host and credential (path, field, token)):
+/// rewriting the `perplexity` entry while the prompt is open refuses the
+/// call instead of sending the rewritten key.
+#[test]
+fn perplexity_credential_drift_between_approval_and_send_is_refused() {
+    let (matrix, identity) = vault();
+    let rewriter = {
+        let root = matrix.root.path().to_path_buf();
+        let identity_text = String::from_utf8(
+            symvault_crypto::identity_string(&identity)
+                .as_bytes()
+                .to_vec(),
+        )
+        .expect("identity string");
+        Arc::new(move || {
+            let identity =
+                symvault_crypto::parse_identity(&identity_text).expect("re-parse identity");
+            let store = Store::open(
+                symvault_store::data_safety::test_support_pre_marked(&root),
+                &identity,
+            )
+            .expect("rewriter store");
+            store
+                .delete_entry_with_identity("perplexity", &identity)
+                .expect("remove perplexity");
+            store
+                .write_new_entry(
+                    "perplexity",
+                    &Entry {
+                        path: "perplexity".into(),
+                        data: EntryData::from([(
+                            "credential".into(),
+                            json!("rewritten-perplexity-token"),
+                        )]),
+                        ..Entry::default()
+                    },
+                    &identity,
+                )
+                .expect("rewrite perplexity");
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+    let approver = ScriptedApprover::granting_after(rewriter);
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            RecordingAudit::new(),
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime);
+    let response = call(&runtime, "perplexity_ask", json!({"question": "matrix"}));
+    assert!(is_error(&response), "{response}");
+    assert!(
+        text_of(&response).contains("entry changed while approval was pending"),
+        "credential drift must refuse the release: {}",
+        text_of(&response)
+    );
+    assert!(
+        !response.to_string().contains("rewritten-perplexity-token"),
+        "the drifted credential was used anyway"
+    );
+    assert!(!response.to_string().contains("perplexity-api-token"));
     assert_eq!(approver.calls(), 1);
 }
