@@ -96,11 +96,50 @@ symvault backup ~/backups/symvault-$(date +%Y%m%d).tar.gz
 symvault backup ~/backups/symvault-$(date +%Y%m%d).tar.gz --exclude-git
 ```
 
+A backup archive carries the vault's **encrypted** content only:
+`identity.age`, `entries/**`, `manifest.age`, `versions/**` and `templates/**`.
+`config.yaml`, `config.yaml.pre-migration`, `mcp-token*`, `mcp-tokens.json`,
+`mcp-tokens/**`, `*.token`, the runtime and rotation state, quarantine copies,
+logs and `.git/` are never members — an archive is not a second, unprotected copy
+of your secrets.
+
+Two switches add the unencrypted local state deliberately. Each prints a warning
+naming the files and configuration keys, never a value, and each is covered by one
+`backup_secrets` approval (a vault with `security.value_approval: off` answers it
+without a sheet):
+
+```bash
+# Add config.yaml, but only if every secret in it is a symvault:// reference
+symvault backup ~/backups/with-config.tar.gz --include-config
+
+# Add config.yaml even with plaintext secrets, plus the mcp-token* stores
+symvault backup ~/backups/with-secrets.tar.gz --include-secrets
+```
+
+`--include-config` refuses a `config.yaml` that still holds a plaintext
+secret-bearing value with `config_has_secrets` (exit 1) and names the keys; run
+`symvault config migrate-secrets` and retry. An opt-in archive also gets a
+`<archive>.manifest.json` beside it (mode 0600) listing the classes and members it
+carries. The switches are documented here rather than in `--help` because the
+command tree and the generated man pages are frozen against the Go oracle.
+
 ### Restoring from Backup
 
 ```bash
 # Restore vault from a backup archive
 symvault restore ~/backups/symvault-20260427.tar.gz
+```
+
+The archive may carry no `config.yaml`: restore then writes a minimal one with no
+`security` block (which means `value_approval: required` on macOS). A `config.yaml`
+or an `mcp-token*` store that *is* in the archive is **not** written unless you
+ask — a restore never silently replaces your local configuration or agent tokens —
+and the command says on stderr which members it left alone:
+
+```bash
+# Write the archived config.yaml (and, with --with-secrets, the token stores)
+symvault restore ~/backups/with-config.tar.gz --with-config
+symvault restore ~/backups/with-secrets.tar.gz --with-secrets
 ```
 
 After restore, verify the vault is accessible:
@@ -111,9 +150,9 @@ symvault list
 
 ### Important Warnings
 
-- **Sensitive data**: Backup archives contain encrypted vault files (identity.age, entries, mcp-token). Treat archives with the same care as the vault itself.
+- **Sensitive data**: A default archive contains the encrypted vault files (`identity.age`, `entries/**`, `manifest.age`) and nothing else. An archive made with `--include-config` or `--include-secrets` also contains unencrypted configuration or bearer tokens; treat it with the same care as the vault itself.
 - **Test restores**: Always verify that restore works before relying on backups. An untested backup is not a backup.
-- **Git history caution**: If your vault is committed to Git, be aware that Git history may contain sensitive files that were tracked before being added to `.gitignore`. The `mcp-token` and other runtime files should never be committed.
+- **Git history caution**: If your vault is committed to Git, be aware that Git history may contain sensitive files that were tracked before being added to `.gitignore`. The `mcp-token*` files, `config.yaml` and other runtime files are deny-listed and should never be committed (`symvault sync migrate-config` untracks legacy ones).
 
 ### Recovery Without Backup
 
@@ -579,10 +618,9 @@ rm ~/.symvault/mcp-token.backup
 
 ### Prevention Recommendations
 
-1. **Regular Backups**: Include `mcp-token` in your vault backup strategy
+1. **Regular Backups**: Back up the vault (which holds the encrypted entries and the identity) with `symvault backup`. The `mcp-token` file is a bearer credential and is not part of a default archive; if you must keep a copy, use `symvault backup --include-secrets` and store that archive like the token itself.
    ```bash
-   # Add to backup script
-cp ~/.symvault/mcp-token ~/backups/symvault/
+   symvault backup ~/backups/symvault/$(date +%Y%m%d).tar.gz
    ```
 
 2. **Version Control Exclusion**: Ensure runtime files are in `.gitignore`:

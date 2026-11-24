@@ -1,0 +1,83 @@
+# ADR 0046: V1 slice S17 — backup opt-in classes, the archive manifest and restore-without-config
+
+Status: **Accepted** 2026-11-24. V1 slice S17 of design r9 (`design.md` §5.9.1,
+§8.2 item 13, §10.1 row S17; addendum r9.1 A3/A4) plus the coordinator decision
+D11. Records the divergence rows for ADR-A (design §8.3) that slice S17
+introduces. No product decision changes; §5.9.1 is implemented as written.
+(Number 0045 stays reserved for the next slice.)
+
+## Context
+
+Before this slice `backup` walked the whole vault (`symvault-sync/src/backup_writer.rs`
+archived every regular file) and `restore` required the archive to contain
+`config.yaml` (`crates/symvault-cli/src/backup_commands.rs`). S0 found the
+consequence: an archive carried `config.yaml`, `config.yaml.pre-migration`,
+`config*.conflict-*`, `mcp-tokens.json`, `.symvault/device-sessions.json` and
+`.git/` (addendum A3), so a backup was a second, unprotected copy of the vault's
+bearer tokens and its configuration — and a restore wrote them back over the
+target's own files without a word.
+
+S17 makes the default archive the vault's encrypted content and puts every other
+member behind an explicit, warned, approved opt-in. It also has to keep three
+things intact that pull in opposite directions:
+
+1. The pre-mutation data-safety copy (`backup_writer::create_backup`) must still
+   capture **everything** it is about to replace, or a rollback cannot restore
+   `config.yaml`.
+2. The recorded Go CLI corpus (`export-backup-restore.json`, `restore-errors.json`,
+   the gzip corpora) was produced by a Go binary whose restore always wrote the
+   archived config and token files. Those recordings are never edited.
+3. The `-cc` help/man-page fixtures are frozen against the Go oracle, so a new
+   switch cannot appear in `--help` without re-recording them.
+
+## Decision
+
+| # | Row | Go behaviour | Rust behaviour | Why safe | Evidence |
+|---|---|---|---|---|---|
+| 1 | `backup` member set | walks the vault; `config.yaml`, `mcp-tokens.json`, `.symvault/`, `.git/` and conflict copies are members | allow-list (`identity.age`, `manifest.age`, `entries/**`, `versions/**`, `templates/**`); everything else is structurally excluded, not filtered by name | an archive is not a second copy of the secrets the gate exists to protect (D11, §3.4) | `backup_writer::{BackupMembers, is_default_backup_member}`, `tests/s17_backup_optin.rs::probe_13_…`, `tests/s5_cli_gate.rs` |
+| 2 | `--include-config` | n/a | adds the root `config.yaml` only when every secret-bearing leaf is a `symvault://` reference; otherwise `config_has_secrets` (exit 1) names the keys and points at `config migrate-secrets`. A document the classifier cannot parse is refused too | a config that cannot be proven clean must not be archived; the refusal happens **before** the approval, so an impossible request costs no system sheet | `backup_commands::{plan, config_secret_keys}`, `tests/s17_backup_optin.rs::include_config_refuses_…` |
+| 3 | `--include-secrets` | n/a | implies `--include-config` and additionally admits plaintext secret values and the `mcp-token*` stores; the warning names keys and files, never a value | the only path to a secret-bearing archive is an explicit one; the warning is the human-readable half of the same decision | `backup_commands::{BackupOptions, BackupReport::warnings}` |
+| 4 | `backup_secrets` approval | n/a | one `FileSubjectApproval` with `GateOperation::BackupSecrets` binds `config.yaml` and every token file **by exact bytes** and names each member on the sheet; a file that changed after the grant refuses with `config_changed` and no archive is written. A default backup binds nothing and asks nothing; a gate-off vault answers without a sheet | §5.1 lists `backup_secrets` as a gated operation; the archive *is* the release, so the fail-closed `released` row is appended before the first archive byte | `main.rs::run_backup`, `tests/s17_backup_optin.rs::an_opt_in_backup_of_a_required_vault_is_refused_headless` |
+| 5 | archive manifest | none | an opt-in archive writes `<archive>.manifest.json` (0600) with `schema_version`, the archive name, the classes (`vault`, `config`, `agent-tokens`) and every member path. A default archive writes no manifest, so its observable side effects stay Go's | §5.9.1 requires the extra members to be named in the manifest; keeping the default manifest-free keeps the Go surface byte-identical | `backup_writer::{manifest_path, write_manifest, backup_with}` |
+| 6 | `restore` without `config.yaml` | refuses (`missing required file: config.yaml`) | writes a minimal `config.yaml` with no `security` block (⇒ `required` on macOS) and keeps any existing target config | design §5.9.1; a default archive cannot carry a config, so the old requirement would make every default backup unrestorable | `backup_commands::restore_members`, `tests/s17_backup_optin.rs::probe_13_…` |
+| 7 | `restore` of an archived config/token store | writes every member | writes them only with `--with-config` / `--with-secrets` and reports each skipped member on stderr | "restore must never silently overwrite local config/tokens" (D11). Silence was the defect: the first WIP revision skipped the members but reported nothing on the default path, which is why `restore_with` now always returns the skipped list | `backup_commands::{RestoreOptions, restore_with, restore_warnings}`, `tests/s17_backup_optin.rs::restore_keeps_…` |
+| 8 | switches in `--help` | Go has no switches | `--include-config`, `--include-secrets`, `--with-config`, `--with-secrets` are hidden from `--help`, which stays byte-identical; they are documented in `docs/troubleshooting.md` (and §6.1 of the design names them) | the command tree, `cli_help*.json` and `docs/man/symvault-backup.1` are frozen oracle fixtures; a visible flag would re-record them for a V1 gap that is documentation, not surface | `main.rs` (`Command::Backup`/`Restore`), `make cli-help-differential` |
+| 9 | token class breadth | `mcp-token`, `mcp-token.*` | `mcp-token*` at the root: the deny-list and the opt-in class now share one prefix rule, so `mcp-token-work` cannot be a member, be staged or be pushed. `DEFAULT_GITIGNORE` is **not** changed — its hash is a frozen contract — the deny rule is the operative one | design §5.9.1 spells `mcp-token*`; a narrower port would leave a name that both the archive and the scan miss | `gitpolicy::{deny_class, is_agent_token_store}`, `crates/symvault-sync/tests/contracts.rs` (unchanged hash) |
+
+## Harness and fixture decisions
+
+- **Recorded restore corpora replay under the Go policy.** `restore-errors.json`,
+  the two gzip corpora and `restore_gzip_*` call the module API directly, so they
+  pass `RestoreOptions { with_config: true, with_secrets: true }`: the policy that
+  reproduces the recorded tree byte for byte. No recording was edited or re-sealed.
+  The narrowed default is covered by `s17_backup_optin.rs`.
+- **The CLI replay keeps the recorded argv and projects two warning lines.**
+  `export_backup_restore_contract.rs` still runs `restore <archive>` exactly as
+  recorded; the harness removes the two §5.9.1 `Warning: the archive carries …`
+  lines from the observed stderr before comparing them, by fixed prefix, and
+  nothing else. A line that named a value could not match those prefixes and
+  would still fail the case. Its existing `is_restored_config` /
+  `is_restored_deny_listed` tree projections (S5) already cover the missing
+  members.
+- **No fixture was re-sealed.** `scripts/rust-port/fixtures_verify.py` passes
+  unchanged.
+- **Gate-off fixtures.** Opt-in backup cases need a vault whose own config says
+  `security.value_approval: off` (design §8.1); a `required` vault in a `CI=1`
+  process has no usable method by construction, which is what the negative case
+  proves.
+
+## Consequences
+
+- An archive no longer restores a complete environment: the config (and the agent
+  tokens) of the source vault travel only when asked for. A restore into a fresh
+  directory therefore starts at `value_approval: required` on macOS unless
+  `--with-config` is given — the fail-closed default, not an omission.
+- `backup` acquires a system sheet on a gate-required vault when an opt-in switch
+  is used, and costs nothing otherwise. Scripts that only need the encrypted
+  content are unaffected.
+- The pre-mutation data-safety copy keeps `BackupMembers::everything()`: a
+  rollback must restore the config it replaced. It is an internal, ephemeral copy
+  outside the `backup` command and is not described as a backup archive.
+- `doctor`, `status` and the release note gain no rows here; the release-note
+  sentence is S11b's (§5.11) and already states that backups no longer include
+  `config.yaml` or MCP tokens unless asked.
