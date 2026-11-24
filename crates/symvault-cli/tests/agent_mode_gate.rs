@@ -362,6 +362,34 @@ fn agent_value_against_commands_that_do_and_do_not_require_a_vault() {
         &["agent"],
     ];
 
+    // S18 ratifies one divergence (design §5.9.2, addendum A10): `config` honours
+    // the vault selection, so `config list` reads the selected vault's document
+    // instead of `$HOME/.symvault/config.yaml`. Go's recording still holds its
+    // exit 6 (no default config) and is not re-recorded, so the two outcomes are
+    // asserted explicitly and the vault's file set stays put. Every call replays
+    // its recorded Go entry in sequence: the transcript replay is ordered.
+    fn config_list_divergence(pair: &Pair, agent: Option<&str>) {
+        let go = pair.go.run(&["config", "list"], agent, Opts::default());
+        let rust = pair.rust.run(&["config", "list"], agent, Opts::default());
+        assert_eq!(go.status.code(), Some(6), "go config list: {go:?}");
+        assert_eq!(
+            rust.status.code(),
+            Some(0),
+            "{agent:?}: rust config list (A10): {:?}",
+            pair.rust.mask(&rust.stderr)
+        );
+        let stdout = pair.rust.mask(&rust.stdout);
+        assert!(
+            stdout.contains("alpha:") && stdout.contains("tier: read-only"),
+            "{agent:?}: config list must print the selected vault's document: {stdout}"
+        );
+        assert_eq!(
+            pair.rust.listing(),
+            pair.go.listing(),
+            "{agent:?}: config list must not write to the vault"
+        );
+    }
+
     // Unset and empty are no agent mode at all.
     for agent in [None, Some("")] {
         for args in requiring.iter().chain(exempt) {
@@ -369,6 +397,10 @@ fn agent_value_against_commands_that_do_and_do_not_require_a_vault() {
             if ["mcp", "serve", "unlock", "init", "completion"].contains(&args[0]) && args.len() > 1
                 || ["mcp", "serve", "unlock", "init"].contains(&args[0])
             {
+                continue;
+            }
+            if *args == ["config", "list"] {
+                config_list_divergence(&pair, agent);
                 continue;
             }
             pair.check(&format!("{agent:?} {args:?}"), args, agent, Opts::default());
@@ -396,6 +428,10 @@ fn agent_value_against_commands_that_do_and_do_not_require_a_vault() {
     );
     assert_eq!((code, stderr.as_str()), (Some(5), DENIED_UNKNOWN));
     for args in exempt {
+        if *args == ["config", "list"] {
+            config_list_divergence(&pair, Some("ghost"));
+            continue;
+        }
         let (code, _) = pair.check(
             &format!("ghost {args:?}"),
             args,
@@ -431,6 +467,10 @@ fn agent_value_against_commands_that_do_and_do_not_require_a_vault() {
         );
     }
     for args in exempt {
+        if *args == ["config", "list"] {
+            config_list_divergence(&pair, Some("alpha"));
+            continue;
+        }
         pair.check(
             &format!("alpha {args:?}"),
             args,

@@ -350,7 +350,9 @@ fn compare(test: &str, label: &str, config: &str, args: &[&str]) {
     // The file Rust wrote loads in both implementations.
     for (name, binary) in [("rust", &rust_binary), ("go", &go_binary)] {
         let reload = side(&rust_file);
-        // `config validate` reads the default config path, not `--vault`.
+        // The Go oracle reads the default config path; since S18 (addendum A10)
+        // the Rust side reads the selected vault's document. Both are seeded
+        // with the same bytes, so the comparison stays about the rewrite.
         let default_config = reload.home.join(".symvault").join("config.yaml");
         fs::create_dir_all(default_config.parent().expect("parent")).expect("config dir");
         fs::write(&default_config, &rust_file).expect("write default config");

@@ -249,12 +249,21 @@ fn manifest(dir: &Path) -> Vec<String> {
             if path.is_dir() {
                 walk(base, &path, out);
             } else {
-                out.push(
-                    path.strip_prefix(base)
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
-                );
+                let relative = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                // The Rust port's data-safety snapshot has no Go counterpart.
+                // S18's startup rule may take the vault lock before the first
+                // tool call, which is when that one-time backup is written; the
+                // assertion below is about the payment tracker, so the artifact
+                // is skipped (the same convention as `.symvault-rust` in
+                // `agent_mode_gate`).
+                if relative.contains("/backups/pre-rust-root-") {
+                    continue;
+                }
+                out.push(relative);
             }
         }
     }

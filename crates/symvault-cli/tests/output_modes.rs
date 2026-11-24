@@ -749,6 +749,13 @@ struct Sandbox {
     work: PathBuf,
     vault: PathBuf,
     binary: PathBuf,
+    /// S18 (design addendum A10): `config` honours `--vault`/`SYMVAULT_VAULT`,
+    /// while the recording was made by a Go CLI that always read
+    /// `$HOME/.symvault/config.yaml`. The config cases therefore run without a
+    /// vault selection, which is both the recorded behaviour and the documented
+    /// fallback (§5.7); the selected-vault behaviour is pinned by T-K14 in
+    /// `config_secret_migration.rs`.
+    drop_vault_env: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -785,7 +792,14 @@ impl Sandbox {
             work,
             vault,
             binary: binary.to_path_buf(),
+            drop_vault_env: false,
         }
+    }
+
+    /// Applies the S18 config-case policy (see [`Sandbox::drop_vault_env`]).
+    fn for_case(mut self, case: &Case) -> Self {
+        self.drop_vault_env = case.argv.first().is_some_and(|arg| arg == "config");
+        self
     }
 
     fn root_text(&self) -> String {
@@ -901,11 +915,13 @@ impl Sandbox {
             .env("XDG_CACHE_HOME", self.root.join("xdg-cache"))
             .env("TMPDIR", &self.root)
             .env("TZ", "UTC")
-            .env("SYMVAULT_VAULT", &self.vault)
             .env("SYMVAULT_PASSPHRASE", PASSPHRASE)
             .env("SYMVAULT_ALLOW_ENV_PASSPHRASE", "1")
             .env("CI", "1")
             .env("NO_COLOR", "1");
+        if !self.drop_vault_env {
+            command.env("SYMVAULT_VAULT", &self.vault);
+        }
         for (key, value) in extra {
             command.env(key, value.replace("$ROOT", &root));
         }
@@ -1955,7 +1971,7 @@ fn volatile_strip(bytes: &[u8]) -> Vec<u8> {
 
 fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<String> {
     let mut problems = Vec::new();
-    let sandbox = Sandbox::new(binary);
+    let sandbox = Sandbox::new(binary).for_case(case);
     let seed = seeds
         .get(case.seed.as_str())
         .unwrap_or_else(|| panic!("case {}: unknown seed {}", case.id, case.seed));
