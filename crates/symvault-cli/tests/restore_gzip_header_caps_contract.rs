@@ -136,8 +136,20 @@ fn run_case(case: &Case) -> Result<(), String> {
     let archive = root_path.join("input.tar.gz");
     fs::write(&archive, decode(&case.gz_b64)).unwrap();
     let dest = root_path.join(&case.dest);
-    let actual = match backup_commands::restore(&dest, &archive) {
-        Ok(()) => String::new(),
+    // The corpus was recorded under Go's policy, which wrote every archived
+    // member including `config.yaml`; D11 (§5.9.1) makes that an opt-in, so the
+    // replay asks for the Go policy explicitly and the tree still compares
+    // byte for byte. The narrowed default has its own tests
+    // (`s17_backup_optin.rs`).
+    let actual = match backup_commands::restore_with(
+        &dest,
+        &archive,
+        backup_commands::RestoreOptions {
+            with_config: true,
+            with_secrets: true,
+        },
+    ) {
+        Ok(_) => String::new(),
         Err(error) => error
             .replace(dest.to_string_lossy().as_ref(), "$DEST")
             .replace(root_path.to_string_lossy().as_ref(), "$ROOT"),

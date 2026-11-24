@@ -437,16 +437,12 @@ enum Command {
         exclude_git: bool,
         /// Add `config.yaml` to the archive (design §5.9.1). Hidden: the Go
         /// command tree, the help output and the generated man pages are frozen
-        /// byte-for-byte, so the V1 opt-in switches stay out of `--help` and are
-        /// documented in `docs/troubleshooting.md`.
+        /// oracle fixtures, so the V1 opt-in switches stay out of `--help` and
+        /// are documented in `docs/troubleshooting.md`.
         #[arg(long = "include-config", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "include_config")]
         include_config: bool,
-        /// Add the agent token stores to the archive (design §5.9.1). Hidden for
-        /// the same reason as `--include-config`.
-        #[arg(long = "include-agent-tokens", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "include_agent_tokens")]
-        include_agent_tokens: bool,
-        /// Add both classes and admit plaintext secret values (design §5.9.1).
-        /// Hidden for the same reason as `--include-config`.
+        /// Add `config.yaml` and the `mcp-token*` stores, and admit plaintext
+        /// secret values (design §5.9.1). Hidden for the same reason.
         #[arg(long = "include-secrets", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "include_secrets")]
         include_secrets: bool,
     },
@@ -460,10 +456,10 @@ enum Command {
         /// Hidden for the same reason as `backup --include-config`.
         #[arg(long = "with-config", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "with_config")]
         with_config: bool,
-        /// Write archived agent token stores over the local ones (design
-        /// §5.9.1). Hidden for the same reason as `backup --include-config`.
-        #[arg(long = "with-agent-tokens", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "with_agent_tokens")]
-        with_agent_tokens: bool,
+        /// Write the archived `config.yaml` and `mcp-token*` stores over the
+        /// local ones (design §5.9.1). Hidden for the same reason.
+        #[arg(long = "with-secrets", hide = true, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "with_secrets")]
+        with_secrets: bool,
     },
     /// Add or export binary file attachments.
     File {
@@ -1785,7 +1781,6 @@ fn run_cli() -> ExitCode {
             archive,
             exclude_git,
             include_config,
-            include_agent_tokens,
             include_secrets,
         }) => run_backup(
             cli.vault.as_deref(),
@@ -1794,7 +1789,6 @@ fn run_cli() -> ExitCode {
             exclude_git,
             backup_commands::BackupOptions {
                 include_config,
-                include_agent_tokens,
                 include_secrets,
             },
             cli.quiet,
@@ -1802,14 +1796,14 @@ fn run_cli() -> ExitCode {
         Some(Command::Restore {
             archive,
             with_config,
-            with_agent_tokens,
+            with_secrets,
         }) => run_restore(
             cli.vault.as_deref(),
             cli._profile.as_deref(),
             Path::new(&archive),
             backup_commands::RestoreOptions {
                 with_config,
-                with_agent_tokens,
+                with_secrets,
             },
             cli.quiet,
         ),
@@ -5230,9 +5224,39 @@ fn run_backup(
     let result = (|| {
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
-        // With no opt-in switch this is exactly the Go surface — one archive,
-        // one stdout line, no manifest — and the warning list is empty.
-        let report = backup_commands::backup_configured(&vault, archive, exclude_git, options)?;
+        // Design §5.9.1: the plan refuses `config_has_secrets` before anything
+        // is asked, and names every file the archive would add.
+        let plan = backup_commands::plan(&vault, options)?;
+        // One `backup_secrets` approval covers the extra members: the manifest
+        // binds the exact bytes of every unencrypted file the archive would
+        // carry, so a file that changed between the sheet and the write refuses
+        // with `config_changed` and no archive is produced. A default backup
+        // binds nothing and asks nothing; a gate-off (unattended) vault answers
+        // the request without a sheet, as every gated operation does.
+        if !plan.subjects.is_empty() {
+            let approval = value_gate::FileSubjectApproval::new(&vault);
+            let mut request =
+                value_gate::ApprovalRequest::new(symvault_core::gate::GateOperation::BackupSecrets)
+                    .reason("backup");
+            for subject in &plan.subjects {
+                request = request
+                    .subject(
+                        &subject.label,
+                        symvault_core::gate::SubjectKind::Config,
+                        vault.join(&subject.label),
+                        subject.bytes.clone(),
+                    )
+                    // The sheet names each member, never a value (design §5.9.1).
+                    .note(format!("member: {}", subject.label));
+            }
+            let call = approval
+                .authorize(&request)
+                .map_err(|error| value_gate::gate_failure(&vault, error))?;
+            // The archive is the release: its fail-closed row goes in before
+            // the first byte is written (design §6.5).
+            value_gate::record_release(&vault, &approval, &call)?;
+        }
+        let report = backup_commands::execute(&vault, archive, exclude_git, &plan)?;
         // The warning names keys and files, never a value, and `--quiet` does
         // not suppress it: the archive carries unencrypted local state.
         for line in report.warnings() {

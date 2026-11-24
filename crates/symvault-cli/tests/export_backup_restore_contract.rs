@@ -101,6 +101,30 @@ fn is_restored_deny_listed(case: &Case, path: &str) -> bool {
         ))
 }
 
+/// The §5.9.1 restore warnings the Go recording predates: Go wrote an archived
+/// `config.yaml` or `mcp-token*` store without a word, while D11 keeps both
+/// unless the caller asks for them and says so on stderr. Exactly these two
+/// lines are removed from the observed stderr before the comparison; the exit
+/// class, stdout and the whole tree still come from the recording. A line that
+/// names a value cannot start with one of these prefixes, so it stays in the
+/// comparison and fails the case.
+const RESTORE_POLICY_WARNING_PREFIXES: &[&str] = &[
+    "Warning: the archive carries config.yaml; it was not written",
+    "Warning: the archive carries agent tokens (",
+];
+
+fn project_restore_policy_warnings(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|line| {
+            !RESTORE_POLICY_WARNING_PREFIXES
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 const PLACEHOLDER_ARCHIVE: &str = "<generated-archive>";
 const PLACEHOLDER_REWRITE: &str = "<rewritten>";
 
@@ -1012,9 +1036,16 @@ mod replay {
                                     step.argv, actual.stdout, expected.stdout
                                 ));
                             }
+                            // A `restore` step gains the §5.9.1 policy notes;
+                            // they are projected out here, nothing else is.
+                            let actual_stderr = if step.argv.iter().any(|arg| arg == "restore") {
+                                project_restore_policy_warnings(&actual.stderr)
+                            } else {
+                                actual.stderr.clone()
+                            };
                             if let Some(message) = compare_stderr(
                                 &case.stderr_tail_from,
-                                &actual.stderr,
+                                &actual_stderr,
                                 &expected.stderr,
                             ) {
                                 note(format!("step {index} {:?}: {message}", step.argv));

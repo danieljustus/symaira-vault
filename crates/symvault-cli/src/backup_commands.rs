@@ -7,24 +7,27 @@
 //! members written so far in the archive. `restore` goes through the shared
 //! `symvault_sync::archive::restore`, which already follows `RestoreBackup`.
 //!
-//! Slice S17 adds the two opt-in member classes of design §5.9.1 and the rule
-//! that a restore never writes them without being asked:
+//! Slice S17 adds the opt-in member classes of design §5.9.1 and the rule that a
+//! restore never writes them without being asked:
 //!
 //! * the default archive is the vault's own encrypted content; `config.yaml` is
-//!   added only by `--include-config`, the agent token stores only by
-//!   `--include-agent-tokens`, and `--include-secrets` adds both plus a
-//!   `config.yaml` whose secret-bearing values are still plaintext (which
-//!   `--include-config` alone refuses with `config_has_secrets`);
+//!   added only by `--include-config`, and `--include-secrets` adds it as well
+//!   while additionally admitting plaintext secret-bearing values and the
+//!   `mcp-token*` stores (which `--include-config` alone refuses with
+//!   `config_has_secrets`);
+//! * `plan` returns the members and the exact bytes one `backup_secrets`
+//!   approval binds, so the gate is asked before the archive is written and the
+//!   prompt names what the archive will carry;
 //! * every included class prints a warning on stderr that names keys and files,
 //!   never a value;
 //! * `restore` writes an archived `config.yaml` only with `--with-config` and an
-//!   archived token store only with `--with-agent-tokens`, so a local document
-//!   is never silently replaced.
+//!   archived token store only with `--with-secrets`, so a local document is
+//!   never silently replaced — and a skipped member is always reported.
 use std::{fs, path::Path};
 
 use symvault_sync::archive;
 use symvault_sync::backup_writer::{
-    self, CLASS_AGENT_TOKENS, CLASS_CONFIG, BackupArchive, BackupMembers,
+    self, BackupArchive, BackupMembers, CLASS_AGENT_TOKENS, CLASS_CONFIG,
 };
 use symvault_sync::gitpolicy;
 
@@ -33,11 +36,9 @@ use symvault_sync::gitpolicy;
 pub struct BackupOptions {
     /// `--include-config`: add the vault's `config.yaml`.
     pub include_config: bool,
-    /// `--include-agent-tokens`: add `mcp-token*`, `mcp-tokens.json`,
-    /// `mcp-tokens/**`.
-    pub include_agent_tokens: bool,
-    /// `--include-secrets`: implies both and additionally admits a config whose
-    /// secret-bearing values are plaintext (design §5.9.1).
+    /// `--include-secrets`: implies `--include-config`, and additionally admits
+    /// a config whose secret-bearing values are plaintext and the `mcp-token*`
+    /// stores (design §5.9.1).
     pub include_secrets: bool,
 }
 
@@ -47,14 +48,38 @@ impl BackupOptions {
     pub const fn members(self) -> BackupMembers {
         BackupMembers::default_allow_list()
             .with_config(self.include_config || self.include_secrets)
-            .with_agent_tokens(self.include_agent_tokens || self.include_secrets)
+            .with_agent_tokens(self.include_secrets)
     }
+}
 
-    /// Whether any switch beyond the default is set.
-    #[must_use]
-    pub const fn any(self) -> bool {
-        self.include_config || self.include_agent_tokens || self.include_secrets
-    }
+/// One file an opt-in archive would carry, as the approval binds it.
+///
+/// `label` is the member path the prompt and the manifest name; `bytes` are the
+/// exact bytes on disk now, so the gate can refuse a file that changed between
+/// the prompt and the write (`config_changed`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OptInSubject {
+    /// The vault-relative member path.
+    pub label: String,
+    /// The bytes the approval binds.
+    pub bytes: Vec<u8>,
+}
+
+/// What an opt-in `backup` would write, before anything is written.
+///
+/// The split exists for design §5.9.1: one `backup_secrets` approval covers the
+/// extra members, so the command must know them — and must have already refused
+/// an unanalysable or secret-bearing `config.yaml` — before it asks.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BackupPlan {
+    /// The member rule.
+    pub members: BackupMembers,
+    /// The plaintext secret-bearing `config.yaml` keys the archive would carry.
+    /// Empty unless `--include-secrets` admitted them. Key paths only.
+    pub config_secret_keys: Vec<String>,
+    /// The unencrypted local files the archive would add, in member order. Empty
+    /// for a default backup.
+    pub subjects: Vec<OptInSubject>,
 }
 
 /// One archive and the class facts the command reports.
@@ -93,16 +118,19 @@ impl BackupReport {
             lines.push(format!(
                 "Warning: Including agent tokens: {}. They are bearer credentials and are not \
                  encrypted by the vault.",
-                self.archive
-                    .members_of_class(CLASS_AGENT_TOKENS)
-                    .join(", ")
+                self.archive.members_of_class(CLASS_AGENT_TOKENS).join(", ")
             ));
         }
         lines
     }
 }
 
-/// `backup`: the Go-faithful writer shared with the pre-mutation data-safety gate.
+/// `backup`: the Go-faithful default path, byte for byte.
+///
+/// The binary reaches the archive through [`plan`] and [`execute`] so an opt-in
+/// class is covered by one approval; this entry point is the Go-shaped default
+/// that the module test and `restore`'s contract tests drive.
+#[allow(dead_code)] // used by the `backup_commands` test target
 pub fn backup(
     root: &Path,
     destination: &Path,
@@ -111,40 +139,118 @@ pub fn backup(
     symvault_sync::backup_writer::backup(root, destination, exclude_git)
 }
 
-/// `backup` with the design's opt-in member classes.
+/// What this `backup` would carry, and the bytes an approval must bind.
+///
+/// Refuses `config_has_secrets` **before** any approval is requested: an archive
+/// that cannot be written must not cost a system sheet.
 ///
 /// # Errors
-/// `config_has_secrets` when `--include-config` was given for a config that
-/// holds plaintext secret-bearing values (or one that cannot be analysed) and
-/// `--include-secrets` was not; otherwise the writer's `backup failed: ...`.
-pub fn backup_configured(
-    root: &Path,
-    destination: &Path,
-    exclude_git: bool,
-    options: BackupOptions,
-) -> Result<BackupReport, String> {
-    if !options.any() {
-        // No switch: the Go writer, byte for byte, and no manifest.
-        return Ok(BackupReport {
-            archive: BackupArchive {
-                path: backup(root, destination, exclude_git)?,
-                ..BackupArchive::default()
-            },
-            config_secret_keys: Vec::new(),
+/// `config_has_secrets` (exit 1) naming the keys, or one read failure of an
+/// opt-in member.
+pub fn plan(root: &Path, options: BackupOptions) -> Result<BackupPlan, String> {
+    let members = options.members();
+    if !members.includes_config() && !members.includes_agent_tokens() {
+        return Ok(BackupPlan {
+            members,
+            ..BackupPlan::default()
         });
     }
-    let members = options.members();
     let config_secret_keys = if members.includes_config() {
         config_secret_keys(root, options)?
     } else {
         Vec::new()
     };
-    let archive = backup_writer::backup_with(root, destination, exclude_git, members)
+    let mut subjects = Vec::new();
+    if members.includes_config()
+        && let Ok(bytes) = fs::read(root.join("config.yaml"))
+    {
+        subjects.push(OptInSubject {
+            label: "config.yaml".to_owned(),
+            bytes,
+        });
+    }
+    if members.includes_agent_tokens() {
+        subjects.extend(token_subjects(root)?);
+    }
+    Ok(BackupPlan {
+        members,
+        config_secret_keys,
+        subjects,
+    })
+}
+
+/// Writes the archive a plan describes, plus its manifest.
+///
+/// # Errors
+/// The writer's `backup failed: ...`.
+pub fn execute(
+    root: &Path,
+    destination: &Path,
+    exclude_git: bool,
+    plan: &BackupPlan,
+) -> Result<BackupReport, String> {
+    let archive = backup_writer::backup_with(root, destination, exclude_git, plan.members)
         .map_err(|error| format!("backup failed: {error}"))?;
     Ok(BackupReport {
         archive,
-        config_secret_keys,
+        config_secret_keys: plan.config_secret_keys.clone(),
     })
+}
+
+/// The `mcp-token*` files of `root`, recursively for the `mcp-tokens/` subtree.
+///
+/// Sorted by member path so the approval digest and the manifest are stable.
+fn token_subjects(root: &Path) -> Result<Vec<OptInSubject>, String> {
+    let mut subjects = Vec::new();
+    let mut names = fs::read_dir(root)
+        .map_err(|error| format!("backup failed: open {}: {error}", root.display()))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("backup failed: open {}: {error}", root.display()))?;
+    names.sort_by(|left, right| left.as_encoded_bytes().cmp(right.as_encoded_bytes()));
+    for name in names {
+        let name = name.to_string_lossy().into_owned();
+        if !gitpolicy::is_agent_token_store(&name) {
+            continue;
+        }
+        collect_token_subjects(root, Path::new(&name), &mut subjects)?;
+    }
+    subjects.sort_by(|left, right| left.label.cmp(&right.label));
+    Ok(subjects)
+}
+
+fn collect_token_subjects(
+    root: &Path,
+    relative: &Path,
+    subjects: &mut Vec<OptInSubject>,
+) -> Result<(), String> {
+    let path = root.join(relative);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|error| format!("backup failed: lstat {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        // The writer neither archives nor follows symlinks; neither does the
+        // approval bind one.
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut names = fs::read_dir(&path)
+            .map_err(|error| format!("backup failed: open {}: {error}", path.display()))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("backup failed: open {}: {error}", path.display()))?;
+        names.sort_by(|left, right| left.as_encoded_bytes().cmp(right.as_encoded_bytes()));
+        for name in names {
+            collect_token_subjects(root, &relative.join(name), subjects)?;
+        }
+        return Ok(());
+    }
+    let bytes = fs::read(&path)
+        .map_err(|error| format!("backup failed: open {}: {error}", path.display()))?;
+    subjects.push(OptInSubject {
+        label: relative.to_string_lossy().replace('\\', "/"),
+        bytes,
+    });
+    Ok(())
 }
 
 /// The plaintext secret-bearing keys of the config this archive would carry.
@@ -182,25 +288,20 @@ fn config_secret_keys(root: &Path, options: BackupOptions) -> Result<Vec<String>
 pub struct RestoreOptions {
     /// `--with-config`: write an archived `config.yaml` over the local one.
     pub with_config: bool,
-    /// `--with-agent-tokens`: write archived `mcp-token*` members.
-    pub with_agent_tokens: bool,
+    /// `--with-secrets`: implies `--with-config`, and additionally writes the
+    /// archived `mcp-token*` stores.
+    pub with_secrets: bool,
 }
 
 impl RestoreOptions {
-    /// Whether any opt-in write is requested.
-    #[must_use]
-    pub const fn any(self) -> bool {
-        self.with_config || self.with_agent_tokens
-    }
-
     /// The members this restore may write over local state.
     #[must_use]
     pub fn allows(&self, relative: &str) -> bool {
         if gitpolicy::is_config_document(relative) {
-            return self.with_config;
+            return self.with_config || self.with_secrets;
         }
         if gitpolicy::is_agent_token_store(relative) {
-            return self.with_agent_tokens;
+            return self.with_secrets;
         }
         true
     }
@@ -230,7 +331,7 @@ pub fn restore_warnings(skipped: &[String]) -> Vec<String> {
     if !tokens.is_empty() {
         lines.push(format!(
             "Warning: the archive carries agent tokens ({}); they were not written (restore \
-             them with --with-agent-tokens).",
+             them with --with-secrets).",
             tokens.join(", ")
         ));
     }
@@ -241,16 +342,18 @@ pub fn restore_warnings(skipped: &[String]) -> Vec<String> {
 ///
 /// # Errors
 /// [`restore_with`]'s errors, unchanged.
+#[allow(dead_code)] // used by the restore contract targets
 pub fn restore(root: &Path, source: &Path) -> Result<(), String> {
     restore_members(root, source, RestoreOptions::default()).map(|_| ())
 }
 
 /// `restore` with the design's opt-in write policy.
 ///
-/// Returns the members it left alone. The `config.yaml` rules of §5.9.1 are
-/// unchanged: the archive may carry no config, and a target that has none gets
-/// a minimal one with no `security` block; an existing target config is kept
-/// unless `--with-config` asks for the archived one.
+/// Returns the members it left alone — never silently: the caller reports them.
+/// The `config.yaml` rules of §5.9.1 are otherwise unchanged: the archive may
+/// carry no config, and a target that has none gets a minimal one with no
+/// `security` block; an existing target config is kept unless `--with-config`
+/// asks for the archived one.
 ///
 /// # Errors
 /// The archive's error text, prefixed `restore failed: `.
@@ -259,9 +362,6 @@ pub fn restore_with(
     source: &Path,
     options: RestoreOptions,
 ) -> Result<Vec<String>, String> {
-    if !options.any() {
-        return restore(root, source).map(|()| Vec::new());
-    }
     restore_members(root, source, options)
 }
 
@@ -277,8 +377,9 @@ fn restore_members(
             archive::go_reason(&error)
         )
     })?;
-    let outcome = archive::restore_skipping(source, root, true, |relative| !options.allows(relative))
-        .map_err(|error| format!("restore failed: {error}"))?;
+    let outcome =
+        archive::restore_skipping(source, root, true, |relative| !options.allows(relative))
+            .map_err(|error| format!("restore failed: {error}"))?;
     // Design §5.9.1: the default archive carries no `config.yaml`, so restore
     // accepts its absence and writes a minimal config with no `security` block
     // — which resolves to `required` on macOS (D2). An existing target config
