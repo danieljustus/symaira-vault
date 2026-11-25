@@ -16,7 +16,16 @@
 //! [`OAuthPendingRecord`]. Any deviation is
 //! [`GateError::OAuthFlowInvalid`] — "this was never a valid pending flow".
 //!
-//! Nothing here prompts, reads a key or issues anything.
+//! Nothing here prompts, reads a key or issues anything. The capability that
+//! does issue a code (`GrantApproved`) and the route that accepts it
+//! (`issue_code`) are private to the crate, so no caller outside it can name
+//! either — the negative case of design §5.12.2:
+//!
+//! ```compile_fail
+//! // `symvault_mcp::oauth` is a private module and `GrantApproved` has no
+//! // public constructor, so an outside call site cannot express issuance.
+//! use symvault_mcp::oauth::GrantApproved;
+//! ```
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;

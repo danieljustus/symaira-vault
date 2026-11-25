@@ -24,7 +24,7 @@ route — TTY answer, browser field, API call — can express approval.
 | # | Row | Before | After | Why safe | Evidence |
 |---|---|---|---|---|---|
 | 1 | `OAuthConsentDecision` (§5.12.2) | `{ Denied, Pending, #[cfg(test)] Approved }` | `{ Denied, Pending }`; the test stand-in is deleted, so no build can express approval through the hook | the closure's return type is the mechanism, not a checklist: a new consent path cannot approve because the variant does not exist | `crates/symvault-mcp/src/http.rs`, `crates/symvault-mcp/src/oauth.rs` |
-| 2 | Code issuance (§5.12.2, r9 M1) | `issue_code(state, client_id, redirect, state, challenge, now)` reachable from a test variant | private `fn issue_code(state, &GrantApproved, now)`; `GrantApproved` has private fields and one constructor, `from_handoff`, which needs a `VerifiedGrantHandoff` **and** the record it was computed from (flow id and manifest digest must match) | the server cannot issue from a caller-supplied challenge, client or redirect: everything the code is bound to comes from the re-read record, and the only capability that opens the function is the MAC-verified handoff | `crates/symvault-mcp/src/oauth.rs` (`GrantApproved`, `issue_code`), two `compile_fail` doctests on the type |
+| 2 | Code issuance (§5.12.2, r9 M1) | `issue_code(state, client_id, redirect, state, challenge, now)` reachable from a test variant | private `fn issue_code(state, &GrantApproved, now)`; `GrantApproved` has private fields and one constructor, `from_handoff`, which needs a `VerifiedGrantHandoff` **and** the record it was computed from (flow id and manifest digest must match) | the server cannot issue from a caller-supplied challenge, client or redirect: everything the code is bound to comes from the re-read record, and the only capability that opens the function is the MAC-verified handoff | `crates/symvault-mcp/src/oauth.rs` (`GrantApproved`, `issue_code`), `compile_fail` doctest on the public `oauth_pending` module (the collected negative case) |
 | 3 | Persisted flow (§5.12.3, I4) | an in-memory `HashMap<flow_id, BrowserRequest>` per process | `<vault>/.oauth-pending/<flow_id>.json`, directory `0700`, file `0600`, atomic write, `OAuthPendingRecord` schema 2 with `request_mac = HMAC-SHA-256(K_gate, "oauth-pending-v1" ‖ envelope)`; reads are `O_NOFOLLOW` on a regular file owned by the effective user, bounded size, then schema/MAC/expiry | the file is the authority, so a restart before approval loses nothing; a same-user edit of client, redirect, scopes, agent, `state`, challenge, flow id or expiry breaks the MAC; approval state never lives in the file, so there is no `approved_*` key to forge | `crates/symvault-mcp/src/oauth_pending.rs`, `crates/symvault-core/src/gate/oauth_flow.rs` |
 | 4 | Consent page and poll (§5.12.3) | page with a deny form; no poll | the page names client, agent, redirect **host**, `flow_id` and the exact approval command, keeps the deny form and polls `GET /mcp/oauth/authorize/poll?flow_id=…` every 2 s (`Cache-Control: no-store`): `202` pending, one `302` with the code when approved, `400 invalid_request` for unknown/consumed, `302 access_denied` for expired | the page cannot approve and cannot show a path, query or fragment of the redirect; the poll is the single issuance point, and it consumes the record before issuing so two polls cannot both succeed | `crates/symvault-mcp/src/oauth.rs` (`consent_page`, `poll`) |
 | 5 | Approval handoff (§5.12.3 step 5) | none | `POST /mcp/oauth/approval {flow_id, manifest_sha256, mac}`; JSON only, deny-unknown-keys, `mac = HMAC-SHA-256(K_gate, "oauth-approval-v1" ‖ flow_id ‖ manifest_sha256)`; the flow file is re-read and re-verified (the server may have restarted) and the resulting approval is an **in-memory** single-use entry with a 60-s TTL | the MAC proves the caller could read `K_gate`, which only a signed symvault process can; the prompt itself is enforced by `GrantApproved` inside the only binary family that can compute the MAC (the same trust base as §4.3) | `crates/symvault-mcp/src/oauth.rs` (`approval`), `crates/symvault-cli/src/oauth_approval.rs` |
@@ -58,12 +58,15 @@ route — TTY answer, browser field, API call — can express approval.
   `crates/symvault-cli/tests/s19_oauth_approval.rs`: T-O4 (exit 5), T-O7 (a
   TTY `y` persists a flow and authorizes nothing), T-O11 (a server restart
   between `/authorize` and the approval), T-O13 (redeem, mismatch, replay).
-* T-O9's trybuild case is implemented as the module boundary plus two
-  `compile_fail` doctests: `symvault_mcp::oauth` is private, so no external
-  caller can name `issue_code`, and `GrantApproved` has no other constructor.
-  This is a stronger closure than "cannot be called with another argument
-  type", and it is the mechanised negative case this crate can express without
-  adding a `trybuild` dependency (`cargo test --doc` runs it).
+* T-O9's trybuild case is implemented as the module boundary plus a
+  `compile_fail` doctest on the public `symvault_mcp::oauth_pending` module:
+  `symvault_mcp::oauth` is private and `GrantApproved` has no other
+  constructor, so an outside caller cannot name the route or build its
+  argument. This is a stronger closure than "cannot be called with another
+  argument type", and it is the mechanised negative case this crate can
+  express without adding a `trybuild` dependency (`cargo test --doc` collects
+  and passes it; the same case is documented on the type itself, whose doc
+  block is not collected because the module is private).
 * The real sheet (Touch ID, and the account-password fallback) is exercised
   only by an attended run in a GUI session: every automated approval here uses
   the scripted approver seam. The unattended assertion is the fail-closed one
