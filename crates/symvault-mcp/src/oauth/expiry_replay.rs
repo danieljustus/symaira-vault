@@ -87,25 +87,12 @@ fn assert_matches_go(id: &str, got: (u16, serde_json::Value, Vec<(&'static str, 
     assert_eq!(body, want, "{id}");
 }
 
-fn make_state(
-    directory: &std::path::Path,
-    consent: crate::http::OAuthConsentDecision,
-) -> OAuthState {
-    OAuthState::new(
-        directory.to_path_buf(),
-        "oauth".into(),
-        Box::new(move |_, _| match consent {
-            crate::http::OAuthConsentDecision::Approved => {
-                crate::http::OAuthConsentDecision::Approved
-            }
-            _ => crate::http::OAuthConsentDecision::Pending,
-        }),
+fn make_state(directory: &std::path::Path) -> OAuthState {
+    super::support::state_with_ttls(
+        directory,
+        std::time::Duration::from_secs(3600),
+        std::time::Duration::from_secs(24 * 3600),
     )
-    .with_token_ttls(crate::http::OAuthTokenTtls {
-        access_token_ttl: std::time::Duration::from_secs(3600),
-        refresh_token_ttl: std::time::Duration::from_secs(24 * 3600),
-    })
-    .unwrap()
 }
 
 fn register_at(state: &OAuthState, at: OffsetDateTime) -> String {
@@ -128,22 +115,19 @@ fn authorize_query(client_id: &str) -> String {
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
+/// Registers a client and runs the whole S19 grant: authorization page, the
+/// approval POST the CLI would send, and the poll that redeems it.
 fn issue_code(state: &OAuthState, at: OffsetDateTime) -> String {
     let client_id = register_at(state, at);
-    let OAuthResponse::Redirect(location) = authorize(state, &authorize_query(&client_id), at)
-    else {
-        panic!("approved request must redirect");
-    };
-    parse_form(location.split_once('?').unwrap().1)
-        .unwrap()
-        .remove("code")
-        .unwrap()
+    super::support::approve_and_redeem(state, &client_id, at)
 }
 
 fn exchange(state: &OAuthState, code: &str, at: OffsetDateTime) -> OAuthResponse {
     token(
         state,
-        &format!("grant_type=authorization_code&code={code}&code_verifier={VERIFIER}"),
+        &format!(
+            "grant_type=authorization_code&code={code}&code_verifier={VERIFIER}&redirect_uri={REDIRECT_URI}"
+        ),
         at,
     )
 }
@@ -167,10 +151,7 @@ fn authorization_code_expiry_matches_the_go_recording() {
         ("code-short-immediate", before),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let state = make_state(
-            directory.path(),
-            crate::http::OAuthConsentDecision::Approved,
-        );
+        let state = make_state(directory.path());
         let code = issue_code(&state, t0());
         assert_matches_go(id, http_body(exchange(&state, &code, t0() + offset)));
     }
@@ -182,10 +163,7 @@ fn authorization_code_expiry_matches_the_go_recording() {
         ),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let state = make_state(
-            directory.path(),
-            crate::http::OAuthConsentDecision::Approved,
-        );
+        let state = make_state(directory.path());
         let code = issue_code(&state, t0());
         assert_matches_go(id, http_body(exchange(&state, &code, t0() + offset)));
         let go = recorded(id);
@@ -242,10 +220,7 @@ fn parse(value: &serde_json::Value) -> OffsetDateTime {
 fn refresh_token_expiry_matches_the_go_recording() {
     // before: 400 ms refresh deadline observed 1 ms ahead of it.
     let directory = tempfile::tempdir().unwrap();
-    let state = make_state(
-        directory.path(),
-        crate::http::OAuthConsentDecision::Approved,
-    );
+    let state = make_state(directory.path());
     let (old, raw) = create_pair(
         directory.path(),
         Some(Duration::hours(1)),
@@ -311,7 +286,7 @@ fn refresh_token_expiry_matches_the_go_recording() {
 }
 
 fn state_for(directory: &std::path::Path) -> OAuthState {
-    make_state(directory, crate::http::OAuthConsentDecision::Approved)
+    make_state(directory)
 }
 
 /// ADR 0019: Go rejects a refresh once the access token has expired
@@ -431,7 +406,6 @@ fn assert_dcr(id: &str, got: serde_json::Value) {
 
 #[test]
 fn dcr_client_expiry_matches_the_go_recording() {
-    let browser = crate::http::OAuthConsentDecision::Pending;
     for (id, expires_at, ttl, at) in [
         (
             "dcr-persisted-expires-in-future",
@@ -459,7 +433,7 @@ fn dcr_client_expiry_matches_the_go_recording() {
         ),
     ] {
         let directory = tempfile::tempdir().unwrap();
-        let state = make_state(directory.path(), browser);
+        let state = make_state(directory.path());
         let client_id = register_at(&state, t0() - Duration::days(1));
         set_expiry(directory.path(), &client_id, expires_at, ttl);
         assert_dcr(
@@ -470,7 +444,7 @@ fn dcr_client_expiry_matches_the_go_recording() {
 
     // `ttl_seconds` is metadata: without `expires_at` the client never expires.
     let directory = tempfile::tempdir().unwrap();
-    let state = make_state(directory.path(), browser);
+    let state = make_state(directory.path());
     let client_id = register_at(&state, t0());
     let path = directory.path().join(token_registry::OAUTH_CLIENTS_FILE);
     let mut file: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

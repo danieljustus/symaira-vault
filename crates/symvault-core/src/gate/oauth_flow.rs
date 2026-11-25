@@ -503,6 +503,34 @@ impl OAuthPendingRecord {
         })
     }
 
+    /// Verifies the record's schema, flow id and MAC **without** the expiry
+    /// check.
+    ///
+    /// The denial and poll routes need the persisted redirect and `state` to
+    /// answer an expired flow with `access_denied` (design §5.12.3); they must
+    /// still authenticate the bytes before they trust either field, so this
+    /// check is the MAC half of [`Self::verify`] alone.
+    ///
+    /// # Errors
+    ///
+    /// [`GateError::OAuthFlowInvalid`] for a wrong schema, a flow id or MAC that
+    /// is not 64 hex characters, or a MAC that does not verify.
+    pub fn verify_mac(&self, key: &GateMacKey) -> Result<(), GateError> {
+        if self.schema != OAUTH_PENDING_SCHEMA || self.expires_at <= self.created_at {
+            return Err(GateError::OAuthFlowInvalid);
+        }
+        let envelope = self
+            .request
+            .envelope_bytes(&self.flow_id, self.created_at, self.expires_at);
+        let expected_tag = mac(key, &[OAUTH_PENDING_DOMAIN, envelope.as_slice()])
+            .ok_or(GateError::OAuthFlowInvalid)?;
+        let stored = unhex(&self.request_mac, HEX_SHA256_LEN).ok_or(GateError::OAuthFlowInvalid)?;
+        if !constant_time_eq(&stored, &expected_tag) {
+            return Err(GateError::OAuthFlowInvalid);
+        }
+        Ok(())
+    }
+
     /// The manifest the approval sheet must show and the handoff must bind.
     ///
     /// # Errors
