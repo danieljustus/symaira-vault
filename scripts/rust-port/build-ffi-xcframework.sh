@@ -21,6 +21,16 @@
 # `xcodebuild -create-xcframework` rejects (it only joins prebuilt libraries).
 #
 # Prints one `SIZE` line per slice and a `TOTAL` line (bytes), for ADR 0031.
+#
+# Two things are checked rather than assumed:
+#   * the three Rust targets must be installed (`rustup target add …`); a host
+#     without them exits 3 before a single object is compiled, so a missing
+#     toolchain can never be mistaken for a broken build. The release-symbol
+#     check of design §8.2 item 10 is then run on both iOS slices.
+#   * each slice's exported `symvault_*` set must equal
+#     testdata/ffi/release-symbols.txt exactly (18 symbols, ABI v2). The value
+#     of `symvault_ffi_abi_version()` is bound at runtime by the app's probe
+#     (T-I9) and is not readable from a static archive.
 set -euo pipefail
 
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -30,6 +40,30 @@ fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$repo_root"
+
+triples=(aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim)
+
+# 0. Preflight: every slice target must be installed. Reported as a separate
+#    exit status so "no iOS toolchain on this host" is not confused with a
+#    compile error.
+if command -v rustup >/dev/null 2>&1; then
+  installed="$(rustup target list --installed 2>/dev/null || true)"
+  missing=()
+  for triple in "${triples[@]}"; do
+    if ! printf '%s\n' "$installed" | grep -qx "$triple"; then
+      missing+=("$triple")
+    fi
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "build-ffi-xcframework: missing Rust target(s): ${missing[*]}" >&2
+    echo "  install with: rustup target add ${missing[*]}" >&2
+    echo "  (no slice was built; the XCFramework was not produced)" >&2
+    exit 3
+  fi
+else
+  echo "build-ffi-xcframework: rustup not found; cannot verify the slice targets" >&2
+  exit 3
+fi
 
 cargo_cmd="${CARGO:-cargo}"
 xcodebuild_cmd="${XCFRAMEWORK_XCODEBUILD:-xcodebuild}"
@@ -50,7 +84,6 @@ esac
 header_src="crates/symvault-ffi/swift/Sources/CSymvaultFFI/include/symvault_ffi.h"
 [ -f "$header_src" ] || { echo "missing header: $header_src" >&2; exit 2; }
 
-triples=(aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim)
 framework="$out_dir/SymvaultFFI.xcframework"
 headers="$out_dir/headers"
 slices="$out_dir/slices"
@@ -108,6 +141,50 @@ for dir in "$framework"/*/; do
 done
 printf 'TOTAL %-27s %12d bytes (sum of the %s libsymvault_ffi.a slices)\n' SymvaultFFI.xcframework "$total" "$count"
 du -sk "$framework" | awk '{ printf "DISK  SymvaultFFI.xcframework        %12d KiB on disk (du -sk)\n", $1 }'
+
+# 4b. Release-symbol check per iOS slice (design §8.2 item 10): the exported
+#     `symvault_*` set equals the contract, and no removed export and no
+#     test-double marker string is present.
+contract="$repo_root/testdata/ffi/release-symbols.txt"
+[ -f "$contract" ] || { echo "missing contract: $contract" >&2; exit 2; }
+host_triple="$(rustc -vV | awk '/^host: / { print $2 }')"
+nm_cmd="$(rustc --print sysroot)/lib/rustlib/$host_triple/bin/llvm-nm"
+[ -x "$nm_cmd" ] || nm_cmd="nm"
+
+symbol_check_failed=0
+check_slice_symbols() { # <slice id> <library>
+  local id="$1" lib="$2" found expected
+  found="$("$nm_cmd" -g "$lib" | awk '$2 ~ /^[TtDdBbSsRrGgCcWwVv]$/ { print $3 }' \
+    | sed 's/^_//' | grep -E '^symvault_' | sort -u || true)"
+  expected="$(grep -v '^[[:space:]]*#' "$contract" | sed '/^[[:space:]]*$/d' | sort -u)"
+  if [ "$found" != "$expected" ]; then
+    echo "SYMBOLS FAIL $id: exported set differs from $(basename "$contract")" >&2
+    diff <(printf '%s\n' "$expected") <(printf '%s\n' "$found") >&2 || true
+    symbol_check_failed=1
+    return 0
+  fi
+  local forbidden
+  for forbidden in symvault_decrypt_with_identity symvault_decrypt_with_passphrase \
+    symvault_open_vault_with_passphrase symvault_read_entry_json symvault_ffi_selftest_panic; do
+    if printf '%s\n' "$found" | grep -qx "$forbidden"; then
+      echo "SYMBOLS FAIL $id: forbidden export $forbidden is present" >&2
+      symbol_check_failed=1
+    fi
+  done
+  if strings -a "$lib" | grep -q 'approver-test-double-marker'; then
+    echo "SYMBOLS FAIL $id: the test-double marker string is in the slice" >&2
+    symbol_check_failed=1
+  fi
+  printf 'SYMBOLS %-27s %3d exports match ABI v2, no forbidden symbol\n' \
+    "$id" "$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
+}
+
+check_slice_symbols ios-arm64 "$framework/ios-arm64/libsymvault_ffi.a"
+check_slice_symbols ios-arm64-simulator "$framework/ios-arm64-simulator/libsymvault_ffi.a"
+if [ "$symbol_check_failed" != 0 ]; then
+  echo "build-ffi-xcframework: the shipped slice symbol set violates design §8.2 item 10" >&2
+  exit 1
+fi
 
 # 5. What an app actually pays: the .a above is a build input carrying every
 #    object of the dependency tree. Link a stub executable that keeps all

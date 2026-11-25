@@ -360,9 +360,10 @@ fn concurrent_calls_show_one_sheet_and_the_rest_are_busy() {
     };
     hold.open();
 
-    // 16 more calls while the sheet is open: every one is busy, none queues.
+    // T-I11: 200 calls in total. While the first sheet is open the other 199
+    // are `approval_busy` — none queues, none opens a second sheet.
     let mut contenders = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..199 {
         let fixture = Arc::clone(&fixture);
         let host = Arc::clone(&host);
         contenders.push(std::thread::spawn(move || {
@@ -379,7 +380,7 @@ fn concurrent_calls_show_one_sheet_and_the_rest_are_busy() {
             Ok(document) => panic!("a concurrent call released {document}"),
         }
     }
-    assert_eq!(busy, 16);
+    assert_eq!(busy, 199);
     hold.release();
     let first = first.join().expect("first").expect("granted");
     assert_eq!(first["value"], SECRET);
@@ -420,9 +421,17 @@ fn a_background_transition_during_the_prompt_drops_the_grant() {
             host.to_background();
         }
     }));
+    let started = Instant::now();
     let error = read(&host, &fixture, "password", FFI_APPROVAL_TIMEOUT).expect_err("backgrounded");
     assert_eq!(error.code().as_str(), "approval_denied");
     assert_eq!(error.reason(), "backgrounded");
+    // T-I12: the grant is dropped as soon as the transition is observed, not at
+    // the deadline.
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the denial arrived within one second ({:?})",
+        started.elapsed()
+    );
 }
 
 #[test]

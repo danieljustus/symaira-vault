@@ -1,4 +1,4 @@
-.PHONY: keyring-key-fixtures-check biometric-fixtures-check biometric-differential all build install test test-fast test-coverage test-coverage-html test-core test-vault test-config test-crypto cover clean lint fmt fmt-check completions manpages release-manpages release-contract release-contract-selftest rust-cli manpages-differential port-fixtures-check core-fixtures-check quota-fixtures-check policy-fixtures-check store-metadata-fixtures-check rust-007-fixtures-check rust-007-differential config-session-differential sync-io-differential git-io-differential pairing-fixtures-check pairing-differential crypto-differential port-contract store-differential audit-fixtures-check audit-differential rust-build rust-check rust-lint rust-test rust-miri rust-features rust-coverage rust-security rust-fuzz-lock rust-fuzz-lock-sync rust-fuzz-smoke rust-fuzz rust-gates rust-gates-core help docs-check ffi-fixtures-check ffi-differential ffi-xcframework ffi-ios-simulator-test deps
+.PHONY: ffi-release-symbols ios-shim-check keyring-key-fixtures-check biometric-fixtures-check biometric-differential all build install test test-fast test-coverage test-coverage-html test-core test-vault test-config test-crypto cover clean lint fmt fmt-check completions manpages release-manpages release-contract release-contract-selftest rust-cli manpages-differential port-fixtures-check core-fixtures-check quota-fixtures-check policy-fixtures-check store-metadata-fixtures-check rust-007-fixtures-check rust-007-differential config-session-differential sync-io-differential git-io-differential pairing-fixtures-check pairing-differential crypto-differential port-contract store-differential audit-fixtures-check audit-differential rust-build rust-check rust-lint rust-test rust-miri rust-features rust-coverage rust-security rust-fuzz-lock rust-fuzz-lock-sync rust-fuzz-smoke rust-fuzz rust-gates rust-gates-core help docs-check ffi-fixtures-check ffi-differential ffi-xcframework ffi-ios-simulator-test deps
 
 # Variables
 BINARY_NAME := symvault
@@ -737,6 +737,20 @@ ffi-differential: ffi-fixtures-check
 ffi-xcframework:
 	CARGO="$(CARGO)" CARGO_TARGET_DIR="$(FFI_TARGET_ABS)" \
 		scripts/rust-port/build-ffi-xcframework.sh
+
+# ABI v2 release probe (design §8.2 items 4 and 8): build the staticlib in
+# release, then require the exported `symvault_*` set to equal
+# testdata/ffi/release-symbols.txt (18 symbols) with no removed export and no
+# test-double marker string. Same check the XCFramework script runs per slice.
+ffi-release-symbols:
+	$(CARGO) build --release --locked -p symvault-ffi --target-dir "$(FFI_TARGET_ABS)"
+	python3 scripts/rust-port/ffi-symbols-check.py --no-build --target-dir "$(FFI_TARGET_ABS)"
+
+# Type-check the iOS presence shim on a non-iOS host (design §7.5.2a). It
+# compiles the same module for the macOS target; framework link attributes stay
+# iOS-only, so nothing links UIKit. Not a substitute for an iOS build.
+ios-shim-check:
+	$(CARGO) check -p symvault-platform --features ios-shim-check --target-dir "$(FFI_TARGET_ABS)"
 
 # FFI-001 iOS: replay the recorded fixture through the Swift package on an iOS
 # Simulator (xcodebuild test) against the XCFramework's simulator slice. Needs a
