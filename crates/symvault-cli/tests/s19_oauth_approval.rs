@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use symvault_core::gate::{FlowId, GateMacKey, OAuthPendingRecord, handoff_mac};
+use symvault_core::gate::{FlowId, GateMacKey, OAuthPendingRecord, OsPresence, handoff_mac};
 
 const PASSPHRASE: &str = "s19-oauth-acceptance-passphrase";
 const REDIRECT: &str = "http://localhost/callback";
@@ -332,6 +332,17 @@ fn poll(http: &reqwest::blocking::Client, port: u16, flow_id: &str) -> reqwest::
 
 /// The handoff a granted approval posts, computed from the record on disk.
 fn post_approval(vault: &Vault, port: u16, flow_id: &str) -> reqwest::blocking::Response {
+    post_approval_as(vault, port, flow_id, OsPresence::TouchId)
+}
+
+/// The handoff as a given method claims it: the server must refuse anything the
+/// OS dialog cannot produce (S19-C1).
+fn post_approval_as(
+    vault: &Vault,
+    port: u16,
+    flow_id: &str,
+    method: OsPresence,
+) -> reqwest::blocking::Response {
     let bytes = fs::read(vault.flow_path(flow_id)).expect("record");
     let record = OAuthPendingRecord::from_json(&bytes).expect("record parses");
     let flow = FlowId::parse(flow_id).expect("flow id");
@@ -339,13 +350,18 @@ fn post_approval(vault: &Vault, port: u16, flow_id: &str) -> reqwest::blocking::
         .verify(&Vault::gate_key(), record.created_at(), Some(&flow))
         .expect("record verifies");
     let digest = verified.manifest_digest().as_hex();
-    let mac = handoff_mac(&Vault::gate_key(), flow_id, &digest).expect("mac");
+    let mac = handoff_mac(&Vault::gate_key(), flow_id, &digest, method).expect("mac");
     client()
         .post(format!("https://127.0.0.1:{port}/mcp/oauth/approval"))
         .header("Content-Type", "application/json")
         .body(
-            serde_json::json!({"flow_id": flow_id, "manifest_sha256": digest, "mac": mac})
-                .to_string(),
+            serde_json::json!({
+                "flow_id": flow_id,
+                "manifest_sha256": digest,
+                "method": method.as_str(),
+                "mac": mac,
+            })
+            .to_string(),
         )
         .send()
         .expect("approval post")
@@ -460,6 +476,64 @@ fn the_flow_survives_a_restart_and_needs_the_handoff_before_any_code() {
         serde_json::from_str(&response.text().expect("token body")).expect("json");
     assert!(body["access_token"].as_str().is_some());
     assert!(body["refresh_token"].as_str().is_some());
+}
+
+/// S19-C1 at the wire: an approval post that names a method the OS dialog
+/// cannot produce (`passphrase_tty`, a gate-off `none`) approves nothing — 403
+/// `approval_unavailable`, the flow stays pending, no code exists — and a real
+/// OS-dialog handoff still works afterwards.
+#[test]
+fn an_approval_post_naming_a_non_os_method_issues_nothing() {
+    let vault = Vault::init();
+    let http = client();
+    let server = Server::start(&vault, false);
+    let client_id = register(&http, server.port);
+    let flow_id = authorize(&http, server.port, &client_id, "state-1");
+
+    let bytes = fs::read(vault.flow_path(&flow_id)).expect("record");
+    let record = OAuthPendingRecord::from_json(&bytes).expect("record");
+    let digest = record.manifest().expect("manifest").digest().as_hex();
+    // An honestly computed MAC is not enough: the method is inside it, and the
+    // server refuses the two methods a grant can never come from.
+    let mac = handoff_mac(&Vault::gate_key(), &flow_id, &digest, OsPresence::TouchId).expect("mac");
+    for method in ["passphrase_tty", "none"] {
+        let response = http
+            .post(format!(
+                "https://127.0.0.1:{}/mcp/oauth/approval",
+                server.port
+            ))
+            .header("Content-Type", "application/json")
+            .body(
+                serde_json::json!({
+                    "flow_id": flow_id,
+                    "manifest_sha256": digest,
+                    "method": method,
+                    "mac": mac,
+                })
+                .to_string(),
+            )
+            .send()
+            .expect("approval post");
+        assert_eq!(response.status().as_u16(), 403, "{method}");
+        let body: serde_json::Value =
+            serde_json::from_str(&response.text().expect("body")).expect("json");
+        assert_eq!(body["error"], "approval_unavailable", "{method}");
+        assert_eq!(
+            poll(&http, server.port, &flow_id).status().as_u16(),
+            202,
+            "{method}: the flow stays pending"
+        );
+        assert!(vault.flow_path(&flow_id).is_file(), "{method}");
+    }
+
+    // The OS-dialog handoff is still the one that approves.
+    assert_eq!(
+        post_approval(&vault, server.port, &flow_id)
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(poll(&http, server.port, &flow_id).status().as_u16(), 302);
 }
 
 /// T-O7: answering `y` at the real TTY prompt authorizes nothing — the flow is

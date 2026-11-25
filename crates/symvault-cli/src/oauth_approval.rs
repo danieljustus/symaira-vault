@@ -28,8 +28,8 @@ use std::time::Duration;
 
 use symvault_core::error::ExitCode;
 use symvault_core::gate::{
-    ApprovalMethod, FlowId, GateError, GateMacKey, ManifestSource, OAUTH_SUBJECT,
-    OAuthPendingRecord, OAuthRequest, VerifiedFlow, commit_check, handoff_mac,
+    FlowId, GateError, GateMacKey, ManifestSource, OAUTH_SUBJECT, OAuthPendingRecord, OAuthRequest,
+    OsPresence, VerifiedFlow, commit_check, handoff_mac,
 };
 use symvault_core::session::{Keyring, SessionError};
 use time::OffsetDateTime;
@@ -83,16 +83,14 @@ pub(crate) struct ApprovalSummary {
     pub(crate) client_id: String,
     pub(crate) agent_name: String,
     pub(crate) manifest_sha256: String,
-    pub(crate) method: ApprovalMethod,
+    pub(crate) method: OsPresence,
 }
 
 impl ApprovalSummary {
+    /// The dialog as the wire and `--json` spell it. There is no third answer:
+    /// the approval cannot be a passphrase or a gate-off `none` (S19-C1).
     fn method_name(&self) -> &'static str {
-        if self.method.is_weaker() {
-            "device_password"
-        } else {
-            "touch_id"
-        }
+        self.method.as_str()
     }
 }
 
@@ -213,7 +211,9 @@ pub(crate) fn approve_flow(
         return Err(ApprovalError::Request(refusal.reason()));
     }
 
-    // (4) The OS sheet, over the manifest the record's bytes produce.
+    // (4) The OS sheet, over the manifest the record's bytes produce. The gate
+    // here is presence-only: `security.value_approval: off` and the Linux
+    // passphrase method cannot approve a grant (S19-C1).
     let manifest = verified.manifest().clone();
     let line = prompt_line(record.request());
     let spec = crate::value_gate::PromptSpec::new().reason(&line);
@@ -222,7 +222,7 @@ pub(crate) fn approve_flow(
         flow_id: flow,
         key: deps.key,
     };
-    let approved = match deps.gate.authorize(&manifest, &mut source, &spec) {
+    let (approved, presence) = match deps.gate.authorize(&manifest, &mut source, &spec) {
         Ok(approved) => approved,
         Err(GateError::OAuthFlowChanged) => {
             // The bytes changed while the sheet was up: the post-prompt re-hash
@@ -244,11 +244,13 @@ pub(crate) fn approve_flow(
         return Err(ApprovalError::Gate(refusal));
     }
 
-    // (6) The handoff: the digest the person approved, under `K_gate`.
+    // (6) The handoff: the digest the person approved and the dialog they
+    // answered, under `K_gate`.
     let digest = manifest.digest().as_hex();
-    let mac = handoff_mac(deps.key, flow.as_str(), &digest).map_err(ApprovalError::Gate)?;
+    let mac =
+        handoff_mac(deps.key, flow.as_str(), &digest, presence).map_err(ApprovalError::Gate)?;
     deps.poster
-        .post(flow.as_str(), &digest, &mac)
+        .post(flow.as_str(), &digest, presence, &mac)
         .map_err(ApprovalError::Transport)?;
 
     Ok(ApprovalSummary {
@@ -256,7 +258,7 @@ pub(crate) fn approve_flow(
         client_id: record.request().client_id().to_owned(),
         agent_name: record.request().agent_name().to_owned(),
         manifest_sha256: digest,
-        method: approved.method(),
+        method: presence,
     })
 }
 
@@ -336,7 +338,7 @@ pub(crate) fn run(vault: &Path, flow: &str, json: bool) -> std::process::ExitCod
         let flow =
             FlowId::parse(flow).map_err(|_| ApprovalError::Gate(GateError::OAuthFlowInvalid))?;
         let key = gate_mac_key(vault).map_err(ApprovalError::Storage)?;
-        let gate = crate::value_gate::ManifestApproval::new(vault);
+        let gate = crate::value_gate::PresenceApproval::new(vault);
         let poster = match RuntimePortPoster::for_vault(vault) {
             Ok(poster) => poster,
             Err(message) => return Err(ApprovalError::Transport(message)),
@@ -404,10 +406,17 @@ impl RuntimePortPoster {
 }
 
 impl HandoffPoster for RuntimePortPoster {
-    fn post(&self, flow_id: &str, manifest_sha256: &str, mac: &str) -> Result<(), String> {
+    fn post(
+        &self,
+        flow_id: &str,
+        manifest_sha256: &str,
+        presence: OsPresence,
+        mac: &str,
+    ) -> Result<(), String> {
         let body = serde_json::json!({
             "flow_id": flow_id,
             "manifest_sha256": manifest_sha256,
+            "method": presence.as_str(),
             "mac": mac,
         })
         .to_string();
@@ -506,24 +515,28 @@ fn runtime_certificate(vault: &Path) -> Option<PathBuf> {
 
 /// The seams of one approval (design §5.12.3 steps 3–5).
 pub(crate) mod deps {
-    use symvault_core::gate::GateMacKey;
-
-    use crate::value_gate::ManifestApproval;
+    use symvault_core::gate::{GateMacKey, OsPresence};
 
     /// The poster that carries an approval to the serving process.
     pub(crate) trait HandoffPoster {
-        /// Posts `{flow_id, manifest_sha256, mac}` and returns the server's
-        /// answer.
+        /// Posts `{flow_id, manifest_sha256, method, mac}` and returns the
+        /// server's answer.
         ///
         /// # Errors
         ///
         /// A message naming the server's refusal or the transport failure.
-        fn post(&self, flow_id: &str, manifest_sha256: &str, mac: &str) -> Result<(), String>;
+        fn post(
+            &self,
+            flow_id: &str,
+            manifest_sha256: &str,
+            presence: OsPresence,
+            mac: &str,
+        ) -> Result<(), String>;
     }
 
     /// One approval's injected pieces.
     pub(crate) struct ApprovalDeps<'a> {
-        pub(crate) gate: &'a ManifestApproval,
+        pub(crate) gate: &'a crate::value_gate::PresenceApproval,
         pub(crate) key: &'a GateMacKey,
         pub(crate) poster: &'a dyn HandoffPoster,
     }

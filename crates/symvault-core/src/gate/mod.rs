@@ -60,7 +60,7 @@ pub use manifests::{
 pub use oauth_flow::{
     CODE_CHALLENGE_METHOD, CodeChallengeMethod, FLOW_ID_HEX_LEN, FlowId, GateMacKey,
     OAUTH_APPROVAL_DOMAIN, OAUTH_PENDING_DOMAIN, OAUTH_PENDING_SCHEMA, OAuthPendingRecord,
-    OAuthRequest, VerifiedFlow, VerifiedGrantHandoff, handoff_mac,
+    OAuthRequest, OsPresence, VerifiedFlow, VerifiedGrantHandoff, handoff_mac,
 };
 pub use operation::{
     ApprovalMethod, ApprovalOutcome, AuditStage, GateOperation, REQUEST_ID_HEX_LEN, RequestId,

@@ -2,7 +2,8 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, sync::Mutex};
 
 use serde::Deserialize;
 use symvault_core::gate::{
-    FlowId, GateError, GateMacKey, OAuthPendingRecord, OAuthRequest, VerifiedGrantHandoff,
+    FlowId, GateError, GateMacKey, OAuthPendingRecord, OAuthRequest, OsPresence,
+    VerifiedGrantHandoff,
 };
 use symvault_store::token_registry::{self, NewToken};
 use time::{Duration, OffsetDateTime};
@@ -315,14 +316,13 @@ fn authorize_request(
 ///
 /// Built only from a [`VerifiedGrantHandoff`] — which only
 /// `VerifiedFlow::accept_handoff` produces, after the record MAC, the approved
-/// manifest digest and the posted `K_gate` MAC all verified — together with the
-/// record the serving process re-read. There is no boolean constructor, no
-/// serialisation and no public accessor that yields this type, so a route that
-/// would issue a code without an approval cannot be written.
-///
-/// The negative case is the module boundary itself: `symvault_mcp::oauth` is
-/// private, so no caller outside this crate can name either the route or the
-/// type.
+/// manifest digest, the **OS-dialog method** and the posted `K_gate` MAC all
+/// verified — together with the record the serving process re-read. There is no
+/// boolean constructor, no serialisation and no public accessor that yields this
+/// type, so a route that would issue a code without an approval cannot be
+/// written. S19-C1: the method it carries can only be `touch_id` or
+/// `device_password`, so a gate-off `none` or a `passphrase_tty` answer can
+/// never reach `issue_code`.
 ///
 /// ```compile_fail
 /// use symvault_mcp::oauth::GrantApproved;
@@ -331,6 +331,7 @@ fn authorize_request(
 pub(super) struct GrantApproved {
     flow_id: FlowId,
     request: OAuthRequest,
+    presence: OsPresence,
 }
 
 impl GrantApproved {
@@ -348,6 +349,7 @@ impl GrantApproved {
         Ok(Self {
             flow_id: handoff.flow_id().clone(),
             request: record.request().clone(),
+            presence: handoff.presence(),
         })
     }
 
@@ -359,6 +361,12 @@ impl GrantApproved {
     /// The flow this code consumes.
     fn flow_id(&self) -> &FlowId {
         &self.flow_id
+    }
+
+    /// The OS dialog the person answered (never `none`, never a passphrase).
+    #[allow(dead_code)] // read by the audit-facing tests and the next slice
+    fn presence(&self) -> OsPresence {
+        self.presence
     }
 }
 
@@ -525,6 +533,9 @@ fn poll(state: &OAuthState, query: &str, now: OffsetDateTime) -> OAuthResponse {
 struct ApprovalPost {
     flow_id: String,
     manifest_sha256: String,
+    /// The OS dialog the person answered (`touch_id` / `device_password`).
+    /// Required: a handoff that does not name a dialog approves nothing.
+    method: String,
     mac: String,
 }
 
@@ -543,6 +554,13 @@ fn approval(
     let Ok(flow_id) = FlowId::parse(&post.flow_id) else {
         return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
     };
+    // S19-C1: an OAuth grant is an OS presence dialog and nothing else. A
+    // handoff naming `none` (a gate-off vault) or `passphrase_tty` (the Linux
+    // direct-CLI method) approves nothing and leaves the flow pending, so the
+    // person can approve it at a Mac that can show the sheet.
+    let Some(presence) = OsPresence::parse(&post.method) else {
+        return OAuthResponse::Http(error(403, "approval_unavailable"));
+    };
     let Some(key) = state.gate_key.as_deref() else {
         return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
     };
@@ -553,22 +571,27 @@ fn approval(
             return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
         }
     };
-    let handoff =
-        match verified.accept_handoff(key, &post.flow_id, &post.manifest_sha256, &post.mac) {
-            Ok(handoff) => handoff,
-            Err(GateError::OAuthFlowChanged) => {
-                // The CLI approved a digest these bytes do not have: the flow is
-                // consumed and will never issue.
-                let _ = remove_record(&state.root, &flow_id);
-                return OAuthResponse::Http(error(409, "oauth_flow_changed"));
-            }
-            Err(_) => {
-                // A POST MAC that does not verify approves nothing; the flow stays
-                // pending so the person can run the approval again (nothing was
-                // granted and no poll can issue without an approval entry).
-                return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
-            }
-        };
+    let handoff = match verified.accept_handoff(
+        key,
+        &post.flow_id,
+        &post.manifest_sha256,
+        presence,
+        &post.mac,
+    ) {
+        Ok(handoff) => handoff,
+        Err(GateError::OAuthFlowChanged) => {
+            // The CLI approved a digest these bytes do not have: the flow is
+            // consumed and will never issue.
+            let _ = remove_record(&state.root, &flow_id);
+            return OAuthResponse::Http(error(409, "oauth_flow_changed"));
+        }
+        Err(_) => {
+            // A POST MAC that does not verify approves nothing; the flow stays
+            // pending so the person can run the approval again (nothing was
+            // granted and no poll can issue without an approval entry).
+            return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
+        }
+    };
     state.purge_approvals(now);
     let Ok(mut approvals) = state.approvals.lock() else {
         return OAuthResponse::Http(error(500, "server_error"));
@@ -1109,7 +1132,7 @@ mod support {
 
     use std::sync::Arc;
 
-    use symvault_core::gate::{FlowId, GateMacKey, handoff_mac};
+    use symvault_core::gate::{FlowId, GateMacKey, OsPresence, handoff_mac};
     use time::OffsetDateTime;
 
     use super::{
@@ -1198,10 +1221,12 @@ mod support {
         let (_, verified) =
             read_verified(&state.root, &flow, &key, unix_seconds(at)).expect("verified");
         let digest = verified.manifest_digest().as_hex();
-        let mac = handoff_mac(&key, flow.as_str(), &digest).expect("mac");
+        let method = OsPresence::TouchId;
+        let mac = handoff_mac(&key, flow.as_str(), &digest, method).expect("mac");
         let body = serde_json::json!({
             "flow_id": flow.as_str(),
             "manifest_sha256": digest,
+            "method": method.as_str(),
             "mac": mac,
         })
         .to_string();
@@ -1641,6 +1666,7 @@ mod tests {
             let body = serde_json::json!({
                 "flow_id": flow_id.clone(),
                 "manifest_sha256": digest,
+                "method": "touch_id",
                 "mac": mac,
             })
             .to_string();

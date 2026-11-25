@@ -22,10 +22,10 @@ use symvault_core::gate::{
     AccessGrant, ApprovalAvailability, ApprovalDecision, ApprovalMethod, ConfigChange,
     EffectiveGate, ErrorJson, FlowId, GateApprover, GateAudit, GateAuditRow, GateError, GateMacKey,
     GateOperation, GatePlatform, GateRequest, GrantSubject, Manifest, ManifestDigest,
-    ManifestSource, MemoryApprovalState, OAuthGrant, OAuthPendingRecord, OAuthRequest, PromptText,
-    Requester, SealCheck, TemplateSource, ValueGate, VerifiedGrantHandoff, access_grant,
-    auth_change, commit_check, config_downgrade, handoff_mac, hardening_purge, oauth_grant,
-    template_render,
+    ManifestSource, MemoryApprovalState, OAuthGrant, OAuthPendingRecord, OAuthRequest, OsPresence,
+    PromptText, Requester, SealCheck, TemplateSource, ValueGate, VerifiedGrantHandoff,
+    access_grant, auth_change, commit_check, config_downgrade, handoff_mac, hardening_purge,
+    oauth_grant, template_render,
 };
 
 const NOW_UNIX: u64 = 1_700_000_000;
@@ -348,13 +348,14 @@ fn the_only_server_side_proof_is_the_verified_handoff() {
     let verified = record.verify(&key, NOW_UNIX, None).expect("verified");
     let digest = verified.manifest_digest().as_hex();
     let flow = record.flow_id().as_str().to_owned();
-    let mac = handoff_mac(&key, &flow, &digest).expect("mac");
+    let mac = handoff_mac(&key, &flow, &digest, OsPresence::TouchId).expect("mac");
 
     let handoff = verified
-        .accept_handoff(&key, &flow, &digest, &mac)
+        .accept_handoff(&key, &flow, &digest, OsPresence::TouchId, &mac)
         .expect("handoff");
     assert_eq!(handoff.flow_id().as_str(), flow);
     assert_eq!(handoff.manifest(), verified.manifest_digest());
+    assert_eq!(handoff.presence(), OsPresence::TouchId);
 
     // The type has no public constructor: the two compile_fail doctests on it
     // are the negative case; this asserts the exported name the call site uses.

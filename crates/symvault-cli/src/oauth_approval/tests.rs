@@ -14,7 +14,7 @@ use symvault_core::config::{ApprovalFallback, ValueApproval};
 use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalMethod, EffectiveGate, FlowId, GateApprover,
     GateError, GateMacKey, GatePlatform, MemoryApprovalState, OAuthPendingRecord, OAuthRequest,
-    PromptText, RefusalClass, SealCheck, ValueGate, VerifiedFlow, handoff_mac,
+    OsPresence, PromptText, RefusalClass, SealCheck, ValueGate, VerifiedFlow, handoff_mac,
 };
 use symvault_core::session::{Keyring, MemoryKeyring, SessionError};
 use symvault_store::token_registry;
@@ -172,38 +172,54 @@ impl GateApprover for Scripted {
 /// The poster seam: records what the command handed off, or fails.
 #[derive(Default)]
 struct Recorder {
-    posted: Mutex<Vec<(String, String, String)>>,
+    posted: Mutex<Vec<(String, String, OsPresence, String)>>,
     failure: Option<String>,
 }
 
 impl HandoffPoster for Recorder {
-    fn post(&self, flow_id: &str, manifest_sha256: &str, mac: &str) -> Result<(), String> {
+    fn post(
+        &self,
+        flow_id: &str,
+        manifest_sha256: &str,
+        presence: OsPresence,
+        mac: &str,
+    ) -> Result<(), String> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone());
         }
         self.posted.lock().expect("mutex").push((
             flow_id.to_owned(),
             manifest_sha256.to_owned(),
+            presence,
             mac.to_owned(),
         ));
         Ok(())
     }
 }
 
-fn gate(vault: &Path, approver: Arc<Scripted>) -> crate::value_gate::ManifestApproval {
-    let policy = EffectiveGate::resolve(
+/// The production policy for a grant: `required`, with the password fallback.
+fn required_policy() -> EffectiveGate {
+    EffectiveGate::resolve(
         Some(ValueApproval::Required),
         Some(ApprovalFallback::DevicePassword),
         GatePlatform::MacOs,
         SealCheck::Unavailable,
-    );
+    )
+}
+
+/// A presence-only approval over a scripted dialog, under `policy`.
+fn gate_with_policy(
+    vault: &Path,
+    approver: Arc<Scripted>,
+    policy: EffectiveGate,
+) -> crate::value_gate::PresenceApproval {
     let gate = ValueGate::new(
         policy,
         approver,
         Arc::new(crate::value_gate::AuditSink::new(vault)),
         Arc::new(MemoryApprovalState::new()),
     );
-    crate::value_gate::ManifestApproval::with_gate(gate)
+    crate::value_gate::PresenceApproval::with_gate(gate)
 }
 
 fn approve(
@@ -211,7 +227,16 @@ fn approve(
     approver: Arc<Scripted>,
     poster: &Recorder,
 ) -> Result<super::ApprovalSummary, ApprovalError> {
-    let gate = gate(flow.root(), approver);
+    approve_with(flow, approver, poster, required_policy())
+}
+
+fn approve_with(
+    flow: &Flow,
+    approver: Arc<Scripted>,
+    poster: &Recorder,
+    policy: EffectiveGate,
+) -> Result<super::ApprovalSummary, ApprovalError> {
+    let gate = gate_with_policy(flow.root(), approver, policy);
     let key = key();
     let deps = ApprovalDeps {
         gate: &gate,
@@ -247,13 +272,14 @@ fn the_approval_prompts_once_and_posts_the_approved_digest_under_the_gate_mac() 
     assert_eq!(summary.method_name(), "touch_id");
     let posted = poster.posted.lock().unwrap().clone();
     assert_eq!(posted.len(), 1);
-    let (flow_id, digest, mac) = &posted[0];
+    let (flow_id, digest, presence, mac) = &posted[0];
     assert_eq!(flow_id, flow.flow_id.as_str());
     assert_eq!(digest, &summary.manifest_sha256);
+    assert_eq!(*presence, OsPresence::TouchId);
     assert_eq!(
         mac,
-        &handoff_mac(&key(), flow.flow_id.as_str(), digest).expect("mac"),
-        "the handoff MAC is HMAC-SHA-256(K_gate, \"oauth-approval-v1\" || flow_id || digest)"
+        &handoff_mac(&key(), flow.flow_id.as_str(), digest, *presence).expect("mac"),
+        "the handoff MAC is HMAC-SHA-256(K_gate, \"oauth-approval-v1\" || flow_id || digest || method)"
     );
     // The manifest digest is the record's, not a caller's.
     let bytes =
@@ -533,6 +559,88 @@ fn the_summary_labels_the_weaker_method() {
     let poster = Recorder::default();
     let summary = approve(&flow, approver, &poster).expect("approved");
     assert_eq!(summary.method_name(), "device_password");
+}
+
+/// S19-C1: a gate-off vault is not an approved grant.
+///
+/// The generic gate hands back `ApprovalMethod::None` for `value_approval: off`
+/// without prompting; a presence-only approval refuses that capability even
+/// when the injected approver "granted" something, and nothing is handed off.
+#[test]
+fn a_gate_off_vault_never_approves_a_grant() {
+    assert_required();
+    let flow = Flow::new();
+    let approver = Arc::new(Scripted::new(ApprovalDecision::Granted(
+        ApprovalMethod::TouchId,
+    )));
+    let poster = Recorder::default();
+    let off = EffectiveGate::resolve(
+        Some(ValueApproval::Off),
+        None,
+        GatePlatform::MacOs,
+        SealCheck::Unavailable,
+    );
+    assert!(!off.requires_approval(), "fixture: the vault's gate is off");
+    let error = approve_with(&flow, Arc::clone(&approver), &poster, off)
+        .expect_err("a gate-off vault cannot approve a grant");
+    match error {
+        ApprovalError::Gate(actual) => {
+            assert_eq!(actual, GateError::ApprovalUnavailable);
+            assert_eq!(actual.reason(), "approval_unavailable");
+            assert_eq!(actual.exit_status(), 5);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        approver.calls(),
+        0,
+        "the gate-off early return must not even prompt"
+    );
+    assert!(poster.posted.lock().unwrap().is_empty(), "no handoff");
+    assert!(flow.path().exists(), "the flow stays pending");
+}
+
+/// S19-C1: the Linux `passphrase_tty` method cannot approve a grant, even on a
+/// `required` gate.
+#[test]
+fn a_passphrase_approval_never_approves_a_grant() {
+    assert_required();
+    let flow = Flow::new();
+    let approver = Arc::new(Scripted::new(ApprovalDecision::Granted(
+        ApprovalMethod::PassphraseTty,
+    )));
+    let poster = Recorder::default();
+    let error = approve(&flow, Arc::clone(&approver), &poster).expect_err("passphrase");
+    match error {
+        ApprovalError::Gate(actual) => {
+            assert_eq!(actual, GateError::ApprovalUnavailable);
+            assert_eq!(actual.exit_status(), 5);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(approver.calls(), 1, "the prompt happened and was refused");
+    assert!(poster.posted.lock().unwrap().is_empty(), "no handoff");
+    assert!(flow.path().exists(), "the flow stays pending");
+}
+
+/// S19-C1: an OS-dialog method is the only accepted answer, and the handoff
+/// carries it.
+#[test]
+fn an_os_dialog_method_issues_the_handoff() {
+    assert_required();
+    for (decision, expected) in [
+        (ApprovalMethod::TouchId, OsPresence::TouchId),
+        (ApprovalMethod::DevicePassword, OsPresence::DevicePassword),
+    ] {
+        let flow = Flow::new();
+        let approver = Arc::new(Scripted::new(ApprovalDecision::Granted(decision)));
+        let poster = Recorder::default();
+        let summary = approve(&flow, Arc::clone(&approver), &poster).expect("approved");
+        assert_eq!(summary.method, expected);
+        let posted = poster.posted.lock().unwrap().clone();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].2, expected, "the dialog travels in the handoff");
+    }
 }
 
 /// The gate key is created once, is 32 bytes, and is keyed by the canonical

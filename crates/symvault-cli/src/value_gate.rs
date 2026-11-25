@@ -26,13 +26,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use symvault_core::config::Config;
+use symvault_core::config::{ApprovalFallback, Config, ValueApproval as ValueApprovalSetting};
 pub use symvault_core::gate::GrantSubject;
 use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalStateStore, ApprovedCall, EffectiveGate,
     GateApprover, GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform, GateRequest,
-    LimiterState, Manifest, ManifestSource, PromptText, RefusalClass, SealCheck, SubjectKind,
-    ValueGate,
+    LimiterState, Manifest, ManifestSource, OsPresence, PromptText, RefusalClass, SealCheck,
+    SubjectKind, ValueGate,
 };
 use symvault_crypto::Identity;
 use symvault_store::Store;
@@ -587,8 +587,18 @@ pub fn build_gate(vault: &Path) -> ValueGate {
 /// The one construction shared by every gate path: the vault's resolved state,
 /// the approver, the fail-closed audit sink and the limiter file.
 fn assemble_gate(vault: &Path, approver: Arc<dyn GateApprover>) -> ValueGate {
+    assemble_gate_with(vault, effective_gate(vault), approver)
+}
+
+/// [`assemble_gate`] over an explicit policy, for the paths whose policy is not
+/// the vault's `security.value_approval` (the OAuth grant, S19-C1).
+fn assemble_gate_with(
+    vault: &Path,
+    policy: EffectiveGate,
+    approver: Arc<dyn GateApprover>,
+) -> ValueGate {
     ValueGate::new(
-        effective_gate(vault),
+        policy,
         approver,
         Arc::new(AuditSink::new(vault)),
         Arc::new(LimiterFile::new(vault)),
@@ -1168,14 +1178,6 @@ impl ManifestApproval {
         }
     }
 
-    /// The same seam over an injected gate: tests drive a scripted approver and
-    /// keep the login keychain and the system sheet out of the run.
-    #[cfg(test)]
-    #[must_use]
-    pub fn with_gate(gate: ValueGate) -> Self {
-        Self { gate }
-    }
-
     /// Asks for the approval the manifest describes.
     ///
     /// # Errors
@@ -1187,21 +1189,7 @@ impl ManifestApproval {
         source: &mut dyn ManifestSource,
         prompt: &PromptSpec<'_>,
     ) -> Result<ApprovedCall, GateError> {
-        if manifest.is_empty() {
-            return Err(GateError::InvalidManifest);
-        }
-        let requester = symvault_platform::requester::parent_requester().requester();
-        let mut request = GateRequest::new(manifest.operation(), manifest, &requester, source);
-        if let Some(path) = prompt.path {
-            request = request.path(path);
-        }
-        if let Some(reason) = prompt.reason {
-            request = request.reason(reason);
-        }
-        for note in &prompt.notes {
-            request = request.note(note);
-        }
-        self.gate.require(request)
+        require_manifest(&self.gate, manifest, source, prompt)
     }
 
     /// Appends the fail-closed `released` row.
@@ -1212,6 +1200,134 @@ impl ManifestApproval {
     pub fn released(&self, call: &ApprovedCall) -> Result<(), GateError> {
         self.gate.release(call)
     }
+}
+
+/// The approval an OAuth grant always requires: the OS sheet, whatever the
+/// vault's `security.value_approval` says (design §5.12.2 step 3, D13, S19-C1).
+///
+/// The generic gate answers a gate-off vault with `ApprovalMethod::None` and
+/// lets the Linux `passphrase_tty` method approve a `required` one; neither is
+/// a grant approval. This seam closes that in three places at once:
+///
+/// 1. the policy is resolved `required` with the `device_password` fallback,
+///    never the vault's configured state (`new`), so the gate-off early return
+///    cannot fire;
+/// 2. the approver can only be the macOS OS dialog: Linux, any other platform,
+///    a non-`Aqua` session and a test/CI process get [`UnavailableApprover`],
+///    which the gate turns into `approval_unavailable` before any read;
+/// 3. [`authorize`](Self::authorize) maps the returned capability through
+///    [`OsPresence::from_method`] and refuses anything else with
+///    `approval_unavailable` — the belt to the construction's braces, and what
+///    an injected test gate is checked against.
+pub struct PresenceApproval {
+    gate: ValueGate,
+}
+
+impl PresenceApproval {
+    /// The gate of `vault` that only an OS dialog can satisfy.
+    #[must_use]
+    pub fn new(vault: &Path) -> Self {
+        Self {
+            gate: assemble_gate_with(vault, presence_only_policy(), presence_approver()),
+        }
+    }
+
+    /// The same seam over an injected gate (tests drive a scripted dialog).
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gate(gate: ValueGate) -> Self {
+        Self { gate }
+    }
+
+    /// Asks for the approval and returns the capability with the dialog that
+    /// produced it.
+    ///
+    /// # Errors
+    ///
+    /// [`GateError::ApprovalUnavailable`] when no OS dialog can be presented —
+    /// or when the gate returned a capability whose method is not one
+    /// (`none` from an injected gate-off policy, `passphrase_tty`) — plus the
+    /// ordinary [`GateError`] refusals.
+    pub fn authorize(
+        &self,
+        manifest: &Manifest,
+        source: &mut dyn ManifestSource,
+        prompt: &PromptSpec<'_>,
+    ) -> Result<(ApprovedCall, OsPresence), GateError> {
+        let call = require_manifest(&self.gate, manifest, source, prompt)?;
+        let presence =
+            OsPresence::from_method(call.method()).ok_or(GateError::ApprovalUnavailable)?;
+        Ok((call, presence))
+    }
+}
+
+/// The policy an OAuth grant is gated by: always `required`, with the
+/// `device_password` fallback (design D2: `userPresence`, then
+/// `deviceOwnerAuthentication` labelled weaker). The vault's own
+/// `security.value_approval` is deliberately not consulted.
+fn presence_only_policy() -> EffectiveGate {
+    EffectiveGate::resolve(
+        Some(ValueApprovalSetting::Required),
+        Some(ApprovalFallback::DevicePassword),
+        GatePlatform::current(),
+        SealCheck::Unavailable,
+    )
+}
+
+/// The approver an OAuth grant may use: the macOS OS dialog, or nothing.
+///
+/// [`approver`] would hand Linux the `passphrase_tty` method and every
+/// non-macOS platform an unavailable one; the grant accepts only the first of
+/// those three outcomes, so the platform is decided here instead.
+fn presence_approver() -> Arc<dyn GateApprover> {
+    presence_approver_for(GatePlatform::current(), crate::is_test_or_ci())
+}
+
+/// [`presence_approver`] with the platform and the test/CI verdict explicit, so
+/// the Linux refusal is a unit-testable property on a macOS host.
+fn presence_approver_for(platform: GatePlatform, test_or_ci: bool) -> Arc<dyn GateApprover> {
+    if test_or_ci {
+        // An automated run must never reach a real sheet, and it has no OS
+        // dialog to offer: the grant is refused, not weakened.
+        return Arc::new(UnavailableApprover);
+    }
+    match platform {
+        // The sheet needs a session to appear in; LocalAuthentication itself
+        // answers `unavailable` for a Mac that has no usable dialog.
+        GatePlatform::MacOs => {
+            if gui_session_available() {
+                symvault_platform::native_gate_approver()
+            } else {
+                Arc::new(UnavailableApprover)
+            }
+        }
+        GatePlatform::Linux | GatePlatform::Other => Arc::new(UnavailableApprover),
+    }
+}
+
+/// The one `ValueGate::require` call every manifest-shaped approval makes: the
+/// prompt facts, the requester and the manifest, nothing more.
+fn require_manifest(
+    gate: &ValueGate,
+    manifest: &Manifest,
+    source: &mut dyn ManifestSource,
+    prompt: &PromptSpec<'_>,
+) -> Result<ApprovedCall, GateError> {
+    if manifest.is_empty() {
+        return Err(GateError::InvalidManifest);
+    }
+    let requester = symvault_platform::requester::parent_requester().requester();
+    let mut request = GateRequest::new(manifest.operation(), manifest, &requester, source);
+    if let Some(path) = prompt.path {
+        request = request.path(path);
+    }
+    if let Some(reason) = prompt.reason {
+        request = request.reason(reason);
+    }
+    for note in &prompt.notes {
+        request = request.note(note);
+    }
+    gate.require(request)
 }
 
 /// One `access_grant` a command asks for (design §5.6).
@@ -1477,7 +1593,8 @@ mod tests {
     use super::{
         ApprovalRequest, AuditSink, FileSubjectApproval, LimiterFile, PassphraseTtyApprover,
         UnavailableApprover, ValueApproval, VaultApproval, approver, availability, effective_gate,
-        holds_entries, passphrase_env_present, refusal_message,
+        holds_entries, passphrase_env_present, presence_approver_for, presence_only_policy,
+        refusal_message,
     };
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1496,6 +1613,60 @@ mod tests {
         let vault = dir.path().to_path_buf();
         std::fs::create_dir_all(vault.join("entries")).expect("entries");
         (dir, vault)
+    }
+
+    /// S19-C1: the policy an OAuth grant is gated by is `required` with the
+    /// password fallback, on every platform and whatever the vault says.
+    #[test]
+    fn the_presence_only_policy_always_requires_an_os_dialog() {
+        let policy = presence_only_policy();
+        assert!(
+            policy.requires_approval(),
+            "never the gate-off early return"
+        );
+        assert!(
+            policy.allows_device_password(),
+            "deviceOwnerAuthentication stays the labelled fallback"
+        );
+        assert_eq!(policy.origin(), symvault_core::gate::GateOrigin::Configured);
+    }
+
+    /// S19-C1: Linux (and every platform without LocalAuthentication) has no OS
+    /// dialog, so the grant approver is the unavailable one — the Linux
+    /// `passphrase_tty` method is never offered. Unit-level: this asserts the
+    /// platform decision on a macOS host by passing the platform in.
+    #[test]
+    fn only_macos_gets_an_os_dialog_approver_for_a_grant() {
+        for platform in [GatePlatform::Linux, GatePlatform::Other] {
+            let approver = presence_approver_for(platform, false);
+            assert_eq!(
+                approver.availability(),
+                ApprovalAvailability::Unavailable,
+                "{platform:?} has no OS dialog"
+            );
+        }
+        // A test/CI process never reaches a sheet, on any platform.
+        for platform in [
+            GatePlatform::MacOs,
+            GatePlatform::Linux,
+            GatePlatform::Other,
+        ] {
+            assert_eq!(
+                presence_approver_for(platform, true).availability(),
+                ApprovalAvailability::Unavailable,
+                "{platform:?} in CI"
+            );
+        }
+        // The refusal the gate produces for the unavailable approver.
+        assert_eq!(
+            RefusalClass::Unavailable.gate_error(),
+            GateError::ApprovalUnavailable
+        );
+        assert_eq!(
+            GateError::ApprovalUnavailable.reason(),
+            "approval_unavailable"
+        );
+        assert_eq!(GateError::ApprovalUnavailable.exit_status(), 5);
     }
 
     #[test]
