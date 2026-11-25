@@ -80,9 +80,9 @@ pub struct CopyRecord {
     ///
     /// `None` is a record whose write has not been confirmed yet: the entry is
     /// written **before** the pasteboard so that a ledger that cannot be saved
-    /// refuses before a secret exists (review S9/S10 I1). A record that never
-    /// received its count cannot be cleared by the guard rule; it is reported
-    /// as `cleared: false` and bounded by [`RETAIN_CLEARED_SECONDS`].
+    /// refuses before a secret exists (review S9/S10 I1). Such a record is
+    /// cleared by the copy id the pasteboard carries, not by a counter, because
+    /// the write stores that id before the value (review fix-2 N2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_count: Option<i64>,
     /// Unix seconds after which the value must be gone.
@@ -234,15 +234,15 @@ impl CopyLedger {
     /// Drops records no caller can still be interested in: a settled record
     /// older than [`RETAIN_CLEARED_SECONDS`] and anything beyond [`MAX_RECORDS`].
     ///
-    /// An uncleared record **with a change count** is kept regardless of age: it
-    /// is the only evidence that a value may still be on the pasteboard, and it
-    /// is what the next copy and the next `clipboard-clear` act on. A record
-    /// whose write never produced a count cannot be cleared by the guard rule at
-    /// all, so it is bounded like a settled one instead of living forever.
+    /// An **uncleared** record is kept regardless of age and regardless of
+    /// whether it has a change count: it is the only evidence that a value may
+    /// still be on the pasteboard. A record without a count is actionable now
+    /// that every write stores its copy id on the pasteboard (review fix-2 N2)
+    /// — the clearer verifies ownership instead of trusting a counter.
     pub fn prune(&mut self, now: i64) {
         self.records.retain(|record| {
-            let settled = record.cleared.is_some() || record.change_count.is_none();
-            !settled || now.saturating_sub(record.expires_at) < RETAIN_CLEARED_SECONDS
+            record.cleared.is_none()
+                || now.saturating_sub(record.expires_at) < RETAIN_CLEARED_SECONDS
         });
         if self.records.len() > MAX_RECORDS {
             let drop = self.records.len().saturating_sub(MAX_RECORDS);
@@ -334,7 +334,29 @@ impl LedgerLock {
 
 /// Replaces one file atomically with 0600 permissions (the pattern
 /// `.runtime-access.json` uses, `value_gate::write_state`).
+///
+/// A save is only reported as successful when the directory entry is durable:
+/// the ledger promises a TTL before the value is published, so a rename whose
+/// directory `fsync` failed is a **failure** — the caller then refuses before
+/// the pasteboard instead of promising a deadline nobody can recover (review
+/// fix-2 N2).
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_private_with(path, bytes, sync_directory)
+}
+
+/// `fsync` of a directory: makes the rename that created or replaced the entry
+/// durable.
+fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    File::open(directory)?.sync_all()
+}
+
+/// [`write_private`] with an injectable directory `fsync`, so the fail-closed
+/// path is testable without a filesystem that can be made to lose a rename.
+fn write_private_with(
+    path: &Path,
+    bytes: &[u8],
+    sync_directory: impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path.file_name().map_or_else(
@@ -362,10 +384,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    if let Ok(directory) = fs::File::open(directory) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    sync_directory(directory)
 }
 
 /// The OS random source behind a copy id.
@@ -500,6 +519,41 @@ pub fn guarded_clear(
         .map_err(|error| error.message)
 }
 
+/// The clear of a record whose change count was never recorded, verified by the
+/// copy id the pasteboard carries (review fix-2 N2).
+///
+/// A crash after the value reached the pasteboard and before the ledger learned
+/// its count leaves a record that the counter guard cannot check. Every write
+/// stores its copy id on the pasteboard **before** the value for exactly this
+/// case: when the pasteboard still reports our id the value is ours and is
+/// cleared; when it reports another id, or none, nothing is cleared — a foreign
+/// clipboard is never destroyed. An unreadable pasteboard is an error, so the
+/// record survives for the next attempt.
+///
+/// # Errors
+/// The platform message when the pasteboard cannot be read or cleared; nothing
+/// was proven in that case.
+pub fn guarded_clear_owned(
+    pasteboard: &dyn ConcealedPasteboard,
+    copy_id: &str,
+) -> Result<PasteboardClear, String> {
+    let owner = pasteboard.copy_owner().map_err(|error| error.message)?;
+    if owner.as_deref() != Some(copy_id) {
+        let change_count = pasteboard.change_count().map_err(|error| error.message)?;
+        return Ok(PasteboardClear {
+            cleared: false,
+            change_count,
+        });
+    }
+    let after = pasteboard
+        .clear_unconditional()
+        .map_err(|error| error.message)?;
+    Ok(PasteboardClear {
+        cleared: true,
+        change_count: after,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -597,8 +651,10 @@ mod tests {
         cleared.prune(100 + super::RETAIN_CLEARED_SECONDS);
         assert!(cleared.records.is_empty());
 
-        // A record that never received a change count can never be cleared by
-        // the guard rule, so it is bounded like a settled one.
+        // A record that never received a change count is still the evidence
+        // that a value may be on the pasteboard, and the ownership id on the
+        // pasteboard makes it actionable — it is kept, not bounded like a
+        // settled one (review fix-2 N2).
         let mut pending = CopyLedger::default();
         pending.insert(CopyRecord::pending(
             "0000000000000004".to_owned(),
@@ -607,10 +663,13 @@ mod tests {
             "a/b",
             "password",
         ));
-        pending.prune(100 + super::RETAIN_CLEARED_SECONDS - 1);
-        assert_eq!(pending.records.len(), 1);
         pending.prune(100 + super::RETAIN_CLEARED_SECONDS);
-        assert!(pending.records.is_empty());
+        assert_eq!(pending.records.len(), 1, "an unknown count is actionable");
+        pending.mark("0000000000000004", false);
+        pending.prune(100 + super::RETAIN_CLEARED_SECONDS - 1);
+        assert_eq!(pending.records.len(), 1, "a late re-query still answers");
+        pending.prune(100 + super::RETAIN_CLEARED_SECONDS);
+        assert!(pending.records.is_empty(), "a settled record expires");
     }
 
     #[test]
@@ -680,6 +739,115 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
+    /// Review fix-2 N2: the ledger promises a TTL before the value is
+    /// published, so a save whose directory entry is not known-durable is a
+    /// failure. The caller then refuses before touching the pasteboard instead
+    /// of promising a deadline it cannot recover.
+    #[test]
+    fn a_save_whose_directory_fsync_fails_is_an_error() {
+        let directory = tempfile::tempdir().expect("temporary vault");
+        let target = directory.path().join("ledger.json");
+        let error = super::write_private_with(&target, b"{}", |_| {
+            Err(std::io::Error::other("injected directory fsync failure"))
+        })
+        .expect_err("a rename nobody fsynced is not a durable save");
+        assert!(
+            error
+                .to_string()
+                .contains("injected directory fsync failure"),
+            "{error}"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(directory.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// A pasteboard carrying one ownership id, for the unknown-count clear.
+    #[derive(Debug, Default)]
+    struct OwnerBackend {
+        owner: std::sync::Mutex<Option<String>>,
+        count: std::sync::atomic::AtomicI64,
+        clears: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PasteboardBackend for OwnerBackend {
+        fn write_concealed(
+            &self,
+            _: &str,
+            copy_id: &str,
+        ) -> Result<i64, symvault_platform::concealed_clipboard::PasteboardWriteFailure> {
+            *self.owner.lock().expect("owner") = Some(copy_id.to_owned());
+            Ok(self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+        }
+        fn change_count(&self) -> Result<i64, PlatformError> {
+            Ok(self.count.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn clear(&self) -> Result<i64, PlatformError> {
+            self.clears
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.owner.lock().expect("owner") = None;
+            Ok(self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+        }
+        fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
+            Ok(self.owner.lock().expect("owner").clone())
+        }
+    }
+
+    /// Review fix-2 N2: a record without a change count is actionable because
+    /// the pasteboard itself carries the copy id.
+    #[test]
+    fn an_unknown_count_record_is_cleared_when_the_pasteboard_carries_its_id() {
+        let backend = OwnerBackend::default();
+        let pasteboard = SystemPasteboard::new(backend);
+        pasteboard.write("ours", "0011223344556677").expect("write");
+        let result =
+            super::guarded_clear_owned(&pasteboard, "0011223344556677").expect("ownership clear");
+        assert!(result.cleared);
+        assert_eq!(
+            pasteboard
+                .backend()
+                .clears
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    /// Review fix-2 N2: an unknown owner's pasteboard is never cleared.
+    #[test]
+    fn an_unknown_count_record_never_clears_a_foreign_pasteboard() {
+        let backend = OwnerBackend::default();
+        let pasteboard = SystemPasteboard::new(backend);
+        pasteboard
+            .write("theirs", "ffeeddccbbaa9988")
+            .expect("write");
+        let result =
+            super::guarded_clear_owned(&pasteboard, "0011223344556677").expect("ownership clear");
+        assert!(!result.cleared, "another copy owns the pasteboard");
+        assert_eq!(
+            pasteboard
+                .backend()
+                .clears
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // A pasteboard with no copy id at all is not ours either.
+        let empty = SystemPasteboard::new(OwnerBackend::default());
+        let result = super::guarded_clear_owned(&empty, "0011223344556677").expect("ownership");
+        assert!(!result.cleared);
+        assert_eq!(
+            empty
+                .backend()
+                .clears
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
     /// Review S9/S10 I2: the lock is exclusive across two holders, so a second
     /// load → change → save transaction cannot start while one is in flight.
     #[test]
@@ -713,11 +881,18 @@ mod tests {
     struct ScriptedBackend {
         count: std::sync::atomic::AtomicI64,
         cleared: std::sync::atomic::AtomicUsize,
+        owner: std::sync::Mutex<Option<(String, String)>>,
     }
 
     impl PasteboardBackend for ScriptedBackend {
-        fn write_concealed(&self, _: &str) -> Result<i64, PlatformError> {
-            Ok(self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+        fn write_concealed(
+            &self,
+            text: &str,
+            copy_id: &str,
+        ) -> Result<i64, symvault_platform::concealed_clipboard::PasteboardWriteFailure> {
+            let count = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            *self.owner.lock().expect("owner") = Some((copy_id.to_owned(), text.to_owned()));
+            Ok(count)
         }
         fn change_count(&self) -> Result<i64, PlatformError> {
             Ok(self.count.load(std::sync::atomic::Ordering::SeqCst))
@@ -725,7 +900,16 @@ mod tests {
         fn clear(&self) -> Result<i64, PlatformError> {
             self.cleared
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.owner.lock().expect("owner") = None;
             Ok(self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1)
+        }
+        fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
+            Ok(self
+                .owner
+                .lock()
+                .expect("owner")
+                .as_ref()
+                .map(|(copy_id, _)| copy_id.clone()))
         }
     }
 
@@ -734,9 +918,13 @@ mod tests {
         let backend = ScriptedBackend::default();
         let pasteboard = SystemPasteboard::new(backend);
 
-        let write = pasteboard.write("first").expect("write");
+        let write = pasteboard
+            .write("first", "0011223344556677")
+            .expect("write");
         // Someone else copies after us: the change count moves on.
-        let newer = pasteboard.write("second").expect("second write");
+        let newer = pasteboard
+            .write("second", "8899aabbccddeeff")
+            .expect("second write");
         assert_ne!(write.change_count, newer.change_count);
 
         let refused: PasteboardClear =

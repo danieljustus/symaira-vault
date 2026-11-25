@@ -204,6 +204,7 @@ struct MemoryPasteboardState {
     change_count: i64,
     contents: Option<String>,
     concealed: bool,
+    owner: Option<String>,
     writes: Vec<String>,
 }
 
@@ -238,6 +239,7 @@ impl MemoryPasteboard {
         state.change_count += 1;
         state.contents = Some(contents.to_owned());
         state.concealed = false;
+        state.owner = None;
         state.change_count
     }
 
@@ -249,11 +251,16 @@ impl MemoryPasteboard {
 }
 
 impl PasteboardBackend for &MemoryPasteboard {
-    fn write_concealed(&self, text: &str) -> Result<i64, PlatformError> {
+    fn write_concealed(
+        &self,
+        text: &str,
+        copy_id: &str,
+    ) -> Result<i64, crate::concealed_clipboard::PasteboardWriteFailure> {
         let mut state = self.state.lock().expect("state lock");
         state.change_count += 1;
         state.contents = Some(text.to_owned());
         state.concealed = true;
+        state.owner = Some(copy_id.to_owned());
         state.writes.push(text.to_owned());
         Ok(state.change_count)
     }
@@ -267,6 +274,11 @@ impl PasteboardBackend for &MemoryPasteboard {
         state.change_count += 1;
         state.contents = None;
         state.concealed = false;
+        state.owner = None;
         Ok(state.change_count)
+    }
+
+    fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
+        Ok(self.state.lock().expect("state lock").owner.clone())
     }
 }

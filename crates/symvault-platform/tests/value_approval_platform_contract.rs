@@ -385,6 +385,7 @@ fn an_unreadable_process_is_still_reported_and_never_verified() {
 struct FakePasteboard {
     count: Mutex<i64>,
     contents: Mutex<Option<String>>,
+    owner: Mutex<Option<String>>,
     writes: Mutex<Vec<String>>,
 }
 
@@ -398,10 +399,15 @@ impl FakePasteboard {
 }
 
 impl PasteboardBackend for &FakePasteboard {
-    fn write_concealed(&self, text: &str) -> Result<i64, symvault_core::platform::PlatformError> {
+    fn write_concealed(
+        &self,
+        text: &str,
+        copy_id: &str,
+    ) -> Result<i64, symvault_platform::concealed_clipboard::PasteboardWriteFailure> {
         let mut count = self.count.lock().unwrap();
         *count += 1;
         *self.contents.lock().unwrap() = Some(text.to_owned());
+        *self.owner.lock().unwrap() = Some(copy_id.to_owned());
         self.writes.lock().unwrap().push(text.to_owned());
         Ok(*count)
     }
@@ -412,7 +418,11 @@ impl PasteboardBackend for &FakePasteboard {
         let mut count = self.count.lock().unwrap();
         *count += 1;
         *self.contents.lock().unwrap() = None;
+        *self.owner.lock().unwrap() = None;
         Ok(*count)
+    }
+    fn copy_owner(&self) -> Result<Option<String>, symvault_core::platform::PlatformError> {
+        Ok(self.owner.lock().unwrap().clone())
     }
 }
 
@@ -420,7 +430,7 @@ impl PasteboardBackend for &FakePasteboard {
 fn a_guarded_clear_removes_only_its_own_write() {
     let backend = FakePasteboard::default();
     let pasteboard = SystemPasteboard::new(&backend);
-    let write = pasteboard.write("hunter2").unwrap();
+    let write = pasteboard.write("hunter2", "0011223344556677").unwrap();
     assert_eq!(backend.writes.lock().unwrap().as_slice(), ["hunter2"]);
     assert_eq!(backend.contents.lock().unwrap().as_deref(), Some("hunter2"));
 
@@ -434,7 +444,7 @@ fn a_guarded_clear_removes_only_its_own_write() {
 fn a_foreign_write_since_our_copy_is_reported_and_left_alone() {
     let backend = FakePasteboard::default();
     let pasteboard = SystemPasteboard::new(&backend);
-    let write = pasteboard.write("hunter2").unwrap();
+    let write = pasteboard.write("hunter2", "0011223344556677").unwrap();
     backend.foreign_write();
 
     let cleared = pasteboard.clear_if_unchanged(write).unwrap();
@@ -454,11 +464,19 @@ fn a_foreign_write_since_our_copy_is_reported_and_left_alone() {
 fn a_backend_failure_is_never_reported_as_a_successful_copy() {
     struct Broken;
     impl PasteboardBackend for Broken {
-        fn write_concealed(&self, _: &str) -> Result<i64, symvault_core::platform::PlatformError> {
-            Err(symvault_core::platform::PlatformError {
-                kind: symvault_core::platform::PlatformErrorKind::Unavailable,
-                message: "no pasteboard".to_owned(),
-            })
+        fn write_concealed(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<i64, symvault_platform::concealed_clipboard::PasteboardWriteFailure> {
+            Err(
+                symvault_platform::concealed_clipboard::PasteboardWriteFailure::not_published(
+                    symvault_core::platform::PlatformError {
+                        kind: symvault_core::platform::PlatformErrorKind::Unavailable,
+                        message: "no pasteboard".to_owned(),
+                    },
+                ),
+            )
         }
         fn change_count(&self) -> Result<i64, symvault_core::platform::PlatformError> {
             Err(symvault_core::platform::PlatformError {
@@ -472,9 +490,18 @@ fn a_backend_failure_is_never_reported_as_a_successful_copy() {
                 message: "no pasteboard".to_owned(),
             })
         }
+        fn copy_owner(&self) -> Result<Option<String>, symvault_core::platform::PlatformError> {
+            Err(symvault_core::platform::PlatformError {
+                kind: symvault_core::platform::PlatformErrorKind::Unavailable,
+                message: "no pasteboard".to_owned(),
+            })
+        }
     }
     let pasteboard = SystemPasteboard::new(Broken);
-    assert!(pasteboard.write("value").is_err());
+    let failure = pasteboard
+        .write("value", "0011223344556677")
+        .expect_err("no pasteboard");
+    assert!(!failure.may_have_published, "nothing was stored");
     assert!(
         pasteboard
             .clear_if_unchanged(symvault_platform::concealed_clipboard::PasteboardWrite {
