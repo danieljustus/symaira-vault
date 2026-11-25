@@ -20,6 +20,11 @@
 //! `released`, stdout, wipe. Metadata (`status`, `fields`) never prompts:
 //! names, kinds and `field_count` are structural (D10), while every value —
 //! `username` and `url` included — needs the approval a `reveal` asks for.
+//!
+//! `status` also answers the Desktop handshake (design §7.4 D1) with a
+//! `capabilities` object derived from this module's command table
+//! ([`ACCESS_COMMANDS`]), so the document can only advertise verbs this binary
+//! dispatches.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -29,9 +34,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use symvault_core::gate::{
-    ApprovalAvailability, ApprovedCall, ErrorJson, FieldAccess, FieldProjectionJson, FieldsJson,
-    GateError, GateOperation, HardeningStatus, KeychainStatusJson, PassphrasePresence,
-    RotationState, VersionToken, field,
+    ApprovalAvailability, ApprovedCall, CapabilitiesJson, Capability, ErrorJson, FieldAccess,
+    FieldProjectionJson, FieldsJson, GateError, GateOperation, HardeningStatus, KeychainStatusJson,
+    PassphrasePresence, RotationState, VersionToken, field,
 };
 use symvault_core::metadata::TotpStructure;
 use symvault_store::{Store, StoreError};
@@ -55,6 +60,89 @@ const VALUE_GLOBALS: [&str; 5] = ["vault", "profile", "output", "color", "theme"
 
 /// Root flags that take no value.
 const FLAG_GLOBALS: [&str; 3] = ["quiet", "json", "no-pipe-warning"];
+
+/// One registered verb of the hidden group and what it provides.
+///
+/// The `capabilities` are the design §7.4 D1 vocabulary, and they are claimed
+/// only here: a verb is reported available to the Desktop app because this
+/// table names it and the parser dispatches it, never because a separate list
+/// says so.
+struct AccessCommand {
+    /// The verb as typed.
+    verb: &'static str,
+    /// The capabilities its implementation provides **end to end** in this
+    /// build; empty only for a verb that reports state and releases nothing.
+    capabilities: &'static [Capability],
+}
+
+/// **The command table** — every verb this binary dispatches, with what it can
+/// do (design §6.1, §7.4 D1).
+///
+/// `parse` refuses a verb that is not listed here, and [`capabilities`] derives
+/// the `access status` capability object from this one table. A slice that
+/// implements a verb adds its row; nothing else has to change, and a row that
+/// forgets its capability is a test failure rather than a silent `false`.
+/// `copy`, `set` and `create` are absent until slice S9/S10 register them, so
+/// this build reports them `false` and Desktop keeps those controls hidden.
+const ACCESS_COMMANDS: &[AccessCommand] = &[
+    AccessCommand {
+        verb: "status",
+        capabilities: &[],
+    },
+    AccessCommand {
+        verb: "fields",
+        capabilities: &[Capability::Fields],
+    },
+    AccessCommand {
+        verb: "reveal",
+        capabilities: &[Capability::Reveal],
+    },
+    AccessCommand {
+        verb: "totp",
+        capabilities: &[Capability::Totp],
+    },
+];
+
+/// The verbs that report state and release nothing: a table row without a
+/// capability is legitimate only for these ([`validate_commands`]).
+const STATE_ONLY_VERBS: &[&str] = &["status"];
+
+/// The registered command for one verb, if this build has it.
+fn command_for(verb: &str) -> Option<&'static AccessCommand> {
+    ACCESS_COMMANDS.iter().find(|command| command.verb == verb)
+}
+
+/// The table's own invariant: every verb either provides a capability or is a
+/// declared state-only verb.
+///
+/// A verb whose value implementation landed without its capability row would
+/// otherwise be reported `false` forever — the Desktop app would hide a control
+/// the binary actually supports. The status path asserts this and the unit test
+/// `a_registered_command_without_a_capability_entry_fails` proves it bites.
+fn validate_commands(commands: &[AccessCommand]) -> Result<(), String> {
+    for command in commands {
+        if command.capabilities.is_empty() && !STATE_ONLY_VERBS.contains(&command.verb) {
+            return Err(format!(
+                "access command {:?} declares no capability",
+                command.verb
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The D1 `capabilities` object: the union of what the registered commands do.
+fn capabilities() -> CapabilitiesJson {
+    debug_assert!(
+        validate_commands(ACCESS_COMMANDS).is_ok(),
+        "every value command in the table must declare its capability"
+    );
+    CapabilitiesJson::from_capabilities(
+        ACCESS_COMMANDS
+            .iter()
+            .flat_map(|command| command.capabilities.iter().copied()),
+    )
+}
 
 /// The `access` usage block, printed only when it is asked for explicitly.
 const USAGE: &str = "\
@@ -178,6 +266,24 @@ enum Invocation {
         expect_version: VersionToken,
         timeout: Option<Duration>,
     },
+}
+
+impl Invocation {
+    /// The table verb this invocation belongs to.
+    ///
+    /// Only the cross-check in this module's tests needs the name, so it is
+    /// compiled for tests alone; it lives on the enum so a new variant cannot
+    /// omit its verb (`every_registered_command_is_dispatched_and_declares_its_capability`).
+    #[cfg(test)]
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::Help => "help",
+            Self::Status => "status",
+            Self::Fields { .. } => "fields",
+            Self::Reveal { .. } => "reveal",
+            Self::Totp { .. } => "totp",
+        }
+    }
 }
 
 /// Intercepts an `access` argv before cobra emulation and clap parse.
@@ -376,6 +482,17 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
         return Ok((globals, Invocation::Help));
     };
 
+    // The command table is the register of what this build implements: a verb
+    // that is not in it is refused before any arm runs, so `access status`
+    // cannot advertise a command the parser does not dispatch, and a verb
+    // registered without a capability row fails
+    // `a_registered_command_without_a_capability_entry_fails`.
+    if command_for(verb).is_none() {
+        return Err(AccessError::invalid(format!(
+            "unknown command \"{verb}\" for \"symvault access\""
+        )));
+    }
+
     match verb {
         "status" => {
             reject_unexpected(positionals.len(), 0, "status")?;
@@ -565,7 +682,14 @@ fn unlock(vault: &Path) -> Result<symvault_crypto::Identity, AccessError> {
     })
 }
 
-/// The value-free `access status` document (§6.6).
+/// The value-free `access status` document (§6.6, §7.4 D1).
+///
+/// `capabilities` is derived from [`ACCESS_COMMANDS`], so the document names the
+/// value verbs this binary actually dispatches: `fields`, `reveal` and `totp`
+/// on this build, `copy`/`set`/`create` only once slice S9/S10 registers them.
+/// The Desktop handshake (design §7.4 D1) keeps value controls hidden until all
+/// six are true, so a wrong `true` here would advertise a control that cannot
+/// work, and a wrong `false` would hide one that can.
 fn run_status(globals: &Globals) -> Result<(), AccessError> {
     let vault = resolve(globals)?;
     let gate = value_gate::effective_gate(&vault);
@@ -582,48 +706,71 @@ fn run_status(globals: &Globals) -> Result<(), AccessError> {
         rotation: RotationState::None,
         legacy_pending: 0,
     };
-    let document =
-        symvault_core::gate::status::status_document(gate, availability, "unavailable", keychain);
+    let document = symvault_core::gate::status::status_document(
+        gate,
+        availability,
+        "unavailable",
+        capabilities(),
+        keychain,
+    );
     if globals.json {
         print_json(&document.to_json());
         return Ok(());
     }
     let mut out = io::stdout().lock();
-    let lines = [
-        ("value_gate", document.value_gate.as_str().to_owned()),
+    let mut lines: Vec<(String, String)> = vec![
         (
-            "value_gate_label",
+            "value_gate".to_owned(),
+            document.value_gate.as_str().to_owned(),
+        ),
+        (
+            "value_gate_label".to_owned(),
             symvault_core::gate::status::value_gate_label(gate),
         ),
-        ("approval", document.approval.as_str().to_owned()),
-        ("idle_lock", document.idle_lock.clone()),
-        ("hardening_state", document.hardening_state.clone()),
+        ("approval".to_owned(), document.approval.as_str().to_owned()),
+        ("idle_lock".to_owned(), document.idle_lock.clone()),
         (
-            "keychain.hardening",
+            "hardening_state".to_owned(),
+            document.hardening_state.clone(),
+        ),
+    ];
+    // The same object `--json` prints, one row per capability.
+    for capability in Capability::ALL {
+        lines.push((
+            format!("capabilities.{}", capability.as_str()),
+            document.capabilities.provides(capability).to_string(),
+        ));
+    }
+    lines.extend([
+        (
+            "keychain.hardening".to_owned(),
             document.keychain.hardening.as_str().to_owned(),
         ),
-        ("keychain.origin", document.keychain.origin.clone()),
         (
-            "keychain.passphrase_presence",
+            "keychain.origin".to_owned(),
+            document.keychain.origin.clone(),
+        ),
+        (
+            "keychain.passphrase_presence".to_owned(),
             document.keychain.passphrase_presence.as_str().to_owned(),
         ),
         (
-            "keychain.presence_slots",
+            "keychain.presence_slots".to_owned(),
             document.keychain.presence_slots.to_string(),
         ),
         (
-            "keychain.generation",
+            "keychain.generation".to_owned(),
             document.keychain.generation.to_string(),
         ),
         (
-            "keychain.rotation",
+            "keychain.rotation".to_owned(),
             document.keychain.rotation.as_str().to_owned(),
         ),
         (
-            "keychain.legacy_pending",
+            "keychain.legacy_pending".to_owned(),
             document.keychain.legacy_pending.to_string(),
         ),
-    ];
+    ]);
     for (key, value) in lines {
         writeln!(out, "{key}\t{value}").map_err(write_error)?;
     }
@@ -912,14 +1059,46 @@ fn write_error(error: io::Error) -> AccessError {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessError, Globals, Invocation, TOTP_FIELD, USAGE, command_index, parse_access};
+    use super::{
+        ACCESS_COMMANDS, AccessCommand, AccessError, Globals, Invocation, TOTP_FIELD, USAGE,
+        capabilities, command_for, command_index, parse_access, validate_commands,
+    };
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::time::Duration;
-    use symvault_core::gate::VersionToken;
+    use symvault_core::gate::{Capability, VersionToken};
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    /// A valid argv for one registered verb; a table row without one is a test
+    /// failure, because the table is what `access status` advertises.
+    fn sample_argv(verb: &str) -> Vec<&'static str> {
+        let token = "0123456789abcdef";
+        match verb {
+            "status" => vec!["symvault", "access", "status"],
+            "fields" => vec!["symvault", "access", "fields", "entries/github.token"],
+            "reveal" => vec![
+                "symvault",
+                "access",
+                "reveal",
+                "entries/github.token",
+                "--field",
+                "password",
+                "--expect-version",
+                token,
+            ],
+            "totp" => vec![
+                "symvault",
+                "access",
+                "totp",
+                "entries/github.token",
+                "--expect-version",
+                token,
+            ],
+            other => panic!("the command table names {other:?} without a sample argv"),
+        }
     }
 
     fn parsed(words: &[&str]) -> (Globals, Invocation) {
@@ -1192,6 +1371,77 @@ mod tests {
             error(&["symvault", "access", "fields", "github", "-x"]).message,
             "unknown flag: -x"
         );
+    }
+
+    #[test]
+    fn status_advertises_exactly_the_registered_value_commands() {
+        // The object the Desktop handshake reads (design §7.4 D1) is derived
+        // from the command table: the three value verbs this slice implements,
+        // and `false` for the verbs slice S9/S10 has not registered yet. Both
+        // directions are checked against the table, so a value cannot be right
+        // by accident.
+        let document = capabilities();
+        assert_eq!(
+            document.to_json(),
+            r#"{"fields":true,"reveal":true,"copy":false,"totp":true,"set":false,"create":false}"#
+        );
+        for (verb, capability) in [
+            ("fields", Capability::Fields),
+            ("reveal", Capability::Reveal),
+            ("totp", Capability::Totp),
+        ] {
+            assert!(command_for(verb).is_some(), "{verb} is registered");
+            assert!(document.provides(capability), "{verb}");
+        }
+        for (verb, capability) in [
+            ("copy", Capability::Copy),
+            ("set", Capability::Set),
+            ("create", Capability::Create),
+        ] {
+            assert!(command_for(verb).is_none(), "{verb} is slice S9/S10");
+            assert!(!document.provides(capability), "{verb}");
+            // A capability this build does not advertise is also a verb it
+            // refuses: the document never promises what the parser rejects.
+            assert_eq!(
+                error(&["symvault", "access", verb]).code,
+                "invalid_value",
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_registered_command_is_dispatched_and_declares_its_capability() {
+        assert_eq!(validate_commands(ACCESS_COMMANDS), Ok(()));
+        let mut verbs: Vec<&str> = ACCESS_COMMANDS.iter().map(|command| command.verb).collect();
+        let registered = verbs.len();
+        verbs.sort_unstable();
+        verbs.dedup();
+        assert_eq!(verbs.len(), registered, "a verb is registered twice");
+
+        // A table row without a dispatch arm, or an arm without a row, fails
+        // here: the sample argv for each verb must parse to that same verb.
+        for command in ACCESS_COMMANDS {
+            let (_, invocation) = parsed(&sample_argv(command.verb));
+            assert_eq!(invocation.verb(), command.verb, "{:?}", command.verb);
+        }
+
+        // The invariant has teeth: a value verb registered without its
+        // capability is a failure, not a silent `false` in the document.
+        let incomplete = [AccessCommand {
+            verb: "copy",
+            capabilities: &[],
+        }];
+        assert!(
+            validate_commands(&incomplete).is_err(),
+            "a registered value command without a capability entry must fail"
+        );
+        // ... while a state-only verb is allowed to provide nothing.
+        let state_only = [AccessCommand {
+            verb: "status",
+            capabilities: &[],
+        }];
+        assert_eq!(validate_commands(&state_only), Ok(()));
     }
 
     #[test]

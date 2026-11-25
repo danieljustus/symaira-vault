@@ -295,6 +295,67 @@ fn status_is_a_value_free_document_on_both_gate_states() {
 }
 
 #[test]
+fn status_reports_the_capabilities_the_desktop_handshake_reads() {
+    // Design §7.4 D1: Desktop enables a value control only when the document
+    // exits 0, parses, has a known `schema_version`, names all six capabilities
+    // and each one is true. This build dispatches `fields`, `reveal` and `totp`
+    // (slice S8) and not `copy`/`set`/`create` (slice S9/S10), so the truthful
+    // answer advertises exactly those three: the app keeps the other controls
+    // hidden instead of offering a command that would be refused.
+    let fixture = fixture(false);
+    let status = fixture.run(&["access", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr_of(&status));
+    assert_eq!(
+        stderr_of(&status),
+        "",
+        "the JSON document owns stdout and stderr stays empty"
+    );
+    let document = json_of(&status);
+    assert_eq!(document["schema_version"], 1);
+    let capabilities = document["capabilities"]
+        .as_object()
+        .expect("a capabilities object, the form D1 reads");
+    assert_eq!(
+        capabilities.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["copy", "create", "fields", "reveal", "set", "totp"],
+        "all six names are present (serde_json orders object keys)"
+    );
+    for (name, expected) in [
+        ("fields", true),
+        ("reveal", true),
+        ("copy", false),
+        ("totp", true),
+        ("set", false),
+        ("create", false),
+    ] {
+        assert_eq!(capabilities[name], expected, "capability {name}");
+    }
+    // One line: the document is the whole of stdout, so the 5 s handshake can
+    // parse it without trimming prose.
+    assert_eq!(stdout_of(&status).lines().count(), 1);
+    assert_no_value("status capabilities", &status);
+
+    // The text form reports the same six booleans as rows.
+    let text = fixture.run(&["access", "status"]);
+    assert_eq!(text.status.code(), Some(0), "{}", stderr_of(&text));
+    let printed = stdout_of(&text);
+    for (name, expected) in [
+        ("fields", true),
+        ("reveal", true),
+        ("copy", false),
+        ("totp", true),
+        ("set", false),
+        ("create", false),
+    ] {
+        assert!(
+            printed.contains(&format!("capabilities.{name}\t{expected}")),
+            "the text form is missing capabilities.{name}: {printed}"
+        );
+    }
+    assert_no_value("status capabilities text", &text);
+}
+
+#[test]
 fn fields_is_ungated_metadata_with_the_ciphertext_version_token() {
     // A `required` vault must answer `fields` without any approval: names,
     // kinds and `field_count` are structural (D10, §5.10).

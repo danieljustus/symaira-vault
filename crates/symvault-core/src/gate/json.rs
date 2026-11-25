@@ -238,7 +238,150 @@ pub struct KeychainStatusJson {
     pub legacy_pending: usize,
 }
 
-/// `symvault access status --json` (design §6.1, §6.6).
+/// One value-surface capability the Desktop handshake reads (design §7.4 D1).
+///
+/// The vocabulary is the consumer's, not this crate's invention: D1 keeps every
+/// value control hidden unless the `capabilities` object of `access status`
+/// names **all six** and each one is `true`. A build therefore cannot advertise
+/// a verb it does not ship, and cannot leave a name out that the consumer would
+/// read as absent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Capability {
+    /// Ungated field metadata (`access fields`).
+    Fields,
+    /// One approved scalar (`access reveal`).
+    Reveal,
+    /// A guarded clipboard copy (`access copy`).
+    Copy,
+    /// One approved code (`access totp`).
+    Totp,
+    /// One approved write (`access set`).
+    Set,
+    /// A new entry from stdin (`access create`).
+    Create,
+}
+
+impl Capability {
+    /// Every capability, in the order the document lists them.
+    pub const ALL: [Self; 6] = [
+        Self::Fields,
+        Self::Reveal,
+        Self::Copy,
+        Self::Totp,
+        Self::Set,
+        Self::Create,
+    ];
+
+    /// The document key.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fields => "fields",
+            Self::Reveal => "reveal",
+            Self::Copy => "copy",
+            Self::Totp => "totp",
+            Self::Set => "set",
+            Self::Create => "create",
+        }
+    }
+}
+
+/// The `capabilities` object of `status` (design §7.4 D1, §6.6).
+///
+/// One boolean per capability, all six always present. `false` is the only
+/// value a build can report for a verb it does not implement, so the object is
+/// additive to `schema_version: 1` and needs no new version: a consumer that
+/// does not know it ignores it, and one that does treats a missing or `false`
+/// member as unavailable (the D1 handshake stays closed).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CapabilitiesJson {
+    /// `access fields` exists.
+    pub fields: bool,
+    /// `access reveal` exists.
+    pub reveal: bool,
+    /// `access copy` exists.
+    pub copy: bool,
+    /// `access totp` exists.
+    pub totp: bool,
+    /// `access set` exists.
+    pub set: bool,
+    /// `access create` exists.
+    pub create: bool,
+}
+
+impl CapabilitiesJson {
+    /// Nothing available: the truthful document for a build whose group ships
+    /// no value command at all.
+    pub const NONE: Self = Self {
+        fields: false,
+        reveal: false,
+        copy: false,
+        totp: false,
+        set: false,
+        create: false,
+    };
+
+    /// Every capability available.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            fields: true,
+            reveal: true,
+            copy: true,
+            totp: true,
+            set: true,
+            create: true,
+        }
+    }
+
+    /// Builds the object from the capabilities one caller's command table
+    /// provides.
+    ///
+    /// This is the only way the CLI produces the object: a capability is
+    /// reported `true` because a registered command declares it, never because
+    /// a list here says so.
+    #[must_use]
+    pub fn from_capabilities(capabilities: impl IntoIterator<Item = Capability>) -> Self {
+        let mut document = Self::NONE;
+        for capability in capabilities {
+            document.grant(capability);
+        }
+        document
+    }
+
+    /// Marks one capability available.
+    pub fn grant(&mut self, capability: Capability) {
+        match capability {
+            Capability::Fields => self.fields = true,
+            Capability::Reveal => self.reveal = true,
+            Capability::Copy => self.copy = true,
+            Capability::Totp => self.totp = true,
+            Capability::Set => self.set = true,
+            Capability::Create => self.create = true,
+        }
+    }
+
+    /// Whether one capability is reported available.
+    #[must_use]
+    pub const fn provides(self, capability: Capability) -> bool {
+        match capability {
+            Capability::Fields => self.fields,
+            Capability::Reveal => self.reveal,
+            Capability::Copy => self.copy,
+            Capability::Totp => self.totp,
+            Capability::Set => self.set,
+            Capability::Create => self.create,
+        }
+    }
+
+    /// Renders compact JSON.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
+/// `symvault access status --json` (design §6.1, §6.6, §7.4 D1).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AccessStatusJson {
     /// Always [`SCHEMA_VERSION`].
@@ -251,6 +394,8 @@ pub struct AccessStatusJson {
     pub idle_lock: String,
     /// The hardening state name of §4.4.6.
     pub hardening_state: String,
+    /// The value commands this binary implements (design §7.4 D1).
+    pub capabilities: CapabilitiesJson,
     /// The keychain block.
     pub keychain: KeychainStatusJson,
 }
@@ -262,6 +407,7 @@ impl AccessStatusJson {
         value_gate: ValueGateState,
         approval: ApprovalAvailability,
         hardening_state: impl Into<String>,
+        capabilities: CapabilitiesJson,
         keychain: KeychainStatusJson,
     ) -> Self {
         Self {
@@ -270,6 +416,7 @@ impl AccessStatusJson {
             approval,
             idle_lock: IDLE_LOCK_NONE.to_owned(),
             hardening_state: hardening_state.into(),
+            capabilities,
             keychain,
         }
     }
@@ -378,9 +525,9 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        AccessStatusJson, ApprovalAvailability, ErrorJson, FieldProjectionJson, FieldsJson,
-        HardeningStatus, KeychainStatusJson, PassphrasePresence, RotationState, ValueGateState,
-        WriteReceiptJson,
+        AccessStatusJson, ApprovalAvailability, CapabilitiesJson, Capability, ErrorJson,
+        FieldProjectionJson, FieldsJson, HardeningStatus, KeychainStatusJson, PassphrasePresence,
+        RotationState, ValueGateState, WriteReceiptJson,
     };
     use crate::gate::{ApprovalMethod, FieldKind, GateError, RequestId, VersionToken};
 
@@ -432,6 +579,7 @@ mod tests {
             ValueGateState::Required,
             ApprovalAvailability::from(ApprovalMethod::TouchId),
             "complete",
+            CapabilitiesJson::all(),
             keychain(),
         );
         let value: Value = serde_json::from_str(&status.to_json()).expect("json");
@@ -440,6 +588,7 @@ mod tests {
         assert_eq!(value["approval"], "touch_id");
         assert_eq!(value["idle_lock"], "none");
         assert_eq!(value["hardening_state"], "complete");
+        assert_eq!(value["capabilities"]["fields"], true);
         assert_eq!(value["keychain"]["hardening"], "ok");
         assert_eq!(value["keychain"]["passphrase_presence"], "migrated");
         assert_eq!(value["keychain"]["presence_slots"], 1);
@@ -447,6 +596,62 @@ mod tests {
         assert_eq!(value["keychain"]["rotation"], "none");
         assert_eq!(value["keychain"]["legacy_pending"], 0);
         assert_eq!(value["keychain"]["origin"], "keychain");
+    }
+
+    #[test]
+    fn the_capabilities_object_names_all_six_keys_in_the_documented_order() {
+        // The D1 handshake reads exactly these names; a renamed or missing
+        // field closes every value control in the app (`VaultAccessStatus`
+        // rejects an absent member by reporting it as not provided).
+        let document = CapabilitiesJson::all();
+        assert_eq!(
+            document.to_json(),
+            r#"{"fields":true,"reveal":true,"copy":true,"totp":true,"set":true,"create":true}"#,
+            "the object form D1 reads, one boolean per capability, in order"
+        );
+        let value: Value = serde_json::from_str(&document.to_json()).expect("json");
+        let object = value.as_object().expect("an object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected: Vec<&str> = Capability::ALL
+            .iter()
+            .map(|capability| capability.as_str())
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected, "the vocabulary and the object agree");
+        for capability in Capability::ALL {
+            assert_eq!(object[capability.as_str()], true, "{capability:?}");
+            assert!(document.provides(capability), "{capability:?}");
+        }
+
+        // A build that ships nothing says so without inventing a key.
+        let none = CapabilitiesJson::NONE.to_json();
+        assert_eq!(
+            none,
+            r#"{"fields":false,"reveal":false,"copy":false,"totp":false,"set":false,"create":false}"#
+        );
+        for capability in Capability::ALL {
+            assert!(!CapabilitiesJson::NONE.provides(capability));
+        }
+    }
+
+    #[test]
+    fn capabilities_are_derived_from_the_capabilities_a_caller_provides() {
+        let document = CapabilitiesJson::from_capabilities([
+            Capability::Reveal,
+            Capability::Fields,
+            Capability::Fields,
+        ]);
+        assert_eq!(
+            document.to_json(),
+            r#"{"fields":true,"reveal":true,"copy":false,"totp":false,"set":false,"create":false}"#
+        );
+        assert!(document.provides(Capability::Fields));
+        assert!(document.provides(Capability::Reveal));
+        assert!(!document.provides(Capability::Copy));
+        assert!(!document.provides(Capability::Totp));
+        assert!(!document.provides(Capability::Set));
+        assert!(!document.provides(Capability::Create));
     }
 
     #[test]
@@ -470,11 +675,16 @@ mod tests {
             ValueGateState::Off,
             ApprovalAvailability::Unavailable,
             "unavailable",
+            CapabilitiesJson::from_capabilities([
+                Capability::Fields,
+                Capability::Reveal,
+                Capability::Totp,
+            ]),
             keychain(),
         );
         assert_eq!(
             off.to_json(),
-            r#"{"schema_version":1,"value_gate":"off","approval":"unavailable","idle_lock":"none","hardening_state":"unavailable","keychain":{"hardening":"ok","origin":"keychain","passphrase_presence":"migrated","presence_slots":1,"generation":7,"rotation":"none","legacy_pending":0}}"#
+            r#"{"schema_version":1,"value_gate":"off","approval":"unavailable","idle_lock":"none","hardening_state":"unavailable","capabilities":{"fields":true,"reveal":true,"copy":false,"totp":true,"set":false,"create":false},"keychain":{"hardening":"ok","origin":"keychain","passphrase_presence":"migrated","presence_slots":1,"generation":7,"rotation":"none","legacy_pending":0}}"#
         );
     }
 
