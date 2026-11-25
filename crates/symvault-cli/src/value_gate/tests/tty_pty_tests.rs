@@ -8,9 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
 use rustix::termios::{LocalModes, tcgetattr};
-use secrecy::ExposeSecret;
 use symvault_core::gate::{ApprovalMethod, GateError, GateOperation, LimiterState};
-use symvault_store::{Entry, Store, audit::LogEntry};
+use symvault_store::{Entry, Store, audit::LogEntry, data_safety::test_support_pre_marked};
 
 use super::super::{
     ApprovalRequest, LIMITER_FILE, PASSPHRASE_PROMPT, PassphraseTtyApprover, PromptChannel,
@@ -150,7 +149,7 @@ fn run_child(correct: bool) {
         "security:\n  value_approval: required\n",
     )
     .expect("fixture config");
-    let store = Store::open(&vault, &identity).expect("open fixture store");
+    let store = Store::open(test_support_pre_marked(&vault), &identity).expect("open fixture store");
     let mut entry = Entry::default();
     entry
         .data
