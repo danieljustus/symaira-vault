@@ -85,6 +85,13 @@ A secret-bearing `config.yaml` value — any leaf whose name matches
 (`base_url`, `rate_limit_per_min` and `allow_private` are configuration, not
 secrets) — belongs in the vault. The **first command of any kind** moves it
 there: `symvault list`, a `get`, an MCP server start, an agent's first call.
+`symvault backup`, `symvault restore`, `symvault doctor` and
+`symvault config migrate-secrets` are exempt: a backup and a restore act on the
+vault as they find it (a refused archive changes nothing, and
+`backup --include-config` still refuses a plaintext secret), `doctor` reports
+the migration state instead of aborting on it, and `config migrate-secrets` runs
+the rule explicitly. A restored or snapshotted plaintext config is migrated by
+the next command.
 
 After the migration `config.yaml` holds a reference instead of the value:
 
