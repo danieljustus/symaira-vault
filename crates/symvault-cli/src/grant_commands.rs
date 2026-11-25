@@ -177,7 +177,14 @@ pub fn token_grant(
     }
     let agent_note = format!("Agent: {agent}");
     let tools_note = format!("Tools: {tools_text}");
-    let ttl_note = format!("TTL: {ttl_text}s");
+    // `0` is the never-expiring token (`agent token new --ttl 0`), and the
+    // install/upgrade mints carry no TTL either: the sheet says so in words
+    // instead of "0s".
+    let ttl_note = if ttl_seconds > 0 {
+        format!("TTL: {ttl_seconds}s")
+    } else {
+        "TTL: never".to_owned()
+    };
     let prompt = PromptSpec::new()
         .path("mcp-tokens.json")
         .reason(reason)

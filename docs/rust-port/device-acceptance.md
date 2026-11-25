@@ -566,9 +566,14 @@ and `crates/symvault-mcp/src/oauth.rs`):
 - With no cert configured and no `allow_insecure_bind`, the server generates a
   self-signed certificate: the URL is `https://127.0.0.1:<port>` and the
   browser will show a certificate warning. Accepting it is part of the check.
-- The consent page asks for the **vault passphrase** and has Approve and Deny.
+- The consent page has **no passphrase field**: it names the client, the agent,
+  the redirect host and the `flow_id`, offers **Deny**, and polls until an
+  approval exists. The grant is approved only by `symvault mcp oauth approve
+  --flow <flow_id>` in a local terminal, through the system dialog (Touch ID, or
+  the account password as the weaker fallback). See ADR 0049.
 - The authorization code is delivered by redirect to the registered redirect
-  URI. A tiny local listener on `127.0.0.1:4321` catches it.
+  URI. A tiny local listener on `127.0.0.1:4321` catches it. `/mcp/oauth/token`
+  must name that same `redirect_uri` (RFC 6749 §4.1.3).
 - Doc caveat: `docs/mcp-api.md` describes the consent as a TTY prompt only; the
   browser consent is the non-TTY behaviour in the code.
 
@@ -613,16 +618,21 @@ registration returns a 32-hex-character `client_id`; the browser opens.
 
 1. Certificate warning for `127.0.0.1`: proceed (Safari: Show Details, visit
    the website; Chrome: Advanced, Proceed). Screenshot it.
-2. The page **Authorize MCP client** shows `Client: <client_id>`, `Redirect URI:
-   http://127.0.0.1:4321/callback`, `Agent: ...`, "requests full access to this
-   agent's tools", a password field `Vault passphrase`, and Approve / Deny.
-   Screenshot it. Record the agent name shown.
-3. Wrong-passphrase branch: type `wrong`, click **Approve**. Expected: the page
-   reloads with `Incorrect passphrase.` and no redirect.
-4. Type `acceptance-scratch-passphrase`, click **Approve**. Expected: the
-   browser is redirected to `http://127.0.0.1:4321/callback?code=...&state=
-   acceptance-state` (the page itself is a directory-listing or error page from
-   the catcher; that is fine).
+2. The page **Approve MCP client in Symaira Vault** shows the client id, the
+   redirect URI `http://127.0.0.1:4321/callback`, the agent, the scope wording,
+   the `flow_id` and the exact `symvault mcp oauth approve --flow <flow_id>`
+   command, plus a **Deny** button. There is no passphrase field. Screenshot it
+   and record the agent name and the `flow_id`.
+3. TTY-answer branch: nothing in the browser can approve. Answering `y` at a
+   `... Approve? [y/N]` prompt (the terminal-stdin variant of step S4.1) only
+   opens the same waiting page; record that no code arrives.
+4. Approve at this Mac: run the named `symvault mcp oauth approve --flow
+   <flow_id>` command in a local terminal and answer the system dialog (Touch
+   ID, or the account password). Expected: the browser is redirected to
+   `http://127.0.0.1:4321/callback?code=...&state=acceptance-state` (the page
+   itself is a directory-listing or error page from the catcher; that is fine),
+   and the command prints the approved flow. A refused or unavailable dialog
+   (exit 5, `approval_unavailable`) leaves the flow pending for a retry.
 
 ### S4.4 Exchange the code (and single-use check)
 
@@ -634,9 +644,11 @@ CODE=$(grep -o 'code=[0-9a-f]*' "$S/callback.log" | head -1 | cut -d= -f2)
 VERIFIER=$(cat "$S/verifier.txt")
 echo "--- first exchange"
 curl -sk "$BASE/mcp/oauth/token" -d grant_type=authorization_code -d "code=$CODE" -d "code_verifier=$VERIFIER" \
+  -d "redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcallback" \
   | python3 -I -c 'import sys,json; d=json.load(sys.stdin); print({k:(v if k in ("token_type","expires_in","error") else "<redacted>") for k,v in d.items()})'
 echo "--- replay of the same code"
-curl -sk -w '\nHTTP %{http_code}\n' "$BASE/mcp/oauth/token" -d grant_type=authorization_code -d "code=$CODE" -d "code_verifier=$VERIFIER"
+curl -sk -w '\nHTTP %{http_code}\n' "$BASE/mcp/oauth/token" -d grant_type=authorization_code -d "code=$CODE" -d "code_verifier=$VERIFIER" \
+  -d "redirect_uri=http%3A%2F%2F127.0.0.1%3A4321%2Fcallback"
 ```
 
 Expected: the callback log line carries `code=` and `state=acceptance-state`;
@@ -648,7 +660,7 @@ body). Pass: tokens issued exactly once.
 ### S4.5 Deny branch
 
 Open a fresh flow (run the S4.2 block again to get a new URL and verifier),
-and in the browser click **Deny** (no passphrase needed). Expected redirect
+and in the browser click **Deny**. Expected redirect
 to `http://127.0.0.1:4321/callback?error=access_denied&state=...`.
 Check `grep 'error=access_denied' "$S/callback.log"`.
 

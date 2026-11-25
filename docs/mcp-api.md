@@ -136,7 +136,7 @@ Symaira Vault implements [OAuth 2.1](https://datatracker.ietf.org/doc/html/draft
 1. **Discovery**: The client fetches `/.well-known/oauth-authorization-server` to find the authorize, token, and registration endpoints.
 2. **Registration**: The client sends a `POST /oauth/register` with its redirect URIs. The server returns a `client_id`.
 3. **Authorization**: The client sends the user to `/mcp/oauth/authorize` with the PKCE challenge. The server validates the client and the exact registered redirect, then **persists the whole request** in `<vault-dir>/.oauth-pending/<flow_id>.json` under an HMAC-SHA-256 key only the signed binary can read, and renders a page that names the client, the agent, the scope wording, the redirect host and the `flow_id`. The page polls `/mcp/oauth/authorize/poll`.
-4. **Approval**: the vault owner runs `symvault mcp oauth approve --flow <flow_id>` in a local terminal. That command re-reads the record as untrusted input, revalidates it, shows the Symaira Vault approval prompt (Touch ID, or the account password as the weaker fallback) and posts the approved digest to the running server, which then answers the poll with one redirect carrying the authorization code. **No TTY answer, browser field or API call can approve a grant**; only that prompt can.
+4. **Approval**: the vault owner runs `symvault mcp oauth approve --flow <flow_id>` in a local terminal. That command re-reads the record as untrusted input, revalidates it, shows the Symaira Vault approval prompt (Touch ID, or the account password as the weaker fallback) and posts the approved digest and the dialog that produced it to the running server, which then answers the poll with one redirect carrying the authorization code. The prompt is required on **every** grant: `security.value_approval: off` and the Linux `passphrase_tty` method never approve one, and a platform with no OS dialog refuses with `approval_unavailable`. **No TTY answer, browser field or API call can approve a grant**; only that prompt can.
 5. **Token Exchange**: The client exchanges the code for an access token + refresh token at `/mcp/oauth/token`, naming the same `redirect_uri` and the PKCE verifier.
 6. **Refresh**: When the access token expires, the client uses the refresh token to obtain a new pair without another approval.
 
@@ -150,7 +150,7 @@ Symaira Vault implements [OAuth 2.1](https://datatracker.ietf.org/doc/html/draft
 | `/mcp/oauth/authorize` | GET | 200/302/400 | Authorization request (RFC 6749 §4.1.1); renders the waiting page |
 | `/mcp/oauth/authorize/poll` | GET | 202/302/400 | Consent page poll: `202` while pending, one redirect with the code when approved |
 | `/mcp/oauth/authorize/confirm` | POST | 302/403 | Deny (`access_denied`); an `approve` answer is always `403` |
-| `/mcp/oauth/approval` | POST | 200/400/409 | `signed CLI only`: the `K_gate` handoff that records the approval |
+| `/mcp/oauth/approval` | POST | 200/400/403/409 | `signed CLI only`: the `K_gate` handoff that records the approval; `403 approval_unavailable` for a body whose `method` is not `touch_id`/`device_password` |
 | `/mcp/oauth/token` | POST | 200/400 | Token exchange and refresh (RFC 6749 §4.1.3, §6) |
 
 ### Discovery Endpoints

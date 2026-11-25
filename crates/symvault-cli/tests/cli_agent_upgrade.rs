@@ -51,10 +51,13 @@ fn disposable_roots() -> Roots {
 /// and the capabilities stay at the built-in defaults (`canWrite: true`).
 /// `get_preset("safe")` replicates the miss (`None`), which the dry-run
 /// table below pins.
+/// The documented agent vault (`security.value_approval: off`): `agent upgrade
+/// --rotate-token` mints a bearer under an `access_grant` (S19-I1), and no
+/// automated run can answer the sheet.
 fn seed_safe(roots: &Roots) {
     std::fs::write(
         roots.vault.join("config.yaml"),
-        "defaultAgent: hermes\nagents:\n  hermes:\n    tier: safe\n",
+        "defaultAgent: hermes\nagents:\n  hermes:\n    tier: safe\nsecurity:\n  value_approval: off\n",
     )
     .expect("seed config");
 }
@@ -533,6 +536,62 @@ fn write_standard_upgrades_profile_and_warns_on_missing_skill() {
     assert!(config.contains("requireApproval: true"), "{config}");
     // No rotation requested: no token registry appears.
     assert!(!roots.vault.join("mcp-tokens.json").exists());
+}
+
+/// S19-I1: `agent upgrade --rotate-token` mints a bearer, so it asks for the
+/// `access_grant` like `agent token rotate`. A required gate refuses before the
+/// registry changes: no token is revoked, minted or written.
+#[test]
+fn rotate_without_the_grant_writes_no_token() {
+    let roots = disposable_roots();
+    seed_safe(&roots);
+    setup_install(&roots);
+    // The install ran on the gate-off agent vault; flip the same vault back to
+    // a gate no automated run can answer.
+    let config_path = roots.vault.join("config.yaml");
+    let config = std::fs::read_to_string(&config_path).expect("config");
+    assert!(config.contains("value_approval: off"), "{config}");
+    std::fs::write(
+        &config_path,
+        config.replace("value_approval: off", "value_approval: required"),
+    )
+    .expect("required config");
+    let registry_before =
+        std::fs::read_to_string(roots.vault.join("mcp-tokens.json")).expect("registry");
+    let token_before =
+        std::fs::read_to_string(roots.vault.join("mcp-tokens/hermes.token")).expect("token");
+
+    let args = upgrade_args(&[
+        "--tier",
+        "standard",
+        "--yes",
+        "--reason",
+        "capture",
+        "--rotate-token",
+    ]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run(&arg_refs, &roots, None);
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "stderr: {}",
+        stderr_of(&output)
+    );
+    assert!(
+        stderr_of(&output).contains("needs approval at this Mac"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert_eq!(
+        std::fs::read_to_string(roots.vault.join("mcp-tokens.json")).expect("registry"),
+        registry_before,
+        "the registry is untouched: nothing revoked, nothing minted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(roots.vault.join("mcp-tokens/hermes.token")).expect("token"),
+        token_before,
+        "the token file still holds the install token"
+    );
 }
 
 #[test]

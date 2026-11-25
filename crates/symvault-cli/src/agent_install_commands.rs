@@ -1606,7 +1606,23 @@ fn create_agent_profile_config(
     Ok(config_path_str)
 }
 
-/// Go `createAgentTokenInRegistry`.
+/// Prefixes an install step's failure with the step's name — unless it is an
+/// already-reported refusal (a gate refusal prints its own sentence and carries
+/// its own exit class, design §5.3/§6.6), which must reach the dispatcher
+/// unwrapped so the status survives.
+fn step_error(step: &str, error: String) -> String {
+    if error.starts_with(crate::REPORTED_PREFIX) {
+        error
+    } else {
+        format!("{step}: {error}")
+    }
+}
+
+/// Go `createAgentTokenInRegistry`, behind the `access_grant` S19-I1 requires.
+///
+/// `agent install` mints the agent's display token here; the token store is the
+/// vault's trust set, so the mint asks for the same `access_grant` as
+/// `agent token new` (design §5.6, §10.1 row 9; ADR 0042 row 8, ADR 0049 row 18).
 fn create_agent_token_in_registry(
     vault: &Path,
     name: &str,
@@ -1617,8 +1633,21 @@ fn create_agent_token_in_registry(
     }
     validate_agent_name(name)?;
     let registry_hash = tool_registry_hash()?;
+    let label = format!("agent-install-{name}");
+    // The registry write is what Go fails on in a vault that cannot hold
+    // `mcp-tokens.json`; that answer comes before any approval (ADR 0042 row 18).
+    token_registry::precheck(vault).map_err(|error| error.to_string())?;
+    let (approval, call) = crate::grant_commands::token_grant(
+        vault,
+        name,
+        &["*".to_owned()],
+        0,
+        &label,
+        &registry_hash,
+        "mint the install token for this agent",
+    )?;
     let request = NewToken {
-        label: &format!("agent-install-{name}"),
+        label: &label,
         allowed_tools: vec!["*".to_owned()],
         agent_name: name,
         ttl: None,
@@ -1626,6 +1655,7 @@ fn create_agent_token_in_registry(
     };
     let (record, raw_token) = token_registry::create(vault, &request, OffsetDateTime::now_utc())
         .map_err(|error| map_scoped_token_error(&error, "create token: "))?;
+    crate::value_gate::record_manifest_release(vault, &approval, &call)?;
     write_agent_token_file(vault, name, &raw_token)
         .map_err(|error| format!("write token file: {error}"))?;
     Ok(record.id)
@@ -1901,8 +1931,21 @@ fn build_http_server_config(
     let http = resolve_http_config(vault, agent_name, stderr, quiet)?;
     let (raw_token, token_id) = if !dry_run {
         let registry_hash = tool_registry_hash()?;
+        let label = format!("mcp-install-{agent_name}");
+        // The Bearer this config entry carries is a scoped registry token, so
+        // the mint is the same `access_grant` as `agent token new` (S19-I1).
+        token_registry::precheck(vault).map_err(|error| error.to_string())?;
+        let (approval, call) = crate::grant_commands::token_grant(
+            vault,
+            agent_name,
+            &["*".to_owned()],
+            30 * 24 * 60 * 60,
+            &label,
+            &registry_hash,
+            "mint the HTTP bearer token for this agent's MCP config",
+        )?;
         let request = NewToken {
-            label: &format!("mcp-install-{agent_name}"),
+            label: &label,
             allowed_tools: vec!["*".to_owned()],
             agent_name,
             ttl: Some(Duration::days(30)),
@@ -1910,6 +1953,7 @@ fn build_http_server_config(
         };
         let (record, raw) = token_registry::create(vault, &request, OffsetDateTime::now_utc())
             .map_err(|error| map_scoped_token_error(&error, "create scoped token: "))?;
+        crate::value_gate::record_manifest_release(vault, &approval, &call)?;
         (raw, record.id)
     } else {
         // Go's deterministic preview token keeps dry-run output stable.
@@ -2329,13 +2373,13 @@ fn install_single_inner(
         .map_err(|error| format!("create agent profile: {error}"))?;
     if !skill_only {
         result.token_id = create_agent_token_in_registry(vault, agent_name, dry_run)
-            .map_err(|error| format!("create agent token: {error}"))?;
+            .map_err(|error| step_error("create agent token", error))?;
     }
     if !skill_only {
         let (mcp_config_path, backup_path) = install_mcp_config(
             vault, home, def, agent_name, http_mode, dry_run, stderr, quiet,
         )
-        .map_err(|error| format!("install MCP config: {error}"))?;
+        .map_err(|error| step_error("install MCP config", error))?;
         result.mcp_config_path = mcp_config_path;
         result.backup_path = backup_path;
     }

@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   express approval. `/token` now requires the exact approved `redirect_uri`
   besides the PKCE verifier, and a consumed, expired or tampered flow issues
   nothing. See `docs/adr/0049-slice-s19-oauth-grant-approval.md`.
+- **Every** OAuth grant needs the system dialog, whatever
+  `security.value_approval` says: a gate-off vault no longer approves a grant
+  with `ApprovalMethod::None`, and the Linux `passphrase_tty` method can never
+  approve one. The approval command uses a presence-only gate (Touch ID, or the
+  account password as the weaker fallback), refuses with
+  `approval_unavailable` (exit 5) on a platform with no OS dialog — Linux,
+  headless, no LocalAuthentication — and leaves the flow pending. The handoff
+  MAC now covers the dialog, and `POST /mcp/oauth/approval` refuses a body that
+  names anything else (`403 approval_unavailable`) instead of minting a code.
+- `agent install` and `agent upgrade --rotate-token` ask for the `access_grant`
+  like `agent token new/rotate` before they mint an agent token, so a refused
+  approval writes no registry entry and no `<vault>/mcp-tokens/<agent>.token`.
+  An `--http` install asks once per credential (display token and Bearer).
 - `symvault config get` classifies a dotted path by the leaf it **resolves**,
   not by its final segment: a sequence element (`mcp.perplexity.api_keys.0`), a
   leaf inside a sequence of mappings (`mcp.credentials.1.token`) and a path that
