@@ -20,6 +20,9 @@ mod go_oracle_ext;
 #[path = "support/gate_off.rs"]
 mod gate_off;
 
+#[path = "support/vault_lock_artifact.rs"]
+mod vault_lock_artifact;
+
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -771,6 +774,12 @@ fn setup(parent: &Path, init: bool, mutate: Option<fn(&Path)>) -> (PathBuf, Path
             .output()
             .expect("init");
         assert!(init.status.success(), "init: {init:?}");
+        // The legacy set recording starts with no lock file and measures the
+        // files created by set. Init now leaves one; recreate the old start
+        // state only in this private fixture, after the init child has exited.
+        let lock = root.join(".lock");
+        assert!(vault_lock_artifact::is_empty_private_lock(&lock));
+        fs::remove_file(lock).expect("restore the recorded fixture's initial lock state");
         // Gate-off fixture (design §8.1): the `reads` column runs `get`.
         gate_off::apply(&root);
         if let Some(mutate) = mutate {

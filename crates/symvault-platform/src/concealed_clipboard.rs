@@ -269,17 +269,15 @@ pub const COPY_OWNER_TYPE: &str = "com.symaira.symvault.copy-id";
 /// (review fix-2 N2):
 ///
 /// 1. clear the pasteboard;
-/// 2. store the copy id under [`COPY_OWNER_TYPE`] — from here on, anything this
-///    write publishes is attributable to its record;
-/// 3. store the value;
-/// 4. store the concealed marker;
+/// 2. store the caller's copy marker under [`COPY_OWNER_TYPE`];
+/// 3. store the concealed marker;
+/// 4. store the value;
 /// 5. read the change count.
 ///
-/// A refused marker is **not** ignored (review S9/S10 I5): the value would sit
-/// on the pasteboard looking like an ordinary text copy, so the pasteboard is
-/// cleared again and the write fails. Whether the value may still be there is
-/// reported rather than assumed — the caller keeps its ledger record when it
-/// cannot prove the pasteboard is clean (review fix-2 N1).
+/// A refused marker stops the write before plaintext is sent. If an error
+/// leaves publication uncertain, the caller may clear only after verifying
+/// the complete item, including the marker's text binding, and rechecking
+/// the change count (review fix-3 N6).
 pub struct ConcealedWrite<O: WriteOps> {
     ops: O,
 }
