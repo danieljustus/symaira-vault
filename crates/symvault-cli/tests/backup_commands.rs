@@ -1,4 +1,8 @@
+//! Module-level test of the backup/restore orchestration. The `--include-*` and
+//! `--with-*` classes of slice S17 are exercised end to end against the binary in
+//! `s17_backup_optin.rs`; this target keeps the Go-shaped default path.
 #[path = "../src/backup_commands.rs"]
+#[allow(dead_code)]
 mod backup_commands;
 
 #[test]

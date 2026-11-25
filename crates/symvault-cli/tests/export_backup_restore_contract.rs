@@ -57,17 +57,19 @@ const APPROVED_GO_ONLY_PATHS: &[(&str, &str, &str)] = &[(
 ///
 /// * `backup-unreadable-file`: the default archive is allow-list based, so a
 ///   file outside the allow-list is never opened and cannot fail the walk;
-/// * `restore-missing-config`: `restore` accepts an archive without
-///   `config.yaml` and writes a minimal config instead of refusing.
+/// * `roundtrip-restore-over-original`: Go had to write `.git/` back out of the
+///   archive and failed on a read-only object; the allow-list keeps `.git` out of
+///   the archive, so the restore succeeds.
 ///
 /// Each entry is `(case, step, rust exit)`, so the divergence is asserted, not
-/// skipped: a different exit still fails the replay.
+/// skipped: a different exit still fails the replay. `restore-missing-config`
+/// used to be listed here (Go refused, Rust wrote a minimal config); its recorded
+/// archive carries `.lock` and `.symvault-migrated`, so the S17 allow-list now
+/// refuses the whole archive before the minimal-config path is reached. The
+/// minimal-config behaviour stays covered by `s17_backup_optin.rs::probe_13_…`
+/// and `restore_backup`'s own tests.
 const S5_CONTRACT_STEPS: &[(&str, usize, i32)] = &[
     ("backup-unreadable-file", 0, 0),
-    ("restore-missing-config", 0, 0),
-    // Restoring over the original vault: Go had to write `.git/` back out of
-    // the archive and failed on a read-only object; the allow-list keeps `.git`
-    // out of the archive, so the restore succeeds.
     ("roundtrip-restore-over-original", 1, 0),
 ];
 
@@ -99,6 +101,119 @@ fn is_restored_deny_listed(case: &Case, path: &str) -> bool {
         && !symvault_sync::backup_writer::is_default_backup_member(Path::new(
             path.trim_start_matches("restored/"),
         ))
+}
+
+/// The §5.9.1 restore warnings the Go recording predates: Go wrote an archived
+/// `config.yaml` or `mcp-token*` store without a word, while D11 keeps both
+/// unless the caller asks for them and says so on stderr. Exactly these two
+/// lines are removed from the observed stderr before the comparison; the exit
+/// class, stdout and the whole tree still come from the recording. A line that
+/// names a value cannot start with one of these prefixes, so it stays in the
+/// comparison and fails the case.
+const RESTORE_POLICY_WARNING_PREFIXES: &[&str] = &[
+    "Warning: the archive carries config.yaml; it was not written",
+    "Warning: the archive carries agent tokens (",
+];
+
+fn project_restore_policy_warnings(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|line| {
+            !RESTORE_POLICY_WARNING_PREFIXES
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+#[path = "../src/backup_commands.rs"]
+#[allow(dead_code)]
+mod backup_commands;
+
+/// The S17 restore contract a step must satisfy instead of the Go recording.
+enum RestoreContract {
+    /// The archive carries a member the allow-list refuses (review S17-C1).
+    Refused(RefusalExpectation),
+    /// The pre-pass cannot read the archive at all (a truncated member, a
+    /// duplicate name): the scan's own error is the contract, and nothing is
+    /// written because the scan runs before the extractor.
+    ScanError(String),
+}
+
+/// A refused restore destination and the members that refused it.
+struct RefusalExpectation {
+    /// The refused destination as the recorded tree spells it (`restored`,
+    /// `vault`), so the tree comparison can require it untouched.
+    destination: String,
+    /// The members the policy rejects, with the reason it gives.
+    rejected: Vec<(String, String)>,
+}
+
+/// The archive a `restore` step reads, as the step's own argv spells it
+/// (unexpanded).
+fn restore_archive_argument(step: &Step) -> Option<&str> {
+    let at = step.argv.iter().position(|arg| arg == "restore")?;
+    let archive = step.argv.get(at + 1)?;
+    if archive.starts_with('-') {
+        return None;
+    }
+    Some(archive.as_str())
+}
+
+/// Whether this step restores an archive that carries a member outside the S17
+/// allow-list.
+///
+/// The expectation is derived from the archive itself and the step's own
+/// switches — never from what the binary did — so the case asserts the refusal
+/// instead of accepting it. An archive the scan cannot read (a truncated or
+/// malformed recording) is left to the recorded error text. `archive` and
+/// `destination` are already expanded against the sandbox root.
+fn refusal_expectation(
+    root: &Path,
+    archive: &Path,
+    spelled: &str,
+    destination: &Path,
+    argv: &[String],
+) -> Option<RestoreContract> {
+    if !archive.exists() {
+        return None;
+    }
+    let members = match symvault_sync::archive::scan(archive) {
+        Ok(members) => members,
+        Err(error) => {
+            // The CLI echoes the archive name as the argv spells it, so the
+            // expanded path in the scan's own message is rewritten to match.
+            let text = error
+                .to_string()
+                .replace(archive.to_string_lossy().as_ref(), spelled);
+            return Some(RestoreContract::ScanError(text));
+        }
+    };
+    let with_secrets = argv.iter().any(|arg| arg == "--with-secrets");
+    let with_config = with_secrets || argv.iter().any(|arg| arg == "--with-config");
+    let options = backup_commands::RestoreOptions {
+        with_config,
+        with_secrets,
+    };
+    let rejected: Vec<(String, String)> = members
+        .iter()
+        .filter_map(|member| match options.decision(&member.path) {
+            backup_commands::MemberDecision::Reject(reason) => Some((member.path.clone(), reason)),
+            _ => None,
+        })
+        .collect();
+    if rejected.is_empty() {
+        return None;
+    }
+    let destination = destination.strip_prefix(root).map_or_else(
+        |_| destination.to_string_lossy().into_owned(),
+        |relative| relative.to_string_lossy().into_owned(),
+    );
+    Some(RestoreContract::Refused(RefusalExpectation {
+        destination,
+        rejected,
+    }))
 }
 
 const PLACEHOLDER_ARCHIVE: &str = "<generated-archive>";
@@ -961,6 +1076,34 @@ mod replay {
         pub what: String,
     }
 
+    /// The vault a `restore` step writes, by the CLI's own precedence:
+    /// `--vault`, then `SYMVAULT_VAULT`, then the XDG data directory. The
+    /// harness sets all three, so no profile lookup is involved.
+    fn restore_destination(sandbox: &Sandbox, case: &Case, step: &Step) -> PathBuf {
+        // `--vault` and `SYMVAULT_VAULT` are resolved against the step's working
+        // directory, `{root}/work`, exactly as the command resolves them.
+        let resolve = |value: &str| {
+            let expanded = sandbox.expand(value);
+            let path = Path::new(&expanded);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                sandbox.root.join("work").join(path)
+            }
+        };
+        if let Some(pair) = step.argv.windows(2).find(|pair| pair[0] == "--vault") {
+            return resolve(&pair[1]);
+        }
+        if !case.unset.iter().any(|key| key == "SYMVAULT_VAULT") {
+            let value = case
+                .env
+                .get("SYMVAULT_VAULT")
+                .map_or_else(|| "{ROOT}/vault".to_owned(), Clone::clone);
+            return resolve(&value);
+        }
+        PathBuf::from(sandbox.expand("{ROOT}/xdg-data/symaira-vault"))
+    }
+
     pub fn replay_case(
         binary: &str,
         seeds: &BTreeMap<String, Vec<FileSpec>>,
@@ -981,17 +1124,113 @@ mod replay {
         sandbox.materialize(&case.pre);
         write_gate_off(&sandbox.root.join("vault"));
         let (before_nodes, before_raw) = sandbox.snapshot(None);
+        // Destinations a restore step must leave byte-identical: a refused archive
+        // (review S17-C1) and any restore that failed, because the contract is
+        // all-or-nothing. The steps after such a step run against a vault that was
+        // never restored, so their streams are not comparable to the recording.
+        let mut failed_destinations: Vec<String> = Vec::new();
+        let mut cascaded = false;
 
         for (index, (step, expected)) in case.steps.iter().zip(&case.results).enumerate() {
+            // A recording whose restore never reached the archive (a flag or argv
+            // refusal, exit >= 2) keeps its own comparison; a restore Go actually
+            // attempted is a step the allow-list can change, whether Go completed
+            // it (exit 0) or failed on the target (exit 1).
+            let contract = if expected.exit <= 1 {
+                restore_archive_argument(step).and_then(|archive_argument| {
+                    // The step runs with `{root}/work` as its working directory, so
+                    // a relative archive name is resolved there.
+                    let expanded = sandbox.expand(archive_argument);
+                    let expanded = Path::new(&expanded);
+                    let archive = if expanded.is_absolute() {
+                        expanded.to_path_buf()
+                    } else {
+                        sandbox.root.join("work").join(expanded)
+                    };
+                    refusal_expectation(
+                        &sandbox.root,
+                        &archive,
+                        archive_argument,
+                        &restore_destination(&sandbox, case, step),
+                        &step.argv,
+                    )
+                })
+            } else {
+                None
+            };
             match sandbox.run_step(binary, case, step) {
                 Ok(actual) => {
                     let contract_planned = S5_CONTRACT_STEPS
                         .iter()
                         .find(|(id, at, _)| *id == case.id && *at == index);
-                    match contract_planned {
+                    match (&contract, contract_planned) {
+                        // Review S17-C1: the archive carries a member outside the
+                        // allow-list, so the whole archive is refused, every
+                        // refused member is named, and nothing is written.
+                        (Some(RestoreContract::Refused(refusal)), _) => {
+                            cascaded = true;
+                            if actual.exit != 1 {
+                                note(format!(
+                                    "step {index} {:?}: exit {} want the allow-list refusal 1",
+                                    step.argv, actual.exit
+                                ));
+                            }
+                            if !actual.stdout.is_empty() {
+                                note(format!(
+                                    "step {index} {:?}: a refused restore printed {:?}",
+                                    step.argv, actual.stdout
+                                ));
+                            }
+                            if !actual.stderr.contains("restore failed: refused archive: ") {
+                                note(format!(
+                                    "step {index} {:?}: no refusal report in {:?}",
+                                    step.argv, actual.stderr
+                                ));
+                            }
+                            if !actual.stderr.contains("No file was written.") {
+                                note(format!(
+                                    "step {index} {:?}: the refusal does not state that \
+                                     nothing was written: {:?}",
+                                    step.argv, actual.stderr
+                                ));
+                            }
+                            for (path, _) in &refusal.rejected {
+                                if !actual.stderr.contains(&format!("  - {path}: ")) {
+                                    note(format!(
+                                        "step {index} {:?}: refused member {path} is not reported",
+                                        step.argv
+                                    ));
+                                }
+                            }
+                            failed_destinations.push(refusal.destination.clone());
+                        }
+                        // The archive cannot be read as a vault archive at all; the
+                        // scan's error is the contract and nothing was written.
+                        (Some(RestoreContract::ScanError(message)), _) => {
+                            cascaded = true;
+                            if actual.exit != 1 {
+                                note(format!(
+                                    "step {index} {:?}: exit {} want the scan refusal 1",
+                                    step.argv, actual.exit
+                                ));
+                            }
+                            if !actual.stderr.contains(message.as_str()) {
+                                note(format!(
+                                    "step {index} {:?}: want the scan error {message:?} in {:?}",
+                                    step.argv, actual.stderr
+                                ));
+                            }
+                            let destination = restore_destination(&sandbox, case, step);
+                            failed_destinations.push(
+                                destination.strip_prefix(&sandbox.root).map_or_else(
+                                    |_| destination.to_string_lossy().into_owned(),
+                                    |relative| relative.to_string_lossy().into_owned(),
+                                ),
+                            );
+                        }
                         // The documented S5 divergence: assert the replacement
                         // exit class exactly and compare no stream.
-                        Some((_, _, rust_exit)) => {
+                        (None, Some((_, _, rust_exit))) => {
                             if actual.exit != *rust_exit {
                                 note(format!(
                                     "step {index} {:?}: exit {} want the S5 contract's {}",
@@ -999,7 +1238,21 @@ mod replay {
                                 ));
                             }
                         }
-                        None => {
+                        (None, None) if cascaded => {}
+                        (None, None) => {
+                            // A restore that fails leaves the destination
+                            // untouched (all-or-nothing), while the recording may
+                            // hold whatever Go had written before it failed.
+                            if actual.exit != 0 && step.argv.iter().any(|arg| arg == "restore") {
+                                cascaded = true;
+                                let destination = restore_destination(&sandbox, case, step);
+                                failed_destinations.push(
+                                    destination.strip_prefix(&sandbox.root).map_or_else(
+                                        |_| destination.to_string_lossy().into_owned(),
+                                        |relative| relative.to_string_lossy().into_owned(),
+                                    ),
+                                );
+                            }
                             if actual.exit != expected.exit {
                                 note(format!(
                                     "step {index} {:?}: exit {} want {}",
@@ -1012,9 +1265,16 @@ mod replay {
                                     step.argv, actual.stdout, expected.stdout
                                 ));
                             }
+                            // A `restore` step gains the §5.9.1 policy notes;
+                            // they are projected out here, nothing else is.
+                            let actual_stderr = if step.argv.iter().any(|arg| arg == "restore") {
+                                project_restore_policy_warnings(&actual.stderr)
+                            } else {
+                                actual.stderr.clone()
+                            };
                             if let Some(message) = compare_stderr(
                                 &case.stderr_tail_from,
-                                &actual.stderr,
+                                &actual_stderr,
                                 &expected.stderr,
                             ) {
                                 note(format!("step {index} {:?}: {message}", step.argv));
@@ -1026,8 +1286,9 @@ mod replay {
             }
             // A restored vault is a fixture too: the harness owns its policy
             // (design §8.1), so the follow-up `get`/`export` steps of a
-            // roundtrip run against a gate-off config as well.
-            if step.argv.iter().any(|arg| arg == "restore") {
+            // roundtrip run against a gate-off config as well. A refused restore
+            // created no vault, so there is nothing to write a config into.
+            if contract.is_none() && step.argv.iter().any(|arg| arg == "restore") {
                 write_gate_off(&sandbox.root.join("restored"));
                 for pair in step.argv.windows(2) {
                     if pair[0] == "--vault" {
@@ -1046,7 +1307,22 @@ mod replay {
             .collect();
         let got_tree: BTreeMap<&str, &Node> =
             tree.iter().map(|node| (node.path.as_str(), node)).collect();
+        // A destination a refused restore targeted keeps its pre-step state: the
+        // recording's restored tree is the divergence, not drift (review S17-C1).
+        let untouched = |path: &str| {
+            failed_destinations.iter().any(|root| {
+                path == root
+                    || path.starts_with(&format!("{root}/"))
+                    // An ancestor directory exists only because Go created the
+                    // destination chain before it failed; a refused or failed
+                    // restore creates none of it.
+                    || root.starts_with(&format!("{path}/"))
+            })
+        };
         for (path, want) in &want_tree {
+            if untouched(path) {
+                continue;
+            }
             let approved = APPROVED_GO_ONLY_PATHS
                 .iter()
                 .any(|(id, approved, _)| *id == case.id && approved == path);
@@ -1084,11 +1360,16 @@ mod replay {
             }
         }
         for (path, got) in &got_tree {
-            if !want_tree.contains_key(path) && !is_restored_config(case, path) {
+            if !want_tree.contains_key(path) && !is_restored_config(case, path) && !untouched(path)
+            {
                 note(format!("tree: unexpected {}", describe_node(got)));
             }
         }
-        let want_removed: BTreeSet<&String> = case.removed.iter().collect();
+        let want_removed: BTreeSet<&String> = case
+            .removed
+            .iter()
+            .filter(|path| !untouched(path))
+            .collect();
         let got_removed: BTreeSet<&String> = removed.iter().collect();
         if want_removed != got_removed {
             note(format!(
