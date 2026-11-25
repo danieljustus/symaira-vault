@@ -133,6 +133,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   XCFramework script. Refusals are a `{"code","reason"}` document; a synced
   `value_approval: off` is **ignored** on this surface, as the iOS Settings line
   says. See [docs/adr/0050](docs/adr/0050-slice-s6b-ffi-abi-v2.md).
+- **The iOS value gate covers the paths the S6b review found open.** F23 now
+  installs the `UIApplicationDidEnterBackgroundNotification` observer through the
+  production host *before* it reads any application state (the shim had the
+  observer but nothing registered it), publishes its `LAContext` before the sheet
+  is presented and re-checks the transition immediately afterwards, so leaving
+  the app denies the call in the same second instead of at the deadline.
+  `symvault_entry_metadata_json` (F22) takes the version token and the field view
+  from **one** `Store::metadata_snapshot` read, so a writer between two reads can
+  no longer pair an old token with new field names. A `totp` field is released as
+  one generated code — one approval per code, the seed never returned — instead of
+  being refused. The whole F23 call shares one 60 s deadline, including the
+  device-password fallback sheet. The XCFramework link contract names Security,
+  CoreFoundation, Foundation, LocalAuthentication and (on iOS) UIKit on every
+  slice and in the Swift package instead of leaving them to the consumer.
 - Secret-bearing `config.yaml` values (for example `mcp.perplexity.api_key`)
   move into the vault automatically on the first command of any kind and the
   document keeps a `symvault://_config/<provider>/<leaf>#credential` reference.

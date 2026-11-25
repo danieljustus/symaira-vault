@@ -1,6 +1,8 @@
 # ADR 0050: V1 slice S6b — FFI ABI v2, the iOS host approver and the shipped XCFramework
 
-Status: **Accepted** 2026-11-25. V1 slice S6b of design r9 (`design.md` §7.5.1,
+Status: **Accepted** 2026-11-25, revised after review round 1
+(`review-s6b-d1d2.md` Part A: A1–A6 fixed, see the table at the end). V1 slice
+S6b of design r9 (`design.md` §7.5.1,
 §7.5.2, §7.5.2a, §7.5.3, §8.2 items 4 and 8–10, §10.1 row S6b) on branch
 `v1/s6b-ffi-abi2`, based on `v1/int5` (`0ed176b4`). It records the divergence and
 implementation rows that ADR-A (design §8.3) collects, and it lists what this
@@ -51,13 +53,37 @@ cannot forge, and a release artefact whose symbol set is checked per slice.
   presented from a staticlib on iOS, whether `invalidate()` dismisses a live
   sheet on the target OS, whether the background notification wins the race with
   the reply, and `applicationState` reads off the main thread (§11.2). The
-  deadline bounds the worst case in each; T-I12 records the real behaviour.
-- **The shipped build**: no `SymvaultFFI.xcframework` was produced here, because
-  this host has neither `aarch64-apple-ios` nor `aarch64-apple-ios-sim`
-  installed and installing a toolchain is out of scope. The script refuses with
-  `exit 3` and names the two targets.
+  deadline bounds the worst case in each; T-I12 on hardware (HK7) records the
+  real behaviour. What is proved without a device: the production call site runs
+  and reaches the platform entry point (`the_production_host_installs_the_background_observer_before_a_read`,
+  counter `+1`), the shim's registration is a single process-wide one
+  (`background_observer_registrations`), and the transition-before-presentation
+  window is closed in code. The scripted host stays unit coverage, not evidence
+  about the system notification.
+- **The built XCFramework** (this round, with the iOS targets installed):
+  `builds/symaira-vault/v1-s6b/xcframework/SymvaultFFI.xcframework`, three
+  slices (`macos-arm64`, `ios-arm64`, `ios-arm64-simulator`), 216 MiB of
+  `libsymvault_ffi.a` in total. Each slice was symbol-checked (18 exports equal
+  `testdata/ffi/release-symbols.txt`, no removed export, no test-double marker)
+  and linked into a stub executable with the platform framework set and all 18
+  exports kept. The artefact is **unsigned and un-uploaded**; signing, the
+  shipped-slice probe on a TestFlight build and the device runs are HK1/HK7.
+  The iOS-Simulator fixture replay (`make ffi-ios-simulator-test`) is not part
+  of this slice's gate set; it needs a CoreSimulator runtime and is recorded as
+  a residual.
 - **Swift wrapper methods for F22/F23** and the `NSFaceIDUsageDescription`
   text: S6c, which owns the SwiftUI surface and the Info.plist.
+
+## Review round 1 (`review-s6b-d1d2.md`, Part A)
+
+| Finding | Disposition | Evidence |
+|---|---|---|
+| A1 (critical) — the production background observer was never installed | fixed: `ensure_background_observer` is the first statement of F23, `SystemHost` forwards to `mobile::install_background_observer` → shim registration on the main queue; pre-presentation window closed; `willResignActive` deliberately not a trigger (row 8) | red `fix-1/red-nextest.log` (`left: 0, right: 1`), green `fix-1/green-nextest-3.log` (255/255) |
+| A2 (important) — F22 took token and names from two reads | fixed: `Store::metadata_snapshot` (row 14) | red: 2 ciphertext reads + `(token A, field_count 3)`; green: 1 read, consistent snapshot |
+| A3 (important) — link contract omitted the shim's frameworks | fixed: `Package.swift` + every `link_slice` name Security/CoreFoundation/Foundation/LocalAuthentication (+UIKit on iOS) and keep all 18 exports; the framework was then built and slice-checked (row 16) | `fix-1/gate9-xcframework.log` (rc 0), `fix-1/gate9b-per-slice-symbols.log` |
+| A4 (important) — F23 refused a TOTP seed instead of returning a code | fixed: one generated code per approval (row 18) | RFC 6238 vector T=59 ⇒ `287082`, T=89 ⇒ `359152` |
+| A5 (important) — the fallback could exceed the 60 s call deadline | fixed: one `Instant` deadline, fallback gets the remainder (row 19) | `the_device_password_fallback_never_exceeds_the_one_call_deadline` |
+| A6 (minor) — ADR kept the superseded "16 contenders" | fixed: row 6 now says 200 callers / 199 `approval_busy`, matching the test | `concurrent_calls_show_one_sheet_and_the_rest_are_busy` |
 
 ## Consequences
 
