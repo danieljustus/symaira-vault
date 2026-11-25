@@ -188,6 +188,7 @@ value-inventory-check:
 	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-ffi --test list_entries_metadata
 	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-store --test approval_visibility
 	CI=1 SYMVAULT_TEST_KEYRING=memory python3 -B scripts/rust-port/value_inventory_release_check.py $(CARGO)
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(MAKE) --no-print-directory ffi-release-symbols
 
 # S19-C2: no release artifact may carry the `SYMVAULT_TEST_GATE_KEY` seam.
 # Builds the release CLI and proves the variable name is absent from it, proves

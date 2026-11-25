@@ -419,6 +419,13 @@ fn recipients_add_refuses_and_leaves_the_registry_alone() {
 #[test]
 fn a_required_vault_refuses_device_pair_and_accept() {
     let fixture = fixture(false);
+    let config_path = fixture.vault.join("config.yaml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    fs::write(
+        config_path,
+        format!("{config}security:\n  value_approval: required\n"),
+    )
+    .unwrap();
     let pairing = fixture.vault.join(".symvault/pairing");
     assert_refused("device pair", &fixture.run(&["device", "pair"]));
     assert!(!pairing.exists());
@@ -439,15 +446,22 @@ fn a_required_vault_refuses_device_pair_and_accept() {
     )
     .unwrap();
     let recipients = fixture.vault.join("recipients.txt");
-    let before = fs::read(&recipients).unwrap();
+    let read_registry = || match fs::read(&recipients) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read recipients: {error}"),
+    };
+    let before = read_registry();
     let ciphertext = fixture.vault.join("entries/s6/login.age");
     let encrypted = fs::read(&ciphertext).unwrap();
     let output = fixture.run(&["device", "accept", &token]);
     assert_eq!(output.status.code(), Some(5), "{}", stderr_of(&output));
     assert!(stderr_of(&output).contains("needs approval"));
-    assert!(!stdout_of(&output).contains("S6-Canary"));
-    assert!(!stderr_of(&output).contains("S6-Canary"));
-    assert_eq!(fs::read(recipients).unwrap(), before);
+    for value in [SECRET, USERNAME] {
+        assert!(!stdout_of(&output).contains(value));
+        assert!(!stderr_of(&output).contains(value));
+    }
+    assert_eq!(read_registry(), before);
     assert_eq!(fs::read(ciphertext).unwrap(), encrypted);
     assert!(artifact.exists());
     assert_no_release_row(&fixture.vault);

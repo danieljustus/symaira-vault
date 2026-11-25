@@ -4,7 +4,7 @@ mod tests {
 
     use clap::CommandFactory;
 
-    const INVENTORY: &str = include_str!("../../../testdata/value-inventory/surfaces.tsv");
+    const INVENTORY: &str = include_str!("../../../scripts/rust-port/value-inventory/surfaces.tsv");
 
     fn expected(axis: &str) -> BTreeSet<&'static str> {
         INVENTORY

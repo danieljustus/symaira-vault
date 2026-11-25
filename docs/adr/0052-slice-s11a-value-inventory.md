@@ -5,9 +5,10 @@ runtime approval policy or frozen Go fixtures.
 
 ## Decision
 
-Keep two TSVs in `testdata/value-inventory/`: `value-reads.tsv` preserves the
+Keep two TSVs in `scripts/rust-port/value-inventory/`: `value-reads.tsv` preserves the
 97 reviewed design IDs with their current dispositions, while `surfaces.tsv`
-tracks the live registrations separately. CI rejects missing and stale rows.
+tracks the live registrations separately. These are maintained policy tables,
+not frozen Go-oracle fixtures. CI rejects missing and stale rows.
 Every row has a named test, a reasoned exemption, or the release-symbol check
 for an ABI removal. Test locators must point to non-ignored Rust test functions.
 The main CI Rust suite runs existing mapped tests; `make value-inventory-check`
