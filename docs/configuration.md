@@ -150,6 +150,13 @@ non-secret key name is not a way around the gate. The same resolver runs in ever
 consumer (the MCP `perplexity_*` tools release the entry under the
 `third_party_send` approval they already ask for).
 
+`config get` classifies by the leaf the requested path **resolves**, not by its
+last dotted segment: an indexed element (`mcp.perplexity.api_keys.0`,
+`mcp.credentials.1.token`) and a path selecting a secret-bearing subtree
+(`mcp.perplexity.api_keys`, `mcp`) need the same `config_reveal` approval, in
+text and `--json`. A numeric segment addresses a sequence element; a non-secret
+plural element (`hosts.0`) and a numeric mapping key stay printable.
+
 `config get`, `config set`, `config list` and `config validate` follow the
 normal vault selection: `--vault`, then `SYMVAULT_VAULT`, then the profile, and
 only without any of those `$HOME/.symvault/config.yaml`. A selected vault is

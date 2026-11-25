@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `symvault config get` classifies a dotted path by the leaf it **resolves**,
+  not by its final segment: a sequence element (`mcp.perplexity.api_keys.0`), a
+  leaf inside a sequence of mappings (`mcp.credentials.1.token`) and a path that
+  selects a secret-bearing subtree (`mcp.perplexity.api_keys`, `mcp`) now need
+  the `config_reveal` approval in text and `--json`, through the same classifier
+  `config list`, the migration and the backup use. A numeric segment addresses a
+  sequence element, so the indexed path also resolves; `hosts.0` and a numeric
+  mapping key stay printable, and a document the classifier cannot analyse is
+  refused rather than printed unclassified.
+- The hidden `symvault access` group runs the first-command config-secret
+  migration before `status`/`fields`/`reveal`/`totp`, so it can no longer read a
+  vault with a pending or conflicting migration journal. A conflict is refused
+  with the group's own JSON envelope (`config_migration_conflict`, exit `9`,
+  empty stderr) before any entry is read or released.
 - Vault commits are staged by an explicit allow-list (`identity.age`,
   `manifest.age`, `entries/**`, `versions/**`, `templates/**`, `.gitignore` and
   a legacy vault's root `*.age` entries) instead of `git add -A` over the
