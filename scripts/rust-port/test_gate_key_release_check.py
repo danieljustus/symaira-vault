@@ -158,7 +158,6 @@ def main() -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     failures: list[str] = []
-    now = int(time.time())
 
     if not options.skip_builds:
         # (1) Default release build: the seam's variable name must be absent.
@@ -205,7 +204,10 @@ def main() -> int:
             home = scratch / "home"
             home.mkdir()
             (home / "xdg").mkdir()
-            seed_vault(root, now)
+            # Seed per run with the current clock: the record lives 300 s, and
+            # the release build above can take longer than that on a loaded
+            # host, which used to make the control run fail as `expired`.
+            seed_vault(root, int(time.time()))
             env = {
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": str(home),
