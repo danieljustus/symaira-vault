@@ -125,6 +125,13 @@ impl Fixture {
         fs::write(self.config_path(), config).expect("write config");
     }
 
+    /// The journal phase of an open S18 migration journal, when one exists.
+    fn journal_phase(&self) -> Option<String> {
+        let bytes = fs::read(self.vault.join(JOURNAL)).ok()?;
+        let journal: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        journal["phase"].as_str().map(ToOwned::to_owned)
+    }
+
     /// Waits for the S18 crash marker, then `SIGKILL`s the child (a real kill of
     /// a process this fixture started, never a name- or pattern-based kill).
     fn kill_at(&self, child: &mut std::process::Child) -> String {
@@ -784,4 +791,117 @@ fn a_held_limiter_lock_still_refuses_access_with_approval_unavailable() {
     let document: serde_json::Value =
         serde_json::from_str(&stdout_of(&reveal)).expect("one JSON document");
     assert_eq!(document["error"]["code"], "approval_unavailable");
+}
+
+// ---------------------------------------------------------------------------
+// S18 x S8: the hidden `access` group obeys the first-command migration rule
+// ---------------------------------------------------------------------------
+
+/// INT5-F1: `run_cli` hands an `access` argv to `access_commands::intercept`
+/// before clap *and* before the S18 startup hook, so the group could run against
+/// a plaintext document or a conflicting journal while every other value command
+/// was migrated or refused. The group runs the same startup rule first and
+/// answers a refusal with its own envelope.
+#[test]
+fn the_hidden_access_group_obeys_the_first_command_migration_rule() {
+    // (a) A pending plaintext document is migrated before dispatch: `access
+    // status` is enough, because it is the first command of this vault.
+    let migrated = Fixture::with_plaintext_secret("access-migrates");
+    let status = migrated.run(&["access", "status", "--json"]);
+    assert_eq!(status.status.code(), Some(0), "{}", stderr_of(&status));
+    assert!(status.stderr.is_empty(), "{}", stderr_of(&status));
+    assert_eq!(
+        migrated.journal_phase().as_deref(),
+        Some("complete"),
+        "`access` did not run the first-command migration"
+    );
+    let config = migrated.config_text();
+    assert!(!config.contains(API_KEY), "{config}");
+    assert!(config.contains(REFERENCE), "{config}");
+    assert_eq!(
+        read_field(
+            &migrated.vault,
+            &identity(&migrated.vault),
+            MIGRATED_ENTRY,
+            "credential"
+        )
+        .as_deref(),
+        Some(API_KEY),
+        "the migration did not create the entry the document references"
+    );
+    // The second `access` command reads the migrated vault the way the metadata
+    // surface always has.
+    let fields = migrated.run(&["access", "fields", MIGRATED_ENTRY, "--json"]);
+    assert_eq!(fields.status.code(), Some(0), "{}", stderr_of(&fields));
+
+    // (b) A conflicting journal refuses the group before anything is read: one
+    // JSON document on stdout, empty stderr, exit 9, and no value released.
+    let conflict = Fixture::with_plaintext_secret("access-conflict");
+    let mut child = conflict.spawn(&["list"], &[("SYMVAULT_TEST_CRASH_AT", "after_g3")]);
+    assert_eq!(conflict.kill_at(&mut child), "after_g3");
+    assert_eq!(
+        conflict.journal_phase().as_deref(),
+        Some("config_rewritten")
+    );
+    let edited = format!("{}# a hand edit\n", conflict.config_text());
+    fs::write(conflict.config_path(), &edited).expect("edit the rewritten config");
+    // The crash marker is a test artefact the next startup removes (ADR 0047
+    // rule `run`); clear it so the tree comparison covers the command's writes
+    // only.
+    fs::remove_file(conflict.vault.join(CRASH_MARKER)).expect("clear the crash marker");
+    let before = tree(&conflict.vault);
+
+    let calls: [(&str, &[&str]); 2] = [
+        ("fields", &["access", "fields", MIGRATED_ENTRY, "--json"]),
+        (
+            "reveal",
+            &[
+                "access",
+                "reveal",
+                MIGRATED_ENTRY,
+                "--field",
+                "credential",
+                "--expect-version",
+                "0123456789abcdef",
+                "--json",
+            ],
+        ),
+    ];
+    for (label, args) in calls {
+        let out = conflict.run(args);
+        assert_eq!(out.status.code(), Some(9), "{label}: {}", stderr_of(&out));
+        assert!(
+            out.stderr.is_empty(),
+            "{label} wrote to stderr: {}",
+            stderr_of(&out)
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_str(&stdout_of(&out)).expect("one JSON envelope on stdout");
+        assert_eq!(
+            envelope["error"]["code"], "config_migration_conflict",
+            "{label}: {envelope}"
+        );
+        assert_eq!(envelope["error"]["exit_code"], 9, "{label}: {envelope}");
+        assert_eq!(envelope["schema_version"], 1, "{label}: {envelope}");
+        assert!(
+            !stdout_of(&out).contains(API_KEY),
+            "{label} released a value: {}",
+            stdout_of(&out)
+        );
+    }
+    assert_eq!(
+        tree(&conflict.vault),
+        before,
+        "a refused access command changed the vault (config, entries, copy or audit)"
+    );
+
+    // The conflict is the migration's, not the group's: the ordinary command
+    // reports the same state, so the group did not invent a second answer.
+    let list = conflict.run(&["list"]);
+    assert_eq!(list.status.code(), Some(9), "{}", stderr_of(&list));
+    assert!(
+        stderr_of(&list).contains("config_migration_conflict"),
+        "{}",
+        stderr_of(&list)
+    );
 }

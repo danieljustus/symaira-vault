@@ -113,6 +113,21 @@ impl AccessError {
         Self::new(error.reason(), error.exit_status(), error.to_string())
     }
 
+    /// A config-secret migration refusal, in this group's envelope.
+    ///
+    /// A conflict keeps the documented `config_migration_conflict` code and exit
+    /// `9`; an unreadable document is `config_invalid` (exit `6`); anything else
+    /// is `migration_failed`. The exit class is the migration's own, so the
+    /// shell sees the same status the ordinary commands return.
+    fn migration(error: &crate::config_secret_migration::MigrationError) -> Self {
+        let code = match error.code {
+            9 => symvault_core::config_secrets::MIGRATION_CONFLICT,
+            6 => "config_invalid",
+            _ => "migration_failed",
+        };
+        Self::new(code, error.code, error.message.clone())
+    }
+
     /// A store failure after the approval: only a drifted ciphertext is the
     /// gate's `entry_changed`; everything else is a read failure.
     fn from_store(error: StoreError) -> Self {
@@ -169,6 +184,16 @@ enum Invocation {
 ///
 /// Returns `None` for every other command line, so the normal dispatcher keeps
 /// its behaviour byte for byte.
+///
+/// **The S18 first-command rule applies here too** (ADR 0045 row 9, review
+/// INT5-F1). Interception happens before the ordinary hook in `run_cli`, so the
+/// group runs [`crate::config_secret_migration::startup`] itself after parsing
+/// and before `status`/`fields`/`reveal`/`totp`: a value command must never run
+/// against a vault with a pending or conflicting migration journal. A migration
+/// refusal becomes this group's own envelope — one JSON document on stdout, an
+/// empty stderr, exit `9` for a conflict — because a refusal written to stderr
+/// would break the §6.6 contract. `access --help` reads no vault and stays
+/// exempt.
 pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     let (globals, invocation) = match parse_access(args)? {
         Ok(parsed) => parsed,
@@ -177,6 +202,18 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
             return Some(ExitCode::from(error.exit));
         }
     };
+    if invocation != Invocation::Help
+        && let Err(error) = crate::config_secret_migration::startup(
+            globals.vault.as_deref(),
+            globals.profile.as_deref(),
+        )
+    {
+        // The migration names keys and phases, never values, so its sentence is
+        // the envelope's message unchanged.
+        let refusal = AccessError::migration(&error);
+        refusal.emit();
+        return Some(ExitCode::from(refusal.exit));
+    }
     let result = match invocation {
         Invocation::Help => {
             print_usage();
