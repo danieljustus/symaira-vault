@@ -84,6 +84,23 @@ fn c_program_built_from_the_header_runs_against_the_library() {
     if cfg!(target_os = "linux") {
         compile.args(["-lm", "-lpthread", "-ldl"]);
     }
+    if cfg!(target_os = "macos") {
+        // Slice S6b put `symvault-platform` behind this crate (the thread guard,
+        // the application-state seam and the presence approver). Its macOS
+        // objects reference Security, CoreFoundation and Foundation, and a
+        // staticlib carries C symbols, not the Rust `#[link(kind = "framework")]`
+        // attributes that resolve them. An app links the XCFramework through the
+        // Swift package, which adds the same three; a plain C consumer has to
+        // pass them, exactly as here.
+        compile.args([
+            "-framework",
+            "Security",
+            "-framework",
+            "CoreFoundation",
+            "-framework",
+            "Foundation",
+        ]);
+    }
     let compiled = compile
         .output()
         .unwrap_or_else(|error| panic!("cannot run the C compiler {compiler:?}: {error}"));

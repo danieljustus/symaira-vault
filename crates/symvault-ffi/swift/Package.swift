@@ -46,7 +46,18 @@ let xcframeworkPath = environment["SYMVAULT_FFI_XCFRAMEWORK"].map {
 
 // libiconv is a system library on macOS and iOS; the Rust standard library
 // pulls it in. The static library and the XCFramework both need it.
-var linkerSettings: [LinkerSetting] = [.linkedLibrary("iconv")]
+//
+// Security, CoreFoundation and Foundation are what the value read (ABI v2) adds:
+// F23's presence evaluation goes through `symvault-platform`, whose objects
+// reference those frameworks, and a static library carries C symbols rather than
+// the Rust `#[link(kind = "framework")]` attributes that resolve them. All three
+// exist on macOS and iOS, so the settings are unconditional.
+var linkerSettings: [LinkerSetting] = [
+    .linkedLibrary("iconv"),
+    .linkedFramework("Security"),
+    .linkedFramework("CoreFoundation"),
+    .linkedFramework("Foundation"),
+]
 let cTarget: Target
 if let xcframeworkPath {
     cTarget = .binaryTarget(name: "CSymvaultFFI", path: xcframeworkPath)
