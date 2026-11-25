@@ -190,23 +190,50 @@ fi
 #    object of the dependency tree. Link a stub executable that keeps all
 #    exported symbols (-u) with -dead_strip per slice and report its size (the
 #    stub itself is a few KiB).
+#
+#    This link is also the link-contract check (review A3): the archive carries C
+#    symbols, not the Rust `#[link(kind = "framework")]` attributes, so every
+#    framework the presence stack references is named here exactly as a consumer
+#    must name it. Creating the XCFramework is not link verification; this step
+#    is.
 linkdir="$out_dir/linksize"
 rm -rf "$linkdir"
 mkdir -p "$linkdir"
-printf '#include "symvault_ffi.h"\nint main(void) { return (int)symvault_ffi_abi_version(); }\n' > "$linkdir/main.c"
+# `main` reaches F23 by address, so the linker really resolves the export the
+# presence path lives behind, not only the ABI-version constant.
+cat > "$linkdir/main.c" <<'EOF'
+#include "symvault_ffi.h"
+int main(void) {
+    int32_t (*read_value)(const uint8_t *, size_t, const uint8_t *, size_t,
+                          const uint8_t *, size_t, const uint8_t *, size_t,
+                          const uint8_t *, size_t, SvBuf *, SvBuf *) =
+        symvault_read_value_json;
+    return (read_value == 0) ? 1 : (int)symvault_ffi_abi_version();
+}
+EOF
 keep=()
 while IFS= read -r sym; do keep+=("-Wl,-u,_$sym"); done \
   < <(grep -oE 'symvault_[a-z0-9_]+\(' "$header_src" | tr -d '(' | sort -u)
-link_slice() { # <slice id> <target triple> <sdk>
-  local id="$1" tgt="$2" sdk="$3" exe
+link_slice() { # <slice id> <target triple> <sdk> <framework...>
+  local id="$1" tgt="$2" sdk="$3"
+  shift 3
+  local exe frameworks=()
+  local name
+  for name in "$@"; do frameworks+=(-framework "$name"); done
   exe="$linkdir/link-$id"
   xcrun clang -O2 -I "$headers" -target "$tgt" -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" \
-    "$linkdir/main.c" "$framework/$id/libsymvault_ffi.a" -liconv -Wl,-dead_strip "${keep[@]}" -o "$exe"
-  printf 'LINKED %-27s %12d bytes (%s, %d exports kept, -dead_strip; %s)\n' \
-    "$id" "$(stat -f %z "$exe")" "$tgt" "${#keep[@]}" \
+    "$linkdir/main.c" "$framework/$id/libsymvault_ffi.a" -liconv "${frameworks[@]}" \
+    -Wl,-dead_strip "${keep[@]}" -o "$exe"
+  printf 'LINKED %-27s %12d bytes (%s, %d exports kept, -dead_strip, %d frameworks; %s)\n' \
+    "$id" "$(stat -f %z "$exe")" "$tgt" "${#keep[@]}" "$#" \
     "$(xcrun vtool -show-build "$exe" | awk '/platform/ { print $2 }')"
 }
-link_slice macos-arm64 arm64-apple-macos13 macosx
-link_slice ios-arm64 arm64-apple-ios16.0 iphoneos
-link_slice ios-arm64-simulator arm64-apple-ios16.0-simulator iphonesimulator
+# The framework set each platform actually needs: every one of them is
+# referenced by `symvault-platform`'s presence code. UIKit is iOS-only.
+link_slice macos-arm64 arm64-apple-macos13 macosx \
+  Security CoreFoundation Foundation LocalAuthentication
+link_slice ios-arm64 arm64-apple-ios16.0 iphoneos \
+  Security CoreFoundation Foundation LocalAuthentication UIKit
+link_slice ios-arm64-simulator arm64-apple-ios16.0-simulator iphonesimulator \
+  Security CoreFoundation Foundation LocalAuthentication UIKit
 echo "xcframework: $framework"

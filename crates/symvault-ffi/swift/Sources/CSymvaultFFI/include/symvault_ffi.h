@@ -160,12 +160,17 @@ int32_t symvault_entry_metadata_json(const uint8_t *vault_dir, size_t vault_dir_
  * (string, error). One scalar per call. The presence evaluation (Face ID, or
  * the device passcode after a biometry fallback) is executed by this library
  * inside the same call, and nothing is decrypted before it succeeds; one
- * approval is never reused for a second field or a second call. On success:
+ * approval is never reused for a second field or a second call. A `totp` field
+ * is released as ONE generated code (the seed is never returned), and every
+ * code costs its own approval. The whole call shares one deadline, including a
+ * fallback sheet. On success:
  *     {"path","field","version","value","approval":"biometry|device_password"}
  * Call it from a non-main thread; a main-thread call returns invalid_thread
  * without a prompt. One call may be in flight per process: a concurrent call
  * returns approval_busy without a second sheet. The deadline is 60 s and
- * dismisses the sheet; there is no cancel export. */
+ * dismisses the sheet; leaving the foreground dismisses it too and the call
+ * returns approval_denied with reason "backgrounded". There is no cancel
+ * export. */
 int32_t symvault_read_value_json(const uint8_t *vault_dir, size_t vault_dir_len,
                                  const uint8_t *entry_path, size_t entry_path_len,
                                  const uint8_t *field, size_t field_len,

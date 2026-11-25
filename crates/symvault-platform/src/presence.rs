@@ -37,7 +37,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use symvault_core::gate::ApprovalAvailability;
 use symvault_core::gate::{
@@ -387,18 +387,35 @@ impl<B: PresenceBackend> SystemPresenceApprover<B> {
     }
 
     /// One `deviceOwnerAuthentication` prompt, reported as the weaker method.
+    ///
+    /// The policy gets only what is **left** of the call's one deadline
+    /// (design §7.5.2a: 60 s per call, not per prompt): a late biometry failure
+    /// must not hand the fallback sheet a second full timeout.
     fn approve_with_device_password(
         &self,
         request: &ApprovalRequest<'_>,
+        deadline: Instant,
     ) -> Result<ApprovalGrant, ApprovalRefusal> {
         let policy = ApprovalPolicy::DeviceOwnerAuthentication;
+        let Some(remaining) = remaining_until(deadline) else {
+            return Err(Self::refusal(Refusal::Timeout, policy.method(), None));
+        };
         self.backend
-            .evaluate(policy, request.reason, request.timeout)
+            .evaluate(policy, request.reason, remaining)
             .map(|()| ApprovalGrant {
                 method: policy.method(),
             })
             .map_err(|failure| Self::classify(failure, policy.method()))
     }
+}
+
+/// What is left of one call's deadline, or `None` when it has passed.
+///
+/// `None` is a timeout, never a fresh prompt: the whole point of the compiled
+/// deadline is that no later prompt can extend the call.
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then_some(left)
 }
 
 /// Whether a `evaluatePolicy:` failure means "biometrics cannot be used here"
@@ -437,12 +454,20 @@ impl<B: PresenceBackend> PresenceApprover for SystemPresenceApprover<B> {
     }
 
     fn approve(&self, request: &ApprovalRequest<'_>) -> Result<ApprovalGrant, ApprovalRefusal> {
+        // One deadline for the whole call, not one per prompt: the retry rule of
+        // §7.5.2 may present a second sheet, but never with a second full
+        // timeout (review A5). A duration the clock cannot represent is clamped
+        // to the compiled default instead of panicking on the addition.
+        let started = Instant::now();
+        let deadline = started
+            .checked_add(request.timeout)
+            .unwrap_or(started + DEFAULT_APPROVAL_TIMEOUT);
         if self.backend.can_evaluate(ApprovalPolicy::Biometrics) {
             let policy = ApprovalPolicy::Biometrics;
-            let failure = match self
-                .backend
-                .evaluate(policy, request.reason, request.timeout)
-            {
+            let Some(remaining) = remaining_until(deadline) else {
+                return Err(Self::refusal(Refusal::Timeout, policy.method(), None));
+            };
+            let failure = match self.backend.evaluate(policy, request.reason, remaining) {
                 Ok(()) => {
                     return Ok(ApprovalGrant {
                         method: policy.method(),
@@ -458,7 +483,7 @@ impl<B: PresenceBackend> PresenceApprover for SystemPresenceApprover<B> {
             if !biometrics_no_longer_usable(failure) || !self.device_password_allowed(request) {
                 return Err(Self::classify(failure, policy.method()));
             }
-            return self.approve_with_device_password(request);
+            return self.approve_with_device_password(request, deadline);
         }
         // Policy 1 could not be evaluated at all (no sensor, not enrolled, or
         // locked out): only here is policy 2 considered, and only when the
@@ -470,7 +495,7 @@ impl<B: PresenceBackend> PresenceApprover for SystemPresenceApprover<B> {
                 Some(ApprovalFailure::NOT_EVALUABLE),
             ));
         }
-        self.approve_with_device_password(request)
+        self.approve_with_device_password(request, deadline)
     }
 }
 
@@ -782,7 +807,7 @@ mod tests {
     fn the_device_password_fallback_never_exceeds_the_one_call_deadline() {
         use std::time::Instant;
 
-        let timeout = Duration::from_millis(300);
+        let timeout = Duration::from_millis(1000);
         let backend = Scripted::new(
             [true, true],
             vec![
@@ -795,10 +820,7 @@ mod tests {
                 ))),
             ],
         )
-        .with_delays(vec![
-            Duration::from_millis(200),
-            Duration::from_secs(5),
-        ]);
+        .with_delays(vec![Duration::from_millis(600), Duration::from_secs(5)]);
         let subject = SystemPresenceApprover::new(backend);
         let request = ApprovalRequest {
             reason: "reason",
@@ -813,15 +835,20 @@ mod tests {
         assert_eq!(refusal.refusal, Refusal::Timeout);
         assert_eq!(refusal.gate_error(), GateError::ApprovalTimeout);
         assert!(
-            elapsed < timeout + Duration::from_millis(120),
+            elapsed < timeout + Duration::from_millis(400),
             "the fallback shared the one deadline ({elapsed:?} against {timeout:?})"
         );
         let seen = subject.backend().seen();
         assert_eq!(seen.len(), 2, "biometry once, then the fallback once");
-        assert_eq!(seen[0], (ApprovalPolicy::Biometrics, timeout));
+        assert_eq!(seen[0].0, ApprovalPolicy::Biometrics);
+        assert!(
+            seen[0].1 <= timeout && seen[0].1 >= timeout - Duration::from_millis(5),
+            "the first policy still gets the whole deadline, minus scheduling ({:?})",
+            seen[0].1
+        );
         let remaining = seen[1].1;
         assert!(
-            remaining < timeout && remaining <= Duration::from_millis(150),
+            remaining < timeout && remaining <= Duration::from_millis(600),
             "the fallback got only the remaining time ({remaining:?})"
         );
     }

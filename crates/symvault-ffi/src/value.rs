@@ -6,6 +6,8 @@
 //! passphrase. [`read_value_json`] performs, in one call, exactly the order
 //! design §7.5.2 fixes:
 //!
+//! 0. install the system background observer — before any state is read, so a
+//!    transition that follows can invalidate the sheet;
 //! 1. thread check — the main thread is refused before a prompt or a read;
 //! 2. application state — a background app is refused before any Keychain read;
 //! 3. policy resolution — the gate is **always required** here (an `off` in a
@@ -18,7 +20,9 @@
 //!    [`ExecutionHost::approver`];
 //! 7. the post-grant re-hash (inside [`ValueGate::require`]);
 //! 8. decrypt **only** the approved field from the bytes the approval bound
-//!    ([`Store::release`]), and return one scalar.
+//!    ([`Store::release`]), and return one scalar — or, for a `totp` field, one
+//!    generated code (design §7.5.2: one approval per code; the seed never
+//!    leaves the library).
 //!
 //! The deadline is [`FFI_APPROVAL_TIMEOUT`], a compiled constant; there is no
 //! environment variable, no host argument and no cancellation export
@@ -41,11 +45,11 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use symvault_core::config::{ApprovalFallback, Config, ValueApproval};
 use symvault_core::gate::{
-    ApprovalMethod, ApprovalStateStore, EffectiveGate, GateApprover, GateAudit, GateAuditRow,
-    GateError, GateOperation, GatePlatform, GateRequest, Manifest, ManifestSource,
-    MemoryApprovalState, Requester, SealCheck, ValueGate, VersionToken, field,
+    ApprovalMethod, ApprovalStateStore, EffectiveGate, FieldAccess, FieldKind, GateApprover,
+    GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform, GateRequest, Manifest,
+    ManifestSource, MemoryApprovalState, Requester, SealCheck, ValueGate, VersionToken, field,
 };
-use symvault_core::metadata;
+use symvault_core::metadata::{self, TotpStructure};
 use symvault_crypto::Identity;
 use symvault_store::Store;
 use zeroize::Zeroizing;
@@ -97,6 +101,17 @@ pub struct SystemHost;
 impl ExecutionHost for SystemHost {
     fn on_main_thread(&self) -> bool {
         symvault_platform::mobile::on_main_thread()
+    }
+
+    /// Registers the `UIApplicationDidEnterBackgroundNotification` observer
+    /// before anything else happens in the call (design §7.5.2a).
+    ///
+    /// This is the production registration site: without it the shim has a
+    /// context it can never invalidate on a background transition, and the only
+    /// remaining guard would be the post-grant state check — a backstop, not the
+    /// sub-second cancellation the design requires.
+    fn ensure_background_observer(&self) {
+        symvault_platform::mobile::install_background_observer();
     }
 
     fn application_active(&self) -> bool {
@@ -429,7 +444,8 @@ pub enum FfiErrorCode {
     EntryChanged,
     /// The entry has no such field.
     FieldNotFound,
-    /// The field is a TOTP seed: only a generated code may be released.
+    /// The field is neither a scalar nor a TOTP seed, so no code can be
+    /// released for it.
     FieldNotScalar,
     /// The field kind cannot be released as a value at all.
     FieldNotRevealable,
@@ -696,26 +712,21 @@ pub fn entry_metadata_json(
 ) -> Result<String, FfiError> {
     let identity = identity_of(identity_text)?;
     let store = open_store(vault_dir, &identity)?;
-    let ciphertext = store
-        .ciphertext(entry_path, &identity)
-        .map_err(|error| {
-            FfiError::new(
+    // One read, not two: the token and the field view are taken from the same
+    // ciphertext snapshot (design §6.8, T-A20). Reading the bytes for the token
+    // and asking `metadata` for the names would let a writer between those calls
+    // produce a token that describes old bytes with names from new ones.
+    let (version, metadata) = store
+        .metadata_snapshot(entry_path, &identity)
+        .map_err(|error| match error {
+            symvault_store::StoreError::EntryNotFound(_) => {
+                FfiError::new(FfiErrorCode::EntryChanged, "the entry is not in this vault")
+            }
+            other => FfiError::new(
                 FfiErrorCode::VaultUnavailable,
-                format!("the entry could not be read: {error}"),
-            )
-        })?
-        .ok_or_else(|| {
-            FfiError::new(FfiErrorCode::EntryChanged, "the entry is not in this vault")
+                format!("the entry metadata could not be read: {other}"),
+            ),
         })?;
-    // The token describes exactly the bytes that were read; the metadata view
-    // is built from the entry decrypted out of those same bytes.
-    let metadata = store.metadata(entry_path, &identity).map_err(|error| {
-        FfiError::new(
-            FfiErrorCode::VaultUnavailable,
-            format!("the entry metadata could not be read: {error}"),
-        )
-    })?;
-    let version = VersionToken::from_ciphertext(&ciphertext);
     let mut document = Map::new();
     document.insert("path".to_owned(), Value::String(metadata.path().to_owned()));
     document.insert("version".to_owned(), Value::String(version.as_hex()));
@@ -760,12 +771,51 @@ fn approval_label(method: ApprovalMethod) -> Result<&'static str, FfiError> {
 fn unix_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+/// One generated TOTP code from a released field value.
+///
+/// The seed exists only inside this function: it is copied into a
+/// [`Zeroizing`] buffer, the code is generated, and the seed is dropped. Neither
+/// the seed nor the stored object is returned, and the code is the only value
+/// the caller ever sees (design §7.5.2, §6.1: one approval per generated code).
+fn totp_code(value: &Value, now_unix: i64) -> Result<Zeroizing<String>, FfiError> {
+    let structure = TotpStructure::from_value(value).ok_or_else(|| {
+        FfiError::new(
+            FfiErrorCode::FieldNotRevealable,
+            "the TOTP field holds no seed, so no code can be generated",
+        )
+    })?;
+    let seed = Zeroizing::new(
+        value
+            .get("secret")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    );
+    symvault_core::totp::generate_totp_at(
+        seed.as_str(),
+        &structure.algorithm,
+        i32::try_from(structure.digits).unwrap_or(6),
+        i32::try_from(structure.period).unwrap_or(30),
+        now_unix,
+    )
+    .map(|code| Zeroizing::new(code.code))
+    .map_err(|error| {
+        FfiError::new(
+            FfiErrorCode::FieldNotRevealable,
+            format!("the TOTP field cannot produce a code: {error}"),
+        )
+    })
 }
 
 /// F23 `symvault_read_value_json`: one scalar, one prompt, one call.
 ///
-/// `{"path","field","version","value","approval"}` on success;
+/// `{"path","field","version","value","approval"}` on success, where `value` is
+/// the scalar itself or — for a `totp` field — one generated code;
 /// `{"code","reason"}` on every refusal, with no value key.
 ///
 /// # Errors
@@ -838,7 +888,7 @@ pub fn read_value_json_at(
     expect_version: &str,
     identity_text: &str,
     timeout: Duration,
-    _now_unix: i64,
+    now_unix: i64,
 ) -> Result<Zeroizing<String>, FfiError> {
     // (0) The system background observer is installed before this call reads
     // any application state or generation (design §7.5.2a): a transition that
@@ -952,21 +1002,29 @@ pub fn read_value_json_at(
         value,
         entry.secret_metadata.attachments.contains_key(field_name),
     );
-    // The field policy of design §6.2, on the decrypted snapshot: a TOTP seed is
-    // never a scalar, and an object or attachment has no value to release.
-    field::check(Some(kind), field::FieldAccess::RevealScalar).map_err(FfiError::from_gate)?;
-    let scalar = value.as_str().ok_or_else(|| {
-        FfiError::new(
-            FfiErrorCode::FieldNotScalar,
-            "the requested field is not a scalar",
-        )
-    })?;
+    // The field policy of design §6.2, on the decrypted snapshot. A TOTP field
+    // is released as one generated code — never the stored seed or object
+    // (design §7.5.2: "a TOTP field is read as a code and prompts per code");
+    // an attachment or an object has nothing a scalar release could return.
+    let released = if kind == FieldKind::Totp {
+        field::check(Some(kind), FieldAccess::TotpCode).map_err(FfiError::from_gate)?;
+        totp_code(value, now_unix)?
+    } else {
+        field::check(Some(kind), FieldAccess::RevealScalar).map_err(FfiError::from_gate)?;
+        let scalar = value.as_str().ok_or_else(|| {
+            FfiError::new(
+                FfiErrorCode::FieldNotScalar,
+                "the requested field is not a scalar",
+            )
+        })?;
+        Zeroizing::new(scalar.to_owned())
+    };
 
     let mut document = Map::new();
     document.insert("path".to_owned(), Value::String(entry_path.to_owned()));
     document.insert("field".to_owned(), Value::String(field_name.to_owned()));
     document.insert("version".to_owned(), Value::String(token.as_hex()));
-    document.insert("value".to_owned(), Value::String(scalar.to_owned()));
+    document.insert("value".to_owned(), Value::String(released.to_string()));
     document.insert(
         "approval".to_owned(),
         Value::String(approval_label(call.method())?.to_owned()),

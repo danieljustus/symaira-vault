@@ -30,7 +30,7 @@
 //! is balanced before the pointer is cleared.
 
 use std::ffi::{CString, c_int};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -65,6 +65,9 @@ const CAUSE_BACKGROUND: u8 = 2;
 
 static INVALIDATION_CAUSE: AtomicU8 = AtomicU8::new(CAUSE_NONE);
 static BACKGROUND_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// How many `addObserverForName:…` calls this process performed. Stays `1`: the
+/// observer lives for the process lifetime, and a second call is a no-op.
+static BACKGROUND_OBSERVER_REGISTRATIONS: AtomicU32 = AtomicU32::new(0);
 
 /// The one context an approval is currently evaluating, with the +1 retain the
 /// slot owns (`None`: no evaluation is in flight).
@@ -174,7 +177,17 @@ pub(crate) fn evaluate(policy: isize, reason: &str, timeout: Duration) -> ShimOu
         }
         INVALIDATION_CAUSE.store(CAUSE_NONE, Ordering::SeqCst);
         let context = context();
+        // Publish the retained context *before* the sheet is presented, and
+        // re-check the transition afterwards: a `didEnterBackground` that lands
+        // between the two would otherwise bump the generation while the slot was
+        // still empty, leaving a sheet nobody can invalidate (review A1).
+        let generation = BACKGROUND_GENERATION.load(Ordering::SeqCst);
         store_in_flight(&context);
+        if BACKGROUND_GENERATION.load(Ordering::SeqCst) != generation || !application_active() {
+            invalidate(CAUSE_BACKGROUND);
+            clear_in_flight();
+            return ShimOutcome::Backgrounded;
+        }
         let reason_text = ns_string(reason);
         let (sender, receiver) = mpsc::sync_channel::<i64>(1);
         let reply = RcBlock::new(move |success: Bool, error: *mut AnyObject| {
@@ -288,12 +301,29 @@ pub(crate) fn background_generation() -> u64 {
     BACKGROUND_GENERATION.load(Ordering::SeqCst)
 }
 
+/// The number of notification observers this process registered.
+///
+/// Exactly `0` before [`install_background_observer`] runs and `1` afterwards:
+/// the registration is process-wide, so a second call must not add a second
+/// observer. A device or simulator test asserts this value; a desktop host can
+/// only assert that the entry point was reached
+/// (`symvault_platform::mobile::background_observer_installations`).
+pub(crate) fn background_observer_registrations() -> u32 {
+    BACKGROUND_OBSERVER_REGISTRATIONS.load(Ordering::SeqCst)
+}
+
 /// Registers the `didEnterBackground` observer once per process.
 ///
 /// The observer is retained by the notification centre for the process
 /// lifetime; the block only bumps the generation and invalidates the in-flight
 /// context, so there is nothing to unregister (an embedded app has one
 /// lifetime).
+///
+/// Delivery is pinned to the main queue: `UIApplicationDidEnterBackgroundNotification`
+/// is posted on the main thread, and a UIKit-adjacent transition must be
+/// handled there rather than on whichever thread happened to register. Adding
+/// an observer is itself thread-safe, so F23 may call this from its worker
+/// thread and still get main-thread delivery.
 pub(crate) fn install_background_observer() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -304,20 +334,33 @@ pub(crate) fn install_background_observer() {
         });
         autoreleasepool(|_| {
             let name = ns_string("UIApplicationDidEnterBackgroundNotification");
-            // SAFETY: `+[NSNotificationCenter defaultCenter]` returns the shared
-            // centre; `addObserverForName:object:queue:usingBlock:` copies the
-            // block and returns an opaque token we intentionally do not use.
+            // SAFETY: `+[NSNotificationCenter defaultCenter]` and
+            // `+[NSOperationQueue mainQueue]` return shared singletons;
+            // `addObserverForName:object:queue:usingBlock:` copies the block,
+            // delivers it on the main queue and returns an opaque token we
+            // intentionally do not use (the registration lives for the process).
             let centre: *mut AnyObject =
                 unsafe { msg_send![class!(NSNotificationCenter), defaultCenter] };
-            let _token: *mut AnyObject = unsafe {
+            let main_queue: *mut AnyObject =
+                unsafe { msg_send![class!(NSOperationQueue), mainQueue] };
+            let queue = if main_queue.is_null() {
+                None
+            } else {
+                // SAFETY: the shared main queue outlives the process.
+                Some(unsafe { &*main_queue })
+            };
+            let token: *mut AnyObject = unsafe {
                 msg_send![
                     centre,
                     addObserverForName: &*name,
                     object: None::<&AnyObject>,
-                    queue: None::<&AnyObject>,
+                    queue: queue,
                     usingBlock: &*block
                 ]
             };
+            if !token.is_null() {
+                BACKGROUND_OBSERVER_REGISTRATIONS.fetch_add(1, Ordering::SeqCst);
+            }
         });
         // The centre owns its copy; this +1 lives for the process lifetime.
         std::mem::forget(block);

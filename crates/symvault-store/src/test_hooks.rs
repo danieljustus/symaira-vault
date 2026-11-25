@@ -30,11 +30,11 @@ static ORDINAL: AtomicUsize = AtomicUsize::new(0);
 pub fn install_ciphertext_read_hook(
     hook: impl Fn(usize, &str) + Send + Sync + 'static,
 ) -> HookGuard {
-    let mut slot = HOOK
-        .lock()
-        .unwrap_or_else(|poisoned: std::sync::PoisonError<MutexGuard<'_, _>>| {
-            poisoned.into_inner()
-        });
+    let mut slot =
+        HOOK.lock()
+            .unwrap_or_else(|poisoned: std::sync::PoisonError<MutexGuard<'_, _>>| {
+                poisoned.into_inner()
+            });
     *slot = Some(Arc::new(hook));
     ORDINAL.store(0, Ordering::SeqCst);
     HookGuard

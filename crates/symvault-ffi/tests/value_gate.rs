@@ -189,7 +189,8 @@ fn metadata_is_value_free_and_names_the_allow_listed_keys_only() {
 // ---------------------------------------------------------------------------
 
 const SECOND_ENTRY: &str = "entries/second.token";
-const SECOND_ENTRY_JSON: &str = r#"{"data":{"username":"bob","password":"hunter2","nested":{"a":"b"}}}"#;
+const SECOND_ENTRY_JSON: &str =
+    r#"{"data":{"username":"bob","password":"hunter2","nested":{"a":"b"}}}"#;
 
 #[test]
 fn metadata_takes_the_token_and_the_field_view_from_one_snapshot() {
@@ -225,7 +226,10 @@ fn metadata_takes_the_token_and_the_field_view_from_one_snapshot() {
         .expect("metadata");
     let document: serde_json::Value = serde_json::from_str(&text).expect("JSON");
     let reads = symvault_store::test_hooks::ciphertext_reads();
-    assert_eq!(reads, 1, "F22 must read the entry once, not once per field set");
+    assert_eq!(
+        reads, 1,
+        "F22 must read the entry once, not once per field set"
+    );
     assert_eq!(
         document["version"], fixture.version,
         "the token still describes the bytes the projection came from"
@@ -631,8 +635,9 @@ fn totp_entry(fixture: &Fixture) -> String {
     );
     symvault_ffi::api::write_entry_json(&fixture.dir, TOTP_ENTRY, &json, &fixture.identity)
         .expect("write TOTP entry");
-    let text = symvault_ffi::value::entry_metadata_json(&fixture.dir, TOTP_ENTRY, &fixture.identity)
-        .expect("metadata");
+    let text =
+        symvault_ffi::value::entry_metadata_json(&fixture.dir, TOTP_ENTRY, &fixture.identity)
+            .expect("metadata");
     let document: serde_json::Value = serde_json::from_str(&text).expect("metadata JSON");
     document["version"].as_str().expect("version").to_owned()
 }
@@ -645,11 +650,7 @@ fn a_totp_field_releases_one_rfc_vector_code_and_never_the_seed() {
     let approver = ScriptedGateApprover::granting(ApprovalMethod::TouchId, 1);
     let host = ScriptedHost::foreground(approver.clone());
     let document = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 59).expect("code");
-    assert_eq!(
-        approver.calls(),
-        1,
-        "one approval, then one generated code"
-    );
+    assert_eq!(approver.calls(), 1, "one approval, then one generated code");
     let object = document.as_object().expect("object");
     let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -674,12 +675,27 @@ fn every_totp_code_costs_its_own_approval() {
     let host = ScriptedHost::foreground(approver.clone());
     let first = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 59).expect("first code");
     let second = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 59).expect("second code");
-    assert_eq!(approver.calls(), 2, "no approval is reused for a second code");
+    assert_eq!(
+        approver.calls(),
+        2,
+        "no approval is reused for a second code"
+    );
     assert_eq!(first["value"], "287082");
     assert_eq!(second["value"], "287082");
-    // The next period is a different code: the value is generated, not stored.
+}
+
+#[test]
+fn a_later_period_produces_a_different_code() {
+    let _serial = serial();
+    let fixture = fixture();
+    let version = totp_entry(&fixture);
+    let approver = ScriptedGateApprover::granting(ApprovalMethod::TouchId, 1);
+    let host = ScriptedHost::foreground(approver);
+    // The value is generated from the clock, not stored: the next 30-s period is
+    // a different six-digit code for the same field and the same version token.
     let next = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 89).expect("next period");
     assert_eq!(next["value"], "359152");
+    assert_ne!(next["value"], "287082");
 }
 
 #[test]
