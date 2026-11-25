@@ -709,7 +709,7 @@ impl ArchiveSpool {
         let mut verify = Sha256::new();
         let mut verified = 0u64;
         loop {
-            let read = (&mut spool)
+            let read = spool
                 .read(&mut buffer)
                 .map_err(|error| restore_error(format!("read archive: {}", go_reason(&error))))?;
             if read == 0 {
