@@ -188,14 +188,16 @@ fn device_join_and_accept_file_transport_end_to_end() {
     assert_eq!(joined_config.vault_dir, join_dir.to_str().unwrap());
     assert!(join_dir.join("recipients.txt").exists());
 
-    // Verify response artifact in joining vault
+    // The response is identified by the digest, not the reusable invitation.
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(&token));
     let resp_file = join_dir
         .join(".symvault/pairing")
-        .join(format!("{token}-response.json"));
+        .join(format!("{digest}-response.json"));
     assert!(resp_file.exists());
     let resp_bytes = fs::read(&resp_file).unwrap();
     let join_resp = symvault_sync::parse_join_response(&resp_bytes).unwrap();
-    assert_eq!(join_resp.token, token);
+    assert_eq!(join_resp.token, digest);
     assert_eq!(join_resp.name, "joining-laptop");
 
     // Read joining identity to verify decrypt capability later
@@ -208,7 +210,7 @@ fn device_join_and_accept_file_transport_end_to_end() {
     let primary_resp_file = primary
         .path
         .join(".symvault/pairing")
-        .join(format!("{token}-response.json"));
+        .join(format!("{digest}-response.json"));
     fs::copy(&resp_file, &primary_resp_file).unwrap();
 
     // 4. Primary accepts device
