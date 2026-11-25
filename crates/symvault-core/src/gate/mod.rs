@@ -39,9 +39,9 @@ pub use approved::ApprovedCall;
 pub use error::GateError;
 pub use field::{FieldAccess, FieldKind, FieldRefusal, Releasable};
 pub use json::{
-    AccessStatusJson, ApprovalAvailability, ErrorJson, FieldProjectionJson, FieldsJson,
-    HardeningStatus, IDLE_LOCK_NONE, KeychainStatusJson, PassphrasePresence, RotationState,
-    SCHEMA_VERSION, ValueGateState, WriteReceiptJson,
+    AccessStatusJson, ApprovalAvailability, CapabilitiesJson, Capability, ErrorJson,
+    FieldProjectionJson, FieldsJson, HardeningStatus, IDLE_LOCK_NONE, KeychainStatusJson,
+    PassphrasePresence, RotationState, SCHEMA_VERSION, ValueGateState, WriteReceiptJson,
 };
 pub use limiter::{
     Admission, COOLDOWN, LIMITER_LOCK_FILE, LimiterState, MAX_TRACKED_PROMPTS, NON_APPROVAL_STREAK,

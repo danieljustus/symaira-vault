@@ -4,7 +4,8 @@ Status: **Accepted** 2026-11-24 (V1 slice S8 of design r9: `design.md` §6.1,
 §6.2, §6.6, §5.10, §6.8, §10.1 row S8; implementation on branch
 `v1/s8-access`, every gate green). It records the S8 divergence rows that
 ADR-A (design §8.3) collects and lists what this slice deliberately does not
-close.
+close. A follow-up on branch `v1/s8b-capabilities` closed open item 4 — the
+Desktop capability object of design §7.4 D1 — as row 10.
 
 ## Context
 
@@ -33,6 +34,25 @@ artifacts.
 | 7 | `status` | `status_document` existed, unused | `access status` prints the S4 document (JSON, or one `key value` row per line): `value_gate`, `approval`, `idle_lock`, `hardening_state`, `keychain{hardening, origin, passphrase_presence, presence_slots, generation, rotation, legacy_pending}`. The keychain block is a **declared interim**: `hardening: unavailable`, `origin: "unknown"`, `absent/0/0/none/0` | no hardening state record exists before HK3, and inventing `ok` would be a claim this build cannot support; the block names exactly that. Nothing in it is value-derived | `access_commands::run_status`; CLI test `status_is_a_value_free_document_on_both_gate_states` |
 | 8 | Session | `device::unlock_vault` prompts on a TTY | unchanged: the shipping unlock path (session cache, Touch ID, environment passphrase under `security.allow_env_passphrase`) with the CLI's own `vault locked:` → **exit 4** mapping | the HK2 helper/XPC presence session does not exist yet; reusing the shipping path keeps `access` consistent with `get`/`export`/MCP instead of inventing a second unlock mechanism. When HK2 lands, only `unlock()` changes | `access_commands::unlock`; the CLI tests always spawn with the guard pair |
 | 9 | First-command config-secret rule (review INT5-F1, integration branch int5) | the group was intercepted before clap and therefore skipped the S18 startup hook: `access status\|fields\|reveal\|totp` ran against a pending or conflicting migration journal | after `parse_access` and before dispatch, a non-help invocation runs `config_secret_migration::startup`; a refusal is this group's envelope — `config_migration_conflict` (exit 9), `config_invalid` (6) or `migration_failed` (1) — one JSON document on stdout with an empty stderr, and no value, entry, copy or audit row is touched. `access --help` reads no vault and stays exempt; the four ordinary exemptions (`doctor`, `config migrate-secrets`, `restore`, `backup`) are unchanged and `access` is not one of them | the group is the machine-facing value surface, so a half-migrated or conflicting `config.yaml` must refuse it exactly as it refuses `get`/`export`; converting the migration error keeps the §6.6 stream contract instead of printing prose to stderr | `access_commands::intercept`, `AccessError::migration`, `crates/symvault-cli/tests/int5_cross_slice.rs` (`the_hidden_access_group_obeys_the_first_command_migration_rule`), `docs/adr/0047-slice-s18-config-secret-migration.md` rows 6 and 35 |
+| 10 | The Desktop capability object — **closes open item 4** (design §7.4 D1), branch `v1/s8b-capabilities` | `status` printed the S4 document only: `approval` as a method string and no `capabilities` object, so D1 could not tell which value verbs the installed binary has | `status` adds `capabilities {fields, reveal, copy, totp, set, create}` — one boolean per D1 capability, all six always present — **derived from the hidden group's command table** (`ACCESS_COMMANDS`), the same table `parse` dispatches from. On this base `fields`, `reveal` and `totp` are `true`; `copy`, `set` and `create` are `false` because slice S9/S10 has not registered those verbs. The text form gains the six `capabilities.<name>` rows. `schema_version` stays `1` | a capability can only be claimed by a command that exists: `parse` refuses a verb that is not in the table, `capabilities()` unions the table's rows, and `validate_commands` rejects a value row that names no capability (asserted on every `status` run, proven by the unit test named below) — so the S9/S10 merge turns the three booleans on by adding their rows, and no hand-maintained list can drift from the dispatcher. The object carries no value, length or digest, only booleans over a verb list. The object is additive: an older consumer ignores it, and D1 treats a missing or `false` member as unavailable, so reporting `false` for an unimplemented verb keeps the Desktop controls hidden rather than offering a command that would be refused | `crates/symvault-core/src/gate/json.rs` (`Capability`, `CapabilitiesJson`, `AccessStatusJson::capabilities`), `crates/symvault-core/src/gate/status.rs` (`status_document`), `crates/symvault-cli/src/access_commands.rs` (`ACCESS_COMMANDS`, `command_for`, `validate_commands`, `capabilities`, `run_status`); tests `the_capabilities_object_names_all_six_keys_in_the_documented_order`, `capabilities_are_derived_from_the_capabilities_a_caller_provides` (core), `status_advertises_exactly_the_registered_value_commands`, `every_registered_command_is_dispatched_and_declares_its_capability` (mapper + table, incl. the missing-capability failure), CLI `status_reports_the_capabilities_the_desktop_handshake_reads` |
+
+### Why `approval` stays a method string (row 10 note)
+
+D1's sentence reads "`capabilities {…}`, `value_gate == "required"` and
+`approval.available`". The shipped D1 parser accepts both spellings and derives
+availability from the §6.6 string (`touch_id` and `device_password` count;
+`passphrase_tty` "does not count for MCP or Desktop", §6.3; `none`/`unavailable`
+do not), so the contract keeps `approval` a string. Turning it into an object
+would change a documented §6.6 key without adding information, and would break
+every reader that expects the method name. The informational part D1 needs is
+therefore the policy-effective method, `value_gate` and the capability set.
+`access status` and the value gate use the same availability decision:
+`value_approval: off` reports `none`; a required gate reports `touch_id` when
+usable, and `device_password` only if it is usable and the fallback policy
+allows it (the macOS default). With only device-owner authentication and
+`approval_fallback: none` or `passphrase_tty`, status reports `unavailable`
+and the value command refuses. Linux's native `passphrase_tty` still does not
+count for Desktop.
 
 ### Divergences from the Go oracle
 
@@ -60,20 +80,25 @@ help, completion and manpage artifacts are untouched by construction.
   on the build volume (`README.md`, `nextest-full.log`, `doctests.log`,
   `fixtures-verify.log`, `mcp-ordered-fixtures.log`, `docs-check.log`,
   `release-negative.log`, `flake-rerun.log`).
+* The capability object (row 10, branch `v1/s8b-capabilities`): gate logs in
+  `Dev/evidence/symaira/umbau-2026-11/v1/s8b/` (`fmt.log`, `clippy.log`,
+  `nextest-full.log`, `doctests.log`, `fixtures-verify.log`,
+  `mcp-ordered-fixtures.log`, `docs-check.log`, each with its `.rc`).
 
 ## What S8 does not close
 
 1. **`access copy`, `clipboard-clear`, the detached clearer** — slice S9.
 2. **`access set`, `create`, `--clear`, receipts** — slice S10.
 3. **`access migrate`** — slice S14 (agent vault).
-4. **The Desktop capability object.** Design §7.4 D1 has Desktop read
-   `capabilities {fields, reveal, copy, totp, set, create}` and
-   `approval.available` from `access status`. This slice prints the S4
-   document, in which `approval` is a string (`touch_id`/`device_password`/
-   `passphrase_tty`/`none`/`unavailable`) and there is no `capabilities`
-   object; the consumer side (`D1`) reads it and must be given that shape when
-   D1 lands, either by adding the object there or by changing S4's contract
-   with its own ADR row.
+4. **The Desktop capability object** — **closed** on branch `v1/s8b-capabilities`
+   (row 10, `docs/adr/0045` decision table). `access status` now prints
+   `capabilities {fields, reveal, copy, totp, set, create}`, derived from the
+   group's command table, so D1 can read the shape design §7.4 D1 asks for.
+   `copy`, `set` and `create` are `false` here because slice S9/S10 has not
+   registered those verbs; when it does, its rows in `ACCESS_COMMANDS` are the
+   only change needed — D1 then finds all six capabilities and enables the value
+   controls. Until that merge the app keeps those three controls hidden, which is
+   the truthful answer for this binary.
 5. **The HK3 hardening block** (row 7) and the **HK2 presence session** (row
    8): `status` reports `unavailable`/`unknown` because no state record exists,
    and `access` uses the shipping unlock.

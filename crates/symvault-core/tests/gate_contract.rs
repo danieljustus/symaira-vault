@@ -10,9 +10,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use symvault_core::error::ExitCode;
 use symvault_core::gate::{
-    AccessStatusJson, ApprovalAvailability, ApprovalMethod, ApprovalOutcome, ErrorJson,
-    FieldAccess, FieldKind, FieldProjectionJson, FieldsJson, GateError, GateOperation,
-    HardeningStatus, KeychainStatusJson, LimiterState, Manifest, ManifestSource,
+    AccessStatusJson, ApprovalAvailability, ApprovalMethod, ApprovalOutcome, CapabilitiesJson,
+    Capability, ErrorJson, FieldAccess, FieldKind, FieldProjectionJson, FieldsJson, GateError,
+    GateOperation, HardeningStatus, KeychainStatusJson, LimiterState, Manifest, ManifestSource,
     PassphrasePresence, PromptRequest, RequestId, Requester, RotationState, StateHealth,
     SubjectKind, ValueGateState, VersionToken, WriteReceiptJson, field,
 };
@@ -222,6 +222,7 @@ fn the_status_and_fields_documents_carry_no_value() {
         ValueGateState::Required,
         ApprovalAvailability::from(ApprovalMethod::TouchId),
         "complete",
+        CapabilitiesJson::from_capabilities([Capability::Fields, Capability::Reveal]),
         KeychainStatusJson {
             hardening: HardeningStatus::Ok,
             origin: "keychain".into(),
@@ -235,6 +236,9 @@ fn the_status_and_fields_documents_carry_no_value() {
     let rendered = status.to_json();
     assert!(rendered.contains("\"value_gate\":\"required\""));
     assert!(rendered.contains("\"idle_lock\":\"none\""));
+    assert!(rendered.contains(
+        "\"capabilities\":{\"fields\":true,\"reveal\":true,\"copy\":false,\"totp\":false,\"set\":false,\"create\":false}"
+    ));
 }
 
 #[test]

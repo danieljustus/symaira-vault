@@ -230,6 +230,29 @@ impl EffectiveGate {
         )
     }
 
+    /// The method this gate can use now, without presenting an approval.
+    ///
+    /// `None` means approval is not required; `Unavailable` means approval
+    /// is required but the process has no permitted method. A platform's
+    /// primary method (Touch ID or a Linux controlling TTY) is not a macOS
+    /// fallback. An off gate does not probe the platform at all.
+    #[must_use]
+    pub fn effective_approval_availability(
+        self,
+        probe: impl FnOnce() -> ApprovalAvailability,
+    ) -> ApprovalAvailability {
+        if !self.requires_approval() {
+            return ApprovalAvailability::None;
+        }
+        match probe() {
+            ApprovalAvailability::None => ApprovalAvailability::Unavailable,
+            ApprovalAvailability::DevicePassword if !self.allows_device_password() => {
+                ApprovalAvailability::Unavailable
+            }
+            availability => availability,
+        }
+    }
+
     /// The approval primitive this configuration expects on this platform.
     #[must_use]
     pub const fn expected_method(self) -> ApprovalAvailability {

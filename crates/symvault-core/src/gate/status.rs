@@ -2,16 +2,18 @@
 //!
 //! Two documents come out of this module and nothing else: the `access status`
 //! JSON ([`AccessStatusJson`], wired by slice S8) and the `doctor` rows the
-//! gate owns. Both are built from the same [`EffectiveGate`] and the same
-//! availability value, so `status` and `doctor` cannot disagree about whether
-//! values are gated.
+//! gate owns. Both use [`EffectiveGate`] for policy state; `access status`
+//! reports the policy-effective approval method, while `doctor` also exposes
+//! diagnostics about the process's platform primitive.
 //!
 //! The labels are part of the product contract: a downgrade must be visible as
 //! `off (unauthenticated)` and the weaker fallback as
 //! `device_password (weaker than Touch ID)` (D2, §4.3). Nothing here reads the
 //! environment or a file.
 
-use super::json::{AccessStatusJson, ApprovalAvailability, KeychainStatusJson, ValueGateState};
+use super::json::{
+    AccessStatusJson, ApprovalAvailability, CapabilitiesJson, KeychainStatusJson, ValueGateState,
+};
 use super::policy::{EffectiveGate, GateOrigin};
 
 /// Severity of one `doctor` row, in the CLI's vocabulary.
@@ -209,17 +211,30 @@ pub fn passphrase_env_row(present: bool) -> GateRow {
 
 /// Builds the `access status` document (§6.6).
 ///
+/// `probe` supplies the raw platform availability only when approval is required.
+/// The method in the document is filtered by the same policy as value access.
+///
 /// `hardening_state` is the §4.4.6 state name; `keychain` is the block slice HK3
-/// fills. Slice S4 supplies the former as the pre-migration value (`unavailable`
-/// until `hardening migrate` exists) and a keyboard-free default block.
+/// fills; `capabilities` is the value-command set the caller actually
+/// implements (design §7.4 D1). Slice S4 supplies the former as the
+/// pre-migration value (`unavailable` until `hardening migrate` exists) and a
+/// keyboard-free default block; the caller derives the capability object from
+/// its own command table, so no capability can be claimed here.
 #[must_use]
 pub fn status_document(
     gate: EffectiveGate,
-    availability: ApprovalAvailability,
+    probe: impl FnOnce() -> ApprovalAvailability,
     hardening_state: impl Into<String>,
+    capabilities: CapabilitiesJson,
     keychain: KeychainStatusJson,
 ) -> AccessStatusJson {
-    AccessStatusJson::new(gate.state(), availability, hardening_state, keychain)
+    AccessStatusJson::new(
+        gate.state(),
+        gate.effective_approval_availability(probe),
+        hardening_state,
+        capabilities,
+        keychain,
+    )
 }
 
 /// The `value_gate` label `status` prints when the state is off without a MAC,
@@ -240,8 +255,8 @@ mod tests {
     };
     use crate::config::{ApprovalFallback, ValueApproval};
     use crate::gate::json::{
-        ApprovalAvailability, HardeningStatus, KeychainStatusJson, PassphrasePresence,
-        RotationState,
+        ApprovalAvailability, CapabilitiesJson, Capability, HardeningStatus, KeychainStatusJson,
+        PassphrasePresence, RotationState,
     };
     use crate::gate::policy::{EffectiveGate, GatePlatform, SealCheck};
 
@@ -369,6 +384,11 @@ mod tests {
 
     #[test]
     fn the_status_document_carries_the_gate_the_availability_and_no_idle_lock() {
+        let required_capabilities = CapabilitiesJson::from_capabilities([
+            Capability::Fields,
+            Capability::Reveal,
+            Capability::Totp,
+        ]);
         let required = gate(None, None, GatePlatform::MacOs, SealCheck::Unavailable);
         let keychain = KeychainStatusJson {
             hardening: HardeningStatus::Unavailable,
@@ -381,14 +401,21 @@ mod tests {
         };
         let document = status_document(
             required,
-            ApprovalAvailability::TouchId,
+            || ApprovalAvailability::TouchId,
             "unavailable",
+            required_capabilities,
             keychain,
         );
         let json = document.to_json();
         assert!(json.contains("\"value_gate\":\"required\""), "{json}");
         assert!(json.contains("\"approval\":\"touch_id\""), "{json}");
         assert!(json.contains("\"idle_lock\":\"none\""), "{json}");
+        // The S8 command table implements exactly these three; `copy`, `set`
+        // and `create` stay false until S9/S10 register them (D1 reads it).
+        assert!(
+            json.contains("\"capabilities\":{\"fields\":true,\"reveal\":true,\"copy\":false,\"totp\":true,\"set\":false,\"create\":false}"),
+            "{json}"
+        );
 
         let off = status_document(
             gate(
@@ -397,8 +424,9 @@ mod tests {
                 GatePlatform::Linux,
                 SealCheck::Verified,
             ),
-            ApprovalAvailability::PassphraseTty,
+            || panic!("gate off must not probe the platform"),
             "unavailable",
+            required_capabilities,
             KeychainStatusJson {
                 hardening: HardeningStatus::Unavailable,
                 origin: "fresh".into(),
@@ -411,6 +439,8 @@ mod tests {
         );
         let json = off.to_json();
         assert!(json.contains("\"value_gate\":\"off\""), "{json}");
-        assert!(json.contains("\"approval\":\"passphrase_tty\""), "{json}");
+        assert!(json.contains("\"approval\":\"none\""), "{json}");
+        // The capability object describes the binary, not the gate state.
+        assert!(json.contains("\"fields\":true"), "{json}");
     }
 }
