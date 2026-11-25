@@ -318,6 +318,9 @@ final class FixtureReplayTests: XCTestCase {
             }
             if let roundtrip = shape["roundtrip"] as? JSON {
                 let rtFunction = roundtrip["function"] as? String ?? ""
+                // The inverse export was removed by ABI v2 (design §7.5.1); the
+                // Rust replay skips the same roundtrip, so the Swift one must too.
+                if Self.removedFunctions.contains(rtFunction) { return nil }
                 let rtArgs = expandRoot(
                     substituteOut(roundtrip["args"] as? JSON ?? [:], outcome), root)
                 let rtOutcome = call(rtFunction, rtArgs, seed)
@@ -472,7 +475,7 @@ final class FixtureReplayTests: XCTestCase {
     // MARK: the replay
 
     func testReplaysEveryRecordedCaseThroughSwiftAndRust() throws {
-        XCTAssertEqual(SymvaultFFI.abiVersion, 1)
+        XCTAssertEqual(SymvaultFFI.abiVersion, 2)
         let fixture = try Self.loadJSON("mobilebind.json")
         let divergences = try Self.loadJSON("known-divergences.json")
         let known = Dictionary(
@@ -531,7 +534,12 @@ final class FixtureReplayTests: XCTestCase {
                     failures.append("\(id) step \(index) (\(function)): \(problem)")
                 }
             }
-            if let after = testCase["after"] as? JSON {
+            // The recorded end state is a function of every step; a case that used
+            // an export ABI v2 removed cannot reach it (design §7.5.1).
+            let removedUsed = steps.contains {
+                Self.removedFunctions.contains($0["function"] as? String ?? "")
+            }
+            if let after = testCase["after"] as? JSON, !removedUsed {
                 let first = expandRoot((steps.first?["args"] as? JSON) ?? [:], root)
                 if let problem = checkAfter(after, first["vaultDir"] as? String ?? "", root) {
                     failures.append("\(id) after-state: \(problem)")

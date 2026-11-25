@@ -6,13 +6,14 @@ equal a pinned list, with the removed symbols absent:
 
     testdata/ffi/release-symbols.txt
 
-For the S6 slice that list is the nine original exports that remain plus the
-seven backup-directory helpers — 16 symbols, i.e.
+The ABI v2 list is
 
-    F01-F21 minus F07, F09, F16, F17 (removed) minus F21 (test-only) = 16
+    F01-F21 minus F07, F09, F16, F17 (removed) minus F21 (test-only), plus the
+    two iOS read exports F22/F23 = 18 symbols
 
-Slice S6b adds F22/F23 and the list grows to 18; the check itself does not
-change.
+and the check fails on a missing symbol, an extra symbol, or a symbol the design
+removed. It also fails when the test-double marker string is in the archive
+(design §8.2 item 4): the release artefact must not carry the scripted hosts.
 
 Usage (from the repository root, with the workspace configured):
 
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -34,6 +36,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CONTRACT = ROOT / "testdata" / "ffi" / "release-symbols.txt"
 LIBRARY = "libsymvault_ffi.a"
+MARKER = "approver-test-double-marker"
 
 REMOVED = [
     "symvault_decrypt_with_identity",
@@ -56,8 +59,9 @@ def build(target_dir: Path | None) -> Path:
     env = dict(os.environ)
     if target_dir is not None:
         env["CARGO_TARGET_DIR"] = str(target_dir)
-    command = [
-        os.environ.get("CARGO", "cargo"),
+    # `CARGO` may name a wrapper: "dev-external cargo" in this repository's
+    # local gate, plain `cargo` elsewhere.
+    command = shlex.split(os.environ.get("CARGO", "cargo")) + [
         "build",
         "--release",
         "--locked",
@@ -148,6 +152,7 @@ def main() -> int:
     missing = sorted(expected - found)
     extra = sorted(found - expected)
     returned = sorted(symbol for symbol in REMOVED if symbol in found)
+    marker = MARKER.encode() in library.read_bytes()
 
     print(f"staticlib: {library}")
     print(f"nm:        {symbol_tool()}")
@@ -161,8 +166,9 @@ def main() -> int:
         print(f"  EXTRA     {symbol}")
     for symbol in returned:
         print(f"  RETURNED  {symbol} (must not be exported)")
+    print(f"  marker    {MARKER}: {'PRESENT' if marker else 'absent'}")
 
-    if missing or extra or returned:
+    if missing or extra or returned or marker:
         print("FAIL: the exported symbol set differs from the release contract")
         return 1
     print("PASS: exported symbol set equals the release contract")

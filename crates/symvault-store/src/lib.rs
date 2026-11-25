@@ -39,6 +39,12 @@ pub mod metadata;
 /// The value-free entry projection used by every ungated surface (§5.10).
 pub mod metadata_view;
 
+/// Fault-injection seam for the single-snapshot regression tests (design
+/// T-A20). `test-support` only; never compiled into a shipped build.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_hooks;
+
 /// Thread-safe process-local ownership of encrypted search indexes.
 pub mod search_index_store;
 
@@ -1682,6 +1688,11 @@ impl Store {
         candidate: &Candidate,
         batch: Option<&read_admission::Batch>,
     ) -> Result<Vec<u8>, StoreError> {
+        // Design T-A20: a test can act between two reads only if it sees the
+        // ordinal of each one. `test-support` only; a shipped build has no hook
+        // and no branch here.
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::note_ciphertext_read(&candidate.path.to_string_lossy());
         #[cfg(unix)]
         let file = rooted::open_regular(&self.root_cap, &candidate.relative, &candidate.path)?;
         #[cfg(not(unix))]

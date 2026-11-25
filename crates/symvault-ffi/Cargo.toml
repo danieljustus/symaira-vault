@@ -12,8 +12,17 @@ description = "Narrow C ABI that replaces the gomobile pkg/mobilebind bridge (FF
 # staticlib feeds the XCFramework; rlib lets Rust tests call the same code.
 crate-type = ["staticlib", "rlib"]
 
+[features]
+# Scripted hosts and presence approvers for the ABI v2 regression tests
+# (design §10.1 row S6b). A release build that enables it must fail to compile:
+# see the `compile_error!` in `src/lib.rs` (design §8.2 items 3-4).
+approver-test-double = ["symvault-platform/approver-test-double"]
+
 [dependencies]
 symvault-core.workspace = true
+# The iOS presence backend, the thread guard and the application-state seams F23
+# needs (design §7.5.2a). The crate itself has no other platform-only code.
+symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }
 symvault-crypto = { path = "../symvault-crypto", version = "=0.0.0" }
 symvault-gojson = { path = "../symvault-gojson", version = "=0.0.0" }
 symvault-store = { path = "../symvault-store", version = "=0.0.0" }
@@ -30,6 +39,9 @@ zeroize = { version = "=1.9.1", features = ["alloc"] }
 [dev-dependencies]
 # Fixtures mark their throw-away vaults as Rust-created (test-only helper).
 symvault-store = { path = "../symvault-store", version = "=0.0.0", features = ["test-support"] }
+# The observer-installation counters of the production host path (T-I12's
+# registration evidence).
+symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }
 base64 = "=0.23.1"
 sha2 = "=0.11.1"
 tempfile = "=3.27.0"

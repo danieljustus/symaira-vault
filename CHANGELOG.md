@@ -293,6 +293,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every poll of a pending flow sweeps the directory of expired and unreadable
   flows, not only the one it was asked about (an expired target still answers
   its own `access_denied`).
+- **The FFI library can no longer return a value without a presence
+  evaluation.** `symvault_read_value_json` (F23) is the only export that returns
+  a scalar: inside one blocking call it refuses a main-thread caller
+  (`invalid_thread`) and a backgrounded app before reading anything, hashes the
+  entry's ciphertext against a mandatory `expectVersion` (`entry_changed`), takes
+  the one process-wide approval slot (`approval_busy`, never a second sheet),
+  lets the **core** present Face ID or the device passcode through
+  LocalAuthentication, re-hashes, and decrypts only the field the sheet named.
+  No token, callback or whole-entry read crosses the boundary;
+  `symvault_entry_metadata_json` (F22) is the ungated projection (path, version
+  token, `field_count`, field names/kinds/`revealable`). The ABI stays at
+  `2` and the release contract is 18 symbols (F01–F21 without F07/F09/F16/F17/
+  F21, plus F22/F23), checked by `make ffi-release-symbols` and per slice by the
+  XCFramework script. Refusals are a `{"code","reason"}` document; a synced
+  `value_approval: off` is **ignored** on this surface, as the iOS Settings line
+  says. See [docs/adr/0050](docs/adr/0050-slice-s6b-ffi-abi-v2.md).
+- **The iOS value gate covers the paths the S6b review found open.** F23 now
+  installs the `UIApplicationDidEnterBackgroundNotification` observer through the
+  production host *before* it reads any application state (the shim had the
+  observer but nothing registered it), publishes its `LAContext` before the sheet
+  is presented and re-checks the transition immediately afterwards, so leaving
+  the app denies the call in the same second instead of at the deadline.
+  `symvault_entry_metadata_json` (F22) takes the version token and the field view
+  from **one** `Store::metadata_snapshot` read, so a writer between two reads can
+  no longer pair an old token with new field names. A `totp` field is released as
+  one generated code — one approval per code, the seed never returned — instead of
+  being refused. The whole F23 call shares one 60 s deadline, including the
+  device-password fallback sheet. The XCFramework link contract names Security,
+  CoreFoundation, Foundation, LocalAuthentication and (on iOS) UIKit on every
+  slice and in the Swift package instead of leaving them to the consumer.
 - Secret-bearing `config.yaml` values (for example `mcp.perplexity.api_key`)
   move into the vault automatically on the first command of any kind and the
   document keeps a `symvault://_config/<provider>/<leaf>#credential` reference.
