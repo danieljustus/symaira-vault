@@ -1911,6 +1911,61 @@ mod tests {
             .expect("second transaction");
     }
 
+    /// S7-fix x S8 (integration branch int5): the hidden `access` group's
+    /// approval is the ordinary CLI gate — `build_access_gate` →
+    /// `assemble_gate` → `LimiterFile::new(vault)` — so one gated call anywhere
+    /// holding `<vault>/.runtime-access.lock` (the constant the MCP limiter
+    /// locks too, review S7-fix M2) makes `access reveal` answer
+    /// `approval_busy` (exit 5) instead of opening a second sheet.
+    ///
+    /// The binary-level half of this pair cannot show `approval_busy`: the gate
+    /// checks availability (step (2)) before it takes the lock (step (4)), and a
+    /// `CI=1` child has no method. That ordering is pinned by
+    /// `tests/int5_cross_slice.rs`
+    /// (`a_held_limiter_lock_still_refuses_access_with_approval_unavailable`).
+    #[test]
+    fn the_access_group_shares_the_vault_limiter_lock() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let lock = vault.join(symvault_core::gate::LIMITER_LOCK_FILE);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock)
+            .expect("open the shared lock file");
+        held.try_lock().expect("hold the shared lock file");
+
+        let gate = || {
+            ValueGate::new(
+                EffectiveGate::resolve(None, None, GatePlatform::MacOs, SealCheck::Unavailable),
+                Arc::new(OneGrant),
+                Arc::new(AuditSink::new(vault)),
+                Arc::new(LimiterFile::new(vault)),
+            )
+        };
+        let approval = VaultApproval::with_gate(vault, &store, &identity, gate());
+        let request = ApprovalRequest::single(GateOperation::Reveal, "github/login")
+            .path("github/login")
+            .field("password");
+        let error = approval
+            .authorize(&request)
+            .expect_err("a held limiter lock is not a second sheet");
+        assert_eq!(error, GateError::ApprovalBusy);
+        assert_eq!(error.reason(), "approval_busy");
+        assert_eq!(error.exit_status(), 5);
+
+        drop(held);
+        // The same request, the same gate construction: granted once the lock is
+        // free, so the refusal above was the shared lock and nothing else.
+        let approval = VaultApproval::with_gate(vault, &store, &identity, gate());
+        let call = approval
+            .authorize(&request)
+            .expect("granted once the lock is free");
+        assert_eq!(call.operation(), GateOperation::Reveal);
+    }
+
     #[test]
     fn a_shorter_limiter_state_rewrite_leaves_no_stale_tail() {
         let (_dir, vault) = test_vault();

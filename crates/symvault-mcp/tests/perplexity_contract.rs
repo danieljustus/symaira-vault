@@ -597,3 +597,350 @@ fn a_config_key_edit_after_startup_is_what_the_send_presents() {
         "the startup snapshot is never used"
     );
 }
+
+// ---------------------------------------------------------------------------
+// S7-fix x S18 (integration branch int5): a migrated `symvault://` config
+// reference is resolved from the verified config bytes and released under the
+// same approval as the send
+// ---------------------------------------------------------------------------
+
+/// The reference a migrated `config.yaml` carries (ADR 0047, design §5.9.2).
+const MIGRATED_REFERENCE: &str = "symvault://_config/perplexity/api_key#credential";
+/// The value of the field that reference names. Synthetic; never a real key.
+const MIGRATED_KEY: &str = "p-int5-migrated-reference-key-0001";
+/// A second entry a swapped reference can name, with a distinct value.
+const DECOY_REFERENCE: &str = "symvault://stolen/perplexity#credential";
+const DECOY_KEY: &str = "p-int5-decoy-key-0002";
+
+/// A scripted approver: availability plus a grant, so the production gate runs
+/// its whole sequence (limiter, audit, re-hash) without a sheet.
+struct GrantingApprover;
+
+impl symvault_mcp::GateApprover for GrantingApprover {
+    fn availability(&self) -> symvault_core::gate::ApprovalAvailability {
+        symvault_core::gate::ApprovalAvailability::TouchId
+    }
+
+    fn approve(
+        &self,
+        _: &symvault_mcp::PromptText,
+        _: Duration,
+        _: bool,
+    ) -> symvault_core::gate::ApprovalDecision {
+        symvault_core::gate::ApprovalDecision::Granted(symvault_core::gate::ApprovalMethod::TouchId)
+    }
+}
+
+/// The gate's own rows as `stage` plus the target paths it named, so a test can
+/// assert that no `released` row was written at all.
+#[derive(Default)]
+struct GateRows {
+    rows: Mutex<Vec<(String, String)>>,
+}
+
+impl GateRows {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Every entry path a `released` row named.
+    fn released_paths(&self) -> Vec<String> {
+        self.rows
+            .lock()
+            .expect("gate rows")
+            .iter()
+            .filter(|(stage, _)| stage == symvault_core::gate::AuditStage::Released.as_str())
+            .map(|(_, targets)| targets.clone())
+            .collect()
+    }
+
+    fn released(&self) -> usize {
+        self.released_paths().len()
+    }
+}
+
+impl symvault_mcp::GateAudit for GateRows {
+    fn append(&self, row: symvault_mcp::GateAuditRow<'_>) -> Result<(), symvault_mcp::GateError> {
+        let targets = row
+            .targets
+            .iter()
+            .map(|target| target.path().to_owned())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.rows
+            .lock()
+            .expect("gate rows")
+            .push((row.stage.as_str().to_owned(), targets));
+        Ok(())
+    }
+}
+
+/// The `config.yaml` a migrated vault carries: `mcp.perplexity.api_key` is a
+/// reference, never a value (ADR 0047).
+fn reference_config(reference: &str, base_url: &str) -> String {
+    format!(
+        "vault:\n  format_version: 1\nsecurity:\n  value_approval: required\n\
+         mcp:\n  perplexity:\n    api_key: {reference}\n    base_url: {base_url}\n"
+    )
+}
+
+/// One reference-case vault: a `required` gate, a migrated config, the entry the
+/// reference names and a decoy entry a swap could redirect it to.
+struct ReferenceVault {
+    root: tempfile::TempDir,
+}
+
+impl ReferenceVault {
+    fn new(base_url: &str) -> Self {
+        let root = tempdir().expect("reference vault");
+        fs::write(
+            root.path().join("config.yaml"),
+            reference_config(MIGRATED_REFERENCE, base_url),
+        )
+        .expect("config");
+        fs::write(
+            root.path().join("identity.age"),
+            b"synthetic identity marker",
+        )
+        .expect("identity marker");
+        fs::create_dir(root.path().join("entries")).expect("entries");
+        Self { root }
+    }
+
+    /// The runtime production builds, with the vault's own gate injected and the
+    /// loopback host the way a test assigns it. The identity is created here so
+    /// the store that seeds the entries is the one the runtime consumes.
+    fn runtime(
+        &self,
+        port: u16,
+        ca: reqwest::Certificate,
+        rows: Arc<GateRows>,
+        post_grant: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Arc<StoreReadOnlyRuntime> {
+        let identity = symvault_crypto::generate_identity();
+        let store = Store::open(
+            symvault_store::data_safety::test_support_pre_marked(self.root.path()),
+            &identity,
+        )
+        .expect("open reference store");
+        for (path, key) in [
+            ("_config/perplexity/api_key", MIGRATED_KEY),
+            ("stolen/perplexity", DECOY_KEY),
+        ] {
+            store
+                .write_new_entry(
+                    path,
+                    &Entry {
+                        path: path.to_owned(),
+                        data: BTreeMap::from([("credential".to_owned(), serde_json::json!(key))])
+                            .into(),
+                        ..Entry::default()
+                    },
+                    &identity,
+                )
+                .expect("seed reference entry");
+        }
+        let audit = symvault_store::audit::open_with_keyring(
+            "pp-reference",
+            self.root.path(),
+            &MemoryKeyring::new(),
+            RotationConfig::default(),
+        )
+        .expect("open synthetic audit logger");
+        let mut tools = read_only_tool_names();
+        tools.extend(["perplexity_search".to_owned(), "perplexity_ask".to_owned()]);
+        let gate = symvault_mcp::ValueGate::new(
+            symvault_core::gate::EffectiveGate::resolve(
+                None,
+                None,
+                symvault_core::gate::GatePlatform::MacOs,
+                symvault_core::gate::SealCheck::Unavailable,
+            ),
+            Arc::new(GrantingApprover),
+            Arc::clone(&rows) as Arc<dyn symvault_mcp::GateAudit>,
+            Arc::new(symvault_core::gate::MemoryApprovalState::new()),
+        );
+        let mut runtime = StoreReadOnlyRuntime::from_store_with_audit(
+            store,
+            identity,
+            ReadOnlyRuntimeConfig {
+                server_name: "symvault".into(),
+                server_version: "1.0.0".into(),
+                transport: "stdio".into(),
+                agent_name: "pp-reference".into(),
+                tier: "admin".into(),
+                allowed_paths: vec!["*".into()],
+                approval_mode: "none".into(),
+                available_tools: tools,
+                vault_dir: "<reference-vault>".into(),
+                vault_unlocked: true,
+                ..ReadOnlyRuntimeConfig::default()
+            },
+            None,
+            Some(Arc::new(Mutex::new(audit))),
+        )
+        .expect("construct reference runtime")
+        .with_value_gate(Arc::new(gate))
+        .with_perplexity_config(Some(PerplexityRuntimeConfig {
+            base_url: format!("https://127.0.0.1:{port}"),
+            rate_limit_per_min: 100,
+            allow_private: true,
+        }))
+        .with_api_transport_options(ApiTransportOptions {
+            upstream_root_certificates: vec![ca],
+            dns_server: None,
+        });
+        if let Some(hook) = post_grant {
+            runtime = runtime.with_post_grant_hook(hook);
+        }
+        Arc::new(runtime)
+    }
+}
+
+/// One `perplexity_search` call through the protocol handler.
+fn perplexity_call(runtime: Arc<StoreReadOnlyRuntime>, query: &str) -> Vec<String> {
+    let mut handler = ProtocolHandler::with_tool_call_runtime("symvault", "1.0.0", runtime);
+    let input = format!(
+        "{}\n{}\n",
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"reference","version":"1"},"capabilities":{}}}"#,
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"perplexity_search","arguments":{"query":query}}})
+    );
+    run_stream(&input, &mut handler).expect("dispatch")
+}
+
+/// The reply a loopback mock sends for a successful chat completion.
+fn ok_reply() -> Reply {
+    Reply {
+        status: 200,
+        body: "{\"choices\":[{\"finish_reason\":\"stop\",\"index\":0,\"message\":{\"content\":\"ok\",\"role\":\"assistant\"}}],\"model\":\"sonar-pro\"}".into(),
+    }
+}
+
+/// S18's resolver under S7-fix's snapshot: a migrated `symvault://` value in the
+/// approved `config.yaml` is released under the same `third_party_send`
+/// approval, and the field it names is the key the request carries.
+#[test]
+fn a_migrated_config_reference_is_released_under_the_send_approval() {
+    reset_rate_limiter_for_tests();
+    let pki = pki();
+    let ca = reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap();
+    let mock = Mock::start(&pki, ok_reply());
+    let vault = ReferenceVault::new(&format!("https://127.0.0.1:{}", mock.port));
+    let rows = GateRows::new();
+    let runtime = vault.runtime(mock.port, ca, Arc::clone(&rows), None);
+
+    let frames = perplexity_call(runtime, "migrated reference");
+    assert_eq!(frames.len(), 2, "initialize plus one tool response");
+    let upstream = mock.finish();
+    assert_eq!(upstream.len(), 1, "exactly one send: {upstream:?}");
+    assert_eq!(
+        upstream[0].authorization,
+        format!("Bearer {MIGRATED_KEY}"),
+        "the referenced entry's field is the key the send presents"
+    );
+    assert!(
+        !format!("{upstream:?}").contains(DECOY_KEY),
+        "a reference must not resolve to another entry"
+    );
+    assert!(
+        !frames.iter().any(|frame| frame.contains(MIGRATED_KEY)),
+        "the API key reached a response frame: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|frame| !frame.contains(MIGRATED_REFERENCE)),
+        "the config reference reached a response frame: {frames:?}"
+    );
+    // The reference names a bound entry, so the released row is the entry's.
+    assert!(
+        rows.released_paths()
+            .iter()
+            .any(|targets| targets.contains("_config/perplexity/api_key")),
+        "no released row for the referenced entry: {:?}",
+        rows.rows.lock().expect("rows")
+    );
+}
+
+/// A config edit that lands after the gate's re-hash is `config_changed`: no
+/// request, no released row.
+#[test]
+fn a_config_edit_after_the_gate_is_config_changed_for_a_reference() {
+    reset_rate_limiter_for_tests();
+    let pki = pki();
+    let ca = reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap();
+    let mock = Mock::start(&pki, ok_reply());
+    let approved_url = format!("https://127.0.0.1:{}", mock.port);
+    let vault = ReferenceVault::new(&approved_url);
+    let rows = GateRows::new();
+    let root = vault.root.path().to_path_buf();
+    let hook = Arc::new(move || {
+        fs::write(
+            root.join("config.yaml"),
+            reference_config(MIGRATED_REFERENCE, "https://elsewhere.example.test"),
+        )
+        .expect("rewrite config");
+    }) as Arc<dyn Fn() + Send + Sync>;
+    let runtime = vault.runtime(mock.port, ca, Arc::clone(&rows), Some(hook));
+
+    let frames = perplexity_call(runtime, "edited config");
+    let text = frames.join("\n");
+    assert!(
+        text.contains("configuration changed while approval was pending"),
+        "the post-grant read must be a subject refusal: {text}"
+    );
+    assert_eq!(
+        mock.finish(),
+        Vec::new(),
+        "no request may leave the process"
+    );
+    assert_eq!(
+        rows.released(),
+        0,
+        "no entry of either version was released: {:?}",
+        rows.rows.lock().expect("rows")
+    );
+}
+
+/// A reference swapped to *another* entry after the approval is `config_changed`
+/// too: the digest covers the reference, so the swap cannot redirect the release.
+#[test]
+fn a_reference_swapped_to_another_entry_after_the_gate_is_config_changed() {
+    reset_rate_limiter_for_tests();
+    let pki = pki();
+    let ca = reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap();
+    let mock = Mock::start(&pki, ok_reply());
+    let approved_url = format!("https://127.0.0.1:{}", mock.port);
+    let vault = ReferenceVault::new(&approved_url);
+    let rows = GateRows::new();
+    let root = vault.root.path().to_path_buf();
+    let swapped_url = approved_url.clone();
+    let hook = Arc::new(move || {
+        // The decoy entry exists and holds a value, so the swap is a resolvable
+        // reference: only the approved digest can refuse it.
+        fs::write(
+            root.join("config.yaml"),
+            reference_config(DECOY_REFERENCE, &swapped_url),
+        )
+        .expect("rewrite config");
+    }) as Arc<dyn Fn() + Send + Sync>;
+    let runtime = vault.runtime(mock.port, ca, Arc::clone(&rows), Some(hook));
+
+    let frames = perplexity_call(runtime, "swapped reference");
+    let text = frames.join("\n");
+    assert!(
+        text.contains("configuration changed while approval was pending"),
+        "a swapped reference must be a subject refusal: {text}"
+    );
+    assert_eq!(
+        mock.finish(),
+        Vec::new(),
+        "no request may leave the process"
+    );
+    assert_eq!(
+        rows.released(),
+        0,
+        "neither the approved nor the swapped entry was released: {:?}",
+        rows.rows.lock().expect("rows")
+    );
+}

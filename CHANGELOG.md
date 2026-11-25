@@ -34,6 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `conflict_copies`, `git_remote_userinfo`, a tracked config and the commits
   that already carry such a path (rotate the values — history is not
   rewritten). See `docs/configuration.md#what-a-vault-commit-may-contain`.
+- A migrated `mcp.perplexity.api_key` reference is resolved by the MCP
+  `perplexity_search`/`perplexity_ask` tools from the **approved** `config.yaml`
+  bytes only: the reference is parsed from the same snapshot the send is built
+  from, the entry it names is bound into the approval and released under it, and
+  a config edit — or a reference swapped to another entry — after the grant is
+  `config_changed` with no request and no released row. The startup
+  configuration snapshot is never a credential source. See
+  `docs/adr/0047-slice-s18-config-secret-migration.md`.
 - `symvault get` masks every value in structured output (`--json`,
   `--output json|yaml`) unless `--print` is given: `username`, `url`, `notes`,
   `pin`, `cvv`, `otp`, mnemonics, key material, arrays and objects were printed
@@ -77,6 +85,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that tracks `config.yaml` is untracked before the plaintext copy is deleted.
   See `docs/configuration.md#config-secrets-live-in-the-vault-not-in-configyaml`
   and `docs/adr/0047-slice-s18-config-secret-migration.md`.
+- `symvault restore` is exempt from the first-command config-secret migration:
+  a refused archive (one carrying `.config-secret-migration.json` or
+  `config.yaml.pre-migration`) leaves the vault byte-identical instead of
+  finding `config.yaml` already migrated, and a restored archive's plaintext
+  config is migrated by the next command.
 - `symvault sync --push` prints `Warning: push blocked: …` on stderr when the
   pre-push scan refuses, and a pull that would write a secret-bearing
   `config.yaml` or a token store into the worktree is refused before anything

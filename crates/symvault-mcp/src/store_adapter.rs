@@ -4145,14 +4145,13 @@ impl StoreReadOnlyRuntime {
             if !symvault_core::config_secrets::is_reference(&key) {
                 return Ok(PerplexityCredential::Config(key));
             }
-            let reference = symvault_core::config_secrets::ConfigSecretRef::parse(&key).map_err(
-                |error| {
+            let reference =
+                symvault_core::config_secrets::ConfigSecretRef::parse(&key).map_err(|error| {
                     format!(
                         "{}: mcp.perplexity.api_key: {error}",
                         symvault_core::config_secrets::REFERENCE_UNRESOLVED
                     )
-                },
-            )?;
+                })?;
             let entry = self
                 .inner
                 .store()
