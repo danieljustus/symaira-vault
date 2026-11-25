@@ -3124,6 +3124,12 @@ impl Store {
     /// under their derived path are left alone: hashing a derived name a second
     /// time would orphan them. The plaintext-named file is removed only after
     /// the rewritten target is confirmed on disk.
+    /// The whole migration runs in **one** [`Store::with_write_lock`]
+    /// transaction (review fix-2 N3): the plaintext-named ciphertext is read,
+    /// the derived path is written, the result is verified and the old file is
+    /// removed without releasing the lock, so no writer can publish between the
+    /// read and the unlink or re-create the old name between the write and the
+    /// verification.
     pub fn migrate_pseudonymize(
         &self,
         identity: &Identity,
@@ -3133,6 +3139,13 @@ impl Store {
                 "pseudonymize_paths must be enabled before migrating".into(),
             ));
         }
+        self.with_write_lock(|store| store.migrate_pseudonymize_locked(identity))
+    }
+
+    fn migrate_pseudonymize_locked(
+        &self,
+        identity: &Identity,
+    ) -> Result<PseudonymizeSummary, StoreError> {
         let mut migrated = 0usize;
         let mut scanned = 0usize;
         let read_batch = read_admission::Batch::default();
@@ -3157,7 +3170,8 @@ impl Store {
                 continue;
             }
             let now = utc_now_string(&target)?;
-            self.write_entry_at(&plain, &entry, identity, &now, true, None)?;
+            // `*_locked`: this transaction already holds the vault lock.
+            self.write_entry_at_locked(&plain, &entry, identity, &now, true, None)?;
             if !self.entry_exists(&plain, identity)? {
                 return Err(StoreError::Entry {
                     path: plain,
@@ -4028,7 +4042,71 @@ pub(crate) fn open_registry_root(root: &Path) -> Result<Option<fs::File>, StoreE
     }
 }
 
+/// The vault's cross-process write lock, without a store and without an
+/// identity.
+///
+/// First-party mutators that rewrite the working tree **without** going through
+/// the store's entry writers take this lock so their entry mutations cannot
+/// interleave with the compare-and-set writers (review fix-2 N3): `sync` and
+/// `git pull` acquire it after the fetch and the pre-pull scan, S17 restore
+/// across the archive extraction and its final reconciliation, and
+/// `migrate pseudonymize` for its whole maintenance transaction.
+///
+/// A holder must not call [`Store::with_write_lock`] or any public writer that
+/// takes it: an `flock` belongs to the open file description, so a second
+/// acquisition blocks on our own lock. Use the `*_locked` store variants.
+#[derive(Debug)]
+pub struct VaultWriteLock {
+    _file: fs::File,
+    root: PathBuf,
+}
+
+impl VaultWriteLock {
+    /// Takes the write lock of `root`.
+    ///
+    /// # Errors
+    /// [`StoreError::Read`] when the root cannot be resolved, the lock file's
+    /// open/lock errors, or the data-safety gate's refusal.
+    pub fn acquire(root: &Path) -> Result<Self, StoreError> {
+        #[cfg(unix)]
+        let root = root.canonicalize().map_err(|source| StoreError::Read {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        #[cfg(not(unix))]
+        let root = root.to_path_buf();
+        // A plain open, not `ensure_directory`: taking the lock must never
+        // create a vault root that the caller's own command would have refused.
+        let capability = fs::File::open(&root).map_err(|source| StoreError::Read {
+            path: root.clone(),
+            source,
+        })?;
+        // No data-safety gate here: this lock also covers commands that write a
+        // tree the gate has not opened yet (a restore into a fresh target), and
+        // the command that owns the gate runs it before its first mutation.
+        let file = lock_root(&capability, &root, false)?;
+        Ok(Self { _file: file, root })
+    }
+
+    /// The root the lock belongs to.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
 fn open_root_write_lock(root_cap: &fs::File, root: &Path) -> Result<fs::File, StoreError> {
+    lock_root(root_cap, root, true)
+}
+
+/// [`open_root_write_lock`] without the data-safety gate.
+///
+/// [`VaultWriteLock`] uses it: the callers that mutate the working tree outside
+/// the store's writers run the gate themselves (`sync`'s `pull` gate and the
+/// restore command's `ensure_marker`), and a bare lock acquisition must not
+/// create a pre-migration backup as a side effect of, say, a restore into a
+/// directory the command has not written yet.
+fn lock_root(root_cap: &fs::File, root: &Path, gate: bool) -> Result<fs::File, StoreError> {
     let path = root.join(LOCK_FILE);
     #[cfg(unix)]
     let file = rooted::open_lock(root_cap, &path)?;
@@ -4065,7 +4143,9 @@ fn open_root_write_lock(root_cap: &fs::File, root: &Path) -> Result<fs::File, St
                 // The lock is held from here to the caller's unlock: the
                 // pre-migration backup and the marker happen inside it. On
                 // refusal the file drops, which releases the lock.
-                data_safety::ensure_locked(root_cap, root)?;
+                if gate {
+                    data_safety::ensure_locked(root_cap, root)?;
+                }
                 return Ok(file);
             }
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {

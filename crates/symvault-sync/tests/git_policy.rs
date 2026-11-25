@@ -939,3 +939,68 @@ fn plural_secret_values_are_a_git_exposure() {
     assert!(!message.contains(KEY), "{message}");
     assert!(!message.contains(CREDENTIAL), "{message}");
 }
+
+/// Review fix-2 N3: the worktree-mutating half of a pull runs under the same
+/// vault write lock the entry writers take, so a compare-and-set writer cannot
+/// publish between its own snapshot and the merge, and the merge cannot replace
+/// an entry a writer just published. The fetch and the pre-pull scan run before
+/// the lock, so a network round-trip never holds the vault.
+#[test]
+fn a_pull_holds_the_vault_write_lock_across_the_merge() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().expect("temporary root");
+    let remote = bare_remote(root.path(), "remote.git");
+    let vault = Vault::new("pull-lock");
+    vault
+        .repo
+        .add_remote("origin", remote.to_str().expect("remote path"))
+        .expect("add remote");
+    assert!(vault.repo.push("origin").success);
+
+    let other = root.path().join("other");
+    git(
+        root.path(),
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().expect("remote path"),
+            other.to_str().expect("clone path"),
+        ],
+    );
+    git(&other, &["config", "user.name", "Other"]);
+    git(&other, &["config", "user.email", "other@example.invalid"]);
+    fs::write(other.join("entries/login.age"), b"from-remote").expect("remote entry");
+    git(&other, &["add", "-f", "entries/login.age"]);
+    git(&other, &["commit", "--quiet", "-m", "remote entry"]);
+    git(&other, &["push", "origin", "HEAD"]);
+
+    let held = symvault_store::VaultWriteLock::acquire(vault.path()).expect("hold the vault lock");
+    let path = vault.path().to_path_buf();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let repo = GitRepository::open(&path).expect("open repository");
+            let _ = done_tx.send(repo.pull("origin"));
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the merge must wait for the vault write lock"
+        );
+        assert_eq!(
+            fs::read(vault.path().join("entries/login.age")).expect("entry"),
+            b"ciphertext",
+            "nothing is written while the lock is held"
+        );
+        drop(held);
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the pull proceeds after the release");
+        assert!(result.success, "{result:?}");
+    });
+    assert_eq!(
+        fs::read(vault.path().join("entries/login.age")).expect("entry"),
+        b"from-remote"
+    );
+}

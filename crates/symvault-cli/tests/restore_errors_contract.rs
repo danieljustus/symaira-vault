@@ -149,7 +149,13 @@ fn snapshot(root: &Path) -> Vec<Node> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let meta = fs::symlink_metadata(&path).unwrap();
-            if rel == "input.tar.gz" {
+            // The vault lock file is Rust runtime state the Go recording cannot
+            // contain: every first-party mutation of a Rust vault creates it,
+            // and S15's deny-list keeps it out of git, backups and scans. It is
+            // therefore projected out of the tree comparison, like the harness'
+            // own input archive, while every content file still comes from the
+            // recording.
+            if rel == "input.tar.gz" || rel.ends_with("/.lock") {
                 continue;
             }
             if meta.file_type().is_symlink() {

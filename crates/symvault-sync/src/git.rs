@@ -206,6 +206,18 @@ impl GitRepository {
         symvault_store::data_safety::ensure_marker(&self.root)
             .map_err(|error| GitError::DataSafety(error.to_string()))
     }
+
+    /// Takes the vault write lock for the worktree-mutating half of a pull.
+    ///
+    /// It is the same `<vault>/.lock` the store's entry writers take, so a pull
+    /// cannot replace an entry between a compare-and-set writer's snapshot and
+    /// its publication, and no writer can recreate a path the merge removed
+    /// (review fix-2 N3). Callers take it **after** the fetch and the pre-pull
+    /// scan, so a network round-trip never holds the vault.
+    fn worktree_lock(&self) -> Result<symvault_store::VaultWriteLock, String> {
+        symvault_store::VaultWriteLock::acquire(&self.root)
+            .map_err(|error| format!("cannot lock the vault for the pull: {error}"))
+    }
     pub fn create_gitignore(&self) -> Result<(), GitError> {
         let path = self.root.join(".gitignore");
         if !path.exists() {
@@ -754,6 +766,20 @@ impl GitRepository {
             }
         }
         let args = ["pull", "--no-edit", "--no-rebase", name];
+        // The fetch and the pre-pull scan above ran without the vault lock: they
+        // read the remote and the index, and a network round-trip must not block
+        // a writer. Everything from here on rewrites the working tree, so it runs
+        // under the same lock the entry writers take (review fix-2 N3).
+        let _lock = match self.worktree_lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                return PullResult {
+                    remote_url,
+                    error: Some(error),
+                    ..Default::default()
+                };
+            }
+        };
         match self.command(&args) {
             Ok(out) => PullResult {
                 success: true,
@@ -1031,6 +1057,19 @@ impl GitRepository {
                 };
             }
         }
+        // Everything below rewrites the working tree (conflict copies, the
+        // reset, the config preservation), so it runs under the vault lock the
+        // entry writers take; the fetch and the scan above ran without it.
+        let _lock = match self.worktree_lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                return PullResult {
+                    remote_url,
+                    error: Some(error),
+                    ..Default::default()
+                };
+            }
+        };
         let mut paths = BTreeSet::new();
         paths.extend(
             status

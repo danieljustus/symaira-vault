@@ -192,3 +192,62 @@ fn migrate_pseudonymize_requires_the_flag_first() {
         "refusal must leave the vault untouched"
     );
 }
+
+/// Review fix-2 N3: the migration is **one** locked transaction. While another
+/// actor holds the vault write lock it rewrites nothing, and after the release
+/// it completes the read → write → verify → unlink sequence without a window in
+/// which a concurrent writer could recreate the plaintext-named entry.
+#[test]
+fn migrate_pseudonymize_waits_for_the_vault_lock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (_temp, identity, root) = vault(false);
+    {
+        let store = Store::open(
+            symvault_store::data_safety::test_support_pre_marked(&root),
+            &identity,
+        )
+        .unwrap();
+        store
+            .write_entry("example.one", &entry_for("example.one"), &identity)
+            .expect("write entry");
+    }
+    fs::write(
+        root.join("config.yaml"),
+        "vault:\n  pseudonymize_paths: true\n",
+    )
+    .unwrap();
+    let store = Store::open(
+        symvault_store::data_safety::test_support_pre_marked(&root),
+        &identity,
+    )
+    .unwrap();
+
+    let held = symvault_store::VaultWriteLock::acquire(&root).expect("hold the vault lock");
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = store.migrate_pseudonymize(&identity);
+            let _ = done_tx.send(result.map(|summary| summary.migrated));
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the migration must wait for the vault write lock"
+        );
+        assert!(
+            root.join("entries/example.one.age").is_file(),
+            "nothing may be rewritten while the lock is held"
+        );
+        drop(held);
+        let migrated = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the migration proceeds after the release")
+            .expect("migration");
+        assert_eq!(migrated, 1);
+    });
+    assert!(
+        !root.join("entries/example.one.age").exists(),
+        "the plaintext-named file is gone after the migration"
+    );
+}

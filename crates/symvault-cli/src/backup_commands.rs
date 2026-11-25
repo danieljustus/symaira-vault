@@ -718,10 +718,37 @@ pub fn restore_backup_with_hook(
         return Err("restore failed: missing required file: identity.age".to_owned());
     }
     after_validation(source);
+    // Every validation step is done. When the target already is a directory the
+    // restore holds the vault write lock from the first written member to the
+    // final `finish_restore` reconciliation, so no entry writer can replace a
+    // member between the extraction and the check and no writer can publish into
+    // a tree that is being replaced (review fix-2 N3). A target that does not
+    // exist yet is created by the extractor itself — Go's `SafeMkdirAll`
+    // semantics, including its refusal of a non-root symlink ancestor and its
+    // exact "create vault directory" error — and needs no lock: a vault nobody
+    // has written cannot have a concurrent writer.
+    let _lock = restore_lock(root)?;
     let outcome = spool
         .restore(source, root, true, |relative| !options.allows(relative))
         .map_err(|error| format!("restore failed: {error}"))?;
     finish_restore(root, outcome)
+}
+
+/// The vault write lock of a restore, when the target is an existing directory.
+///
+/// See [`restore_backup_with_hook`] for why a missing target needs none. Taking
+/// the lock is best effort **only** in the sense that it applies to what can be
+/// locked: an existing directory. It never creates the target, and it never
+/// follows a symlinked target, so a restore the extractor will refuse leaves no
+/// runtime state in the directory the link points at.
+fn restore_lock(root: &Path) -> Result<Option<symvault_store::VaultWriteLock>, String> {
+    let existing_directory = fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir());
+    if !existing_directory {
+        return Ok(None);
+    }
+    symvault_store::VaultWriteLock::acquire(root)
+        .map(Some)
+        .map_err(|error| format!("restore failed: cannot lock the vault: {error}"))
 }
 
 fn restore_members(
@@ -736,9 +763,15 @@ fn restore_members(
             archive::go_reason(&error)
         )
     })?;
-    let outcome =
+    let outcome = {
+        // The Go-parity primitive writes members directly, so it takes the same
+        // vault write lock as the allow-listed restore and holds it across the
+        // extraction and the reconciliation (review fix-2 N3); a target that
+        // does not exist yet is created by the extractor and needs no lock.
+        let _lock = restore_lock(root)?;
         archive::restore_skipping(source, root, true, |relative| !options.allows(relative))
-            .map_err(|error| format!("restore failed: {error}"))?;
+            .map_err(|error| format!("restore failed: {error}"))?
+    };
     finish_restore(root, outcome)
 }
 
