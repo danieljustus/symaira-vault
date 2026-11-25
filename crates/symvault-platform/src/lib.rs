@@ -1,5 +1,6 @@
 //! Platform seam crate. Native implementations belong here, not in core.
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 // Design §8.2 item 1: `cargo build --release -p symvault-cli --bin symvault
 // --features approver-test-double` must fail. The feature compiles scripted

@@ -343,6 +343,10 @@ pub(crate) fn list_entries_json(dir: &str, prefix: &str, id_text: &str) -> R<Str
 // VerifyManifestIntegrity
 // ---------------------------------------------------------------------------
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "authenticates manifest ciphertext and returns a boolean, never plaintext"
+)]
 pub(crate) fn verify_manifest(dir: &str, id_text: &str) -> R<bool> {
     let identity =
         validate_identity(id_text).map_err(|reason| format!("validate identity: {reason}"))?;

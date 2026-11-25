@@ -431,6 +431,10 @@ impl<'a> EgressBroker<'a> {
         }
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unwrap only the broker credential verified by the per-request authorization"
+    )]
     fn forward(
         &self,
         transport: &mut Transport,

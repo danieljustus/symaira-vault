@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 //! Access to the Symaira Vault filesystem format.
 //!
@@ -387,6 +388,10 @@ impl EntryData {
 
     /// A plain map of the values for the one wire serializer in
     /// [`Entry`]'s `Serialize`. Every other read goes through `expose_secret`.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "serialize an entry supplied by the write-side caller"
+    )]
     fn plain(&self) -> BTreeMap<&String, &serde_json::Value> {
         self.0
             .iter()
@@ -705,6 +710,10 @@ impl ReadSession<'_> {
     /// The value-free metadata of one entry, under the same read allowance
     /// (design §5.10). Listing surfaces use this instead of decrypting a full
     /// entry only to count its fields.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "project only structural metadata at the storage boundary"
+    )]
     pub fn metadata(&self, path: &str) -> Result<MetadataView, StoreError> {
         let entry = self.get(path)?;
         Ok(metadata_view_of(entry, path))
@@ -1248,6 +1257,10 @@ impl Store {
     /// This is the single read path behind [`Self::release_with_batch`] and
     /// [`Self::metadata_snapshot`], so the value-bearing and the value-free
     /// reader cannot drift into two different decryption or limit behaviours.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "storage owner of the approved ciphertext-to-plaintext conversion"
+    )]
     fn read_entry_snapshot(
         &self,
         path: &str,
@@ -1421,6 +1434,10 @@ impl Store {
     }
 
     /// Returns only the metadata portion of an entry after decryption.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "storage owner of the non-output metadata projection"
+    )]
     pub fn get_metadata(
         &self,
         path: &str,
@@ -1432,6 +1449,10 @@ impl Store {
     /// The only ungated read of an entry: a value-free [`MetadataView`]
     /// (design §5.10). The entry is decrypted inside the store; the values are
     /// classified and dropped (wiped by [`Secret`]) and never returned.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "project only structural metadata at the storage boundary"
+    )]
     pub fn metadata(&self, path: &str, identity: &Identity) -> Result<MetadataView, StoreError> {
         Ok(metadata_view_of(self.get(path, identity)?, path))
     }
@@ -1614,6 +1635,10 @@ impl Store {
         Ok(result)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "storage owner of the bounded legacy candidate decrypt"
+    )]
     fn read_candidate_with_budget(
         &self,
         candidate: &Candidate,
@@ -1796,6 +1821,10 @@ fn validate_entry_values(entry: &Entry) -> Result<(), StoreError> {
     validate_entry_data(&entry.data)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "validate the raw entry on behalf of the store; no external output"
+)]
 fn validate_entry_data(data: &EntryData) -> Result<(), StoreError> {
     if data.len() > MAX_ENTRY_FIELDS {
         return Err(StoreError::ValueLimit("too many top-level fields".into()));
@@ -1822,6 +1851,10 @@ fn classify_secret_type(secret_type: SecretType) -> i32 {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "infer reserved classification fields before committing a write"
+)]
 fn infer_classification(entry: &Entry) -> i32 {
     entry
         .data
@@ -3359,6 +3392,10 @@ impl Store {
 
     /// Loads and decrypts the manifest. A missing manifest is distinguished
     /// from malformed or unauthentic ciphertext.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "storage owner decrypts the structural manifest, not entry values"
+    )]
     pub fn load_manifest(&self, identity: &Identity) -> Result<Manifest, StoreError> {
         let _lease = read_admission::acquire()?;
         let mut raw = self.read_root_file(MANIFEST_FILE)?;
@@ -3840,6 +3877,10 @@ impl SearchIndex {
     /// Builds and persists an encrypted index from every decryptable entry.
     /// Rejects a nonempty vault with no searchable values, preserving any
     /// existing index. An empty vault can still produce a valid empty index.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "construct the encrypted search index inside its storage owner"
+    )]
     pub fn build(store: &Store, identity: &Identity) -> Result<Self, StoreError> {
         let batch = read_admission::Batch::default();
         let paths = store.list_with_budget(identity, &batch)?;

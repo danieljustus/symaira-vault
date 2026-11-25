@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 //! `encoding/json`-compatible serialization.
 //!
 //! `serde_json::to_string` and Go's `json.Marshal` agree on almost everything

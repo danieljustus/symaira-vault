@@ -365,6 +365,10 @@ impl StoreReadOnlyAdapter {
         self.store.read_session(&self.identity)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "legacy adapter reference helper; gated runtime uses the released variant"
+    )]
     fn ref_at_path(
         reader: &symvault_store::ReadSession<'_>,
         reference: &str,
@@ -397,6 +401,10 @@ impl StoreReadOnlyAdapter {
         Ok(format_go_secret_map(&entry.data))
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "legacy adapter reference lookup; internal compatibility port"
+    )]
     fn ref_path(
         reader: &symvault_store::ReadSession<'_>,
         reference: &str,
@@ -442,6 +450,10 @@ impl StoreReadOnlyAdapter {
     }
 
     /// [`Self::ref_at_path`] over the approved snapshot.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "materialize a field from the manifest-bound runtime release only"
+    )]
     fn ref_at_path_released(
         &self,
         reader: &symvault_store::ReadSession<'_>,
@@ -492,6 +504,10 @@ impl StoreReadOnlyAdapter {
         Ok(reference.to_owned())
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "project already-released entry into the tool response"
+    )]
     fn project(path: &str, entry: Entry) -> ReadOnlyEntry {
         let fields: BTreeMap<String, Value> = entry
             .data
@@ -540,6 +556,10 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             .collect()
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "legacy read port used in fixtures and bounded metadata adapters"
+    )]
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String> {
         let reader = self.store.read_session(&self.identity);
         let paths = reader.list().map_err(store_error)?;
@@ -554,6 +574,10 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             .collect()
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "legacy read port used in fixtures; gated runtime requires release"
+    )]
     fn get(&self, path: &str) -> Result<Option<ReadOnlyEntry>, String> {
         #[cfg(test)]
         tests::API_REVIEW_READS.with(|count| count.set(count.get() + 1));
@@ -564,6 +588,10 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
         }
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "classify canaries behind the runtime gate rather than disclose fields"
+    )]
     fn is_canary(&self, path: &str) -> bool {
         // Not `get`: this lookup is not a tool read and must not be counted as one.
         self.store
@@ -641,6 +669,10 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
         Ok(())
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "merge the caller write and never return existing values"
+    )]
     fn set_field(&self, path: &str, field: &str, value: Value, now: &str) -> Result<(), String> {
         validate_field_lengths(field, &value)?;
         // Read, edit and publish are one transaction on the vault write lock
@@ -4851,6 +4883,10 @@ fn sanitize_approval_summary(input: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "format a map already obtained through the approved release path"
+)]
 fn format_go_secret_map(values: &symvault_store::EntryData) -> String {
     let values = values
         .iter()

@@ -33,3 +33,7 @@ test-support = []
 symvault-store = { path = ".", features = ["test-support"] }
 base64 = "=0.23.1"
 tempfile = "=3.27.0"
+trybuild = "=1.0.116"
+
+[lints]
+workspace = true

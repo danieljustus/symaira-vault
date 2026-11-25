@@ -624,6 +624,10 @@ fn create_entry_failure(root: &Path, path: &[u8], pseudonymized: bool) -> Vec<u8
 /// The write callbacks receive the exact Go byte length of every string value
 /// whose text differs in length (Go's field limit counts raw bytes).
 #[allow(clippy::too_many_arguments)] // The three callbacks are the write boundary.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "internal collision check for incoming records"
+)]
 pub fn apply<ImportFields, ReplaceFields, SetSecretType>(
     root: &Path,
     identity: &Identity,

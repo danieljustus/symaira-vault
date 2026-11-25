@@ -216,6 +216,10 @@ pub fn validate_field_lengths(
     Ok(())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read only to merge existing data for the write"
+)]
 pub fn set_secret_type(
     root: &Path,
     identity: &Identity,
@@ -262,6 +266,10 @@ pub fn set_secret_type(
     Ok(())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "merge the caller write, without returning existing fields"
+)]
 fn write_fields(
     root: &Path,
     identity: &Identity,

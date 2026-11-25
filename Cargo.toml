@@ -11,6 +11,11 @@ rust-version = "1.98"
 license = "Apache-2.0"
 repository = "https://github.com/danieljustus/symaira-vault"
 
+[workspace.lints.clippy]
+# Raw-value functions are intentionally available to non-shipping fixture
+# targets. Product crate roots promote this lint to deny outside cfg(test).
+disallowed_methods = "allow"
+
 [workspace.dependencies]
 clap = { version = "=4.6.7", features = ["derive"] }
 serde = { version = "=1.0.229", features = ["derive"] }

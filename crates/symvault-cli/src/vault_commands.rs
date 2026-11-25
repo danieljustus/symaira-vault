@@ -281,6 +281,10 @@ impl From<GetError> for String {
 /// exact-`path.field` probe reports after its fallback fails.
 // The integration tests include this file without the binary that calls it.
 #[allow(dead_code)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "build masked structured output or a release result for the approved get sink"
+)]
 pub fn read_target(
     reader: &symvault_store::ReadSession<'_>,
     path: &str,
@@ -304,6 +308,10 @@ pub fn read_target(
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "legacy entry read used by the get formatter"
+)]
 fn read_exact(reader: &symvault_store::ReadSession<'_>, path: &str) -> Result<GetResult, GetError> {
     match reader.get(path) {
         Ok(entry) => Ok(GetResult::Entry {
@@ -395,6 +403,10 @@ pub fn write_get<W: Write>(
 /// structural parameters (`digits`, `period`, `algorithm`). The seed, the issuer
 /// and the account are values and never leave the vault through `get`, in any
 /// output format (§7.1 item b).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "mask every value while retaining TOTP structural parameters"
+)]
 pub fn structural_fields(entry: &Entry) -> BTreeMap<String, serde_json::Value> {
     entry
         .data
@@ -527,6 +539,10 @@ pub fn write_get_at<W: Write, E: Write>(
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "derive the code at the already-approved get sink"
+)]
 fn entry_totp(entry: &Entry, unix_time: i64, show: bool) -> Result<Option<TotpOutput>, String> {
     let Some(serde_json::Value::Object(totp)) =
         entry.data.get("totp").map(|value| value.expose_secret())

@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 // Design §8.2 item 1: `cargo build --release -p symvault-cli --bin symvault
 // --features approver-test-double` must fail to compile. The feature forwards to
@@ -138,6 +139,8 @@ mod tui;
 mod update_commands;
 mod utility_commands;
 mod value_gate;
+#[cfg(test)]
+mod value_inventory;
 mod vault_commands;
 mod verify_commands;
 mod write_commands;

@@ -101,6 +101,10 @@ pub struct MetadataView {
 impl MetadataView {
     /// Builds the view from a decrypted entry. Deliberately private: callers
     /// get a view from the store, never from a value map.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "extract structural kinds into a value-free metadata view"
+    )]
     pub(crate) fn from_entry(entry: &Entry) -> Self {
         let fields = entry
             .data

@@ -90,6 +90,55 @@ fn raw_request(address: std::net::SocketAddr, request: &str) -> Vec<u8> {
 }
 
 #[test]
+fn egress_without_approval_does_not_contact_upstream_or_expose_a_canary() {
+    let root = tempfile::tempdir().unwrap();
+    let (identity, store) = vault(root.path());
+    fs::write(
+        root.path().join("config.yaml"),
+        "security:\n  value_approval: required\n",
+    )
+    .unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let target = upstream.local_addr().unwrap();
+    fs::write(root.path().join("templates/fixture.yaml"), format!(
+        "base_url: http://{target}\nauth_type: bearer\nentry_ref: fixture\nallowed_methods: [GET]\nallowed_endpoints: [/allowed]\n"
+    )).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let broker = EgressBroker::new(
+        root.path(),
+        &store,
+        &identity,
+        EgressOptions {
+            allow_private: true,
+            ..EgressOptions::default()
+        },
+    )
+    .unwrap();
+    broker
+        .with_running(listener, || {
+            let response = raw_request(
+                address,
+                &format!("GET http://{target}/allowed HTTP/1.1\r\nHost: {target}\r\n\r\n"),
+            );
+            let response = String::from_utf8(response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+            assert!(
+                response.contains("no approval covers this credential"),
+                "{response}"
+            );
+            assert!(!response.contains("public-fixture-secret-9f31"));
+            assert_eq!(
+                upstream.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn egress_preflight_denies_before_credential_read_or_upstream_contact() {
     let root = tempfile::tempdir().unwrap();
     let (identity, store) = vault(root.path());

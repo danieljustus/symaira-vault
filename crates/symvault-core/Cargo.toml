@@ -40,3 +40,6 @@ unicode_categories = "=0.1.1"
 # a case-insensitive filesystem. Already in the lock via `url`/`idna`.
 unicode-normalization = "=0.1.22"
 zeroize = { version = "=1.9.1", features = ["alloc"] }
+
+[lints]
+workspace = true

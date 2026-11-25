@@ -1,0 +1,16 @@
+error[E0624]: associated function `new` is private
+ --> tests/ui/approved_call_constructor.rs:4:27
+  |
+4 |       let _ = ApprovedCall::new;
+  |                             ^^^ private associated function
+  |
+ ::: $WORKSPACE/crates/symvault-core/src/gate/approved.rs
+  |
+  | /     pub(in crate::gate) fn new(
+  | |         operation: GateOperation,
+  | |         targets: Vec<ManifestTarget>,
+  | |         digest: ManifestDigest,
+... |
+  | |         granted_at: SystemTime,
+  | |     ) -> Self {
+  | |_____________- private associated function defined here

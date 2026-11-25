@@ -376,6 +376,10 @@ enum Probe {
     Unexplained,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "match upstream age header errors without returning plaintext"
+)]
 fn probe(
     ciphertext: &[u8],
     parsed: &Parsed,
@@ -490,6 +494,10 @@ fn payload_error(
     TAMPERED.to_owned()
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "authenticate parser diagnostics without outputting the plaintext"
+)]
 fn authenticates_first_chunks(
     ciphertext: &[u8],
     _parsed: &Parsed,

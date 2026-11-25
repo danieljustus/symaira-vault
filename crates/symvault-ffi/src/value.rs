@@ -911,6 +911,10 @@ pub fn read_value_json_with(
 /// # Errors
 ///
 /// Those of [`read_value_json`].
+#[allow(
+    clippy::disallowed_methods,
+    reason = "F23 unwraps the scalar only after its approved typed release"
+)]
 pub fn read_value_json_at(
     host: &dyn ExecutionHost,
     vault_dir: &str,

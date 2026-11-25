@@ -215,6 +215,9 @@ jobs:
       - name: Install pinned cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
 
+      - name: Check value-release surface inventory and compiler boundaries
+        run: make value-inventory-check
+
       # The interpreter-heavy Miri pass runs in the parallel `rust-miri` job;
       # `rust-gates-core` is every remaining staged gate.
       - name: Run Rust gates and replayed differential contract

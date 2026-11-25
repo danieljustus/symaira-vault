@@ -16,6 +16,7 @@
 //! `scripts/rust-port/ffi-symbols-check.py` (design §8.2 item 8).
 
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 // Design §8.2 items 3–4: the scripted hosts and presence approvers of the
 // regression tests are a test double. A release build that enables the feature

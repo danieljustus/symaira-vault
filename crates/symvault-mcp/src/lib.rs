@@ -14,6 +14,8 @@
 //! `"id": null` is a *present* ID — a four-byte value — not an absent one. That
 //! distinction is what separates a request from a notification.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
 // Design §8.2 item 3: like the CLI, a release build with the scripted approval
 // doubles must fail to compile.
 #[cfg(all(feature = "approver-test-double", not(debug_assertions)))]

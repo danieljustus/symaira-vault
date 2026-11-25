@@ -62,6 +62,10 @@ pub struct SearchMatch {
 ///
 /// The command's error text; a gate refusal carries its §6.6 exit class and is
 /// already reported (design §5.3).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read entries only for the approved value-search scope"
+)]
 pub fn find(
     root: &Path,
     identity: &Identity,
@@ -132,6 +136,10 @@ pub fn find(
 }
 
 /// Path matches first, then entries whose field **names** contain the query.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "evaluate classification and URL filters in the authorized value pass"
+)]
 fn path_and_name_matches(
     reader: &symvault_store::ReadSession<'_>,
     paths: &[String],
@@ -178,6 +186,10 @@ fn path_and_name_matches(
 /// the caller cannot accidentally duplicate, and so a test can count them.
 /// A `--url` host filter is answered from the same decrypted entry: it compares
 /// the stored `url` field, which is a value (design §6.8, row 20).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "match the approved value-search query without returning matched fields"
+)]
 fn value_matches<F>(
     mut read: F,
     paths: &[String],
@@ -308,6 +320,10 @@ fn collect_field_matches(
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "compare URL only from an authorized value-search entry"
+)]
 fn entry_has_host(entry: &Entry, target: &str) -> bool {
     let Some(value) = entry.data.get("url") else {
         return false;

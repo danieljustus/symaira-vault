@@ -901,6 +901,10 @@ fn record_entry(
 }
 
 /// The stored string of one field, or `None` when the entry or field is absent.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "internal migration collision comparison; do not print the value"
+)]
 fn existing_field_value(
     store: &Store,
     identity: &symvault_crypto::Identity,
@@ -1533,6 +1537,10 @@ pub(crate) enum ResolveError {
 ///
 /// The value is returned only to the caller that already holds an approval; an
 /// unresolvable reference is `config_reference_unresolved`, never an empty value.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read a config reference only from the gated CLI config sink"
+)]
 pub(crate) fn resolve_reference(
     vault: &Path,
     reference: &str,

@@ -1,0 +1,305 @@
+axis	surface	evidence
+cli	add	exempt:Writes caller or generated input. Existing-value editor path is separately gated as edit.
+cli	agent	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent audit	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent doctor	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent install	test:cli/cli_agent_install::install_without_the_grant_writes_no_token
+cli	agent list	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent profile	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent profile edit	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent profile export	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent profile show	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent setup	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent skill	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent skill export	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent skill refresh	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent token	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent token list	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent token new	test:cli/s6_cli_gate::token_new_and_rotate_print_no_raw_token_without_the_approval
+cli	agent token revoke	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent token rotate	test:cli/s6_cli_gate::token_new_and_rotate_print_no_raw_token_without_the_approval
+cli	agent uninstall	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	agent upgrade	test:cli/cli_agent_upgrade::rotate_without_the_grant_writes_no_token
+cli	agent whoami	exempt:Agent registry, status and policy declarations; credential mints have individual rows.
+cli	approval	exempt:Lists or decides pending operation metadata; no entry plaintext is returned.
+cli	approval decide	exempt:Lists or decides pending operation metadata; no entry plaintext is returned.
+cli	approval list	exempt:Lists or decides pending operation metadata; no entry plaintext is returned.
+cli	audit	exempt:Shows audit events and operation metadata, not entry field values.
+cli	audit export	exempt:Exports redacted audit records, not vault entry contents.
+cli	audit rotate-key	exempt:Rotates the audit key internally; the key is not displayed.
+cli	auth	exempt:Authentication administration reports operation state; key custody is separately owned by HK.
+cli	auth rotate-passphrase	exempt:Authentication administration reports operation state; key custody is separately owned by HK.
+cli	auth set	exempt:Authentication administration reports operation state; key custody is separately owned by HK.
+cli	auth status	exempt:Authentication administration reports operation state; key custody is separately owned by HK.
+cli	backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores,cli/s17_backup_optin::an_opt_in_backup_of_a_required_vault_is_refused_headless
+cli	broker	test:cli/s6_cli_gate::broker_refuses_before_its_listener_exists
+cli	cat	test:cli/s5_cli_gate::a_required_vault_refuses_get_before_it_decrypts
+cli	completion	exempt:Shell completion descriptors and path names only.
+cli	config	exempt:Dispatch group; inspection, mutation and migration have their own rows.
+cli	config get	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value
+cli	config list	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value
+cli	config migrate-secrets	test:cli/config_secret_migration::t_k8_first_command_migrates_and_the_second_is_a_no_op
+cli	config set	exempt:Updates caller-supplied configuration; no existing secret value is returned.
+cli	config validate	exempt:Reports structural validation and optionally writes repaired config, not entry values.
+cli	create	exempt:Writes caller or generated input. Existing-value editor path is separately gated as edit.
+cli	delete	exempt:Deletes by path and reports a status without values.
+cli	device	exempt:Device/approval registry metadata; credential grants have individual rows.
+cli	device accept	test:cli/s6_cli_gate::a_required_vault_refuses_device_pair_and_accept
+cli	device add	exempt:Writes the local device registry without releasing or re-encrypting entries.
+cli	device approval-list	exempt:Device/approval registry metadata; credential grants have individual rows.
+cli	device approval-pair	test:cli/approval_pair_differential::approval_pair_stops_at_the_grant_before_any_enroll_request
+cli	device approval-revoke	exempt:Device/approval registry metadata; credential grants have individual rows.
+cli	device join	exempt:Consumes caller-supplied pairing material and publishes public device metadata only.
+cli	device list	exempt:Device/approval registry metadata; credential grants have individual rows.
+cli	device pair	test:cli/s6_cli_gate::a_required_vault_refuses_device_pair_and_accept
+cli	device revoke	exempt:Device/approval registry metadata; credential grants have individual rows.
+cli	doctor	exempt:Diagnostic rows report status and paths, not decrypted vault fields.
+cli	dynamic	exempt:Dispatch group for fresh value generation, not an entry read.
+cli	dynamic generate	exempt:Generates fresh values from caller templates; does not open existing entries.
+cli	edit	test:cli/s5_cli_gate::a_required_vault_refuses_edit_before_the_editor_and_leaves_the_entry
+cli	export	test:cli/s5_cli_gate::a_required_vault_refuses_export_without_creating_the_output_file
+cli	file	exempt:Attachment group: write merges fields internally; the read paths have their own rows.
+cli	file add	exempt:Attachment group: write merges fields internally; the read paths have their own rows.
+cli	file get	test:cli/s5_cli_gate::a_required_vault_refuses_file_get_and_use
+cli	file use	test:cli/s5_cli_gate::a_required_vault_refuses_file_get_and_use
+cli	find	test:cli/s6_cli_gate::find_in_the_value_scope_refuses_before_the_first_decrypt
+cli	gen	exempt:Generates fresh random data; does not decrypt a stored value.
+cli	gen manpages	exempt:Fresh generation or manpage serialization; no value read of an existing entry.
+cli	generate	exempt:Generates fresh random data; does not decrypt a stored value.
+cli	generate manpages	exempt:Fresh generation or manpage serialization; no value read of an existing entry.
+cli	get	test:cli/s5_cli_gate::a_required_vault_refuses_get_before_it_decrypts
+cli	git	exempt:Manages encrypted files and sanitized repository metadata; credential scans are tracked at V65–V67.
+cli	help	exempt:Help text only; no vault value source.
+cli	import	exempt:Imports caller-owned input and returns paths, counts and status only.
+cli	init	exempt:Initializes a new vault using caller or generated inputs without returning stored entry values.
+cli	intake	exempt:Imports caller-owned input and returns paths, counts and status only.
+cli	intake watch	exempt:Imports caller-owned input and returns paths, counts and status only.
+cli	intake watch disable	exempt:Imports caller-owned input and returns paths, counts and status only.
+cli	list	test:cli/s5_cli_gate::masked_structured_output_needs_no_approval
+cli	lock	exempt:Changes session state, without printing key material.
+cli	ls	test:cli/s5_cli_gate::masked_structured_output_needs_no_approval
+cli	mcp	exempt:Transport startup; value RPCs have separate inventory rows.
+cli	mcp install	exempt:Server transport or status/configuration administration; tool calls have individual rows.
+cli	mcp oauth	exempt:Server transport or status/configuration administration; tool calls have individual rows.
+cli	mcp oauth approve	test:cli/s19_oauth_approval::a_tty_yes_persists_a_flow_but_authorizes_nothing
+cli	mcp serve	exempt:Server transport or status/configuration administration; tool calls have individual rows.
+cli	mcp status	exempt:Server transport or status/configuration administration; tool calls have individual rows.
+cli	mcp token	exempt:Compatibility catch-all only prints deprecation guidance.
+cli	mcp uninstall	exempt:Server transport or status/configuration administration; tool calls have individual rows.
+cli	mcp-config	exempt:Compatibility stub only prints deprecation guidance.
+cli	mcp-token-rotate	exempt:Compatibility stub only prints deprecation guidance.
+cli	migrate	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
+cli	migrate kdf	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
+cli	migrate paths	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
+cli	migrate pseudonymize	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
+cli	migrate session	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
+cli	migrate v4	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
+cli	migrate xdg	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
+cli	modify	test:cli/s5_cli_gate::a_required_vault_refuses_edit_before_the_editor_and_leaves_the_entry
+cli	new	exempt:Writes caller or generated input. Existing-value editor path is separately gated as edit.
+cli	policy	exempt:Displays or writes policy declarations, not decrypted entries.
+cli	policy apply	exempt:Displays or writes policy declarations, not decrypted entries.
+cli	policy list	exempt:Displays or writes policy declarations, not decrypted entries.
+cli	policy remove	exempt:Displays or writes policy declarations, not decrypted entries.
+cli	policy validate	exempt:Displays or writes policy declarations, not decrypted entries.
+cli	profile	exempt:Reads or writes profile declarations, not decrypted entries.
+cli	profile add	exempt:Reads or writes profile declarations, not decrypted entries.
+cli	profile list	exempt:Reads or writes profile declarations, not decrypted entries.
+cli	profile use	exempt:Reads or writes profile declarations, not decrypted entries.
+cli	recipients	exempt:Reads or revokes public age recipients; addition has a separate grant test.
+cli	recipients add	test:cli/s6_cli_gate::recipients_add_refuses_and_leaves_the_registry_alone
+cli	recipients list	exempt:Reads or revokes public age recipients; addition has a separate grant test.
+cli	recipients remove	exempt:Reads or revokes public age recipients; addition has a separate grant test.
+cli	recipients rm	exempt:Reads or revokes public age recipients; addition has a separate grant test.
+cli	remote	exempt:Dispatch group; URL outputs have their own tests and inventory rows.
+cli	remote init	test:cli/remote_userinfo::init_never_echoes_an_existing_password_bearing_url
+cli	remote status	test:cli/remote_userinfo::status_masks_the_password_in_every_format_and_refuses_it
+cli	remove	exempt:Deletes by path and reports a status without values.
+cli	restore	test:cli/s5_cli_gate::restore_accepts_a_default_archive_without_a_config
+cli	rm	exempt:Deletes by path and reports a status without values.
+cli	run	test:cli/s5_cli_gate::a_required_vault_refuses_run_before_the_child_starts
+cli	search	test:cli/s6_cli_gate::find_in_the_value_scope_refuses_before_the_first_decrypt
+cli	serve	exempt:Deprecated transport startup; value RPCs have separate inventory rows.
+cli	serve install	exempt:Compatibility transport or status/configuration administration; tool calls have individual rows.
+cli	serve oauth	exempt:Compatibility transport or status/configuration administration; tool calls have individual rows.
+cli	serve oauth approve	test:cli/s19_oauth_approval::a_tty_yes_persists_a_flow_but_authorizes_nothing
+cli	serve serve	exempt:Compatibility transport or status/configuration administration; tool calls have individual rows.
+cli	serve status	exempt:Compatibility transport or status/configuration administration; tool calls have individual rows.
+cli	serve token	exempt:Compatibility catch-all only prints deprecation guidance.
+cli	serve uninstall	exempt:Compatibility transport or status/configuration administration; tool calls have individual rows.
+cli	set	exempt:Merges caller-supplied field input and returns a write status only.
+cli	setup	exempt:Setup configures a vault without displaying existing entry fields.
+cli	share	exempt:Lists share records, not stored entry field values.
+cli	share list	exempt:Lists share records, not stored entry field values.
+cli	share revoke	exempt:Revokes a named share without exposing an entry field.
+cli	show	test:cli/s5_cli_gate::a_required_vault_refuses_get_before_it_decrypts
+cli	startup-profile	exempt:Installs or displays startup configuration, not decrypted entries.
+cli	sync	exempt:Synchronizes encrypted state; git/config protection is tracked at V65–V67.
+cli	sync migrate-config	exempt:Synchronizes encrypted state; git/config protection is tracked at V65–V67.
+cli	template	exempt:Template group: actual rendering has its own gate and inventory row.
+cli	template generate	test:cli/s6_cli_gate::template_generate_refuses_before_resolving_a_reference
+cli	ui	test:cli/src/tui::a_required_gate_refuses_the_reveal_without_a_sheet
+cli	unlock	exempt:Establishes a session, without printing key material.
+cli	update	exempt:Updates the application; no vault value source.
+cli	verify	exempt:Reports integrity status and entry paths without values.
+cli	version	exempt:Version text only; no vault value source.
+access	access clipboard-clear	test:cli/s9_s10_access_write::clipboard_clear_refuses_an_unknown_or_malformed_copy_id
+access	access copy	test:cli/s9_s10_access_write::copy_is_refused_without_approval_before_any_pasteboard_write
+access	access create	test:cli/s9_s10_access_write::create_writes_a_new_entry_and_refuses_an_existing_path
+access	access fields	test:cli/s8_access_cli::fields_is_ungated_metadata_with_the_ciphertext_version_token
+access	access reveal	test:cli/s8_access_cli::a_required_vault_refuses_every_release_with_exit_five
+access	access set	test:cli/s9_s10_access_write::set_writes_one_field_with_a_verified_receipt_and_no_approval
+access	access status	test:cli/s8_access_cli::status_is_a_value_free_document_on_both_gate_states
+access	access totp	test:cli/s8_access_cli::a_required_vault_refuses_every_release_with_exit_five
+mcp	approve_share	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	autotype	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	copy_to_clipboard	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	delete_entry	exempt:Deletes the named entry, returning status without entry fields.
+mcp	execute_api_request	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	execute_with_secret	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	fetch	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	find_entries	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	generate_password	exempt:Returns newly generated randomness, not an existing entry value.
+mcp	generate_template	exempt:Produces template definitions from caller input, not rendered stored values.
+mcp	generate_totp	test:mcp/value_gate_matrix::tm1_every_gated_tool_prompts_once_per_call_and_never_remembers
+mcp	get_auth_status	exempt:Reports configured authentication status, without credential data.
+mcp	get_entry	test:mcp/value_gate_matrix::tm3_metadata_surfaces_never_carry_field_values
+mcp	get_entry_metadata	test:mcp/value_gate_matrix::tm3_metadata_surfaces_never_carry_field_values
+mcp	get_entry_value	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	health	exempt:Reports service and runtime state without touching entry fields.
+mcp	list_entries	test:mcp/value_gate_matrix::tm3_metadata_surfaces_never_carry_field_values
+mcp	list_shares	exempt:Returns grant metadata rather than the underlying field values.
+mcp	perplexity_ask	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	perplexity_search	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	prepare_payment	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	request_credential	exempt:Credential input/opaque request state only, not plaintext retrieval.
+mcp	request_share	test:mcp/value_gate_matrix::tm6_approve_share_needs_the_access_grant_and_requesting_grants_nothing
+mcp	revoke_share	exempt:Revokes an existing grant by ID without exposing entry data.
+mcp	run_command	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	sanitize_output	exempt:Discovery and sanitization operate only on catalog or caller-supplied text.
+mcp	search	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	secret_unseal	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+mcp	secure_input	exempt:Receives new credential input and returns no stored plaintext.
+mcp	set_auth_method	test:mcp/authguard_set_auth_method::auth_change_without_an_approver_refuses_and_writes_nothing
+mcp	set_entry_field	exempt:Updates caller-provided input, returning write status only.
+mcp	symaira_audit_self	exempt:Returns only value-free operation audit records.
+mcp	symaira_delete	exempt:Alias of delete_entry; returns a deletion status only.
+mcp	symaira_search	exempt:Discovery and sanitization operate only on catalog or caller-supplied text.
+mcp	symaira_whoami	test:mcp/value_gate_matrix::tm3_metadata_surfaces_never_carry_field_values
+tui	Char('c')#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Char('y' | 'Y')#1	test:cli/s5_cli_gate::a_required_vault_refuses_edit_before_the_editor_and_leaves_the_entry
+tui	Char('n' | 'N')#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Esc#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Esc#2	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Enter#1	exempt:Modal Enter accepts input or copies newly generated randomness, not entry data.
+tui	Char('s')#1	test:cli/src/tui::updated_sort_compares_instants_and_generator_does_not_write_entry
+tui	Char(c)#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Backspace#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Char('q')#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Char('?')#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Char('r')#1	test:cli/src/tui::a_required_gate_refuses_the_reveal_without_a_sheet
+tui	Char('/')#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Char('t')#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Char('a')#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Char('g')#1	test:cli/src/tui::updated_sort_compares_instants_and_generator_does_not_write_entry
+tui	Char('d')#1	exempt:Navigation, prompt input, help, deletion or selection only; no value leaves the vault.
+tui	Char('e')#1	test:cli/s5_cli_gate::a_required_vault_refuses_edit_before_the_editor_and_leaves_the_entry
+tui	Char('s')#2	test:cli/src/tui::updated_sort_compares_instants_and_generator_does_not_write_entry
+tui	Up#1	test:cli/src/tui::every_field_is_masked_until_an_approved_reveal
+tui	Char('k')#1	test:cli/src/tui::every_field_is_masked_until_an_approved_reveal
+tui	Down#1	test:cli/src/tui::every_field_is_masked_until_an_approved_reveal
+tui	Char('j')#1	test:cli/src/tui::every_field_is_masked_until_an_approved_reveal
+tui	Home#1	test:cli/src/tui::every_field_is_masked_until_an_approved_reveal
+tui	End#1	test:cli/src/tui::every_field_is_masked_until_an_approved_reveal
+tui	Enter#2	test:cli/src/tui::a_required_gate_refuses_the_reveal_without_a_sheet
+broker	broker_egress::ca_pem	exempt:Broker construction, lifecycle, public CA or template/entry names only.
+broker	broker_egress::credential_paths	exempt:Broker construction, lifecycle, public CA or template/entry names only.
+broker	broker_egress::fetch	test:mcp/egress_broker::egress_without_approval_does_not_contact_upstream_or_expose_a_canary
+broker	broker_egress::forward	test:mcp/egress_broker::egress_without_approval_does_not_contact_upstream_or_expose_a_canary
+broker	broker_egress::is_stopping	exempt:Broker construction, lifecycle, public CA or template/entry names only.
+broker	broker_egress::message	exempt:Broker construction, lifecycle, public CA or template/entry names only.
+broker	broker_egress::new	exempt:Broker construction, lifecycle, public CA or template/entry names only.
+broker	broker_egress::shutdown	exempt:Broker construction, lifecycle, public CA or template/entry names only.
+broker	broker_egress::template_names	exempt:Broker construction, lifecycle, public CA or template/entry names only.
+broker	broker_egress::with_dns_server	exempt:Broker construction, lifecycle, public CA or template/entry names only.
+broker	broker_egress::with_running	test:cli/s6_cli_gate::broker_refuses_before_its_listener_exists
+broker	broker_egress::write_response	test:mcp/egress_broker::egress_without_approval_does_not_contact_upstream_or_expose_a_canary
+backup-export	backup_commands::allows	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_commands::binding	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::config_secret_keys	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::decision	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::execute	test:cli/s17_backup_optin::an_opt_in_backup_of_a_required_vault_is_refused_headless
+backup-export	backup_commands::is_empty	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::len	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::members	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::opt_in_content_reads	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::plan	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::refusal_report	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::restore	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_commands::restore_backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_commands::restore_backup_with_hook	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_commands::restore_warnings	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::restore_with	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_commands::run	test:cli/s17_backup_optin::an_opt_in_backup_of_a_required_vault_is_refused_headless
+backup-export	backup_commands::snapshot	test:cli/s17_backup_optin::an_opt_in_backup_of_a_required_vault_is_refused_headless
+backup-export	backup_commands::warnings	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::write_private_file	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::yaml_single_quoted	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_writer::backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_writer::backup_with	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_writer::backup_with_snapshot	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_writer::classes_of	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::create_backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_writer::create_backup_with	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_writer::default_allow_list	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::descends	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::everything	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::go_mkdir_all_private	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::includes_agent_tokens	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::includes_config	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::is_default_backup_member	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_writer::is_member	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_writer::manifest_path	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::member_class	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::members_of_class	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::of	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::opt_in_class	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::requests_opt_in	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::wants_manifest	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::with_agent_tokens	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	backup_writer::with_config	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	export::csv	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::csv_with_mapping	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::finish	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::json	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::json_with_mapping	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::new	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::write_entry	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export_commands::audit_export	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export_commands::go_timestamp_seconds	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export_commands::parse	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export_commands::render	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export_commands::run_export	test:cli/s5_cli_gate::a_required_vault_refuses_export_without_creating_the_output_file
+config	config::canonical_config_text	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::format_go_path_error	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::get	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value
+config	config::go_config_cause	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::go_errno_text	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::go_load_config_error	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::go_path_error	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::list	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value
+config	config::resolve_path	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::set	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::validate	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::warn_sink	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config_secret_migration::command	test:cli/config_secret_migration::t_k8_first_command_migrates_and_the_second_is_a_no_op
+config	config_secret_migration::crash_point	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config_secret_migration::describe	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config_secret_migration::fail_point	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config_secret_migration::inspect	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config_secret_migration::is_failure	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config_secret_migration::resolve_reference	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value
+config	config_secret_migration::reveal_request	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value
+config	config_secret_migration::run	test:cli/config_secret_migration::t_k8_first_command_migrates_and_the_second_is_a_no_op
+config	config_secret_migration::startup	test:cli/config_secret_migration::t_k8_first_command_migrates_and_the_second_is_a_no_op

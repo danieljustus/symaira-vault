@@ -1654,6 +1654,10 @@ fn check_recipients(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "decrypt only fresh synthetic diagnostic ciphertext"
+)]
 fn check_recipients_recovery(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     let rec_path = vault_dir.join("recipients.txt");
     if !rec_path.is_file() {

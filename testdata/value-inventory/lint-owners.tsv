@@ -1,0 +1,70 @@
+file	function	reason
+crates/symvault-cli/src/access_commands.rs	apply_create_locked	verify the new entry using encrypted read-back, without output
+crates/symvault-cli/src/access_commands.rs	apply_set_locked	verify the locked write using encrypted read-back, without output
+crates/symvault-cli/src/access_commands.rs	copied_scalar	materialize only the scalar selected by the approved concealed copy
+crates/symvault-cli/src/access_commands.rs	run_reveal	reveal one scalar after a verified approval
+crates/symvault-cli/src/access_commands.rs	run_totp	generate one code after a verified approval; never print the seed
+crates/symvault-cli/src/config_secret_migration.rs	existing_field_value	internal migration collision comparison; do not print the value
+crates/symvault-cli/src/config_secret_migration.rs	resolve_reference	read a config reference only from the gated CLI config sink
+crates/symvault-cli/src/doctor_commands.rs	check_recipients_recovery	decrypt only fresh synthetic diagnostic ciphertext
+crates/symvault-cli/src/edit_commands.rs	edit	load the one approved entry for the selected editor
+crates/symvault-cli/src/export_commands.rs	run_export	load and serialize the manifest-authorized entries only
+crates/symvault-cli/src/file_commands.rs	add	write-side merge with no existing field output
+crates/symvault-cli/src/file_commands.rs	decode_attachment_content	decode approved attachment fields for the file read sink
+crates/symvault-cli/src/file_commands.rs	read_attachment	materialize the attachment selected by the approved file get or file use
+crates/symvault-cli/src/import_commands.rs	apply	internal collision check for incoming records
+crates/symvault-cli/src/import_review_commands.rs	promote	internal write collision and idempotency check
+crates/symvault-cli/src/intake_commands.rs	write_batch	internal collision, dedupe and verification for intake writes
+crates/symvault-cli/src/masking.rs	mask_get_result	build the fixed redacted get projection, not plaintext output
+crates/symvault-cli/src/run_commands.rs	format_go_map	serialize values for the already-approved renderer
+crates/symvault-cli/src/run_commands.rs	format_resolved_value	format the selected value for the approved execution sink
+crates/symvault-cli/src/run_commands.rs	resolve_secret_ref_in_session	resolve referenced entries only after the run manifest approval
+crates/symvault-cli/src/search_commands.rs	entry_has_host	compare URL only from an authorized value-search entry
+crates/symvault-cli/src/search_commands.rs	find	read entries only for the approved value-search scope
+crates/symvault-cli/src/search_commands.rs	path_and_name_matches	evaluate classification and URL filters in the authorized value pass
+crates/symvault-cli/src/search_commands.rs	value_matches	match the approved value-search query without returning matched fields
+crates/symvault-cli/src/template_commands.rs	generate_bytes	resolve the approved template render; dry-run emits masks
+crates/symvault-cli/src/template_commands.rs	resolve	unwrap a selected reference in the authorized render scope
+crates/symvault-cli/src/tui.rs	copy_field	select an approved clipboard value; this helper performs no store read
+crates/symvault-cli/src/tui.rs	copy_selected	copy only after a separate tui_copy grant
+crates/symvault-cli/src/tui.rs	draw	show values solely from the approved, temporary reveal snapshot
+crates/symvault-cli/src/tui.rs	drop	wipe the temporary TUI entry, never display it here
+crates/symvault-cli/src/tui.rs	ensure_metadata	legacy sort/filter uses entry metadata internally, without field output
+crates/symvault-cli/src/tui.rs	toggle_reveal	release the selected entry only after a tui_display grant
+crates/symvault-cli/src/vault_commands.rs	entry_totp	derive the code at the already-approved get sink
+crates/symvault-cli/src/vault_commands.rs	read_exact	legacy entry read used by the get formatter
+crates/symvault-cli/src/vault_commands.rs	read_target	build masked structured output or a release result for the approved get sink
+crates/symvault-cli/src/vault_commands.rs	structural_fields	mask every value while retaining TOTP structural parameters
+crates/symvault-cli/src/write_commands.rs	set_secret_type	read only to merge existing data for the write
+crates/symvault-cli/src/write_commands.rs	write_fields	merge the caller write, without returning existing fields
+crates/symvault-crypto/src/lib.rs	decrypt	low-level age primitive implementation
+crates/symvault-crypto/src/lib.rs	decrypt_bounded	low-level bounded age primitive implementation
+crates/symvault-crypto/src/lib.rs	reencrypt	recipient migration decrypts internally and returns ciphertext only
+crates/symvault-ffi/src/gotext/agehdr.rs	authenticates_first_chunks	authenticate parser diagnostics without outputting the plaintext
+crates/symvault-ffi/src/gotext/agehdr.rs	probe	match upstream age header errors without returning plaintext
+crates/symvault-ffi/src/gotext/entryjson.rs	decode_entry	decode caller-supplied JSON for a write, not a vault read
+crates/symvault-ffi/src/gotext/entryjson.rs	scrub_entry	wipe discarded write-side plaintext in place
+crates/symvault-ffi/src/value.rs	read_value_json_at	F23 unwraps the scalar only after its approved typed release
+crates/symvault-ffi/src/vault.rs	verify_manifest	authenticates manifest ciphertext and returns a boolean, never plaintext
+crates/symvault-mcp/src/broker_egress.rs	forward	unwrap only the broker credential verified by the per-request authorization
+crates/symvault-mcp/src/store_adapter.rs	format_go_secret_map	format a map already obtained through the approved release path
+crates/symvault-mcp/src/store_adapter.rs	get	legacy read port used in fixtures; gated runtime requires release
+crates/symvault-mcp/src/store_adapter.rs	is_canary	classify canaries behind the runtime gate rather than disclose fields
+crates/symvault-mcp/src/store_adapter.rs	list	legacy read port used in fixtures and bounded metadata adapters
+crates/symvault-mcp/src/store_adapter.rs	project	project already-released entry into the tool response
+crates/symvault-mcp/src/store_adapter.rs	ref_at_path	legacy adapter reference helper; gated runtime uses the released variant
+crates/symvault-mcp/src/store_adapter.rs	ref_at_path_released	materialize a field from the manifest-bound runtime release only
+crates/symvault-mcp/src/store_adapter.rs	ref_path	legacy adapter reference lookup; internal compatibility port
+crates/symvault-mcp/src/store_adapter.rs	set_field	merge the caller write and never return existing values
+crates/symvault-store/src/grant_key.rs	load_or_create_file_key	owner of encrypted local grant-key custody, never entry output
+crates/symvault-store/src/lib.rs	build	construct the encrypted search index inside its storage owner
+crates/symvault-store/src/lib.rs	get_metadata	storage owner of the non-output metadata projection
+crates/symvault-store/src/lib.rs	infer_classification	infer reserved classification fields before committing a write
+crates/symvault-store/src/lib.rs	load_manifest	storage owner decrypts the structural manifest, not entry values
+crates/symvault-store/src/lib.rs	metadata	project only structural metadata at the storage boundary
+crates/symvault-store/src/lib.rs	metadata	project only structural metadata at the storage boundary
+crates/symvault-store/src/lib.rs	plain	serialize an entry supplied by the write-side caller
+crates/symvault-store/src/lib.rs	read_candidate_with_budget	storage owner of the bounded legacy candidate decrypt
+crates/symvault-store/src/lib.rs	read_entry_snapshot	storage owner of the approved ciphertext-to-plaintext conversion
+crates/symvault-store/src/lib.rs	validate_entry_data	validate the raw entry on behalf of the store; no external output
+crates/symvault-store/src/metadata_view.rs	from_entry	extract structural kinds into a value-free metadata view

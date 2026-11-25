@@ -54,6 +54,10 @@ pub(crate) fn list(root: &Path, identity: &Identity, quiet: bool) -> Result<(), 
 /// `quarantine/<id>/` to its destination path (prefix stripped), reporting
 /// skips on stdout like Go's `cli.PrintQuietAware`. A failed quarantine
 /// delete does not fail the promote; any other per-entry problem does.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "internal write collision and idempotency check"
+)]
 pub(crate) fn promote(
     root: &Path,
     identity: &Identity,

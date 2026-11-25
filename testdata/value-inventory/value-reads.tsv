@@ -1,0 +1,98 @@
+id	state	surface	evidence
+V01	live	run_cli (run)	test:cli/s5_cli_gate::a_required_vault_refuses_run_before_the_child_starts
+V02	test-only	resolve_secret_ref (#[cfg(test)] fn, :192-193)	exempt:Test-only resolver; production resolution is covered at V03.
+V03	live	resolve_secret_ref_in_session	test:cli/s5_cli_gate::a_required_vault_refuses_run_before_the_child_starts
+V04	live	list (metadata)	test:cli/s5_cli_gate::masked_structured_output_needs_no_approval
+V05	live	exact_field_with	test:cli/s5_cli_gate::a_required_vault_refuses_get_before_it_decrypts
+V06	live	exact_field / get / get_exact / read_exact	test:cli/s5_cli_gate::a_required_vault_refuses_get_before_it_decrypts
+V07	live	run_export	test:cli/s5_cli_gate::a_required_vault_refuses_export_without_creating_the_output_file
+V08	live	read_attachment	test:cli/s5_cli_gate::a_required_vault_refuses_file_get_and_use
+V09	live	file add (store.get)	exempt:Attachment write merges an existing entry; it returns status, not attachment bytes.
+V10	live	apply (import)	exempt:Internal duplicate and existence checks; the importer reports counts and paths only.
+V11	live	promote	exempt:Import promotion uses collision checks, and returns paths and statuses only.
+V12	live	write_batch	exempt:Attachment digest is used internally for deduplication, not returned to the caller.
+V13	live	generate_bytes / resolve	test:cli/s6_cli_gate::template_generate_refuses_before_resolving_a_reference
+V14	live	refresh (list)	test:cli/src/tui::every_field_is_masked_until_an_approved_reveal
+V15	live	ensure_metadata	test:cli/src/tui::every_field_is_masked_until_an_approved_reveal
+V16	live	load (details pane)	test:cli/src/tui::a_required_gate_refuses_the_reveal_without_a_sheet
+V17	live	copy_selected	test:cli/src/tui::a_required_gate_refuses_the_reveal_without_a_sheet
+V18	live	write_fields (store.get)	exempt:Write-side merge preserves unrelated fields; committed fields are not returned.
+V19	live	find (get_or_search)	test:cli/s6_cli_gate::find_in_the_value_scope_refuses_before_the_first_decrypt
+V20	live	accept (device)	test:cli/s6_cli_gate::a_required_vault_refuses_device_pair_and_accept
+V21	live	agent token new	test:cli/s6_cli_gate::token_new_and_rotate_print_no_raw_token_without_the_approval
+V22	live	device pair token print	test:cli/s6_cli_gate::a_required_vault_refuses_device_pair_and_accept
+V23	live	config list / config get	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value
+V24	live	backup walk/append_member	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+V25	live	DEFAULT_GITIGNORE / is_conflict_candidate	test:sync/git_policy::the_pre_push_scan_refuses_userinfo_staged_and_outgoing_paths
+V26	live	Command::Backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+V27	removed	read_entry_json	artifact:ffi-release-symbols
+V28	live	OAuth consent (passphrase form field)	test:cli/s19_oauth_approval::a_tty_yes_persists_a_flow_but_authorizes_nothing
+V29	live	ref_at_path / ref_path	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V30	live	StoreReadOnlyAdapter::list (decrypts every entry)	test:mcp/value_gate_matrix::tm3_metadata_surfaces_never_carry_field_values
+V31	live	StoreReadOnlyAdapter::get	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V32	live	resolve_secret_ref_at_path / _path	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V33	live	set_field (store.get)	exempt:Write-side field merge returns status; no read result escapes the adapter.
+V34	live	run_command	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V35	live	execute_with_secret	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V36	live	resolve_run_command_files	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V37	live	prepare_payment	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V38	live	resolve_perplexity_api_key	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V39	live	resolve_api_entry_at_path	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V40	live	clipboard_password	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V41	live	autotype_value	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V42	live	secret_unseal	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V43	live	generate_totp_with	test:mcp/value_gate_matrix::tm1_every_gated_tool_prompts_once_per_call_and_never_remembers
+V44	live	whoami	test:mcp/value_gate_matrix::tm3_metadata_surfaces_never_carry_field_values
+V45	live	list_entries	test:mcp/value_gate_matrix::tm3_metadata_surfaces_never_carry_field_values
+V46	live	find_matching_entries	test:mcp/value_gate_matrix::tm2_find_and_search_cannot_bypass_the_gate
+V47	live	fetch_openai	test:mcp/value_gate_matrix::tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool
+V48	live	get_entry_metadata	test:mcp/value_gate_matrix::tm3_metadata_surfaces_never_carry_field_values
+V49	live	get_entry_value	test:mcp/value_gate_matrix::tm1_a_denied_or_cancelled_call_releases_no_value_on_either_layer
+V50	live	forward (broker per request)	test:mcp/egress_broker::egress_without_approval_does_not_contact_upstream_or_expose_a_canary
+V51	live	agent token rotate (rotate -> write_token_summary)	test:cli/s6_cli_gate::token_new_and_rotate_print_no_raw_token_without_the_approval
+V52	live	agent install: token mint + write_agent_token_file	test:cli/cli_agent_install::install_without_the_grant_writes_no_token
+V53	live	agent upgrade --rotate-token	test:cli/cli_agent_upgrade::rotate_without_the_grant_writes_no_token
+V54	live	remote status (text/json/yaml; URL printed; write_text :314)	test:cli/remote_userinfo::status_masks_the_password_in_every_format_and_refuses_it
+V55	live	remote init error ("already exists with URL {existing_url}")	test:cli/remote_userinfo::init_never_echoes_an_existing_password_bearing_url
+V56	live	is_canary (store.get; called before dispatch_tool at call_with_context :3129)	test:mcp/value_gate_matrix::the_canary_is_evaluated_only_after_the_approval
+V57	live	authorize_policy: policy require_biometry challenge before dispatch_tool	test:mcp/value_gate_matrix::tm8_require_biometry_is_suppressed_for_gated_tools_and_kept_for_others
+V58	live	set_auth_method: challenge only if challenger.available(); passphrase clears biometric item and writes config	test:mcp/authguard_set_auth_method::auth_change_without_an_approver_refuses_and_writes_nothing
+V59	live	set_auth_method touchid: persists session-derived passphrase item	test:mcp/authguard_set_auth_method::touchid_is_refused_over_mcp
+V60	removed	symvault_decrypt_with_identity / symvault_decrypt_with_passphrase	artifact:ffi-release-symbols
+V61	removed	symvault_open_vault_with_passphrase (returns vault identity)	artifact:ffi-release-symbols
+V62	live	list_entries include_details / CLI list has_value	test:mcp/value_gate_matrix::tm9_list_and_metadata_projections_have_no_value_derived_keys
+V63	live	plaintext secret in config.yaml at rest	test:cli/config_secret_migration::t_k8_first_command_migrates_and_the_second_is_a_no_op
+V64	live	backup walker: no exclusion of mcp-tokens/ directory	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+V65	live	DEFAULT_GITIGNORE: mcp-token, mcp-tokens.json; no mcp-tokens/, no config.yaml	test:sync/src/gitpolicy::every_gitignore_deny_line_is_classified_as_denied
+V66	live	commit staging with add --all	test:sync/git_policy::commit_refuses_a_preexisting_staged_deny_list_path
+V67	live	is_conflict_candidate: config.yaml and *.age (excluding identity.age)	test:sync/git_policy::a_pull_of_a_secret_bearing_config_is_refused
+V68	live	silent unlock from cached session (not a release); related: session items readable via /usr/bin/security	exempt:Unlocks a process-local session; key custody and native cache hardening belong to HK, not value release.
+V69	live	macOS keyring backend (session/identity/wrap-key items; /usr/bin/security)	exempt:Keyring implementation and decrypt-key custody are a separate HK boundary; no external vault-value output.
+X1	live	example	exempt:Example code is not linked into CLI, MCP or the FFI product.
+X2	live	device approval store list()	exempt:Lists approval-device records, not decrypted entries or credential values.
+X3	live	YAML map .get()	exempt:YAML key lookup is not a vault read or a release sink.
+X4	live	cached_entry_paths	exempt:Completion cache contains only own-vault logical path names.
+X5	live	symaira_search / sanitize_output	exempt:Discovery and sanitization operate only on catalog or caller-supplied text.
+F01	release	symvault_buf_free	test:ffi/abi::freeing_an_empty_buffer_is_a_no_op
+F02	release	symvault_ffi_abi_version	test:ffi/abi::abi_version_is_stable
+F03	release	symvault_generate_identity	exempt:Generates a new identity from randomness, never reads a vault.
+F04	release	symvault_identity_public_key	exempt:Produces a public key from the caller-supplied identity.
+F05	release	symvault_public_key_fingerprint	exempt:Produces a fingerprint of a caller-supplied public key.
+F06	release	symvault_encrypt_with_public_key	exempt:Encrypts caller bytes to a caller-supplied recipient; does not open a vault.
+F07	removed	symvault_decrypt_with_identity	artifact:ffi-release-symbols
+F08	release	symvault_encrypt_with_passphrase	exempt:Encrypts caller bytes with a caller-supplied passphrase; does not open a vault.
+F09	removed	symvault_decrypt_with_passphrase	artifact:ffi-release-symbols
+F10	release	symvault_init_vault	test:ffi/list_entries_metadata::mutation_and_manifest_exports_return_no_vault_value
+F11	release	symvault_set_backup_dir	test:ffi/abi::the_host_chooses_the_backup_directory
+F12	release	symvault_set_thread_backup_dir	test:ffi/abi::a_pushed_scope_restores_an_override_set_through_the_c_api
+F13	release	symvault_push_thread_backup_dir	test:ffi/abi::a_refused_push_leaves_the_thread_untouched
+F14	release	symvault_pop_thread_backup_dir	test:ffi/abi::a_closed_scopes_token_is_refused_when_a_later_scope_has_the_same_depth
+F15	release	symvault_unwind_thread_backup_dir	test:ffi/abi::unwind_restores_the_named_scope_and_drops_leaked_inner_scopes
+F16	removed	symvault_open_vault_with_passphrase	artifact:ffi-release-symbols
+F17	removed	symvault_read_entry_json	artifact:ffi-release-symbols
+F18	release	symvault_write_entry_json	test:ffi/list_entries_metadata::mutation_and_manifest_exports_return_no_vault_value
+F19	release	symvault_list_entries_json	test:ffi/list_entries_metadata::list_entries_json_is_an_array_of_path_strings
+F20	release	symvault_verify_manifest_integrity	test:ffi/list_entries_metadata::mutation_and_manifest_exports_return_no_vault_value
+F21	test-only	symvault_ffi_selftest_panic	test:ffi/src/abi::a_panic_is_contained_and_reported
+F22	release	symvault_entry_metadata_json	test:ffi/value_gate::the_metadata_export_needs_no_approval
+F23	release	symvault_read_value_json	test:ffi/value_gate::the_c_export_returns_the_value_and_reports_a_refusal_as_json,ffi/value_gate::an_absent_backend_is_unavailable_without_a_prompt

@@ -171,6 +171,11 @@ const ACCESS_COMMANDS: &[AccessCommand] = &[
 /// may have a table row without a capability ([`validate_commands`]).
 const STATE_ONLY_VERBS: &[&str] = &["status", "clipboard-clear"];
 
+#[cfg(test)]
+pub(crate) fn registered_verbs() -> impl Iterator<Item = &'static str> {
+    ACCESS_COMMANDS.iter().map(|command| command.verb)
+}
+
 /// The registered command for one verb, if this build has it.
 fn command_for(verb: &str) -> Option<&'static AccessCommand> {
     ACCESS_COMMANDS.iter().find(|command| command.verb == verb)
@@ -1177,6 +1182,10 @@ fn run_fields(globals: &Globals, path: &str) -> Result<Done, AccessError> {
 }
 
 /// `access reveal`: one field, one approval, one process (§6.2).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reveal one scalar after a verified approval"
+)]
 fn run_reveal(
     globals: &Globals,
     path: &str,
@@ -1258,6 +1267,10 @@ fn run_reveal(
 }
 
 /// `access totp`: one approval per generated code (§6.1).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "generate one code after a verified approval; never print the seed"
+)]
 fn run_totp(
     globals: &Globals,
     path: &str,
@@ -1492,6 +1505,10 @@ fn run_copy(
 }
 
 /// The one value `copy` may release: a scalar string of the approved field.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "materialize only the scalar selected by the approved concealed copy"
+)]
 fn copied_scalar(
     vault: &Path,
     entry: &Entry,
@@ -2101,6 +2118,10 @@ impl RequestIdSource for OsRequestIds {
 ///
 /// The outer `Result` is the store's (lock, I/O); the inner one is a refusal
 /// that must reach the caller as the §6.6 envelope.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "verify the locked write using encrypted read-back, without output"
+)]
 fn apply_set_locked(
     store: &Store,
     identity: &symvault_crypto::Identity,
@@ -2208,6 +2229,10 @@ fn apply_set_locked(
 
 /// The compare-and-set body of `create`, run under the vault write lock
 /// (design §6.7).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "verify the new entry using encrypted read-back, without output"
+)]
 fn apply_create_locked(
     store: &Store,
     identity: &symvault_crypto::Identity,

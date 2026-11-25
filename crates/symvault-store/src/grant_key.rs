@@ -128,6 +128,10 @@ fn hex_digit(byte: u8) -> Option<u8> {
 }
 
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux"))))]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "owner of encrypted local grant-key custody, never entry output"
+)]
 fn load_or_create_file_key(
     directory: &Path,
     identity: Option<&Identity>,
