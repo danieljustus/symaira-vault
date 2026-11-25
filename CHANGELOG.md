@@ -17,6 +17,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **The chosen-key test seam is compiled out of release builds.** A release
+  binary launched with `CI=1 SYMVAULT_TEST_KEYRING=memory SYMVAULT_TEST_GATE_KEY=<hex>`
+  used to accept an OAuth approval handoff computed from that key with no system
+  dialog. The override now lives behind the `test-gate-key` cargo feature, which
+  refuses to compile in a release profile (`compile_error!` in `symvault-core`
+  and `symvault-cli`), so the release CLI, MCP server, FFI and library contain
+  neither the function nor the variable name. `make
+  s19-test-gate-key-release-check` proves it: the release binary is scanned, a
+  release build with the feature must fail, and one sealed flow verifies against
+  a seam-enabled debug binary (exit 5) while the release binary refuses it
+  (exit 9).
+- **Refresh tokens belong to the grant that approved them.** A token minted from
+  an OAuth code records the approved manifest digest (`approved_manifest_hash`),
+  every rotation copies it unchanged, and `/mcp/oauth/token` refuses a refresh
+  pair with no lineage — a pre-lineage registry or a local `agent token` record.
+  Scopes and the agent are still cloned, never taken from the caller, so a
+  refresh cannot widen anything.
+- **`device approval-pair` is a grant.** Minting an enrollment code now needs one
+  `access_grant` approval (host, port and the pinned server certificate) before
+  any enroll-code request; a refusal or an unavailable dialog exits 5 and sends
+  nothing, so no code and no device session exist.
+- **The approval server revalidates, and the redirect must match exactly.**
+  `POST /mcp/oauth/approval` and the poll re-run the persisted request against
+  the live client registry, so a client removed, expired or re-registered with
+  another redirect after the CLI's check receives nothing. The registered
+  redirect is compared byte-for-byte at `/authorize`, at the approval and at
+  `/token`: a trailing slash, a case change, an equivalent percent-encoding or
+  an added default port is a different redirect.
 - OAuth grants need the Symaira Vault approval prompt. `GET /mcp/oauth/authorize`
   now persists the whole request — client, redirect, scopes, agent, `state`,
   S256 challenge and expiry — in `<vault>/.oauth-pending/<flow_id>.json` under
@@ -102,6 +130,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interactive `set` prompt asks for a confirmation.
 
 ### Changed
+- OAuth grant audit rows carry their contractual fields: `approval.oauth_grant.requested|granted|denied`
+  now record `client_id`, `flow_id`, `scopes` and `manifest_sha256` besides the
+  shared `req_id` (`docs/audit-schema.md` adds the four optional columns). Rows
+  of every other operation are unchanged, and no row ever carries a code, a
+  verifier, a challenge or a token.
+- The approval command compares the pending record's **raw bytes** after the
+  prompt: re-spelling the same record (whitespace, key order, an equivalent
+  `\u` escape, upper-cased MAC hex) is `oauth_flow_changed` and consumes the
+  flow, because the file is what the person approved.
+- A failed TTY read on the consent prompt is `Denied`, not `Pending`: end of
+  file and I/O errors mean the terminal went away mid-question, so the flow is
+  not left waiting for an answer that cannot arrive. A completed read — `y`
+  included — still only opens the browser page.
+- Every poll of a pending flow sweeps the directory of expired and unreadable
+  flows, not only the one it was asked about (an expired target still answers
+  its own `access_denied`).
 - Secret-bearing `config.yaml` values (for example `mcp.perplexity.api_key`)
   move into the vault automatically on the first command of any kind and the
   document keeps a `symvault://_config/<provider>/<leaf>#credential` reference.

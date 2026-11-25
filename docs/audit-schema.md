@@ -34,6 +34,10 @@ type LogEntry struct {
     DurMs       int64  `json:"dur_ms,omitempty"`      // Operation duration in milliseconds
     TokenID     string `json:"token_id,omitempty"`     // MCP bearer token ID
     RequestID   string `json:"req_id,omitempty"`       // Unique request identifier
+    ClientID    string `json:"client_id,omitempty"`    // OAuth client (approval.oauth_grant rows)
+    FlowID      string `json:"flow_id,omitempty"`      // Pending OAuth flow (approval.oauth_grant rows)
+    Scopes      string `json:"scopes,omitempty"`       // Requested scope names, space-separated
+    ManifestSHA string `json:"manifest_sha256,omitempty"` // Manifest digest the prompt showed, hex
     SessionID   string `json:"sess_id,omitempty"`      // MCP session identifier
     HMAC        string `json:"hmac,omitempty"`         // Hex-encoded SHA-256 HMAC (see below)
     OK          bool   `json:"ok"`                     // true = success, false = denial/error
@@ -58,6 +62,10 @@ type LogEntry struct {
 | `dur_ms` | int64 | Optional | Measured operation duration in milliseconds. |
 | `token_id` | string | Optional | MCP bearer token ID from `TokenFromContext`. |
 | `req_id` | string | Optional | Unique request ID from `RequestIDFromContext`. |
+| `client_id` | string | Optional | OAuth client the row is about; set on `approval.oauth_grant.*` rows only. |
+| `flow_id` | string | Optional | The pending OAuth flow (`.oauth-pending/<flow_id>.json`); set on `approval.oauth_grant.*` rows only. |
+| `scopes` | string | Optional | Requested scope names, space-separated. The shipping OAuth grant requests no names and records the sheet's own wording, `full tool access`. |
+| `manifest_sha256` | string | Optional | Hex of the manifest digest the prompt showed; on `approval.oauth_grant.*` rows it is the same digest in `requested` and `granted`. |
 | `sess_id` | string | Optional | MCP session identifier for correlation. |
 | `hmac` | string | Conditional | Hex-encoded SHA-256 HMAC. Present when a key is available. See [HMAC chain](#hmac-integrity-chain). |
 | `ok` | bool | Always | `true` for successful operations, `false` for denials or errors. |
@@ -71,6 +79,12 @@ log never contains:
 - Response bodies from `execute_api_request`
 - Token secrets or bearer token values
 - Any data classified as a secret by the vault
+
+An `approval.oauth_grant.*` row carries the client id, the flow id, the scope
+names and the manifest digest. None of these is a secret — the client id is
+public by construction, the flow id names a pending file, and the digest is the
+hash the prompt showed — and the row never carries an authorization code, a
+PKCE verifier, a challenge or a token.
 
 Path values may contain the entry path (e.g. `secret/github`) because paths are
 metadata, not secrets. Path segments that happen to be passwords (e.g.
@@ -126,6 +140,7 @@ following actions are used in the public self-hosted core:
 | `approval.<action>.granted` | Approval granted | Approved |
 | `approval.<action>.requested` | Approval prompt requested | Prompt shown |
 | `approval.<action>.remembered` | Approval remembered from prior grant | Remembered |
+| `approval.oauth_grant.requested` / `.granted` / `.denied` | OAuth grant approval (S19); rows carry `client_id`, `flow_id`, `scopes` and `manifest_sha256` | Prompt shown / approved |
 | `quarantine_block` | Entry blocked by quarantine | — (always false) |
 
 ### Tool Invocations

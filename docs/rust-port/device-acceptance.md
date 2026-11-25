@@ -95,7 +95,23 @@ exec /usr/bin/env -u CI -u GITHUB_ACTIONS -u HEADLESS \\
   SYMVAULT_PASSPHRASE=acceptance-scratch-passphrase SYMVAULT_ALLOW_ENV_PASSPHRASE=1 \\
   "$BIN" --vault "$S/vault" "\$@"
 EOF
-chmod 700 "$S/sv" "$S/sv-mem"
+# sv-gui: real login keychain, no test selectors — for the two steps that need a
+# real system dialog (the S4 OAuth approval and the S5 approval-device pairing).
+# `sv-mem` forces the in-memory keyring, which makes the presence approver
+# unavailable, so a successful system-dialog approval is impossible under it.
+# This wrapper keeps the scratch vault, the scratch XDG dirs and the synthetic
+# passphrase, and unsets CI/HEADLESS plus both test seams so that
+# `is_test_or_ci()` is false and the OS dialog can appear.
+cat > "$S/sv-gui" <<EOF
+#!/bin/sh
+exec /usr/bin/env -u CI -u GITHUB_ACTIONS -u HEADLESS -u SYMVAULT_TEST_KEYRING \\
+  -u SYMVAULT_TEST_GATE_KEY \\
+  XDG_CONFIG_HOME="$S/xdg/config" XDG_DATA_HOME="$S/xdg/data" XDG_CACHE_HOME="$S/xdg/cache" \\
+  SYMVAULT_NO_ENV_WARNING=1 SYMVAULT_PASSPHRASE=acceptance-scratch-passphrase \\
+  SYMVAULT_ALLOW_ENV_PASSPHRASE=1 \\
+  "$BIN" --vault "$S/vault" "\$@"
+EOF
+chmod 700 "$S/sv" "$S/sv-mem" "$S/sv-gui"
 
 # Provenance for the result record
 "$BIN" version
@@ -562,7 +578,13 @@ and `crates/symvault-mcp/src/oauth.rs`):
 - Consent is a browser page only when **stdin is not a terminal**. With a
   terminal on stdin the server asks `... Approve? [y/N]` on stderr instead. So
   start the server with `</dev/null` (vault unlocks from the scratch env
-  passphrase in `sv-mem`).
+  passphrase in `sv-gui`).
+- S4 needs a real system dialog for both the approval and (at the end) the
+  token exchange's grant, so it runs under `sv-gui` from a terminal **in the
+  logged-in GUI session**. That wrapper writes the gate-key and session items
+  for the scratch vault path into the real login keychain; record the items the
+  run creates and delete them afterwards (`security delete-generic-password`),
+  so nothing is left behind for a path that no longer exists.
 - With no cert configured and no `allow_insecure_bind`, the server generates a
   self-signed certificate: the URL is `https://127.0.0.1:<port>` and the
   browser will show a certificate warning. Accepting it is part of the check.
@@ -581,7 +603,7 @@ and `crates/symvault-mcp/src/oauth.rs`):
 
 ```sh
 S=/private/tmp/symvault-acceptance
-"$S/sv-mem" mcp --port 8765 </dev/null 2>"$S/mcp-http.log" &
+"$S/sv-gui" mcp --port 8765 </dev/null 2>"$S/mcp-http.log" &
 echo $! > "$S/mcp.pid"
 python3 -m http.server 4321 --bind 127.0.0.1 --directory "$S/empty" >"$S/callback.log" 2>&1 &
 echo $! > "$S/callback.pid"
@@ -618,7 +640,7 @@ registration returns a 32-hex-character `client_id`; the browser opens.
 
 1. Certificate warning for `127.0.0.1`: proceed (Safari: Show Details, visit
    the website; Chrome: Advanced, Proceed). Screenshot it.
-2. The page **Approve MCP client in Symaira Vault** shows the client id, the
+2. The page **Authorize MCP client** shows the client id, the
    redirect URI `http://127.0.0.1:4321/callback`, the agent, the scope wording,
    the `flow_id` and the exact `symvault mcp oauth approve --flow <flow_id>`
    command, plus a **Deny** button. There is no passphrase field. Screenshot it
@@ -626,9 +648,10 @@ registration returns a 32-hex-character `client_id`; the browser opens.
 3. TTY-answer branch: nothing in the browser can approve. Answering `y` at a
    `... Approve? [y/N]` prompt (the terminal-stdin variant of step S4.1) only
    opens the same waiting page; record that no code arrives.
-4. Approve at this Mac: run the named `symvault mcp oauth approve --flow
-   <flow_id>` command in a local terminal and answer the system dialog (Touch
-   ID, or the account password). Expected: the browser is redirected to
+4. Approve at this Mac: run the named command in a local terminal of the same
+   GUI session, through the GUI wrapper — `"$S/sv-gui" mcp oauth approve
+   --flow <flow_id>` — and answer the system dialog (Touch ID, or the account
+   password). Expected: the browser is redirected to
    `http://127.0.0.1:4321/callback?code=...&state=acceptance-state` (the page
    itself is a directory-listing or error page from the catcher; that is fine),
    and the command prints the approved flow. A refused or unavailable dialog
@@ -978,7 +1001,7 @@ LAN address:
 S=/private/tmp/symvault-acceptance
 LAN=$(ipconfig getifaddr en0)
 echo "LAN=$LAN"
-"$S/sv-mem" mcp --bind "$LAN" --port 8443 </dev/null
+"$S/sv-gui" mcp --bind "$LAN" --port 8443 </dev/null
 ```
 
 (Terminal A; leave it running.) Terminal B:
@@ -986,9 +1009,15 @@ echo "LAN=$LAN"
 ```sh
 S=/private/tmp/symvault-acceptance
 LAN=$(ipconfig getifaddr en0)
-"$S/sv-mem" device approval-pair --host "$LAN"
-"$S/sv-mem" device approval-list
+"$S/sv-gui" device approval-pair --host "$LAN"
+"$S/sv-gui" device approval-list
 ```
+
+`approval-pair` mints a credential (the enrollment code enrols a device
+session), so it asks for one `access_grant` approval first: a system dialog
+naming the host, the port and the pinned server certificate. Answer it; a
+refusal or an unavailable dialog exits 5 and sends **no** enroll-code request,
+so no code and no device session exist afterwards (ADR 0049 row 11).
 
 Expected: a QR code and the pairing values. Scan it in the app's pairing
 screen (the app also has a manual entry field). After scanning,
