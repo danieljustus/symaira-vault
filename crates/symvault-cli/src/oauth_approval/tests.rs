@@ -358,6 +358,84 @@ fn a_record_edited_during_the_prompt_is_consumed_and_never_handed_off() {
     assert!(poster.posted.lock().unwrap().is_empty());
 }
 
+/// T-O3/T-O12 (review S19-M1): the post-prompt check compares the file's raw
+/// bytes, so a rewrite that keeps every field — pretty printing, a trailing
+/// newline, an equivalent `\u` escape, an upper-cased MAC hex — is still
+/// `oauth_flow_changed`, consumed, and never handed off. Under a semantic-only
+/// check the first two would have been handed off.
+#[test]
+fn a_semantically_equivalent_rewrite_during_the_prompt_is_still_oauth_flow_changed() {
+    assert_required();
+    type Rewrite = fn(&str) -> String;
+    let cases: [(&str, Rewrite, bool); 5] = [
+        (
+            "pretty printed",
+            |json| {
+                let value: serde_json::Value = serde_json::from_str(json).expect("json");
+                serde_json::to_string_pretty(&value).expect("pretty")
+            },
+            true,
+        ),
+        ("trailing newline", |json| format!("{json}\n"), true),
+        (
+            "keys reordered",
+            |json| {
+                let value: serde_json::Value = serde_json::from_str(json).expect("json");
+                serde_json::to_string(&value).expect("compact")
+            },
+            true,
+        ),
+        (
+            "equivalent unicode escape",
+            |json| json.replace("state-1", "state\\u002d1"),
+            true,
+        ),
+        (
+            "upper-cased mac hex",
+            |json| {
+                let mut value: serde_json::Value = serde_json::from_str(json).expect("json");
+                let mac = value["request_mac"].as_str().expect("request_mac");
+                value["request_mac"] = serde_json::Value::String(mac.to_uppercase());
+                serde_json::to_string(&value).expect("compact")
+            },
+            false,
+        ),
+    ];
+    for (label, rewrite, same_fields) in cases {
+        let flow = Arc::new(Flow::new());
+        let path = flow.path();
+        let tamper = path.clone();
+        let approver = Arc::new(
+            Scripted::new(ApprovalDecision::Granted(ApprovalMethod::TouchId)).with_side_effect(
+                move || {
+                    let json = fs::read_to_string(&tamper).expect("read");
+                    let rewritten = rewrite(&json);
+                    assert_ne!(rewritten, json, "{label}: the case must change the bytes");
+                    if same_fields {
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(&rewritten).expect("parse"),
+                            serde_json::from_str::<serde_json::Value>(&json).expect("parse"),
+                            "{label}: ... while keeping every field"
+                        );
+                    }
+                    fs::write(&tamper, rewritten).expect("rewrite");
+                },
+            ),
+        );
+        let poster = Recorder::default();
+        let error = approve(&flow, approver, &poster).expect_err("changed");
+        match error {
+            ApprovalError::Gate(GateError::OAuthFlowChanged) => {}
+            other => panic!("{label}: unexpected {other:?}"),
+        }
+        assert!(!path.exists(), "{label}: the flow is consumed");
+        assert!(
+            poster.posted.lock().unwrap().is_empty(),
+            "{label}: nothing is handed off"
+        );
+    }
+}
+
 /// T-O10: a pre-prompt edit of any authenticated field (or an injected key)
 /// fails the MAC or the schema, consumes the flow and never prompts.
 #[test]

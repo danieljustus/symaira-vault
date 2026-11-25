@@ -196,10 +196,29 @@ pub fn read_verified(
     key: &GateMacKey,
     now_unix: u64,
 ) -> Result<(OAuthPendingRecord, VerifiedFlow), GateError> {
+    let (_, record, verified) = read_verified_with_bytes(root, flow_id, key, now_unix)?;
+    Ok((record, verified))
+}
+
+/// [`read_verified`] plus the exact bytes it authenticated.
+///
+/// The approval command keeps these bytes across the OS prompt and compares them
+/// again afterwards: design §5.12.3 step 4 compares the *file*, so re-formatting
+/// one record into another spelling of itself is a change (review S19-M1).
+///
+/// # Errors
+///
+/// [`GateError::OAuthFlowInvalid`] for anything `read_verified` refuses.
+pub fn read_verified_with_bytes(
+    root: &Path,
+    flow_id: &FlowId,
+    key: &GateMacKey,
+    now_unix: u64,
+) -> Result<(Vec<u8>, OAuthPendingRecord, VerifiedFlow), GateError> {
     let bytes = read_record_bytes(root, flow_id)?;
     let record = OAuthPendingRecord::from_json(&bytes)?;
     let verified = record.verify(key, now_unix, Some(flow_id))?;
-    Ok((record, verified))
+    Ok((bytes, record, verified))
 }
 
 /// Removes one record, ignoring an absent file (deny, consume, replay).

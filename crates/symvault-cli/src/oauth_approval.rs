@@ -198,8 +198,9 @@ pub(crate) fn approve_flow(
     // cannot both spend one flow.
     let _lock = lock_flow(root, flow)?;
 
-    // (2) The file as untrusted input.
-    let (record, verified) = read_flow(root, flow, deps.key, now)?;
+    // (2) The file as untrusted input, together with the exact bytes that were
+    // authenticated: step (5) compares those bytes again after the prompt.
+    let (bytes, record, verified) = read_flow(root, flow, deps.key, now)?;
 
     // (3) Revalidate independently of the original GET.
     if let Err(refusal) =
@@ -238,6 +239,14 @@ pub(crate) fn approve_flow(
     if approved.manifest_digest() != manifest.digest() {
         consume(root, flow);
         return Err(ApprovalError::Gate(GateError::OAuthFlowInvalid));
+    }
+    // Design §5.12.3 step 4 compares the *file*: the bytes read before the
+    // prompt must still be the bytes on disk. The manifest check above is
+    // semantic, so on its own it would accept a record re-spelled into an
+    // equivalent JSON form (review S19-M1).
+    if let Err(refusal) = byte_check(root, flow, &bytes) {
+        consume(root, flow);
+        return Err(ApprovalError::Gate(refusal));
     }
     if let Err(refusal) = commit_check(&manifest, &mut source) {
         consume(root, flow);
@@ -291,13 +300,26 @@ fn read_flow(
     flow: &FlowId,
     key: &GateMacKey,
     now: OffsetDateTime,
-) -> Result<(OAuthPendingRecord, VerifiedFlow), ApprovalError> {
-    match symvault_mcp::oauth_pending::read_verified(root, flow, key, unix(now)) {
+) -> Result<(Vec<u8>, OAuthPendingRecord, VerifiedFlow), ApprovalError> {
+    match symvault_mcp::oauth_pending::read_verified_with_bytes(root, flow, key, unix(now)) {
         Ok(pair) => Ok(pair),
         Err(error) => {
             consume(root, flow);
             Err(ApprovalError::Gate(error))
         }
+    }
+}
+
+/// Design §5.12.3 step 4, literally: the post-prompt re-read must return the
+/// same bytes the prompt was decided on.
+///
+/// A whitespace change, a reordered key, an equivalent `\u` escape or an
+/// upper-cased MAC is `oauth_flow_changed` even though the record still
+/// authenticates, because the file is the thing the person approved.
+fn byte_check(root: &Path, flow: &FlowId, approved: &[u8]) -> Result<(), GateError> {
+    match symvault_mcp::oauth_pending::read_record_bytes(root, flow) {
+        Ok(current) if current == approved => Ok(()),
+        _ => Err(GateError::OAuthFlowChanged),
     }
 }
 
