@@ -508,6 +508,76 @@ fn the_backup_member_rule_excludes_both_migration_artefacts() {
     );
 }
 
+/// The store-derived half of the allow-list cannot admit the S18 artefacts by
+/// itself — and where the legacy layout *would* admit one by extension, the deny
+/// list is what refuses it.
+///
+/// S17 derives the default content set from `symvault_store::is_entry_path`
+/// (`*.age` at any depth, plus `recipients.txt`) instead of naming every member,
+/// so the two slices now meet in the enumeration rather than in a list. Neither
+/// artefact name carries a `.age` suffix and neither is content — but the legacy
+/// rule matches by extension alone, so `config.yaml.pre-migration.age` *is* an
+/// entry path. Both facts are pinned here, together with the member rule that
+/// keeps the second one harmless in the default and in both opt-in archives.
+#[test]
+fn the_store_enumeration_does_not_admit_the_migration_artefacts() {
+    use symvault_sync::gitpolicy;
+
+    for name in [
+        JOURNAL,
+        COPY,
+        "entries/.config-secret-migration.json",
+        "entries/config.yaml.pre-migration",
+        "nested/config.yaml.pre-migration",
+    ] {
+        assert!(
+            !symvault_store::is_entry_path(Path::new(name)),
+            "{name} is an entry path in the store's enumeration"
+        );
+        assert!(
+            !symvault_store::is_enumerated_content(Path::new(name)),
+            "{name} is enumerated content"
+        );
+    }
+    // The enumeration kept both layouts and the recipient authority file.
+    assert!(symvault_store::is_entry_path(Path::new("entries/real.age")));
+    assert!(symvault_store::is_entry_path(Path::new("legacy.age")));
+    assert!(symvault_store::is_enumerated_content(Path::new(
+        "recipients.txt"
+    )));
+
+    // A legacy-shaped sibling of either artefact *is* content by extension
+    // alone, so the deny list — not the enumeration — has to refuse it. This is
+    // the seam: the derived set is an allow-list on top of a deny-list that must
+    // stay complete.
+    for hidden in [
+        "config.yaml.pre-migration.age",
+        ".config-secret-migration.json.age",
+        "entries/config.yaml.pre-migration.age",
+    ] {
+        assert!(
+            symvault_store::is_entry_path(Path::new(hidden)),
+            "the legacy extension rule changed: {hidden}"
+        );
+        assert!(
+            gitpolicy::deny_class_any_component(hidden).is_some(),
+            "{hidden} has no deny class"
+        );
+        for members in [
+            BackupMembers::default_allow_list(),
+            BackupMembers::default_allow_list().with_config(true),
+            BackupMembers::default_allow_list()
+                .with_config(true)
+                .with_agent_tokens(true),
+        ] {
+            assert!(
+                !members.is_member(Path::new(hidden)),
+                "{hidden} is a backup member under {members:?}"
+            );
+        }
+    }
+}
+
 /// One interrupted migration, then the default and the opt-in archive, then a
 /// restore: the artefacts never ride along and the reference plus the entry it
 /// names survive the round trip.
