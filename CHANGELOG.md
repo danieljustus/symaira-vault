@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `access_grant` approval (host, port and the pinned server certificate) before
   any enroll-code request; a refusal or an unavailable dialog exits 5 and sends
   nothing, so no code and no device session exist.
+  A refusal exits 5 from `symvault device approval-pair` as it does from the
+  other gated commands: the `device` dispatch arm used to forward the
+  refusal marker into the error printer that Go prints twice and exit 1.
 - **The approval server revalidates, and the redirect must match exactly.**
   `POST /mcp/oauth/approval` and the poll re-run the persisted request against
   the live client registry, so a client removed, expired or re-registered with
