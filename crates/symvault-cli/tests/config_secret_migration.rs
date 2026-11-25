@@ -2191,6 +2191,23 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
     let reveal = open.run(&["config", "get", "mcp.perplexity.api_keys.1", "--reveal"]);
     assert_eq!(reveal.status.code(), Some(0), "{}", stderr_of(&reveal));
     assert_eq!(stdout_of(&reveal), format!("{KEY_TWO}\n"));
+
+    // A multi-document file: `config get` reads the **first** document (the
+    // frozen Go contract `get_multidoc_first`), so the gate classifies that
+    // document, and the later one is neither readable nor disclosed.
+    let multi = Fixture::new("f4-multidoc");
+    multi.append_config(&format!(
+        "mcp:\n  perplexity:\n    api_keys:\n      - {KEY_ONE}\n---\nmcp:\n  perplexity:\n    api_key: {KEY_TWO}\n"
+    ));
+    let gated = multi.run_locked(&["config", "get", "mcp.perplexity.api_keys.0"]);
+    assert_eq!(gated.status.code(), Some(5), "{}", stderr_of(&gated));
+    assert!(gated.stdout.is_empty(), "{}", stdout_of(&gated));
+    let later = multi.run_locked(&["config", "get", "mcp.perplexity.api_key"]);
+    let printed = format!("{}{}", stdout_of(&later), stderr_of(&later));
+    assert!(
+        !printed.contains(KEY_TWO),
+        "a later document was disclosed: {printed}"
+    );
 }
 
 // ---------------------------------------------------------------------------

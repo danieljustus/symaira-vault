@@ -412,12 +412,113 @@ pub fn disclosing_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// As [`secret_leaves`]: a document that cannot be analysed is a refusal, never
 /// an unclassified value.
 pub fn path_discloses_secret(bytes: &[u8], key: &str) -> Result<bool, String> {
-    Ok(disclosing_keys(bytes)?.iter().any(|leaf| {
+    Ok(disclosing_paths(bytes)?.iter().any(|leaf| {
         leaf == key
             || leaf
                 .strip_prefix(key)
                 .is_some_and(|rest| rest.starts_with('.'))
     }))
+}
+
+/// Whether one `config get` scalar discloses a value.
+///
+/// Mirrors [`LeafKind::discloses_a_value`]: a non-empty plain string and every
+/// non-string scalar are values; a `symvault://` reference, an empty string and
+/// a null are structure.
+fn scalar_discloses(scalar: &yaml_edit::Scalar) -> bool {
+    if scalar.is_null() {
+        return false;
+    }
+    let text = scalar.as_string();
+    !text.is_empty() && !is_reference(&text)
+}
+
+/// The dotted paths of every secret-bearing leaf `config get` could read.
+///
+/// The traversal follows the tree the read addresses — the **first** document
+/// and its root mapping (`lookup_scalar` starts at `Document::get(parts[0])`),
+/// which is also what a multi-document file gives Go's decoder (frozen contract
+/// case `get_multidoc_first`) — and applies [`crate::config::leaf_is_secret_bearing`]
+/// with the same branches as [`secret_leaves`]: a mapping is descended and its
+/// own names decide, a sequence under a secret name is a list of values, a
+/// sequence of mappings is descended element by element, and a reference, an
+/// empty value or a null discloses nothing. An alias discloses nothing either:
+/// `lookup_scalar` prints the alias name, never the anchored value.
+///
+/// It is iterative on purpose. `config get` still reads a document nested up to
+/// yaml_edit's parser limit, while [`secret_leaves`] refuses anything deeper
+/// than serde's recursion limit (128); a document in between must be classified
+/// rather than refused, and the name rule — the one decision that matters — is
+/// shared with the mask, the migration and the backup. The parity unit test
+/// `the_read_side_traversal_agrees_with_secret_leaves` holds the two traversals
+/// together.
+///
+/// # Errors
+///
+/// A document that is not UTF-8 or does not parse.
+fn disclosing_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
+    use yaml_edit::YamlNode;
+
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(source)
+        .map_err(|error| format!("the document does not parse: {error}"))?;
+    let Some(document) = file.documents().next() else {
+        return Ok(Vec::new());
+    };
+    let Some(mapping) = document.as_mapping() else {
+        // `lookup_scalar` addresses the root mapping only, so nothing else is
+        // readable through `config get`.
+        return Ok(Vec::new());
+    };
+    // (node, dotted path, whether the enclosing key made the value secret)
+    let mut stack: Vec<(YamlNode, String, bool)> = Vec::new();
+    for (key, value) in mapping.iter() {
+        let YamlNode::Scalar(name) = key else {
+            continue;
+        };
+        let name = name.as_string();
+        let secret = crate::config::leaf_is_secret_bearing(&name);
+        stack.push((value, name, secret));
+    }
+    let mut out = Vec::new();
+    while let Some((node, dotted, secret)) = stack.pop() {
+        match node {
+            YamlNode::Mapping(mapping) => {
+                for (key, value) in mapping.iter() {
+                    let YamlNode::Scalar(name) = key else {
+                        continue;
+                    };
+                    let name = name.as_string();
+                    let child = format!("{dotted}.{name}");
+                    let secret = crate::config::leaf_is_secret_bearing(&name);
+                    stack.push((value, child, secret));
+                }
+            }
+            YamlNode::Sequence(sequence) => {
+                for (index, item) in sequence.values().enumerate() {
+                    stack.push((item, format!("{dotted}.{index}"), secret));
+                }
+            }
+            YamlNode::TaggedNode(tagged) => {
+                if let Some(scalar) = tagged.value()
+                    && secret
+                    && scalar_discloses(&scalar)
+                {
+                    out.push(dotted);
+                }
+            }
+            YamlNode::Scalar(scalar) => {
+                if secret && scalar_discloses(&scalar) {
+                    out.push(dotted);
+                }
+            }
+            YamlNode::Alias(_) => {}
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
 /// The dotted keys of every plaintext secret-bearing leaf, without values.
@@ -1649,6 +1750,60 @@ mod tests {
         // A subtree that still holds one plaintext value is a disclosure.
         let mixed = b"mcp:\n  perplexity:\n    api_keys:\n      - symvault://_config/perplexity/api_keys/0#credential\n      - k-two\n";
         assert!(path_discloses_secret(mixed, "mcp.perplexity.api_keys").expect("parses"));
+    }
+
+    /// S18-F4: the read-side traversal and the mask/migration traversal are two
+    /// implementations of one rule; on every document both can read they must
+    /// name the same disclosing leaves.
+    #[test]
+    fn the_read_side_traversal_agrees_with_secret_leaves() {
+        for document in [
+            b"mcp:\n  perplexity:\n    api_keys:\n      - k-one\n      - k-two\n    base_url: https://api.example.invalid\n  credentials:\n    - token: t-one\n  rotation:\n    secret:\n      - s-one\nhosts:\n  - host-one\ncounters:\n  0: 42\n".as_slice(),
+            b"token: t\nsecret: null\nwebhooks:\n  - ''\n  - symvault://_config/x#credential\nproviders:\n  - api_key: k\n    name: n\n  - api_key: symvault://_config/y#credential\n".as_slice(),
+            b"a:\n  b:\n    c:\n      password: p\nnumbers:\n  tokens:\n    - 42\n".as_slice(),
+        ] {
+            let mut expected = disclosing_keys(document).expect("parses");
+            expected.sort();
+            expected.dedup();
+            assert_eq!(
+                disclosing_paths(document).expect("parses"),
+                expected,
+                "{}",
+                String::from_utf8_lossy(document)
+            );
+        }
+    }
+
+    /// S18-F4: `config get` reads a document nested up to yaml_edit's parser
+    /// limit, which is above serde's recursion limit. The classification must
+    /// answer for a readable document instead of refusing it, and it must still
+    /// gate a secret that sits below the depth the whole-file traversal refuses.
+    #[test]
+    fn a_deep_document_is_classified_rather_than_refused() {
+        let mut deep = String::from("root:\n");
+        let depth = 130;
+        for level in 0..depth {
+            deep.push_str(&"  ".repeat(level + 1));
+            deep.push_str(&format!("level{level}:\n"));
+        }
+        deep.push_str(&"  ".repeat(depth + 1));
+        deep.push_str("api_key: p-deep-canary\n");
+        let bytes = deep.as_bytes();
+        assert!(
+            path_discloses_secret(bytes, "root").expect("classifies the readable depth"),
+            "a secret below serde's recursion limit must still be gated"
+        );
+        assert!(
+            secret_leaves(bytes).is_err(),
+            "the whole-file traversal is expected to refuse this depth"
+        );
+
+        // The frozen contract's 256-deep empty sequence: no secret, no refusal.
+        let mut empty = b"a: ".to_vec();
+        empty.extend(std::iter::repeat_n(b'[', 256));
+        empty.extend(std::iter::repeat_n(b']', 256));
+        empty.push(b'\n');
+        assert!(!path_discloses_secret(&empty, "a").expect("classifies the parser limit"));
     }
 
     #[test]
