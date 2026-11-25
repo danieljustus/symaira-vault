@@ -153,7 +153,7 @@ pub(crate) struct SecretMapping {
 /// The value gate needs the reference list before it may decrypt anything
 /// (design §5.6: "all resolved refs and argv hash"), so the parse and the
 /// resolution are separate steps with the same order and duplicate rules as
-/// [`build_secret_environment`].
+/// `resolve_environment`.
 pub(crate) fn parse_reference_mappings(
     env_flags: &[String],
     env_files: &[PathBuf],
@@ -185,35 +185,14 @@ pub(crate) fn parse_reference_mappings(
     Ok(mappings)
 }
 
-/// The entry paths one reference can name, in the order the resolution rule
-/// tests them: the prefix of a dotted reference, then the whole reference
-/// (design §5.6, "both candidates `PATH.FIELD` and `PATH`").
-///
-/// Only existing entries are returned, so an approval never names a path that
-/// is not there; an empty result means the reference cannot resolve.
-pub(crate) fn candidate_paths(
-    store: &symvault_store::Store,
-    identity: &Identity,
-    reference: &str,
-) -> Result<Vec<String>, String> {
-    let exists = |path: &str| -> Result<bool, String> {
-        match store.ciphertext(path, identity) {
-            Ok(bytes) => Ok(bytes.is_some()),
-            Err(error) if error.is_resource_failure() => Err(error.to_string()),
-            Err(_) => Ok(false),
-        }
-    };
-    let mut paths = Vec::new();
-    if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
-        let prefix = &reference[..index];
-        if exists(prefix)? {
-            paths.push(prefix.to_owned());
-        }
-    }
-    if exists(reference)? {
-        paths.push(reference.to_owned());
-    }
-    Ok(paths)
+/// Candidate paths in Go's dot-disambiguation rule, including absent paths.
+pub(crate) fn candidate_paths(reference: &str) -> impl Iterator<Item = &str> {
+    reference
+        .rfind('.')
+        .filter(|&index| index > 0)
+        .map(|index| &reference[..index])
+        .into_iter()
+        .chain(std::iter::once(reference))
 }
 
 /// Parse and resolve all `--env` and `--env-file` mappings.
@@ -223,15 +202,25 @@ pub(crate) fn candidate_paths(
 /// previous mapping are rejected.  Duplicate names within one env file keep
 /// the last line because Go's parser stores them in a map before the caller
 /// checks cross-source duplicates.
+#[cfg(test)]
 pub(crate) fn build_secret_environment<R>(
     env_flags: &[String],
     env_files: &[PathBuf],
+    resolve: R,
+) -> Result<SecretEnvironment, String>
+where
+    R: FnMut(&str) -> Result<String, String>,
+{
+    resolve_environment(parse_reference_mappings(env_flags, env_files)?, resolve)
+}
+
+pub(crate) fn resolve_environment<R>(
+    mappings: Vec<SecretMapping>,
     mut resolve: R,
 ) -> Result<SecretEnvironment, String>
 where
     R: FnMut(&str) -> Result<String, String>,
 {
-    let mappings = parse_reference_mappings(env_flags, env_files)?;
     let mut environment = SecretEnvironment::default();
     for mapping in mappings {
         let value = resolve(&mapping.reference)?;
@@ -256,44 +245,78 @@ pub(crate) fn resolve_secret_ref(
 ) -> Result<String, String> {
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| resolve_error(reference, error))?;
-    resolve_secret_ref_in_session(&store.read_session(identity), reference)
+    let reader = store.read_session(identity);
+    let entries = candidate_paths(reference)
+        .map(|path| (path.to_owned(), reader.get(path).map_err(|e| e.to_string())))
+        .collect();
+    resolve_secret_ref_from_entries(&entries, reference)
 }
 
-pub(crate) fn resolve_secret_ref_in_session(
+/// Read every present candidate once. An unapproved candidate cannot affect
+/// precedence, and drift in even an unused fallback refuses the operation.
+pub(crate) fn read_reference_candidates(
+    store: &symvault_store::Store,
+    identity: &Identity,
     reader: &symvault_store::ReadSession<'_>,
+    call: &symvault_core::gate::ApprovedCall,
+) -> Result<BTreeMap<String, Result<Entry, String>>, String> {
+    let mut entries = BTreeMap::new();
+    for target in call.targets() {
+        let path = target.path();
+        if target.expectation().token().is_none() {
+            // The absent alternate may not become present after authorization.
+            match store.ciphertext(path, identity) {
+                Ok(None) | Err(StoreError::InvalidEntryPath(_)) => continue,
+                Ok(Some(_)) => {
+                    return Err(StoreError::ApprovedEntryChanged(path.to_owned()).to_string());
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        let entry = match reader.release(call, path) {
+            Ok(entry) => Ok(entry),
+            Err(error)
+                if error.is_resource_failure()
+                    || matches!(error, StoreError::ApprovedEntryChanged(_)) =>
+            {
+                return Err(error.to_string());
+            }
+            // Preserve the optional dotted-prefix fallback for an unchanged
+            // ciphertext that is unreadable with this vault identity.
+            Err(error) => Err(error.to_string()),
+        };
+        entries.insert(path.to_owned(), entry);
+    }
+    Ok(entries)
+}
+
+pub(crate) fn resolve_secret_ref_from_entries(
+    entries: &BTreeMap<String, Result<Entry, String>>,
     reference: &str,
 ) -> Result<String, String> {
-    let mut path = reference;
-    let mut field = None;
-
     if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
         let candidate_path = &reference[..index];
         let candidate_field = &reference[index + 1..];
-        let candidate = match reader.get(candidate_path) {
-            Ok(entry) => Some(entry),
-            Err(error) if error.is_resource_failure() => {
-                return Err(resolve_error(reference, error));
-            }
-            Err(_) => None,
-        };
-        if let Some(entry) = candidate.filter(|entry| entry.data.contains_key(candidate_field)) {
-            path = candidate_path;
-            // Go uses an empty string as its sentinel for no field. An entry
-            // may legally contain an empty key, in which case ref. selects
-            // the candidate entry's complete map.
-            if !candidate_field.is_empty() {
-                field = Some(candidate_field);
-            }
-            return format_resolved_value(path, field, &entry);
+        if let Some(Ok(entry)) = entries.get(candidate_path)
+            && entry.data.contains_key(candidate_field)
+        {
+            return format_resolved_value(
+                candidate_path,
+                (!candidate_field.is_empty()).then_some(candidate_field),
+                entry,
+            );
         }
     }
-
-    let entry = reader
-        .get(path)
-        .map_err(|error| resolve_error(reference, error))?;
-    format_resolved_value(path, field, &entry)
+    match entries.get(reference) {
+        Some(Ok(entry)) => format_resolved_value(reference, None, entry),
+        Some(Err(error)) if !error.starts_with("entry not found:") => {
+            Err(format!("cannot resolve secret ref {reference}: {error}"))
+        }
+        _ => Err(format!("secret ref not found: {reference}")),
+    }
 }
 
+#[cfg(test)]
 fn resolve_error(reference: &str, error: StoreError) -> String {
     match error {
         StoreError::EntryNotFound(path) => format!("secret ref not found: {path}"),

@@ -87,6 +87,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `device_password` when the configured fallback forbids it.
 
 ### Security
+- CLI and TUI value reads now decrypt only the ciphertext approved for the
+  operation. Changing or removing an approved entry before its read returns
+  `entry_changed` without releasing values or writing the export destination.
+  TUI tag filtering and type sorting are no longer available; updated sorting
+  uses only structural timestamps. Device join responses use a digest locator
+  instead of repeating the pairing token. For mixed versions, update the
+  accepting device first. See [ADR 0056](docs/adr/0056-slice-s11d-cli-release-boundary.md).
 - The config-secret classifier is now an **allow-list**, and a YAML shape it
   does not positively understand is **opaque** and fails closed on every
   surface. Understood: mappings whose keys are plain or quoted string scalars

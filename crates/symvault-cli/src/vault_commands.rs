@@ -276,17 +276,18 @@ impl From<GetError> for String {
 /// Reads one entry, or one named field of it, from an opened session.
 ///
 /// This is the release-side half of `get` (slice S5): the caller has already
-/// obtained an `ApprovedCall` for this exact path, so this function decrypts and
-/// nothing else. A missing field is [`GetError::NotFound`], which is what Go's
+/// obtained an `ApprovedCall` for this exact path; the store compares and
+/// decrypts the same snapshot. A missing field is [`GetError::NotFound`], which is what Go's
 /// exact-`path.field` probe reports after its fallback fails.
 // The integration tests include this file without the binary that calls it.
 #[allow(dead_code)]
 pub fn read_target(
     reader: &symvault_store::ReadSession<'_>,
+    call: &symvault_core::gate::ApprovedCall,
     path: &str,
     field: Option<&str>,
 ) -> Result<GetResult, GetError> {
-    let result = read_exact(reader, path)?;
+    let result = read_exact(reader, call, path)?;
     let Some(field) = field.filter(|field| !field.is_empty()) else {
         return Ok(result);
     };
@@ -304,8 +305,12 @@ pub fn read_target(
     }
 }
 
-fn read_exact(reader: &symvault_store::ReadSession<'_>, path: &str) -> Result<GetResult, GetError> {
-    match reader.get(path) {
+fn read_exact(
+    reader: &symvault_store::ReadSession<'_>,
+    call: &symvault_core::gate::ApprovedCall,
+    path: &str,
+) -> Result<GetResult, GetError> {
+    match reader.release(call, path) {
         Ok(entry) => Ok(GetResult::Entry {
             path: path.to_owned(),
             entry: Box::new(entry),
@@ -319,6 +324,49 @@ fn read_exact(reader: &symvault_store::ReadSession<'_>, path: &str) -> Result<Ge
         }
         Err(error) => Err(GetError::Other(format!("cannot read entry: {error}"))),
     }
+}
+
+/// Builds the legacy masked document from allow-listed metadata, not from
+/// plaintext. The synthetic `Entry` merely reuses the legacy serializers.
+#[allow(dead_code)] // integration test binaries include this module directly
+pub fn read_masked_target(
+    reader: &symvault_store::ReadSession<'_>,
+    path: &str,
+    field: Option<&str>,
+) -> Result<GetResult, GetError> {
+    let view = reader.metadata(path).map_err(|error| match error {
+        symvault_store::StoreError::EntryNotFound(_) => GetError::NotFound(path.to_owned()),
+        symvault_store::StoreError::InvalidEntryPath(path) => GetError::InvalidPath(path),
+        error if error.is_resource_failure() => GetError::Other(error.to_string()),
+        error => GetError::Other(format!("cannot read entry: {error}")),
+    })?;
+    if let Some(field) = field {
+        if !view.fields().iter().any(|item| item.name() == field) {
+            return Err(GetError::NotFound(path.to_owned()));
+        }
+        return Ok(GetResult::Field {
+            path: path.to_owned(),
+            field: field.to_owned(),
+            value: serde_json::json!("***"),
+        });
+    }
+    let mut entry = Entry::default();
+    entry.metadata.updated = view.updated().to_owned();
+    for item in view.fields() {
+        let value = match item.totp_structure() {
+            Some(totp) => serde_json::json!({
+                "algorithm": totp.algorithm,
+                "digits": totp.digits,
+                "period": totp.period,
+            }),
+            None => serde_json::json!("***"),
+        };
+        entry.data.insert(item.name().to_owned(), value);
+    }
+    Ok(GetResult::Entry {
+        path: path.to_owned(),
+        entry: Box::new(entry),
+    })
 }
 
 /// Writes list output in the format selected by the dispatcher.

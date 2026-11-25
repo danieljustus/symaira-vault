@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, path::Path};
 use symvault_core::gate::{Manifest, TemplateSource};
 use symvault_core::go_quote;
 use symvault_crypto::Identity;
-use symvault_store::ReadSession;
+use symvault_store::Entry;
 use symvault_sync::template::{CustomTemplates, render_source, template_source};
 
 use crate::value_gate::{self, ManifestApproval, PromptSpec, VaultSnapshot};
@@ -36,12 +36,11 @@ pub fn generate_bytes(
             if !path.starts_with(prefix) {
                 continue;
             }
-            // Field *names* only: this decrypts the entry, but no value is
-            // compared, matched or kept (design §5.10 structural metadata).
-            let entry = reader
-                .get(&path)
+            let view = reader
+                .metadata(&path)
                 .map_err(|error| format!("read entry {}: {error}", go_quote(&path)))?;
-            for field in entry.data.keys() {
+            for field in view.fields() {
+                let field = field.name();
                 let basename = path.rsplit('/').next().unwrap_or(&path);
                 refs.insert(format!("{basename}.{field}"), format!("{path}.{field}"));
             }
@@ -98,13 +97,28 @@ pub fn generate_bytes(
     #[cfg(test)]
     crate::release_fault_tests::before_read();
     let mut values = BTreeMap::new();
+    let mut entries = BTreeMap::new();
     for (alias, reference) in &refs {
-        let value = if dry_run {
-            "***".to_owned()
-        } else {
-            resolve(&reader, reference).map_err(|error| {
+        let value = if let Some((_, call)) = &release {
+            let (path, field) = split_reference(reference)?;
+            let entry = match entries.entry(path) {
+                std::collections::btree_map::Entry::Occupied(cached) => cached.into_mut(),
+                std::collections::btree_map::Entry::Vacant(uncached) => {
+                    let entry = reader.release(call, uncached.key()).map_err(|error| {
+                        format!(
+                            "render template: resolve ref {}: resolve ref {}: {error}",
+                            go_quote(alias),
+                            go_quote(reference)
+                        )
+                    })?;
+                    uncached.insert(entry)
+                }
+            };
+            resolve(entry, &field, reference).map_err(|error| {
                 format!("render template: resolve ref {}: {error}", go_quote(alias))
             })?
+        } else {
+            "***".to_owned()
         };
         values.insert(alias.clone(), value);
     }
@@ -194,16 +208,12 @@ fn split_reference(reference: &str) -> Result<(String, String), String> {
     }
 }
 
-fn resolve(reader: &ReadSession<'_>, reference: &str) -> Result<String, String> {
-    let (path, field) = split_reference(reference)?;
-    let entry = reader
-        .get(&path)
-        .map_err(|error| format!("resolve ref {}: {error}", go_quote(reference)))?;
-    let value = entry.data.get(&field).ok_or_else(|| {
+fn resolve(entry: &Entry, field: &str, reference: &str) -> Result<String, String> {
+    let value = entry.data.get(field).ok_or_else(|| {
         format!(
             "resolve ref {}: field {} not found",
             go_quote(reference),
-            go_quote(&field)
+            go_quote(field)
         )
     })?;
     match value.expose_secret() {

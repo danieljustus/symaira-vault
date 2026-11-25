@@ -4,14 +4,65 @@ mod test_temp_root;
 #[path = "../src/vault_commands.rs"]
 mod vault_commands;
 
-use std::{collections::BTreeMap, fs, io::Cursor};
+use std::{collections::BTreeMap, fs, io::Cursor, sync::Arc, time::Duration};
 
+use symvault_core::gate::{
+    ApprovalAvailability, ApprovalDecision, ApprovedCall, EffectiveGate, GateApprover,
+    GateOperation, GatePlatform, GateRequest, Manifest, ManifestSource, MemoryApprovalState,
+    NoAudit, PromptText, Requester, SealCheck, ValueGate,
+};
 use symvault_crypto::{SecretBytes, decrypt_identity};
 use symvault_store::EntryData;
 use symvault_store::{Entry, EntryMetadata, SecretMetadata, Store};
 
 fn temporary_root() -> test_temp_root::TempRoot {
     test_temp_root::TempRoot::missing("symvault-cli-commands-")
+}
+
+fn approve_fixture(
+    store: &Store,
+    identity: &symvault_crypto::Identity,
+    path: &str,
+) -> ApprovedCall {
+    struct Fixture<'a>(&'a Store, &'a symvault_crypto::Identity);
+    impl ManifestSource for Fixture<'_> {
+        fn ciphertext(&mut self, path: &str) -> Option<Vec<u8>> {
+            self.0.ciphertext(path, self.1).unwrap()
+        }
+        fn subject(&mut self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn paths(&mut self) -> Vec<String> {
+            self.0.list(self.1).unwrap()
+        }
+    }
+    struct NoPrompt;
+    impl GateApprover for NoPrompt {
+        fn availability(&self) -> ApprovalAvailability {
+            ApprovalAvailability::Unavailable
+        }
+        fn approve(&self, _: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
+            panic!("the fixture's off policy must not prompt")
+        }
+    }
+    let operation = GateOperation::RevealEntry;
+    let mut manifest = Manifest::new(operation);
+    manifest.expect_bytes(path, &store.ciphertext(path, identity).unwrap().unwrap());
+    ValueGate::new(
+        EffectiveGate::resolve(None, None, GatePlatform::Linux, SealCheck::Unavailable),
+        Arc::new(NoPrompt),
+        Arc::new(NoAudit),
+        Arc::new(MemoryApprovalState::new()),
+    )
+    .require(GateRequest::new(
+        operation,
+        &manifest,
+        &Requester::HostApplication {
+            name: "fixture".into(),
+        },
+        &mut Fixture(store, identity),
+    ))
+    .unwrap()
 }
 
 #[test]
@@ -95,13 +146,15 @@ fn initialize_round_trip_and_read_only_commands() {
     // else. The ungated `get`/`get_exact`/`exact_field` family is gone
     // (review S5-M4).
     let reader = store.read_session(&identity);
-    let result =
-        vault_commands::read_target(&reader, "work/github", Some("password")).expect("get");
+    let approved = approve_fixture(&store, &identity, "work/github");
+    let result = vault_commands::read_target(&reader, &approved, "work/github", Some("password"))
+        .expect("get");
     let mut output = Cursor::new(Vec::new());
     vault_commands::write_get(&mut output, &result, "text", false).expect("text get");
     assert_eq!(output.into_inner(), b"secret\n");
 
-    let result = vault_commands::read_target(&reader, "work/github", None).expect("get entry");
+    let result =
+        vault_commands::read_target(&reader, &approved, "work/github", None).expect("get entry");
     let mut output = Cursor::new(Vec::new());
     vault_commands::write_get(&mut output, &result, "json", false).expect("json get");
     let json: serde_json::Value = serde_json::from_slice(&output.into_inner()).expect("json");
@@ -109,17 +162,19 @@ fn initialize_round_trip_and_read_only_commands() {
     assert_eq!(json["Fields"]["username"], "alice");
 
     assert_eq!(
-        vault_commands::read_target(&reader, "work/github", Some("missing")),
+        vault_commands::read_target(&reader, &approved, "work/github", Some("missing")),
         Err(vault_commands::GetError::NotFound("work/github".to_owned()))
     );
-    // The substring search fallback lives in `search_commands::get_or_search`;
-    // the exact reader reports a plain miss.
+    assert!(matches!(
+        vault_commands::read_target(&reader, &approved, "github", None),
+        Err(vault_commands::GetError::Other(message)) if message.contains("entry_changed")
+    ));
     assert_eq!(
-        vault_commands::read_target(&reader, "github", None),
+        vault_commands::read_masked_target(&reader, "github", None),
         Err(vault_commands::GetError::NotFound("github".to_owned()))
     );
     assert!(matches!(
-        vault_commands::read_target(&reader, "", None),
+        vault_commands::read_masked_target(&reader, "", None),
         Err(vault_commands::GetError::InvalidPath(_))
     ));
 
@@ -135,7 +190,12 @@ fn initialize_round_trip_and_read_only_commands() {
         )
         .expect("write dotted entry");
     assert!(matches!(
-        vault_commands::read_target(&store.read_session(&identity), dotted_path, None),
+        vault_commands::read_target(
+            &store.read_session(&identity),
+            &approve_fixture(&store, &identity, dotted_path),
+            dotted_path,
+            None
+        ),
         Ok(vault_commands::GetResult::Entry { .. })
     ));
 

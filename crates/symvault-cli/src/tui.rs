@@ -470,7 +470,7 @@ impl<'a> Model<'a> {
         };
         #[cfg(test)]
         crate::release_fault_tests::before_read();
-        match self.store.read_session(self.identity).get(&path) {
+        match self.store.release(&call, &path, self.identity) {
             Ok(entry) => {
                 // The entry is decrypted and still only in memory: the
                 // fail-closed `released` row goes in before the pane shows a
@@ -693,8 +693,12 @@ impl<'a> Model<'a> {
         };
         #[cfg(test)]
         crate::release_fault_tests::before_read();
-        let entry = match self.store.read_session(self.identity).get(&path) {
+        let entry = match self.store.release(&call, &path, self.identity) {
             Ok(e) => SecretEntry(e),
+            Err(error @ symvault_store::StoreError::ApprovedEntryChanged(_)) => {
+                self.status = terminal_text(&error.to_string());
+                return;
+            }
             Err(_) => {
                 self.status = "Could not read entry for copying".into();
                 return;
@@ -1358,12 +1362,18 @@ mod tests {
             let store = open_store(root.path(), &id);
             let approval = VaultApproval::new(root.path(), &store, &id);
             let clipboard = Arc::new(TestClipboard::default());
-            let mut m = Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
+            let mut m =
+                Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
             let path = root.path().join("entries/alpha/login.age");
             let mut changed = Entry::default();
-            changed.data.insert("password".into(), Value::String(REPLACEMENT.into()));
-            let recipient = symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&id)).unwrap();
-            let encrypted = symvault_crypto::encrypt(&serde_json::to_vec(&changed).unwrap(), &[recipient]).unwrap();
+            changed
+                .data
+                .insert("password".into(), Value::String(REPLACEMENT.into()));
+            let recipient =
+                symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&id)).unwrap();
+            let encrypted =
+                symvault_crypto::encrypt(&serde_json::to_vec(&changed).unwrap(), &[recipient])
+                    .unwrap();
             let original = fs::read(&path).unwrap();
             // Runs after authorize returns, not during the sheet callback.
             arm(move || {
@@ -1380,7 +1390,8 @@ mod tests {
             }
             let rendered = screen(&m);
             let writes = clipboard.values.lock().unwrap().clone();
-            let audit = fs::read_to_string(root.path().join("audit-symvault.log")).unwrap_or_default();
+            let audit =
+                fs::read_to_string(root.path().join("audit-symvault.log")).unwrap_or_default();
             assert!(!rendered.contains(REPLACEMENT));
             assert!(!writes.iter().any(|value| value == REPLACEMENT.as_bytes()));
             if replace {

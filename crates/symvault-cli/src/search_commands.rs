@@ -90,46 +90,33 @@ pub fn find(
         );
     }
 
-    let is_value_scope = scope == SearchScope::Values;
     let needle = go_to_lower(query);
-    let paths_in_scope = paths;
-
-    // The value scope is one approval over every entry it will look at; it
-    // runs before the first decrypted value is compared, and the release row
-    // goes in before the matches leave this function. The `--url` filter
-    // compares the stored `url` field, so it is answered *inside* that gated
-    // pass: nothing narrows the set before the grant (review S6-I1).
-    let approval = is_value_scope.then(|| VaultApproval::new(root, &store, identity));
-    let call = match &approval {
-        Some(approval) => Some(
-            approval
-                .authorize(
-                    &ApprovalRequest::all_entries(GateOperation::SearchValues)
-                        .reason("search every value in this vault")
-                        .note("Matches field values and names the fields that contain the query"),
-                )
-                .map_err(|error| value_gate::gate_failure(root, error))?,
-        ),
-        None => None,
-    };
-
-    if !is_value_scope {
-        return Ok(path_and_name_matches(&reader, &paths_in_scope, &needle));
+    if scope == SearchScope::Paths {
+        return Ok(path_and_name_matches(&reader, &paths, &needle));
     }
 
-    // One decrypt per entry, from the same snapshot: the `--url` filter and the
-    // query are answered together (design §5.6, decrypt each target once).
+    // Bind every entry before reading a value. The URL and query filters both
+    // consume the same approved snapshot; no new entry may join the batch.
+    let approval = VaultApproval::new(root, &store, identity);
+    let call = approval
+        .authorize(
+            &ApprovalRequest::all_entries(GateOperation::SearchValues)
+                .reason("search every value in this vault")
+                .note("Matches field values and names the fields that contain the query"),
+        )
+        .map_err(|error| value_gate::gate_failure(root, error))?;
     #[cfg(test)]
     crate::release_fault_tests::before_read();
+    let paths = reader
+        .approved_scope(&call)
+        .map_err(|error| error.to_string())?;
     let matches = value_matches(
-        |path| reader.get(path),
-        &paths_in_scope,
+        |path| reader.release(&call, path),
+        &paths,
         &needle,
         normalized_url.as_deref(),
     )?;
-    if let (Some(approval), Some(call)) = (&approval, &call) {
-        value_gate::record_release(root, approval, call)?;
-    }
+    value_gate::record_release(root, &approval, &call)?;
     Ok(matches)
 }
 
@@ -150,18 +137,16 @@ fn path_and_name_matches(
         if path_matches.contains(path) {
             continue;
         }
-        let Ok(entry) = reader.get(path) else {
+        let Ok(view) = reader.metadata(path) else {
             continue;
         };
-        let mut names = Vec::new();
-        for (field, value) in &entry.data {
-            // Structure only: the top-level name is the key itself and
-            // `collect_field_names` reads nested keys, never a leaf value
-            // (design §5.10).
-            names.push(field.clone());
-            collect_field_names(value.expose_secret(), field, &mut names);
-        }
-        names.retain(|name| go_to_lower(name).contains(needle));
+        let mut names: Vec<_> = view
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .filter(|name| go_to_lower(name).contains(needle))
+            .map(str::to_owned)
+            .collect();
         names.sort();
         names.dedup();
         if !names.is_empty() {
@@ -192,15 +177,13 @@ where
     let mut path_matches = BTreeSet::new();
     let mut field_matches = Vec::new();
     for path in paths {
-        // A path match is structural metadata and needs no decrypt — unless a
-        // `--url` filter still has to be answered from the entry itself.
+        // Even a path-only hit in the values scope belongs to this approved
+        // batch. Refuse any changed member rather than skipping its token.
+        let entry = read(path).map_err(|error| format!("search entry {path}: {error}"))?;
         if host.is_none() && go_to_lower(path).contains(needle) {
             path_matches.insert(path.clone());
             continue;
         }
-        // ponytail: O(n) decrypt scan until the shared index can prove freshness
-        // after external Go writes. Entry count alone misses same-path updates.
-        let entry = read(path).map_err(|error| format!("search entry {path}: {error}"))?;
         if host.is_some_and(|host| !entry_has_host(&entry, host)) {
             continue;
         }
@@ -245,28 +228,6 @@ fn sort_matches(paths: BTreeSet<String>, mut field_matches: Vec<SearchMatch>) ->
 
 /// Every leaf **name** under `prefix`, without looking at a value (the
 /// structural metadata of design §5.10).
-fn collect_field_names(value: &serde_json::Value, prefix: &str, names: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(object) => {
-            for (key, child) in object {
-                let field = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                names.push(field.clone());
-                collect_field_names(child, &field, names);
-            }
-        }
-        serde_json::Value::Array(array) => {
-            for (index, child) in array.iter().enumerate() {
-                collect_field_names(child, &format!("{prefix}[{index}]"), names);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn collect_field_matches(
     value: &serde_json::Value,
     prefix: &str,

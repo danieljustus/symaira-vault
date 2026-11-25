@@ -179,7 +179,7 @@ pub enum StoreError {
     /// The entry no longer holds the bytes the person approved (design §5.6):
     /// the ciphertext changed between the manifest hash and the release, so
     /// nothing is decrypted.
-    #[error("entry changed while the approval was pending: {0}")]
+    #[error("entry_changed: entry changed while approval was pending: {0}")]
     ApprovedEntryChanged(String),
     #[error("{0}")]
     SearchIndex(String),
@@ -696,6 +696,25 @@ impl ReadSession<'_> {
         self.store.list_with_budget(self.identity, &self.batch)
     }
 
+    /// Re-enumerates a bulk release's scope before returning its paths. Every
+    /// subsequent value read must still compare its own token via `release`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::ApprovedEntryChanged`] when the path set no longer
+    /// matches the manifest, or the failure of [`Self::list`].
+    pub fn approved_scope(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+    ) -> Result<Vec<String>, StoreError> {
+        let paths = self.list()?;
+        let actual: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+        let expected: BTreeSet<&str> = call.targets().iter().map(|target| target.path()).collect();
+        if actual != expected {
+            return Err(StoreError::ApprovedEntryChanged("vault scope".into()));
+        }
+        Ok(paths)
+    }
+
     pub fn get(&self, path: &str) -> Result<Entry, StoreError> {
         self.batch.consume(0)?;
         self.store
@@ -1207,8 +1226,8 @@ impl Store {
     /// # Errors
     ///
     /// [`StoreError::ApprovedEntryChanged`] when the path is not in the call's
-    /// manifest or its ciphertext moved; [`StoreError::EntryNotFound`] when no
-    /// candidate exists; the read/decrypt errors of [`Self::get`].
+    /// manifest, its ciphertext moved, or the approved entry disappeared;
+    /// otherwise the read/decrypt errors of [`Self::get`].
     pub fn release(
         &self,
         call: &symvault_core::gate::ApprovedCall,
@@ -1239,6 +1258,10 @@ impl Store {
             .ok_or_else(|| StoreError::ApprovedEntryChanged(path.to_owned()))?;
         self.read_entry_snapshot(path, identity, batch, Some(approved))
             .map(|(_token, entry)| entry)
+            .map_err(|error| match error {
+                StoreError::EntryNotFound(_) => StoreError::ApprovedEntryChanged(path.to_owned()),
+                other => other,
+            })
     }
 
     /// One entry read: the version token of the ciphertext snapshot and the

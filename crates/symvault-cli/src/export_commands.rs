@@ -3,10 +3,9 @@
 //! The dispatcher supplies confirmation, unlock, and audit callbacks. Keeping
 //! those boundaries injectable lets the export contract be tested without a
 //! real keychain while preserving the production order: warn and confirm,
-//! unlock, list entries, create the output file, read entries, record the
-//! fail-closed `released` row, write output, then record the audit event (the
-//! output file exists before the first entry is read, so a failing read leaves
-//! it empty, exactly as in Go).
+//! unlock, list entries, read the approved snapshots, record the fail-closed
+//! `released` row, write output, then record the audit event. Approval drift
+//! must not create or truncate the destination.
 
 use std::{
     collections::BTreeMap,
@@ -163,31 +162,45 @@ where
     // The approval covers every entry in scope; the gate re-hashes them after
     // the grant and refuses with `entry_changed` on any drift (§5.6).
     let approved = authorize(&store, &identity, &paths)?;
-    // Go creates (and truncates) the output file before it reads a single
-    // entry, so a failing read leaves an empty file behind.
-    let mut sink = open_output(options.output.as_deref())?;
-    let entries = paths
-        .iter()
-        .map(|path| {
-            let entry = reader.get(path).map_err(|error| {
-                // The JSON path wraps the worker error again ("export entries").
-                let prefix = match options.format {
-                    ExportFormat::Json => "export entries: ",
-                    ExportFormat::Csv => "",
-                };
-                format!("{prefix}read entry {path}: cannot read entry {path}: {error}")
-            })?;
-            // Release site: export writes the values to stdout/file.
-            Ok(ExportEntry {
-                path: path.clone(),
+    let paths = reader
+        .approved_scope(&approved)
+        .map_err(|error| error.to_string())?;
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut read_error = None;
+    for path in paths {
+        match reader.release(&approved, &path) {
+            Ok(entry) if read_error.is_none() => entries.push(ExportEntry {
+                path,
                 data: entry
                     .data
                     .into_iter()
                     .map(|(name, value)| (name, value.expose_secret().clone()))
                     .collect(),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+            }),
+            Ok(_) => {}
+            Err(error) => {
+                let prefix = match options.format {
+                    ExportFormat::Json => "export entries: ",
+                    ExportFormat::Csv => "",
+                };
+                let diagnostic =
+                    format!("{prefix}read entry {path}: cannot read entry {path}: {error}");
+                if error.is_resource_failure()
+                    || matches!(error, symvault_store::StoreError::ApprovedEntryChanged(_))
+                {
+                    return Err(diagnostic);
+                }
+                // An unchanged corrupt entry preserves Go's empty-file result,
+                // but not when any later entry in the same batch drifted.
+                read_error.get_or_insert(diagnostic);
+            }
+        }
+    }
+    if let Some(error) = read_error {
+        open_output(options.output.as_deref())?;
+        return Err(error);
+    }
+    let mut sink = open_output(options.output.as_deref())?;
     if options.format == ExportFormat::Csv {
         for entry in &entries {
             if has_attachment(&entry.data) {
