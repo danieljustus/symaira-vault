@@ -23,30 +23,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stdout, stderr or the receipt — and `access totp --copy` does the same for one
   generated code; `access clipboard-clear [--copy-id]` clears only a write this
   vault recorded, and only while the pasteboard's change count still matches it,
-  so a value the user copied afterwards is never destroyed. Each copy records a
-  value-free ledger entry (`<vault>/.runtime-access.clipboard.json`, 0600) and
-  starts a detached clearer that waits out the recorded `--ttl` (default 30 s,
-  at most five minutes); a killed clearer is re-checked by `clipboard-clear
-  --copy-id` and by the next copy instead of leaving a secret nobody can find.
-  A ledger that cannot be written clears the pasteboard again and fails, and a
-  clearer that cannot start is reported as `clearer: false` rather than claimed.
+  so a value the user copied before the guard's check is not destroyed. The
+  check and the clear are two `NSPasteboard` calls and the platform offers no
+  atomic compare-and-clear, so a foreign write landing between them is still
+  lost; the guard is a best-effort protection, and the documentation says so.
+  The concealed marker is part of the write: a marker the pasteboard refuses
+  fails the copy and clears the value again, instead of leaving an ordinary text
+  copy behind. Each copy records a value-free ledger entry
+  (`<vault>/.runtime-access.clipboard.json`, 0600) **before** the pasteboard
+  write, keeps it under its own lock
+  (`.runtime-access.clipboard.lock`) so a newer copy's record is never deleted by
+  an older clearer, and starts a detached clearer that waits out the recorded
+  `--ttl` (default 30 s, at most five minutes, and never longer than the TTL
+  however the wall clock moves); a killed clearer is re-checked by
+  `clipboard-clear --copy-id` and by the next copy instead of leaving a secret
+  nobody can find. A ledger that cannot be written refuses before the pasteboard
+  is touched; if the record cannot carry its change count the value is rolled
+  back, and a rollback that fails is the new `clipboard_clear_failed` (exit 1)
+  instead of a false success or a false "nothing happened". A clearer that
+  cannot start is reported as `clearer: false` rather than claimed.
 - `access set`, `access set --clear` and `access create` are the write side:
   compare-and-set on the `access fields` version token inside the vault write
   lock, a re-read verification under the same lock, and the receipt
   `{schema_version, ok, path, field, version, verified, field_count, req_id}`
   that tells the caller the write landed instead of asking them to compare a
-  `***`-masked read. `--clear` refuses the type's own primary field
-  (`required_field`), an absent field is `field_not_found`, an empty stdin is
-  never a clear, a create never overwrites (`entry_exists`) and every write
-  refuses the reserved `_config/` prefix. Writes need no approval: they release
-  nothing, so no operation is invented for them. See
+  `***`-masked read. The token and the entry come from one ciphertext snapshot
+  and every entry writer of the store now takes the same vault write lock, so a
+  concurrent `symvault set`, edit, import or MCP write can neither be lost nor
+  move the token out from under the compare. `--clear` refuses the type's own
+  primary field (`required_field`) once the field exists — an absent field is
+  `field_not_found`, and `custom` declares no required field — an empty stdin is
+  never a clear, a typed create must carry its primary field while
+  `--type totp_seed` is refused on this scalar-only surface, stdin is read
+  through explicit ceilings (4096 bytes for `set`, 64 KiB for `create`) and the
+  values are wiped, a create never overwrites (`entry_exists`, including a
+  legacy-layout entry) and every write refuses the reserved `_config/` prefix in
+  every spelling that reaches it on a case-insensitive volume (`_CONFIG/`,
+  `_Config/`, backslashes, `./`). Writes need no approval: they release nothing,
+  so no operation is invented for them. See
   [docs/adr/0048-slice-s9-s10-access-copy-and-write.md](docs/adr/0048-slice-s9-s10-access-copy-and-write.md).
 - `Store::write_entry_with_recipients_locked` writes an entry for a caller that
   already holds `Store::with_write_lock` and updates the manifest through the
   unlocked path. The previous shape could not be used under the lock at all: the
   nested acquisition waited out the 30-second lock deadline and then dropped the
   entry's manifest record, which the new `access set`/`create` would have hit on
-  every write.
+  every write. `Store::entry_snapshot` returns the version token and the entry
+  from one ciphertext read, `Store::write_entry_at_locked` and
+  `Store::write_new_entry_locked` are the locked counterparts of the two other
+  entry writers, and every public entry mutation (write, delete) now takes the
+  vault write lock itself, so an ordinary `symvault set` can no longer replace an
+  entry between a compare-and-set's check and its publication.
 
 ### Security
 - `symvault config get` classifies a dotted path by the leaf it **resolves**,
