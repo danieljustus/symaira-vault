@@ -4051,6 +4051,7 @@ dependencies = [
  "symaira-core-version",
  "symvault-gojson",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "unicode_categories",
  "yaml-edit",
  "zeroize",

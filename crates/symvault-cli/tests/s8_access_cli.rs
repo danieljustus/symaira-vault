@@ -344,11 +344,9 @@ fn status_approval_matches_reveal_under_the_configured_policy() {
 #[test]
 fn status_reports_the_capabilities_the_desktop_handshake_reads() {
     // Design §7.4 D1: Desktop enables a value control only when the document
-    // exits 0, parses, has a known `schema_version`, names all six capabilities
-    // and each one is true. This build dispatches `fields`, `reveal` and `totp`
-    // (slice S8) and not `copy`/`set`/`create` (slice S9/S10), so the truthful
-    // answer advertises exactly those three: the app keeps the other controls
-    // hidden instead of offering a command that would be refused.
+    // exits 0, parses, has a known `schema_version`, and names all six
+    // capabilities as true. Verify both output modes against that contract.
+    const CAPABILITIES: [&str; 6] = ["fields", "reveal", "copy", "totp", "set", "create"];
     let fixture = fixture(false);
     let status = fixture.run(&["access", "status", "--json"]);
     assert_eq!(status.status.code(), Some(0), "{}", stderr_of(&status));
@@ -367,15 +365,8 @@ fn status_reports_the_capabilities_the_desktop_handshake_reads() {
         ["copy", "create", "fields", "reveal", "set", "totp"],
         "all six names are present (serde_json orders object keys)"
     );
-    for (name, expected) in [
-        ("fields", true),
-        ("reveal", true),
-        ("copy", false),
-        ("totp", true),
-        ("set", false),
-        ("create", false),
-    ] {
-        assert_eq!(capabilities[name], expected, "capability {name}");
+    for name in CAPABILITIES {
+        assert_eq!(capabilities[name], true, "capability {name}");
     }
     // One line: the document is the whole of stdout, so the 5 s handshake can
     // parse it without trimming prose.
@@ -386,16 +377,11 @@ fn status_reports_the_capabilities_the_desktop_handshake_reads() {
     let text = fixture.run(&["access", "status"]);
     assert_eq!(text.status.code(), Some(0), "{}", stderr_of(&text));
     let printed = stdout_of(&text);
-    for (name, expected) in [
-        ("fields", true),
-        ("reveal", true),
-        ("copy", false),
-        ("totp", true),
-        ("set", false),
-        ("create", false),
-    ] {
+    for name in CAPABILITIES {
         assert!(
-            printed.contains(&format!("capabilities.{name}\t{expected}")),
+            printed
+                .lines()
+                .any(|line| line == format!("capabilities.{name}\ttrue")),
             "the text form is missing capabilities.{name}: {printed}"
         );
     }
@@ -731,8 +717,12 @@ fn parser_refusals_are_json_on_stdout_with_exit_nine() {
         let usage = fixture.run(&args);
         assert_eq!(usage.status.code(), Some(0), "{}", stderr_of(&usage));
         assert!(stdout_of(&usage).contains("symvault access status"));
-        assert!(!stdout_of(&usage).contains(" access copy"), "{args:?}");
-        assert!(!stdout_of(&usage).contains(" access set"), "{args:?}");
+        // S9 and S10 extend the same block: the four S8 verbs are still named,
+        // and the hidden group is still absent from the frozen artifacts
+        // (asserted by `the_group_stays_hidden_from_help_and_completion`).
+        assert!(stdout_of(&usage).contains("symvault access reveal"));
+        assert!(stdout_of(&usage).contains("symvault access copy"));
+        assert!(stdout_of(&usage).contains("symvault access set"));
     }
 }
 

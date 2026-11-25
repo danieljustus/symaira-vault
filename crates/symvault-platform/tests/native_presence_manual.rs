@@ -135,7 +135,9 @@ fn native_concealed_write_and_guarded_clear() {
     );
     let pasteboard = native_concealed_pasteboard();
     let payload = format!("symvault-s3-pasteboard-{}", std::process::id());
-    let write = pasteboard.write(&payload).expect("concealed write");
+    let write = pasteboard
+        .write(&payload, "manual-native-copy")
+        .expect("concealed write");
     println!("change count after write: {}", write.change_count);
 
     // Read back through `pbpaste` to prove the value is really there.
@@ -149,7 +151,9 @@ fn native_concealed_write_and_guarded_clear() {
     assert!(cleared.change_count > write.change_count);
 
     // Second guard: a foreign write must make the clearer decline.
-    let second = pasteboard.write(&payload).expect("second write");
+    let second = pasteboard
+        .write(&payload, "manual-native-copy")
+        .expect("second write");
     std::process::Command::new("/usr/bin/pbcopy")
         .arg("-pboard")
         .arg("general")

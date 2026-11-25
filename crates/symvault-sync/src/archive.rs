@@ -362,10 +362,20 @@ fn go_safe_mkdir_all(path: &Path, mode: u32) -> Result<(), (PathBuf, String)> {
             Component::Normal(name) => current.push(name),
             _ => continue,
         }
-        match fs::symlink_metadata(&current) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                make_dir(&current, mode).map_err(|error| (current.clone(), go_reason(&error)))?;
-            }
+        let metadata = match fs::symlink_metadata(&current) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match make_dir(&current, mode)
+            {
+                Ok(()) => continue,
+                // Another initializer/restore created this component. Check
+                // its type/owner as usual rather than failing or following it.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    fs::symlink_metadata(&current)
+                }
+                Err(error) => return Err((current, go_reason(&error))),
+            },
+            result => result,
+        };
+        match metadata {
             Err(error) => return Err((current, go_reason(&error))),
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 #[cfg(unix)]
@@ -971,6 +981,19 @@ pub fn restore_skipping(
     let input = input.as_ref();
     let file = open_archive(input)?;
     restore_skipping_file(&file, input, destination.as_ref(), overwrite, skip)
+}
+
+/// Prepare a private vault root with restore's existing path policy and error
+/// wording. This does not acquire the vault lock or write vault state.
+/// # Errors
+/// The destination component could not be safely opened or created.
+pub fn prepare_restore_destination(dest: &Path) -> Result<(), ArchiveError> {
+    go_safe_mkdir_all(dest, 0o700).map_err(|(path, reason)| {
+        restore_error(format!(
+            "create vault directory: mkdir {}: {reason}",
+            path.display()
+        ))
+    })
 }
 
 /// [`restore_skipping`] over an already-open archive.

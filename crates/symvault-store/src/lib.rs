@@ -1287,8 +1287,21 @@ impl Store {
     /// Go-compatible metadata and best-effort manifest bookkeeping.
     ///
     /// This first-write slice refuses replacement; atomic-update semantics
-    /// remain separate STORE-003 work.
+    /// remain separate STORE-003 work. The create runs inside
+    /// [`Store::with_write_lock`], so its existence check and its publication
+    /// cannot be interleaved with `access create` (design §6.7, review I3).
     pub fn write_new_entry(
+        &self,
+        path: &str,
+        entry: &Entry,
+        identity: &Identity,
+    ) -> Result<(), StoreError> {
+        self.with_write_lock(|store| store.write_new_entry_locked(path, entry, identity))
+    }
+
+    /// [`Self::write_new_entry`] for a caller that already holds
+    /// [`Store::with_write_lock`].
+    pub fn write_new_entry_locked(
         &self,
         path: &str,
         entry: &Entry,
@@ -1375,8 +1388,30 @@ impl Store {
             ));
         }
         atomic_create(&target, &ciphertext, &parent_cap)?;
-        let _ = self.update_manifest_entry(path, &ciphertext, identity);
+        let _ = self.update_manifest_entry_unlocked(path, &ciphertext, identity);
         Ok(())
+    }
+
+    /// The version token **and** the entry, both taken from one ciphertext read
+    /// (design §6.7).
+    ///
+    /// A compare-and-set writer must not hash one read and edit another: a
+    /// writer between a `ciphertext` call and a `get` would make the compared
+    /// token describe bytes that were never decrypted, so the edit would land on
+    /// a snapshot nobody approved. This returns the token of exactly the bytes
+    /// the returned entry was decrypted from, and it is the read side of the
+    /// `with_write_lock` transaction `access set` performs.
+    ///
+    /// # Errors
+    /// [`StoreError::EntryNotFound`] when no candidate exists, plus the
+    /// read/decrypt/limit errors of [`Self::get`].
+    pub fn entry_snapshot(
+        &self,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<(VersionToken, Entry), StoreError> {
+        let batch = read_admission::Batch::default();
+        self.read_entry_snapshot(path, identity, &batch, None)
     }
 
     /// Returns only the metadata portion of an entry after decryption.
@@ -2903,7 +2938,30 @@ impl Store {
     }
 
     /// Writes an entry after applying metadata with an explicit clock seam.
+    ///
+    /// The publication runs inside [`Store::with_write_lock`], so it is
+    /// serialized with every other entry writer, including the compare-and-set
+    /// writer of `access set`/`create` (design §6.7). A caller that already
+    /// holds the lock takes [`Self::write_entry_at_locked`] instead: an `flock`
+    /// belongs to the open file description, so a nested acquisition would block
+    /// on our own lock.
     pub fn write_entry_at(
+        &self,
+        path: &str,
+        entry: &Entry,
+        identity: &Identity,
+        now: &str,
+        pseudonymize: bool,
+        pending: Option<&WriteRecord>,
+    ) -> Result<(), StoreError> {
+        self.with_write_lock(|store| {
+            store.write_entry_at_locked(path, entry, identity, now, pseudonymize, pending)
+        })
+    }
+
+    /// [`Self::write_entry_at`] for a caller that already holds
+    /// [`Store::with_write_lock`].
+    pub fn write_entry_at_locked(
         &self,
         path: &str,
         entry: &Entry,
@@ -2930,12 +2988,17 @@ impl Store {
         // WriteEntryWithRecipients. Manifests use all configured recipients.
         let recipient = parse_recipient(&recipient_string(identity))
             .map_err(|error| StoreError::Decryption(error.to_string()))?;
-        self.publish_prepared_entry(path, &stored, identity, &[recipient])
+        self.publish_prepared_entry(path, &stored, identity, &[recipient], false)
     }
 
     /// Applies Go metadata preparation and encrypts for every configured
     /// recipient, corresponding to `WriteEntryWithRecipients` with a clock seam.
-    /// Entry publication and manifest update remain separate operations.
+    ///
+    /// The publication and the manifest record run inside
+    /// [`Store::with_write_lock`]: every entry mutation of this store is
+    /// serialized on the vault lock, so a writer that reads, edits and publishes
+    /// cannot be interleaved with the compare-and-set of `access set`/`create`
+    /// (design §6.7, review I3).
     pub fn write_entry_with_recipients_at(
         &self,
         path: &str,
@@ -2943,6 +3006,41 @@ impl Store {
         identity: &Identity,
         now: &str,
         pending: Option<&WriteRecord>,
+    ) -> Result<(), StoreError> {
+        self.with_write_lock(|store| {
+            store.write_entry_with_recipients_inner(path, entry, identity, now, pending, false)
+        })
+    }
+
+    /// [`Self::write_entry_with_recipients_at`] for a caller that already holds
+    /// [`Store::with_write_lock`].
+    ///
+    /// The manifest record is updated through the **unlocked** path. Taking the
+    /// vault write lock a second time from inside the same process cannot
+    /// succeed — an `flock` belongs to the open file description, so the second
+    /// open blocks on our own lock — and the previous shape therefore waited out
+    /// the 30-second lock deadline, discarded the manifest error and left the
+    /// entry's manifest record stale. `access set`/`access create` write inside
+    /// `with_write_lock` (design §6.7), so this entry point exists.
+    pub fn write_entry_with_recipients_locked(
+        &self,
+        path: &str,
+        entry: &Entry,
+        identity: &Identity,
+        now: &str,
+        pending: Option<&WriteRecord>,
+    ) -> Result<(), StoreError> {
+        self.write_entry_with_recipients_inner(path, entry, identity, now, pending, false)
+    }
+
+    fn write_entry_with_recipients_inner(
+        &self,
+        path: &str,
+        entry: &Entry,
+        identity: &Identity,
+        now: &str,
+        pending: Option<&WriteRecord>,
+        lock_manifest: bool,
     ) -> Result<(), StoreError> {
         validate_entry_path(path)?;
         let recipients = self.encryption_recipients(identity)?;
@@ -2952,7 +3050,7 @@ impl Store {
                     path: path.to_owned(),
                     detail,
                 })?;
-        self.publish_prepared_entry(path, &stored, identity, &recipients)
+        self.publish_prepared_entry(path, &stored, identity, &recipients, lock_manifest)
     }
 
     fn publish_prepared_entry(
@@ -2961,6 +3059,7 @@ impl Store {
         entry: &Entry,
         identity: &Identity,
         recipients: &[symvault_crypto::Recipient],
+        lock_manifest: bool,
     ) -> Result<(), StoreError> {
         validate_entry_values(entry)?;
         let plaintext =
@@ -2981,21 +3080,43 @@ impl Store {
         let parent_cap = self.entry_parent_cap(&target)?;
         publication::replace_entry(&target, &encrypted, &parent_cap)?;
         // Go publishes the primary entry first and intentionally discards
-        // queued manifest failures from this high-level mutation.
-        let _ = self.update_manifest_entry(path, &encrypted, identity);
+        // queued manifest failures from this high-level mutation. A caller that
+        // already holds the write lock must not take it again.
+        let _ = if lock_manifest {
+            self.update_manifest_entry(path, &encrypted, identity)
+        } else {
+            self.update_manifest_entry_unlocked(path, &encrypted, identity)
+        };
         Ok(())
     }
 
     /// Deletes a fresh entry. Missing entries are reported as `EntryNotFound`;
     /// symlinks and non-regular targets are never followed.
+    ///
+    /// The unlink and the manifest record run inside
+    /// [`Store::with_write_lock`], like every other entry mutation.
     pub fn delete_entry(&self, path: &str) -> Result<(), StoreError> {
-        self.delete_entry_at(path, None)
+        self.with_write_lock(|store| store.delete_entry_at(path, None))
     }
 
     /// Deletes the configured entry path, including pseudonymized layouts.
     /// Manifest bookkeeping is best-effort after the primary unlink, matching
-    /// the high-level Go mutation contract.
+    /// the high-level Go mutation contract. Runs under [`Store::with_write_lock`].
     pub fn delete_entry_with_identity(
+        &self,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<(), StoreError> {
+        self.with_write_lock(|store| store.delete_entry_at(path, Some(identity)))
+    }
+
+    /// [`Self::delete_entry_with_identity`] for a caller that already holds
+    /// [`Store::with_write_lock`] (review fix-2 N4: a promotion deletes the
+    /// quarantine entry in the same transaction that wrote the destination).
+    ///
+    /// # Errors
+    /// See [`Self::delete_entry_at`].
+    pub fn delete_entry_with_identity_locked(
         &self,
         path: &str,
         identity: &Identity,
@@ -3017,6 +3138,12 @@ impl Store {
     /// under their derived path are left alone: hashing a derived name a second
     /// time would orphan them. The plaintext-named file is removed only after
     /// the rewritten target is confirmed on disk.
+    /// The whole migration runs in **one** [`Store::with_write_lock`]
+    /// transaction (review fix-2 N3): the plaintext-named ciphertext is read,
+    /// the derived path is written, the result is verified and the old file is
+    /// removed without releasing the lock, so no writer can publish between the
+    /// read and the unlink or re-create the old name between the write and the
+    /// verification.
     pub fn migrate_pseudonymize(
         &self,
         identity: &Identity,
@@ -3026,6 +3153,13 @@ impl Store {
                 "pseudonymize_paths must be enabled before migrating".into(),
             ));
         }
+        self.with_write_lock(|store| store.migrate_pseudonymize_locked(identity))
+    }
+
+    fn migrate_pseudonymize_locked(
+        &self,
+        identity: &Identity,
+    ) -> Result<PseudonymizeSummary, StoreError> {
         let mut migrated = 0usize;
         let mut scanned = 0usize;
         let read_batch = read_admission::Batch::default();
@@ -3050,7 +3184,8 @@ impl Store {
                 continue;
             }
             let now = utc_now_string(&target)?;
-            self.write_entry_at(&plain, &entry, identity, &now, true, None)?;
+            // `*_locked`: this transaction already holds the vault lock.
+            self.write_entry_at_locked(&plain, &entry, identity, &now, true, None)?;
             if !self.entry_exists(&plain, identity)? {
                 return Err(StoreError::Entry {
                     path: plain,
@@ -3124,7 +3259,7 @@ impl Store {
                 .map_err(|_| StoreError::UnsafePath(fresh_path.display().to_string()))?;
             if rooted::remove(&self.root_cap, fresh, &self.root.join(fresh))? {
                 if let Some(identity) = identity {
-                    let _ = self.remove_manifest_entry(path, identity);
+                    let _ = self.remove_manifest_entry_unlocked(path, identity);
                 }
                 return Ok(());
             }
@@ -3132,7 +3267,7 @@ impl Store {
                 let legacy = PathBuf::from(format!("{path}{ENTRY_EXTENSION}"));
                 if rooted::remove(&self.root_cap, &legacy, &self.root.join(&legacy))? {
                     if let Some(identity) = identity {
-                        let _ = self.remove_manifest_entry(path, identity);
+                        let _ = self.remove_manifest_entry_unlocked(path, identity);
                     }
                     return Ok(());
                 }
@@ -3162,7 +3297,7 @@ impl Store {
                 source,
             })?;
             if let Some(identity) = identity {
-                let _ = self.remove_manifest_entry(path, identity);
+                let _ = self.remove_manifest_entry_unlocked(path, identity);
             }
             Ok(())
         }
@@ -3921,7 +4056,105 @@ pub(crate) fn open_registry_root(root: &Path) -> Result<Option<fs::File>, StoreE
     }
 }
 
+/// The vault's cross-process write lock, without a store and without an
+/// identity.
+///
+/// First-party mutators that rewrite the working tree **without** going through
+/// the store's entry writers take this lock so their entry mutations cannot
+/// interleave with the compare-and-set writers (review fix-2 N3): `sync` and
+/// `git pull` acquire it after the fetch and the pre-pull scan, S17 restore
+/// across the archive extraction and its final reconciliation, and
+/// `migrate pseudonymize` for its whole maintenance transaction.
+///
+/// A holder must not call [`Store::with_write_lock`] or any public writer that
+/// takes it: an `flock` belongs to the open file description, so a second
+/// acquisition blocks on our own lock. Use the `*_locked` store variants.
+#[derive(Debug)]
+pub struct VaultWriteLock {
+    _file: fs::File,
+    root: PathBuf,
+}
+
+impl VaultWriteLock {
+    /// Takes the write lock of an existing, trusted vault directory. No
+    /// data-safety gate or backup runs here.
+    ///
+    /// # Errors
+    /// The root resolution, opening or locking error.
+    pub fn acquire(root: &Path) -> Result<Self, StoreError> {
+        #[cfg(unix)]
+        let root = resolve_trusted_root(root)?;
+        #[cfg(not(unix))]
+        let root = root.to_path_buf();
+        let capability = ensure_directory(&root)?;
+        let file = lock_root(&capability, &root, false)?;
+        Ok(Self { _file: file, root })
+    }
+
+    /// Whether this locked root already has state a fresh initializer must
+    /// leave alone. A non-directory `entries` obstruction is checked by the
+    /// caller's directory creation path, not mistaken for an initialized vault.
+    #[must_use]
+    pub fn has_vault_state(&self) -> bool {
+        vault_bootstrap_state(&self.root).files != 0
+    }
+
+    /// The root the lock belongs to.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// Presence of the vault's creation artifacts, not their contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultBootstrapState {
+    files: u8,
+    rust_marker: bool,
+}
+
+/// Snapshot the creation artifacts before archive validation. A restore must
+/// compare this snapshot under [`VaultWriteLock`] before writing any members;
+/// a partially initialized root must not be mistaken for an existing vault.
+#[must_use]
+pub fn vault_bootstrap_state(root: &Path) -> VaultBootstrapState {
+    let names = [
+        IDENTITY_FILE,
+        "config.yaml",
+        "manifest.age",
+        "recipients.txt",
+        "entries",
+    ];
+    let mut files = 0;
+    for (index, name) in names.into_iter().enumerate() {
+        let path = root.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| {
+            name != "entries"
+                || metadata.file_type().is_symlink()
+                || (metadata.is_dir()
+                    && fs::read_dir(&path).map_or(true, |mut entries| entries.next().is_some()))
+        }) {
+            files |= 1 << index;
+        }
+    }
+    VaultBootstrapState {
+        files,
+        rust_marker: fs::symlink_metadata(root.join(data_safety::MARKER_FILE)).is_ok(),
+    }
+}
+
 fn open_root_write_lock(root_cap: &fs::File, root: &Path) -> Result<fs::File, StoreError> {
+    lock_root(root_cap, root, true)
+}
+
+/// [`open_root_write_lock`] without the data-safety gate.
+///
+/// [`VaultWriteLock`] uses it: the callers that mutate the working tree outside
+/// the store's writers run the gate themselves (`sync`'s `pull` gate and the
+/// restore command's `ensure_marker`), and a bare lock acquisition must not
+/// create a pre-migration backup as a side effect of, say, a restore into a
+/// directory the command has not written yet.
+fn lock_root(root_cap: &fs::File, root: &Path, gate: bool) -> Result<fs::File, StoreError> {
     let path = root.join(LOCK_FILE);
     #[cfg(unix)]
     let file = rooted::open_lock(root_cap, &path)?;
@@ -3958,7 +4191,9 @@ fn open_root_write_lock(root_cap: &fs::File, root: &Path) -> Result<fs::File, St
                 // The lock is held from here to the caller's unlock: the
                 // pre-migration backup and the marker happen inside it. On
                 // refusal the file drops, which releases the lock.
-                data_safety::ensure_locked(root_cap, root)?;
+                if gate {
+                    data_safety::ensure_locked(root_cap, root)?;
+                }
                 return Ok(file);
             }
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {

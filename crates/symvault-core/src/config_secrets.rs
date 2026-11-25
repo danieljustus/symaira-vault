@@ -25,6 +25,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
+use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
 /// The scheme of a config reference value.
@@ -146,9 +147,37 @@ pub fn is_reference(value: &str) -> bool {
 }
 
 /// Whether an entry path belongs to the reserved `_config/` namespace.
+///
+/// The comparison runs on a **normalised** spelling, because the vault lives on
+/// a case-insensitive filesystem on every macOS host (APFS default) and one
+/// storage location can be addressed many ways: `_CONFIG/token`,
+/// `_Config/token`, `_config\\token`, `./_config//token` and a compatibility
+/// spelling such as a fullwidth underscore all reach the same entry unless the
+/// check folds them first (review S9/S10 I4). Paths are NFKC-folded, separators
+/// unified, `.` and empty components dropped and ASCII case folded; a leading
+/// `..` is left in place because the store refuses traversal separately and a
+/// reserved-namespace write must never be the outcome of a spelling.
+///
+/// Every user-facing writer calls this (`set`, `create`, `import` and the
+/// `access` write verbs), so one reservation rule covers every route into the
+/// namespace the S18 config-secret migration owns.
 #[must_use]
 pub fn is_reserved_entry_path(path: &str) -> bool {
-    path.replace('\\', "/").starts_with(RESERVED_ENTRY_PREFIX)
+    let normalised = normalised_entry_path(path);
+    normalised == "_config" || normalised.starts_with(RESERVED_ENTRY_PREFIX)
+}
+
+/// The folded form [`is_reserved_entry_path`] compares.
+fn normalised_entry_path(path: &str) -> String {
+    let folded: String = path.nfkc().collect();
+    let mut segments: Vec<String> = Vec::new();
+    for raw in folded.split(['/', '\\']) {
+        match raw {
+            "" | "." => continue,
+            other => segments.push(other.to_lowercase()),
+        }
+    }
+    segments.join("/")
 }
 
 /// One config leaf that must move into the vault.
@@ -1763,6 +1792,43 @@ pub fn check_journal_binding(journal: &Journal, config: &[u8]) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review S9/S10 I4: one storage location on a case-insensitive APFS
+    /// volume, many spellings. Every one of them is the reserved namespace.
+    #[test]
+    fn the_reserved_prefix_is_case_insensitive_and_normalisation_safe() {
+        for reserved in [
+            "_config/token",
+            "_CONFIG/token",
+            "_Config/token",
+            "_config\\token",
+            "./_config/token",
+            "//_config//token",
+            "_config",
+            "_CONFIG",
+            // A fullwidth low line and a fullwidth `c` NFKC-fold onto `_config`.
+            "\u{ff3f}config/token",
+            "_\u{ff43}onfig/token",
+        ] {
+            assert!(
+                is_reserved_entry_path(reserved),
+                "{reserved:?} addresses the reserved namespace"
+            );
+        }
+        for ordinary in [
+            "github/login",
+            "config/token",
+            "_configuration/token",
+            "notes/_config",
+            "a/b/_CONFIG",
+            "team/_configs/token",
+        ] {
+            assert!(
+                !is_reserved_entry_path(ordinary),
+                "{ordinary:?} is an ordinary entry path"
+            );
+        }
+    }
 
     #[test]
     fn reference_roundtrips() {

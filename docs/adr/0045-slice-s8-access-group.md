@@ -94,11 +94,10 @@ help, completion and manpage artifacts are untouched by construction.
    (row 10, `docs/adr/0045` decision table). `access status` now prints
    `capabilities {fields, reveal, copy, totp, set, create}`, derived from the
    group's command table, so D1 can read the shape design §7.4 D1 asks for.
-   `copy`, `set` and `create` are `false` here because slice S9/S10 has not
-   registered those verbs; when it does, its rows in `ACCESS_COMMANDS` are the
-   only change needed — D1 then finds all six capabilities and enables the value
-   controls. Until that merge the app keeps those three controls hidden, which is
-   the truthful answer for this binary.
+   The S8b-only build reported `copy`, `set` and `create` as `false`. S9/S10
+   registers those verbs in `ACCESS_COMMANDS`, so the merged binary reports
+   all six as `true`. `clipboard-clear` is registered as state-only: it clears
+   a tracked item but releases no value and claims no Desktop capability.
 5. **The HK3 hardening block** (row 7) and the **HK2 presence session** (row
    8): `status` reports `unavailable`/`unknown` because no state record exists,
    and `access` uses the shipping unlock.

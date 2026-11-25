@@ -697,6 +697,7 @@ pub fn restore_backup_with_hook(
             archive::go_reason(&error)
         )
     })?;
+    let initial_state = symvault_store::vault_bootstrap_state(root);
     let spool = archive::ArchiveSpool::capture(source)
         .map_err(|error| format!("restore failed: {error}"))?;
     let members = spool
@@ -718,10 +719,31 @@ pub fn restore_backup_with_hook(
         return Err("restore failed: missing required file: identity.age".to_owned());
     }
     after_validation(source);
+    // Validation stays outside the write transaction. Fresh targets and
+    // replacements then share the same lock through reconciliation.
+    let lock = restore_lock(root, initial_state)?;
     let outcome = spool
-        .restore(source, root, true, |relative| !options.allows(relative))
+        .restore(source, lock.root(), true, |relative| {
+            !options.allows(relative)
+        })
         .map_err(|error| format!("restore failed: {error}"))?;
-    finish_restore(root, outcome)
+    finish_restore(lock.root(), root, outcome)
+}
+
+fn restore_lock(
+    root: &Path,
+    initial_state: symvault_store::VaultBootstrapState,
+) -> Result<symvault_store::VaultWriteLock, String> {
+    archive::prepare_restore_destination(root)
+        .map_err(|error| format!("restore failed: {error}"))?;
+    let lock = symvault_store::VaultWriteLock::acquire(root)
+        .map_err(|error| format!("restore failed: cannot lock the vault: {error}"))?;
+    if symvault_store::vault_bootstrap_state(lock.root()) != initial_state {
+        return Err(
+            "restore failed: destination was initialized while preparing the restore".to_owned(),
+        );
+    }
+    Ok(lock)
 }
 
 fn restore_members(
@@ -736,10 +758,14 @@ fn restore_members(
             archive::go_reason(&error)
         )
     })?;
-    let outcome =
-        archive::restore_skipping(source, root, true, |relative| !options.allows(relative))
-            .map_err(|error| format!("restore failed: {error}"))?;
-    finish_restore(root, outcome)
+    let initial_state = symvault_store::vault_bootstrap_state(root);
+    let lock = restore_lock(root, initial_state)?;
+    let outcome = archive::restore_skipping(source, lock.root(), true, |relative| {
+        // Even a legacy archive cannot replace the inode we are locking.
+        relative.eq_ignore_ascii_case(".lock") || !options.allows(relative)
+    })
+    .map_err(|error| format!("restore failed: {error}"))?;
+    finish_restore(lock.root(), root, outcome)
 }
 
 /// The checks every restore makes once its members are written.
@@ -749,14 +775,18 @@ fn restore_members(
 /// which resolves to `required` on macOS (D2). An existing target config is
 /// never overwritten by the minimal one. The identity is checked first so a
 /// restore that cannot succeed writes nothing.
-fn finish_restore(root: &Path, outcome: archive::RestoreOutcome) -> Result<Vec<String>, String> {
+fn finish_restore(
+    root: &Path,
+    requested_root: &Path,
+    outcome: archive::RestoreOutcome,
+) -> Result<Vec<String>, String> {
     fs::metadata(root.join("identity.age"))
         .map_err(|_| "restore failed: missing required file: identity.age".to_owned())?;
     let config = root.join("config.yaml");
     if fs::metadata(&config).is_err() {
         let minimal = format!(
             "vault_dir: {}\n",
-            yaml_single_quoted(&root.to_string_lossy())
+            yaml_single_quoted(&requested_root.to_string_lossy())
         );
         write_private_file(&config, minimal.as_bytes())
             .map_err(|error| format!("restore failed: write config.yaml: {error}"))?;

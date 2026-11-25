@@ -720,7 +720,10 @@ fn write_batch(
     let store =
         Store::open_with_legacy_migration(root, identity).map_err(|e| (1, e.to_string()))?;
     let session = store.read_session(identity);
-    // Refuse before writing: a batch that cannot be promoted would stay in quarantine.
+    // Refuse before writing: a batch that cannot be promoted would stay in
+    // quarantine. This is the early refusal, so nothing is staged at all; the
+    // authoritative check runs inside each staged file's locked transaction
+    // below.
     if let Some(target) = target {
         match session.get(target) {
             Ok(_) => {
@@ -794,75 +797,109 @@ fn write_batch(
                 str::to_owned
             )
         );
-        match session.get(&path) {
-            Ok(_) => {
+        // One locked transaction per staged file for the "already exists"
+        // check, the duplicate decision, the write and the read-back
+        // verification (review fix-2 N4): `--stdin-as` maps every file of a
+        // batch onto the same path, so an unlocked check would let a second
+        // writer replace the first staged entry. The batch listing and the hash
+        // map stay snapshots; the decision is made by the state under the lock.
+        let outcome: Result<StageOutcome, (u8, String)> = store
+            .with_write_lock(|store| {
+                Ok((|| -> Result<StageOutcome, (u8, String)> {
+                    match store.get(&path, identity) {
+                        Ok(_) => return Ok(StageOutcome::PathExists),
+                        Err(StoreError::EntryNotFound(_)) => {}
+                        Err(e) => return Err((1, e.to_string())),
+                    }
+                    if hashes.contains_key(&hash) {
+                        return Ok(StageOutcome::Duplicate(
+                            hashes.get(&hash).expect("checked duplicate hash").clone(),
+                        ));
+                    }
+                    let fields = result.quarantine_fields();
+                    // A selection read from stdin that yielded fields is stored
+                    // as those fields plus its remaining lines as notes. The
+                    // attachment would repeat every secret in a field that
+                    // structured output does not mask (#1605).
+                    let keep_source = target.is_none() || fields.is_empty();
+                    let mut entry = Entry::default();
+                    if !keep_source
+                        && provenance.source_type == intake::SourceType::Text
+                        && let Some(notes) = unclaimed_lines(&bytes, &fields)
+                    {
+                        entry.data.insert("notes".into(), notes.into());
+                    }
+                    for (key, value) in fields {
+                        entry.data.insert(key, value.into());
+                    }
+                    if keep_source {
+                        entry.data.insert(
+                            intake::ATTACHMENT_FIELD.into(),
+                            STANDARD.encode(&bytes).into(),
+                        );
+                        entry.secret_metadata.attachments.insert(
+                            intake::ATTACHMENT_FIELD.into(),
+                            AttachmentInfo {
+                                filename: provenance.source_name.clone(),
+                                size: provenance.size as i64,
+                                sha256: hash.clone(),
+                            },
+                        );
+                    }
+                    let now = GoTime::now().to_rfc3339_nano();
+                    entry.metadata.created = now.clone();
+                    entry.metadata.updated = now.clone();
+                    entry.metadata.version = 1;
+                    store
+                        .write_entry_with_recipients_locked(&path, &entry, identity, &now, None)
+                        .map_err(|e| (1, format!("write quarantine entry {path:?}: {e}")))?;
+                    // A source may be moved to Trash only after the encrypted
+                    // attachment has actually been read back. The read-back
+                    // runs inside the same transaction, on exactly the entry
+                    // the write published.
+                    let persisted = store
+                        .get(&path, identity)
+                        .map_err(|e| (1, format!("verify quarantine entry {path:?}: {e}")))?;
+                    if persisted.data != entry.data
+                        || persisted.secret_metadata.attachments
+                            != entry.secret_metadata.attachments
+                    {
+                        return Err((
+                            1,
+                            format!("quarantine attachment verification failed for {path:?}"),
+                        ));
+                    }
+                    Ok(StageOutcome::Written)
+                })())
+            })
+            .map_err(|e| (1, e.to_string()))?;
+        match outcome? {
+            StageOutcome::PathExists => {
                 result.status = "skipped".into();
                 result.reason = Some(format!("quarantine entry already exists: {path}"));
                 continue;
             }
-            Err(StoreError::EntryNotFound(_)) => {}
-            Err(e) => return Err((1, e.to_string())),
-        }
-        if hashes.contains_key(&hash) {
-            result.status = "skipped".into();
-            result.reason = Some("duplicate source hash already quarantined".into());
-            result.duplicate_paths = hashes.get(&hash).expect("checked duplicate hash").clone();
-            continue;
-        }
-        let fields = result.quarantine_fields();
-        // A selection read from stdin that yielded fields is stored as those
-        // fields plus its remaining lines as notes. The attachment would repeat
-        // every secret in a field that structured output does not mask (#1605).
-        let keep_source = target.is_none() || fields.is_empty();
-        let mut entry = Entry::default();
-        if !keep_source
-            && provenance.source_type == intake::SourceType::Text
-            && let Some(notes) = unclaimed_lines(&bytes, &fields)
-        {
-            entry.data.insert("notes".into(), notes.into());
-        }
-        for (key, value) in fields {
-            entry.data.insert(key, value.into());
-        }
-        if keep_source {
-            entry.data.insert(
-                intake::ATTACHMENT_FIELD.into(),
-                STANDARD.encode(&bytes).into(),
-            );
-            entry.secret_metadata.attachments.insert(
-                intake::ATTACHMENT_FIELD.into(),
-                AttachmentInfo {
-                    filename: provenance.source_name.clone(),
-                    size: provenance.size as i64,
-                    sha256: hash.clone(),
-                },
-            );
-        }
-        let now = GoTime::now().to_rfc3339_nano();
-        entry.metadata.created = now.clone();
-        entry.metadata.updated = now.clone();
-        entry.metadata.version = 1;
-        store
-            .write_entry_with_recipients_at(&path, &entry, identity, &now, None)
-            .map_err(|e| (1, format!("write quarantine entry {path:?}: {e}")))?;
-        // A source may be moved to Trash only after the encrypted attachment
-        // has actually been read back. Keep verification within this batch's
-        // resource admission rather than starting an unbounded fresh session.
-        let persisted = session
-            .get(&path)
-            .map_err(|e| (1, format!("verify quarantine entry {path:?}: {e}")))?;
-        if persisted.data != entry.data
-            || persisted.secret_metadata.attachments != entry.secret_metadata.attachments
-        {
-            return Err((
-                1,
-                format!("quarantine attachment verification failed for {path:?}"),
-            ));
+            StageOutcome::Duplicate(paths) => {
+                result.status = "skipped".into();
+                result.reason = Some("duplicate source hash already quarantined".into());
+                result.duplicate_paths = paths;
+                continue;
+            }
+            StageOutcome::Written => {}
         }
         hashes.entry(hash).or_default().push(path.clone());
         written.push(path);
     }
     Ok(Batch { id, written })
+}
+
+/// What one locked staging transaction decided.
+enum StageOutcome {
+    /// A quarantine entry already exists at the path (`--stdin-as` collision).
+    PathExists,
+    /// The source hash is already quarantined; the paths it lives at.
+    Duplicate(Vec<String>),
+    Written,
 }
 
 fn print_batch(id: &str, written: &[String], json: bool, quiet: bool) -> Result<(), Error> {

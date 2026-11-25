@@ -105,20 +105,33 @@ pub(super) fn vault_config_bytes(vault_dir: &str, auth_method: &str) -> Result<V
     Ok(text.into_bytes())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InitError {
+    Refused(String),
+    Write(String),
+}
+
 /// `vault.InitWithPassphrase` with the wizard's configuration. Returns the
 /// identity's public key.
-pub(super) fn init_vault(
+fn init_vault(vault_dir: &str, passphrase: &[u8], auth_method: &str) -> Result<String, InitError> {
+    if vault_dir.is_empty() {
+        return Err(InitError::Write("vault directory is empty".to_owned()));
+    }
+    if passphrase.is_empty() {
+        return Err(InitError::Write("passphrase is empty".to_owned()));
+    }
+    let root = Path::new(vault_dir);
+    let lock = crate::vault_commands::lock_for_init(root).map_err(InitError::Refused)?;
+    write_vault(&lock, vault_dir, passphrase, auth_method).map_err(InitError::Write)
+}
+
+fn write_vault(
+    lock: &symvault_store::VaultWriteLock,
     vault_dir: &str,
     passphrase: &[u8],
     auth_method: &str,
 ) -> Result<String, String> {
-    if vault_dir.is_empty() {
-        return Err("vault directory is empty".to_owned());
-    }
-    if passphrase.is_empty() {
-        return Err("passphrase is empty".to_owned());
-    }
-    let root = Path::new(vault_dir);
+    let root = lock.root();
     let identity = generate_identity();
     safeio::create_dir_all(&root.join("entries"))
         .map_err(|error| format!("create vault dir: {error}"))?;
@@ -137,7 +150,8 @@ pub(super) fn init_vault(
     Ok(recipient_string(&identity))
 }
 
-/// `applyVaultInit`. The error return is discarded by the caller, as in Go.
+/// `applyVaultInit`. A creation-lock refusal is fatal: the later steps must
+/// not change or roll back the vault that won the race.
 pub(super) fn apply_vault_init(
     state: &mut WizardState,
     errors: &mut Vec<String>,
@@ -150,8 +164,12 @@ pub(super) fn apply_vault_init(
         .passphrase
         .as_ref()
         .map_or(&[][..], Passphrase::as_bytes);
-    let public_key = init_vault(&state.vault_dir, passphrase, &state.auth_method)
-        .map_err(|error| format!("vault init: {error}"))?;
+    let public_key = match init_vault(&state.vault_dir, passphrase, &state.auth_method) {
+        Ok(public_key) => public_key,
+        Err(InitError::Refused(error)) => return Err(format!("vault init: {error}")),
+        // Preserve Go's treatment of write failures after validation.
+        Err(InitError::Write(_message)) => return Ok(()),
+    };
     state.vault_public_key = public_key;
     if state.auth_method == "touchid"
         && env.touch_id_available
@@ -455,11 +473,11 @@ mod tests {
     fn init_rejects_empty_inputs_like_go() {
         assert_eq!(
             init_vault("", b"x", "").unwrap_err(),
-            "vault directory is empty"
+            InitError::Write("vault directory is empty".to_owned())
         );
         assert_eq!(
             init_vault("/x", b"", "").unwrap_err(),
-            "passphrase is empty"
+            InitError::Write("passphrase is empty".to_owned())
         );
     }
 

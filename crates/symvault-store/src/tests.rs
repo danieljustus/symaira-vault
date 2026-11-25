@@ -457,6 +457,237 @@ fn write_lock_preserves_existing_contents() {
     }
 }
 
+/// Design §6.7: `access set`/`create` write inside `Store::with_write_lock`. A
+/// write that takes the lock a second time cannot succeed in the same process
+/// (an `flock` belongs to the open file description), so the nested shape used
+/// to wait out the 30-second lock deadline and drop the manifest update. The
+/// unlocked entry point keeps the manifest record and returns at once.
+#[test]
+fn a_write_under_a_held_lock_updates_the_manifest_without_taking_the_lock_again() {
+    let (_, value) = fixture();
+    let identity = parse_identity(IDENTITY).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    materialize(temp.path(), &value.vaults[0]);
+    let store = Store::open(temp.path(), &identity).unwrap();
+
+    let mut entry = Entry {
+        path: "locked/entry".to_owned(),
+        ..Entry::default()
+    };
+    entry.data.insert(
+        "password".to_owned(),
+        serde_json::Value::String("locked-canary".to_owned()),
+    );
+
+    let started = std::time::Instant::now();
+    store
+        .with_write_lock(|store| {
+            store.write_entry_with_recipients_locked(
+                "locked/entry",
+                &entry,
+                &identity,
+                "2026-01-02T03:04:05Z",
+                None,
+            )
+        })
+        .expect("write under a held lock");
+    // The nested-lock shape waited the full 30-second deadline; a generous
+    // ceiling still separates the two behaviours without a tight timing gate.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the write re-took the vault lock: {:?}",
+        started.elapsed()
+    );
+
+    let written = store.get("locked/entry", &identity).expect("read back");
+    assert_eq!(
+        written
+            .data
+            .get("password")
+            .map(|value| value.expose_secret()),
+        Some(&serde_json::Value::String("locked-canary".to_owned()))
+    );
+    let manifest = store.load_manifest(&identity).expect("manifest");
+    assert!(
+        manifest.entries.contains_key("locked/entry"),
+        "the manifest record was dropped: {:?}",
+        manifest.entries.keys().collect::<Vec<_>>()
+    );
+}
+
+/// Review S9/S10 I3: every entry writer now serializes on the vault write lock,
+/// so the compare-and-set of `access set` cannot be interleaved with an ordinary
+/// writer that would publish a stale snapshot.
+///
+/// The ordinary writer is the exact function the CLI `set`/`edit`/`import` and
+/// the MCP write tools call. While another actor holds the lock it must not
+/// replace the ciphertext; after the release it must.
+#[test]
+fn an_entry_write_blocks_while_the_vault_lock_is_held() {
+    let (_, value) = fixture();
+    let identity = parse_identity(IDENTITY).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    materialize(temp.path(), &value.vaults[0]);
+
+    let mut original = Entry {
+        path: "shared/entry".to_owned(),
+        ..Entry::default()
+    };
+    original.data.insert(
+        "password".to_owned(),
+        serde_json::Value::String("original".to_owned()),
+    );
+    Store::open(temp.path(), &identity)
+        .unwrap()
+        .write_entry_with_recipients_at(
+            "shared/entry",
+            &original,
+            &identity,
+            "2026-01-02T03:04:05Z",
+            None,
+        )
+        .expect("seed entry");
+    let before = fs::read(temp.path().join("entries/shared/entry.age")).unwrap();
+
+    let holder = Arc::new(Store::open(temp.path(), &identity).unwrap());
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_thread = {
+        let holder = Arc::clone(&holder);
+        thread::spawn(move || {
+            holder
+                .with_write_lock(|_| {
+                    held_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok::<_, StoreError>(())
+                })
+                .unwrap();
+        })
+    };
+    held_rx.recv().unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let writer_identity = parse_identity(IDENTITY).unwrap();
+    let writer_thread = {
+        let root = temp.path().to_path_buf();
+        let mut stale = original.clone();
+        stale.data.insert(
+            "password".to_owned(),
+            serde_json::Value::String("concurrent".to_owned()),
+        );
+        thread::spawn(move || {
+            let store = Store::open(&root, &writer_identity).unwrap();
+            let result = store.write_entry_with_recipients_at(
+                "shared/entry",
+                &stale,
+                &writer_identity,
+                "2026-01-02T03:04:06Z",
+                None,
+            );
+            done_tx.send(result.is_ok()).unwrap();
+        })
+    };
+
+    // The writer must be waiting on the lock, not publishing.
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "an ordinary entry write must wait for the vault lock"
+    );
+    assert_eq!(
+        fs::read(temp.path().join("entries/shared/entry.age")).unwrap(),
+        before,
+        "the ciphertext must not be replaced while the lock is held"
+    );
+
+    release_tx.send(()).unwrap();
+    holder_thread.join().unwrap();
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the writer proceeds after the release"),
+        "the write succeeded after the lock was released"
+    );
+    writer_thread.join().unwrap();
+    let after = Store::open(temp.path(), &identity)
+        .unwrap()
+        .get("shared/entry", &identity)
+        .unwrap();
+    assert_eq!(
+        after
+            .data
+            .get("password")
+            .map(|value| value.expose_secret()),
+        Some(&serde_json::Value::String("concurrent".to_owned()))
+    );
+}
+
+/// Review S9/S10 I3: the compare-and-set read must hash the bytes it decrypts.
+/// `entry_snapshot` returns the token of exactly the ciphertext the entry was
+/// decrypted from, so a stray write between two reads cannot make the compared
+/// token describe a snapshot nobody edited.
+#[test]
+fn an_entry_snapshot_token_describes_the_bytes_it_decrypted() {
+    let (_, value) = fixture();
+    let identity = parse_identity(IDENTITY).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    materialize(temp.path(), &value.vaults[0]);
+    let store = Store::open(temp.path(), &identity).unwrap();
+
+    let mut entry = Entry {
+        path: "cas/entry".to_owned(),
+        ..Entry::default()
+    };
+    entry.data.insert(
+        "password".to_owned(),
+        serde_json::Value::String("first".to_owned()),
+    );
+    store
+        .write_entry_with_recipients_at(
+            "cas/entry",
+            &entry,
+            &identity,
+            "2026-01-02T03:04:05Z",
+            None,
+        )
+        .expect("first write");
+
+    let (token, snapshot) = store
+        .entry_snapshot("cas/entry", &identity)
+        .expect("snapshot");
+    let on_disk = fs::read(temp.path().join("entries/cas/entry.age")).unwrap();
+    assert_eq!(token, VersionToken::from_ciphertext(&on_disk));
+    assert_eq!(
+        snapshot
+            .data
+            .get("password")
+            .map(|value| value.expose_secret()),
+        Some(&serde_json::Value::String("first".to_owned()))
+    );
+
+    // A write between two snapshots moves the token, so a stale token can never
+    // be paired with the newer plaintext.
+    let mut newer = snapshot.clone();
+    newer.data.insert(
+        "password".to_owned(),
+        serde_json::Value::String("second".to_owned()),
+    );
+    store
+        .write_entry_with_recipients_at(
+            "cas/entry",
+            &newer,
+            &identity,
+            "2026-01-02T03:04:06Z",
+            None,
+        )
+        .expect("second write");
+    let (moved, _) = store
+        .entry_snapshot("cas/entry", &identity)
+        .expect("snapshot");
+    assert_ne!(moved, token);
+}
+
 #[test]
 fn encrypted_search_index_matches_case_insensitive_nested_values_and_invalidates() {
     let (_, value) = fixture();

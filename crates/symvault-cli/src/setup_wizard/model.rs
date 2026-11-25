@@ -294,17 +294,17 @@ impl WizardModel {
             }
         };
 
-        // A pre-flight failure is fatal; a vault-init failure (step 1) is
-        // discarded and the remaining steps still run, as in Go.
-        if step == 0
+        // Clear the passphrase even when initialization refuses. Neither a
+        // pre-flight error nor a creation-lock refusal may run later steps.
+        if step == 1 {
+            self.state.passphrase = None;
+        }
+        if step <= 1
             && let Err(error) = result
         {
             self.applying = false;
             self.apply_err = Some(error);
             return Flow::Continue;
-        }
-        if step == 1 {
-            self.state.passphrase = None;
         }
         self.next_apply_step = Some(step + 1);
         Flow::Continue
@@ -594,6 +594,50 @@ mod tests {
         );
         assert!(vault.join(".git").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wizard_that_loses_the_creation_race_stops_without_rollback() {
+        let root = tempfile::tempdir().expect("temp root");
+        let vault = root.path().join("vault");
+        let mut model = WizardModel::new(
+            vault.to_str().expect("vault path"),
+            false,
+            true,
+            Environment::passphrase_only(),
+        );
+        model.state.passphrase = Some(Passphrase::new(Zeroizing::new(
+            b"wizard's synthetic passphrase".to_vec(),
+        )));
+        model.applying = true;
+        model.next_apply_step = Some(0);
+        crate::vault_commands::initialize(
+            &vault,
+            &symvault_crypto::SecretBytes::new(b"competing synthetic passphrase"),
+        )
+        .expect("other initializer wins");
+        let identity = fs::read(vault.join("identity.age")).expect("winner's identity");
+        let config = fs::read(vault.join("config.yaml")).expect("winner's config");
+
+        assert_eq!(model.apply_next(), Flow::Continue);
+        assert_eq!(model.apply_next(), Flow::Continue);
+        assert!(!model.apply_pending());
+        assert!(
+            model
+                .apply_err
+                .as_deref()
+                .is_some_and(|error| error.contains("already initialized"))
+        );
+        assert!(model.state.passphrase.is_none());
+        assert_eq!(
+            fs::read(vault.join("identity.age")).expect("identity"),
+            identity
+        );
+        assert_eq!(fs::read(vault.join("config.yaml")).expect("config"), config);
+        assert!(
+            !vault.join(".git").exists(),
+            "must not continue to Git setup"
+        );
     }
 
     #[test]

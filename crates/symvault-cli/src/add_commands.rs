@@ -242,9 +242,31 @@ pub fn add(root: &Path, identity: &Identity, options: &AddOptions) -> Result<(),
     entry.metadata.created = now.clone();
     entry.metadata.updated = now.clone();
     entry.metadata.version = 1;
-    store
-        .write_entry_with_recipients_at(&options.path, &entry, identity, &now, None)
+    // The pre-check above keeps Go's error ordering (a duplicate fails before
+    // any prompt or value work); the write re-checks under the lock, so a
+    // concurrent `add` cannot be overwritten and the `already exists` refusal
+    // is decided by the state the write actually sees (review fix-2 N4).
+    let written = store
+        .with_write_lock(|store| {
+            if store.entry_exists(&options.path, identity)? {
+                return Ok(false);
+            }
+            store.write_entry_with_recipients_locked(
+                &options.path,
+                &entry,
+                identity,
+                &now,
+                None,
+            )?;
+            Ok(true)
+        })
         .map_err(|error| format!("cannot create entry: {error}"))?;
+    if !written {
+        return Err(format!(
+            "entry {:?} already exists (use 'set' to update or 'edit' to modify)",
+            options.path
+        ));
+    }
 
     // Go treats auto-commit failure as a warning after the entry is durable.
     crate::write_commands::auto_commit(&store, identity, &options.path, "Add");
@@ -341,8 +363,24 @@ fn nonempty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
-fn primary_field(secret_type: SecretType) -> String {
-    match secret_type {
+/// The field the add form offers first for a type.
+///
+/// It is a **form default**, not a storage invariant: `add` pre-fills it, while
+/// `access set --clear` asks [`required_field`] whether the type actually
+/// requires the field (review S9/S10 M1).
+pub(crate) fn primary_field(secret_type: SecretType) -> String {
+    required_field(secret_type).unwrap_or("password").to_owned()
+}
+
+/// The one field a stored type cannot exist without: the field
+/// `access set --clear` refuses to remove, because an entry of a known type
+/// without it is broken rather than smaller (design §6.7 `required_field`).
+///
+/// `custom` declares none: it is the type for "whatever fields the caller
+/// stored", so requiring `password` would invent a storage invariant nobody
+/// asked for (review S9/S10 M1, ADR 0048 decision 7).
+pub(crate) const fn required_field(secret_type: SecretType) -> Option<&'static str> {
+    Some(match secret_type {
         SecretType::ApiKey => "api_key",
         SecretType::BearerToken => "token",
         SecretType::BasicAuth => "basic_auth",
@@ -351,7 +389,7 @@ fn primary_field(secret_type: SecretType) -> String {
         SecretType::DatabaseUrl => "connection_string",
         SecretType::TotpSeed => "seed",
         SecretType::Payment => "card_number",
-        SecretType::Password | SecretType::Custom => "password",
-    }
-    .to_owned()
+        SecretType::Password => "password",
+        SecretType::Custom => return None,
+    })
 }

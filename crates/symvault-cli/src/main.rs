@@ -18,6 +18,7 @@ compile_error!(
     "feature `test-gate-key` is a test harness seam and must never be enabled in a release build (design §5.12.3; ADR 0049 row 21)"
 );
 
+mod access_clipboard;
 mod access_commands;
 mod add_commands;
 mod agent_audit_commands;
@@ -36,6 +37,55 @@ mod audit_commands;
 mod audit_export_commands;
 mod authguard;
 mod backup_commands;
+#[cfg(test)]
+mod creation_lock_tests {
+    use super::{backup_commands, vault_commands};
+    use std::fs;
+    use symvault_crypto::SecretBytes;
+
+    #[test]
+    fn creation_lock_init_vs_restore() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let source = tmp.path().join("source");
+        fs::create_dir_all(source.join("entries")).expect("source entries");
+        fs::write(source.join("identity.age"), b"archived identity").expect("source identity");
+        fs::write(source.join("entries/login.age"), b"archived entry").expect("source entry");
+        let archive = tmp.path().join("backup.tar.gz");
+        symvault_sync::archive::backup(&source, &archive, true).expect("archive");
+        for initially_exists in [false, true] {
+            let target = tmp.path().join(format!("target-{initially_exists}"));
+            if initially_exists {
+                fs::create_dir(&target).expect("empty root");
+            }
+            let initialized = std::cell::OnceCell::new();
+            let result = backup_commands::restore_backup_with_hook(
+                &target,
+                &archive,
+                backup_commands::RestoreOptions::default(),
+                &|_| {
+                    vault_commands::initialize(
+                        &target,
+                        &SecretBytes::new(b"synthetic init passphrase"),
+                    )
+                    .expect("init wins");
+                    initialized
+                        .set(fs::read(target.join("identity.age")).expect("identity"))
+                        .expect("one hook invocation");
+                },
+            );
+            assert!(
+                result
+                    .expect_err("restore must refuse when init wins")
+                    .contains("destination was initialized")
+            );
+            assert_eq!(
+                &fs::read(target.join("identity.age")).expect("identity"),
+                initialized.get().expect("init completed")
+            );
+            assert!(!target.join("entries/login.age").exists());
+        }
+    }
+}
 mod broker_commands;
 mod cli_artifacts;
 mod cobra_usage;
@@ -4274,8 +4324,9 @@ fn run_init(
             return Err("passphrase must be at least 12 characters".to_owned());
         }
         let secret = SecretBytes::new(passphrase.as_bytes());
-        let identity = vault_commands::initialize(&vault, &secret)?;
-        let repository = GitRepository::init(&vault)
+        let lock = vault_commands::lock_for_init(&vault)?;
+        let identity = vault_commands::initialize_locked(&vault, &lock, &secret)?;
+        let repository = GitRepository::init(lock.root())
             .map_err(|error| format!("cannot initialize git: {error}"))?;
         repository
             .create_gitignore()

@@ -206,6 +206,18 @@ impl GitRepository {
         symvault_store::data_safety::ensure_marker(&self.root)
             .map_err(|error| GitError::DataSafety(error.to_string()))
     }
+
+    /// Takes the vault write lock for the worktree-mutating half of a pull.
+    ///
+    /// It is the same `<vault>/.lock` the store's entry writers take, so a pull
+    /// cannot replace an entry between a compare-and-set writer's snapshot and
+    /// its publication, and no writer can recreate a path the merge removed
+    /// (review fix-2 N3). Callers take it **after** the fetch and the pre-pull
+    /// scan, so a network round-trip never holds the vault.
+    fn worktree_lock(&self) -> Result<symvault_store::VaultWriteLock, String> {
+        symvault_store::VaultWriteLock::acquire(&self.root)
+            .map_err(|error| format!("cannot lock the vault for the pull: {error}"))
+    }
     pub fn create_gitignore(&self) -> Result<(), GitError> {
         let path = self.root.join(".gitignore");
         if !path.exists() {
@@ -310,12 +322,12 @@ impl GitRepository {
         let name = opts
             .author
             .clone()
-            .or_else(|| self.git_config_user("user.name"))
+            .or_else(|| self.config_string("user.name"))
             .unwrap_or_else(|| "Symaira Vault".to_owned());
         let email = opts
             .email
             .clone()
-            .or_else(|| self.git_config_user("user.email"))
+            .or_else(|| self.config_string("user.email"))
             .unwrap_or_else(|| "symvault@example.com".to_owned());
         (name, email)
     }
@@ -618,10 +630,8 @@ impl GitRepository {
         Ok(MigrateConfigReport { untracked, commit })
     }
 
-    /// Reads one git identity key from the repository config, as Go's
-    /// `gitConfigUser` does. A missing key or a failing git invocation yields
-    /// `None`, which lets the caller apply Go's defaults.
-    fn git_config_user(&self, key: &str) -> Option<String> {
+    /// Reads one nonempty Git configuration value.
+    fn config_string(&self, key: &str) -> Option<String> {
         let output = self.command(&["config", "--get", key]).ok()?;
         let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         if value.is_empty() { None } else { Some(value) }
@@ -707,8 +717,71 @@ impl GitRepository {
                 ..Default::default()
             };
         }
+        let Some(branch) = self.branch_name() else {
+            return PullResult {
+                remote_url,
+                error: Some("pull failed: not currently on a branch".to_owned()),
+                ..Default::default()
+            };
+        };
+        let source = self.pull_source(name, &branch);
+        let suffix = source
+            .strip_prefix("refs/heads/")
+            .expect("pull source is a branch ref");
+        let tracking = format!("refs/remotes/{name}/{suffix}");
+        let refspec = format!("+{source}:{tracking}");
+        // Fetch exactly the branch we intend to merge. An explicit source
+        // refuses a missing remote branch instead of merging a stale ref.
+        let fetched = self
+            .command(&["fetch", "--no-recurse-submodules", "--", name, &refspec])
+            .and_then(|_| {
+                self.command(&["rev-parse", "--verify", &format!("{tracking}^{{commit}}")])
+            })
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+        let incoming = match fetched {
+            Ok(commit) => commit,
+            Err(error) => {
+                return PullResult {
+                    remote_url,
+                    error: Some(classify_pull_error(&error)),
+                    ..Default::default()
+                };
+            }
+        };
+        // The only transport ran outside this lock. Scan and merge the same
+        // pinned commit under it, against the local state we will mutate.
+        let _lock = match self.worktree_lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                return PullResult {
+                    remote_url,
+                    error: Some(error),
+                    ..Default::default()
+                };
+            }
+        };
+        if self.branch_name().as_deref() != Some(branch.as_str()) {
+            return PullResult {
+                remote_url,
+                error: Some("pull failed: current branch changed during fetch".to_owned()),
+                ..Default::default()
+            };
+        }
+        match self.incoming_refusal(&incoming) {
+            Ok(None) => {}
+            result => {
+                return PullResult {
+                    remote_url,
+                    error: match result {
+                        Ok(refusal) => refusal,
+                        Err(error) => Some(classify_pull_error(&error)),
+                    },
+                    ..Default::default()
+                };
+            }
+        }
         let before = self.head().ok();
-        let branch = self.branch_name();
+        let had_merge_state = self.merge_state_exists();
         let snapshots = match self.snapshot_dirty_candidates() {
             Ok(snapshots) => snapshots,
             Err(error) => {
@@ -719,41 +792,14 @@ impl GitRepository {
                 };
             }
         };
-        let had_merge_state = self.merge_state_exists();
-        // The pre-pull scan (design §5.9.1; addendum r9.1 A4): fetch first, so
-        // the scan sees what the pull would write, and refuse a secret-bearing
-        // config or a token change before it can reach the worktree. The local
-        // file stays byte-identical and nothing is materialised. The scan runs
-        // whenever the remote has the branch — an unborn HEAD is exactly the
-        // fresh-vault restore case, so it must not skip it (review S15-I1).
-        if let Some(branch) = branch.as_deref() {
-            if let Err(error) = self.command(&["fetch", name]) {
-                return PullResult {
-                    remote_url,
-                    error: Some(classify_pull_error(&error)),
-                    ..Default::default()
-                };
-            }
-            let remote_branch = format!("{name}/{branch}");
-            match self.incoming_refusal(&remote_branch) {
-                Ok(None) => {}
-                Ok(Some(refusal)) => {
-                    return PullResult {
-                        remote_url,
-                        error: Some(refusal),
-                        ..Default::default()
-                    };
-                }
-                Err(error) => {
-                    return PullResult {
-                        remote_url,
-                        error: Some(classify_pull_error(&error)),
-                        ..Default::default()
-                    };
-                }
-            }
+        let mut args = vec!["-c", "submodule.recurse=false", "merge", "--no-edit"];
+        match self.config_string("pull.ff").as_deref() {
+            Some("true") => args.push("--ff"),
+            Some("false") => args.push("--no-ff"),
+            Some("only") => args.push("--ff-only"),
+            _ => {}
         }
-        let args = ["pull", "--no-edit", "--no-rebase", name];
+        args.extend(["--", &incoming]);
         match self.command(&args) {
             Ok(out) => PullResult {
                 success: true,
@@ -785,12 +831,8 @@ impl GitRepository {
                 let should_resolve =
                     !is_offline_transport_error(&message) && !contains_auth_marker(&message);
                 if merge_aborted && !had_merge_state && should_resolve {
-                    let _ = self.preserve_divergent_conflicts(
-                        name,
-                        branch.as_deref(),
-                        before.as_deref(),
-                        &snapshots,
-                    );
+                    let _ =
+                        self.preserve_divergent_conflicts(&incoming, before.as_deref(), &snapshots);
                 }
                 PullResult {
                     remote_url,
@@ -805,6 +847,19 @@ impl GitRepository {
         let output = self.command(&["symbolic-ref", "--short", "HEAD"]).ok()?;
         let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         (!branch.is_empty()).then_some(branch)
+    }
+
+    fn pull_source(&self, remote: &str, branch: &str) -> String {
+        if self
+            .config_string(&format!("branch.{branch}.remote"))
+            .as_deref()
+            == Some(remote)
+            && let Some(source) = self.config_string(&format!("branch.{branch}.merge"))
+            && source.starts_with("refs/heads/")
+        {
+            return source;
+        }
+        format!("refs/heads/{branch}")
     }
 
     /// The refusal for an incoming change that would write a secret into the
@@ -903,16 +958,14 @@ impl GitRepository {
 
     fn preserve_divergent_conflicts(
         &self,
-        remote_name: &str,
-        branch: Option<&str>,
+        remote_branch: &str,
         before: Option<&str>,
         snapshots: &BTreeMap<String, Option<Vec<u8>>>,
     ) -> Result<(), GitError> {
-        let (Some(branch), Some(before)) = (branch, before) else {
+        let Some(before) = before else {
             return Ok(());
         };
-        let remote_branch = format!("{remote_name}/{branch}");
-        let output = self.command(&["merge-base", before, &remote_branch])?;
+        let output = self.command(&["merge-base", before, remote_branch])?;
         let ancestor = String::from_utf8(output.stdout)
             .map_err(|error| GitError::Parse(error.to_string()))?
             .trim()
@@ -921,7 +974,7 @@ impl GitRepository {
             return Ok(());
         }
         let device = self.device_identity();
-        for path in self.changed_paths(&ancestor, &remote_branch)? {
+        for path in self.changed_paths(&ancestor, remote_branch)? {
             if !is_conflict_candidate(&path) {
                 continue;
             }
@@ -1031,6 +1084,19 @@ impl GitRepository {
                 };
             }
         }
+        // Everything below rewrites the working tree (conflict copies, the
+        // reset, the config preservation), so it runs under the vault lock the
+        // entry writers take; the fetch and the scan above ran without it.
+        let _lock = match self.worktree_lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                return PullResult {
+                    remote_url,
+                    error: Some(error),
+                    ..Default::default()
+                };
+            }
+        };
         let mut paths = BTreeSet::new();
         paths.extend(
             status

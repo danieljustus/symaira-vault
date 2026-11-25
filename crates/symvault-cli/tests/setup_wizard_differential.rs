@@ -55,6 +55,9 @@
 // and exec; there is no safe std API for it.
 #![allow(unsafe_code)]
 
+#[path = "support/vault_lock_artifact.rs"]
+mod vault_lock_artifact;
+
 use std::{
     collections::BTreeMap,
     env, fs, io,
@@ -722,16 +725,6 @@ fn d1_artifact(path: &Path) -> bool {
     {
         return true;
     }
-    // The store's write lock: the gate takes it on a Go-created vault (the marker
-    // says it ran there); Go's own writers leave no such file.
-    if path.file_name().is_some_and(|name| name == ".lock")
-        && path.parent().is_some_and(|dir| {
-            fs::read_to_string(dir.join(".symvault-rust"))
-                .is_ok_and(|marker| marker.contains("go-vault-backup"))
-        })
-    {
-        return true;
-    }
     let text = path.to_string_lossy();
     if text.ends_with(".local/state/symvault") || text.contains(".local/state/symvault/") {
         return true;
@@ -762,7 +755,14 @@ fn manifest(root: &Path, roots: &Roots) -> BTreeMap<String, ManifestEntry> {
                 .expect("under root")
                 .to_string_lossy()
                 .into_owned();
-            if top_level_skipped(&rel) || d1_artifact(&path) {
+            // The wizard locks its chosen vault even on a failed init; Go
+            // did not. Project out only the runtime node at a scenario's
+            // exact vault path, not arbitrary lock files in the tree.
+            let vault_lock = matches!(
+                rel.as_str(),
+                "xdg/data/symaira-vault/.lock" | "home/my vault/v1/.lock" | "home/vv/.lock"
+            ) && vault_lock_artifact::is_empty_private_lock(&path);
+            if top_level_skipped(&rel) || d1_artifact(&path) || vault_lock {
                 continue;
             }
             let meta = fs::symlink_metadata(&path).expect("lstat");

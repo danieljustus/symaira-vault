@@ -224,27 +224,40 @@ pub fn set_secret_type(
 ) -> Result<(), String> {
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| error.to_string())?;
-    let mut entry = store
-        .get(path, identity)
-        .map_err(|error| format!("cannot read entry {path}: {error}"))?;
-    // Go's SetSecretMetadata replaces the whole metadata with the importer's
-    // type and the type's usage hint.
-    entry.secret_metadata = SecretMetadata {
-        secret_type: secret_type.to_owned(),
-        usage_hint: SecretType::from_name(secret_type)
-            .map_or("", SecretType::usage_hint)
-            .to_owned(),
-        ..SecretMetadata::default()
-    };
-    store
-        .write_entry_with_recipients_at(
-            path,
-            &entry,
-            identity,
-            &GoTime::now().to_rfc3339_nano(),
-            None,
-        )
+    // The read and the write are one transaction on the vault write lock
+    // (review S9/S10 I3): otherwise a concurrent `access set` between them is
+    // overwritten by this process's stale snapshot, or this call is overwritten
+    // by one that compared a token this process never saw.
+    let outcome = store
+        .with_write_lock(|store| {
+            let inner: Result<(), String> = (|| {
+                let mut entry = store
+                    .get(path, identity)
+                    .map_err(|error| format!("cannot read entry {path}: {error}"))?;
+                // Go's SetSecretMetadata replaces the whole metadata with the
+                // importer's type and the type's usage hint.
+                entry.secret_metadata = SecretMetadata {
+                    secret_type: secret_type.to_owned(),
+                    usage_hint: SecretType::from_name(secret_type)
+                        .map_or("", SecretType::usage_hint)
+                        .to_owned(),
+                    ..SecretMetadata::default()
+                };
+                store
+                    .write_entry_with_recipients_locked(
+                        path,
+                        &entry,
+                        identity,
+                        &GoTime::now().to_rfc3339_nano(),
+                        None,
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            })();
+            Ok(inner)
+        })
         .map_err(|error| error.to_string())?;
+    outcome?;
     auto_commit(&store, identity, path, "Update");
     Ok(())
 }
@@ -270,31 +283,10 @@ fn write_fields(
     validate_field_lengths(&data, raw_lengths)?;
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| error.to_string())?;
-    let (mut entry, new) = if replace {
-        (Entry::default(), true)
-    } else {
-        match store.get(path, identity) {
-            Ok(entry) => (entry, false),
-            Err(StoreError::EntryNotFound(_)) => (Entry::default(), true),
-            Err(error) => return Err(format!("cannot read entry {path}: {error}")),
-        }
-    };
-    if let Some(Value::String(value)) = data.get("password") {
-        entry.metadata.tags.retain(|tag| tag != "weak-password");
-        if !value.is_empty() && password::assess_password_strength(value).weak {
-            entry.metadata.tags.push("weak-password".into());
-        }
-    }
-    fn merge(target: &mut Value, source: Value) {
-        match (target, source) {
-            (Value::Object(target), Value::Object(source)) => {
-                for (key, value) in source {
-                    merge(target.entry(key).or_insert(Value::Null), value);
-                }
-            }
-            (target, source) => *target = source,
-        }
-    }
+    // Read, merge and publish are one transaction on the vault write lock
+    // (review S9/S10 I3): the ordinary writer must not lose a concurrent
+    // `access set`, and `access set` must not overwrite this snapshot between
+    // its compare and its publication.
     let record = WriteRecord {
         action: action.into(),
         field: if data.len() == 1 {
@@ -304,21 +296,57 @@ fn write_fields(
         },
         ..WriteRecord::default()
     };
-    for (key, value) in data {
-        merge(entry.data.entry(key).expose_secret_mut(), value);
-    }
-    // Go's existing-entry merge rereads the entry, dropping the pending write record.
-    store
-        .write_entry_with_recipients_at(
-            path,
-            &entry,
-            identity,
-            &GoTime::now().to_rfc3339_nano(),
-            new.then_some(&record),
-        )
+    let outcome = store
+        .with_write_lock(|store| {
+            let inner: Result<(), String> = (|| {
+                let (mut entry, new) = if replace {
+                    (Entry::default(), true)
+                } else {
+                    match store.get(path, identity) {
+                        Ok(entry) => (entry, false),
+                        Err(StoreError::EntryNotFound(_)) => (Entry::default(), true),
+                        Err(error) => return Err(format!("cannot read entry {path}: {error}")),
+                    }
+                };
+                if let Some(Value::String(value)) = data.get("password") {
+                    entry.metadata.tags.retain(|tag| tag != "weak-password");
+                    if !value.is_empty() && password::assess_password_strength(value).weak {
+                        entry.metadata.tags.push("weak-password".into());
+                    }
+                }
+                for (key, value) in data.clone() {
+                    merge(entry.data.entry(key).expose_secret_mut(), value);
+                }
+                // Go's existing-entry merge rereads the entry, dropping the
+                // pending write record.
+                store
+                    .write_entry_with_recipients_locked(
+                        path,
+                        &entry,
+                        identity,
+                        &GoTime::now().to_rfc3339_nano(),
+                        new.then_some(&record),
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            })();
+            Ok(inner)
+        })
         .map_err(|error| error.to_string())?;
+    outcome?;
     auto_commit(&store, identity, path, "Update");
     Ok(())
+}
+
+fn merge(target: &mut Value, source: Value) {
+    match (target, source) {
+        (Value::Object(target), Value::Object(source)) => {
+            for (key, value) in source {
+                merge(target.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (target, source) => *target = source,
+    }
 }
 
 pub fn delete(root: &Path, identity: &Identity, path: &str) -> Result<(), String> {

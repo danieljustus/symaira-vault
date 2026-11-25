@@ -17,6 +17,9 @@
 //! substituted back with the current run's roots on replay.
 #![allow(dead_code)]
 
+#[path = "../support/vault_lock_artifact.rs"]
+mod vault_lock_artifact;
+
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -421,7 +424,22 @@ impl GoOracle {
         let mut created: Vec<(PathBuf, bool, usize, String)> = Vec::new();
         for ((index, root), before) in tracked.iter().zip(&before) {
             let after = snapshot(root, GitMode::Full);
-            live_ops.extend(delta(&st, *index, before, &after));
+            live_ops.extend(delta(&st, *index, before, &after).into_iter().filter(|op| {
+                // Rust init creates the stable write lock earlier than the
+                // frozen seed. Project only this exact, newly created empty
+                // node out of the seed comparison. The private seed install
+                // below still restores the recorded pre-command tree.
+                let full = root.join(&op.path);
+                !(name == "init"
+                    && !before.contains_key(&op.path)
+                    && roots.iter().any(|vault| vault.join(".lock") == full)
+                    && vault_lock_artifact::is_empty_private_lock(&full)
+                    && !recorded.as_ref().is_some_and(|seed| {
+                        seed.fs_delta
+                            .iter()
+                            .any(|recorded| recorded.root == op.root && recorded.path == op.path)
+                    }))
+            }));
             for (path, node) in &after {
                 if !before.contains_key(path) {
                     let full = if path.is_empty() {

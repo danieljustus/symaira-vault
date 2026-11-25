@@ -8,6 +8,9 @@
 #[allow(dead_code)]
 mod backup_commands;
 
+#[path = "support/vault_lock_artifact.rs"]
+mod vault_lock_artifact;
+
 use base64::Engine as _;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -74,10 +77,15 @@ fn perm(_: &fs::Metadata) -> u32 {
     0
 }
 
-fn snapshot(root: &Path) -> Vec<Node> {
-    fn visit(root: &Path, dir: &Path, out: &mut Vec<Node>) {
+fn snapshot(root: &Path, lock: &Path) -> Vec<Node> {
+    fn visit(root: &Path, dir: &Path, lock: &Path, out: &mut Vec<Node>) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
+            // Rust restore serializes even an empty destination; Go did not
+            // leave this runtime node. All archive content still compares.
+            if path == lock && vault_lock_artifact::is_empty_private_lock(&path) {
+                continue;
+            }
             let rel = path
                 .strip_prefix(root)
                 .unwrap()
@@ -95,7 +103,7 @@ fn snapshot(root: &Path) -> Vec<Node> {
                     size: 0,
                     sha256: String::new(),
                 });
-                visit(root, &path, out);
+                visit(root, &path, lock, out);
             } else {
                 let data = fs::read(&path).unwrap();
                 out.push(Node {
@@ -109,7 +117,7 @@ fn snapshot(root: &Path) -> Vec<Node> {
         }
     }
     let mut out = Vec::new();
-    visit(root, root, &mut out);
+    visit(root, root, lock, &mut out);
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
@@ -144,7 +152,7 @@ fn run_case(case: &Case) -> Result<(), String> {
             .replace(dest.to_string_lossy().as_ref(), "$DEST")
             .replace(root_path.to_string_lossy().as_ref(), "$ROOT"),
     };
-    let mut tree = snapshot(&root_path);
+    let mut tree = snapshot(&root_path, &dest.join(".lock"));
     let mut expected = case.tree.clone();
     for (name, path) in GO_PARTIAL_FILES {
         if *name == case.name {

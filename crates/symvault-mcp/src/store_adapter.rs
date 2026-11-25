@@ -642,54 +642,67 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
     }
 
     fn set_field(&self, path: &str, field: &str, value: Value, now: &str) -> Result<(), String> {
-        let (mut entry, existing) = match self.store.get(path, &self.identity) {
-            Ok(entry) => (entry, true),
-            Err(StoreError::EntryNotFound(_)) => (Entry::default(), false),
-            Err(error) => return Err(store_error(error)),
-        };
         validate_field_lengths(field, &value)?;
-        match (
-            entry
-                .data
-                .get_mut(field)
-                .map(|item| item.expose_secret_mut()),
-            &value,
-        ) {
-            (Some(Value::Object(existing)), Value::Object(incoming)) => {
-                merge_json_objects(existing, incoming);
-            }
-            _ => {
-                entry.data.insert(field.to_owned(), value);
-            }
-        }
-        if field == "password" {
-            const WEAK_PASSWORD_TAG: &str = "weak-password";
-            let weak = entry
-                .data
-                .get(field)
-                .and_then(|item| item.expose_secret().as_str())
-                .map(symvault_core::password::assess_password_strength)
-                .is_some_and(|assessment| assessment.weak);
-            entry.metadata.tags.retain(|tag| tag != WEAK_PASSWORD_TAG);
-            if weak {
-                entry.metadata.tags.push(WEAK_PASSWORD_TAG.into());
-            }
-        }
-        self.store
-            .write_entry_with_recipients_at(
-                path,
-                &entry,
-                &self.identity,
-                now,
-                (!existing)
-                    .then(|| WriteRecord {
-                        field: field.to_owned(),
-                        action: "set".into(),
-                        ..WriteRecord::default()
-                    })
-                    .as_ref(),
-            )
+        // Read, edit and publish are one transaction on the vault write lock
+        // (review S9/S10 I3): an MCP write and an `access set` of the same entry
+        // must not lose one another's update.
+        let outcome = self
+            .store
+            .with_write_lock(|store| {
+                let inner: Result<(), String> = (|| {
+                    let (mut entry, existing) = match store.get(path, &self.identity) {
+                        Ok(entry) => (entry, true),
+                        Err(StoreError::EntryNotFound(_)) => (Entry::default(), false),
+                        Err(error) => return Err(store_error(error)),
+                    };
+                    match (
+                        entry
+                            .data
+                            .get_mut(field)
+                            .map(|item| item.expose_secret_mut()),
+                        &value,
+                    ) {
+                        (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                            merge_json_objects(existing, incoming);
+                        }
+                        _ => {
+                            entry.data.insert(field.to_owned(), value.clone());
+                        }
+                    }
+                    if field == "password" {
+                        const WEAK_PASSWORD_TAG: &str = "weak-password";
+                        let weak = entry
+                            .data
+                            .get(field)
+                            .and_then(|item| item.expose_secret().as_str())
+                            .map(symvault_core::password::assess_password_strength)
+                            .is_some_and(|assessment| assessment.weak);
+                        entry.metadata.tags.retain(|tag| tag != WEAK_PASSWORD_TAG);
+                        if weak {
+                            entry.metadata.tags.push(WEAK_PASSWORD_TAG.into());
+                        }
+                    }
+                    store
+                        .write_entry_with_recipients_locked(
+                            path,
+                            &entry,
+                            &self.identity,
+                            now,
+                            (!existing)
+                                .then(|| WriteRecord {
+                                    field: field.to_owned(),
+                                    action: "set".into(),
+                                    ..WriteRecord::default()
+                                })
+                                .as_ref(),
+                        )
+                        .map_err(store_error)?;
+                    Ok(())
+                })();
+                Ok(inner)
+            })
             .map_err(store_error)?;
+        outcome?;
         if let Err(error) =
             symvault_sync::auto_commit_entry(&self.store, &self.identity, path, "Update")
         {
