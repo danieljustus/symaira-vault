@@ -17,6 +17,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- The config-secret classifier is now an **allow-list**, and a YAML shape it
+  does not positively understand is **opaque** and fails closed on every
+  surface. Understood: mappings whose keys are plain or quoted string scalars
+  (untagged or `!!str`), sequences, scalars, the core tags that agree with
+  their node (`!!str`/`!!int`/`!!float`/`!!bool`/`!!null` on a scalar, `!!seq`
+  on a sequence, `!!map` on a mapping), anchors/aliases, and an application tag
+  that wraps exactly one readable node. Opaque: a complex, tagged, non-string
+  or alias mapping key (`? [a, b]: v`, `!custom k: v`, `!!int 1: v`, `*k: v`),
+  the key-carrying standard collections `!!set`/`!!pairs`/`!!omap`, `!!binary`,
+  a standard tag that does not match its node (`api_key: !!str {nested: v}`),
+  an unresolved merge key `<<`, an entry the parser cannot wrap, and a plain key
+  that carries a YAML indicator (the `*k: v` form the two parsers read
+  differently). `config get` then treats the node, its subtree and every
+  ancestor that would render it as secret in text and `--json`; `config list`
+  masks the whole node (`api_keys: '***'`) and still masks the rest of the
+  document; `config migrate-secrets` refuses with `config_migration_conflict`;
+  and the Git/backup classifiers report the document as secret-bearing instead
+  of finding no leaves. The rule lives once, in
+  `config_secrets::classify_node`/`opaque_nodes`/`masked_document`, so no
+  consumer can keep a per-shape branch that the others do not have.
+- A **typed mapping key** is part of that rule: `counters: {0: 42}` is opaque
+  (the whole `counters` node is masked/gated), while the quoted
+  `counters: {"0": 42}` is an ordinary name. `config get counters.0` therefore
+  no longer bypasses the gate by naming a numeric key whose value the serde
+  traversal skipped.
 - A YAML **tag** is no longer a way past the config reveal gate: `api_keys:
   !!seq [k]`, `credentials: !!map {token: k}` and an application tag
   (`secrets: !custom [k]`) were classified only when the tag wrapped a scalar,
@@ -37,9 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selects a secret-bearing subtree (`mcp.perplexity.api_keys`, `mcp`) now need
   the `config_reveal` approval in text and `--json`, through the same classifier
   `config list`, the migration and the backup use. A numeric segment addresses a
-  sequence element, so the indexed path also resolves; `hosts.0` and a numeric
-  mapping key stay printable, and a document the classifier cannot analyse is
-  refused rather than printed unclassified.
+  sequence element, so the indexed path also resolves; `hosts.0` and the quoted
+  numeric mapping key `counters: {"0": 42}` stay printable (the *typed* key is
+  opaque, see above), and a document the classifier cannot analyse is refused
+  rather than printed unclassified.
 - The hidden `symvault access` group runs the first-command config-secret
   migration before `status`/`fields`/`reveal`/`totp`, so it can no longer read a
   vault with a pending or conflicting migration journal. A conflict is refused
