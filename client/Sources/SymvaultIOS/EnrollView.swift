@@ -1,45 +1,37 @@
 import SwiftUI
 import SymairaTheme
 
-/// First-launch enrolment. Generates a device identity and stores it in the
-/// Keychain bound to Face ID (ThisDeviceOnly). The master identity never leaves
-/// the device; only its public key is shared with the vault host.
 struct EnrollView: View {
-    @EnvironmentObject private var store: VaultStore
-    @State private var topography = SymairaTopoModel()
-
     var body: some View {
         NavigationStack {
             SymairaPage(title: L("Symaira Vault"), subtitle: L("Your vault, read-only on this iPhone")) {
-                VStack(alignment: .leading, spacing: SymairaSpacing.large) {
-                    SymairaFormSection(
-                        L("Enrol This iPhone"),
-                        footer: L(
-                            "The device identity stays on this iPhone, protected by Face ID. Only its public key is shared with your Mac."
-                        )
-                    ) {
-                        SymairaFormRow(
-                            L("Read-Only"), description: L("Browse entries and copy values. Changes stay on your Mac."))
-                        SymairaFormDivider()
-                        SymairaFormRow(
-                            L("Approval Device"), description: L("Approve or deny agent requests with Face ID."))
-                    }
-                    Button {
-                        Task { await store.enroll() }
-                    } label: {
-                        Text(store.isBusy ? L("Enrolling…") : L("Enrol This iPhone"))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .symairaButtonStyle(.primary)
-                    .disabled(store.isBusy)
-                    if let error = store.error {
-                        SymairaNotice(message: error, tone: .critical) { store.error = nil }
-                    }
-                }
+                IdentityModeChoices(repair: false)
             }
-            .symairaTopography(topography)
             .toolbar(.hidden, for: .navigationBar)
         }
-        .onAppear { topography.state = .input }
+    }
+}
+
+struct IdentityModeChoices: View {
+    @EnvironmentObject private var store: VaultStore
+    let repair: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SymairaSpacing.large) {
+            Text(repair
+                 ? L("Re-pairing creates a new device identity. Add its public key as a recipient on your Mac to share entries again.")
+                 : L("The device identity stays on this iPhone. Only its public key is shared with your Mac."))
+            Button(L("Use Face ID")) { Task { await store.enroll(mode: .biometry, repair: repair) } }
+                .symairaButtonStyle(.primary)
+                .disabled(store.isBusy)
+            Button(L("Use device passcode instead")) { Task { await store.enroll(mode: .userPresence, repair: repair) } }
+                .symairaButtonStyle(.secondary)
+                .disabled(store.isBusy)
+            Text(L("Device passcode protection is weaker than Face ID-only protection.")).symairaText(.secondary)
+            if store.isBusy { ProgressView(L("Verifying device identity…")) }
+            if let error = store.error {
+                SymairaNotice(message: error, tone: .critical) { store.error = nil }
+            }
+        }
     }
 }

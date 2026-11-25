@@ -20,8 +20,7 @@ public enum SymvaultFFIError: Error, Equatable, CustomStringConvertible {
 ///
 /// ABI v2 (Symaira Vault design §7.5.1) removed `decryptWithIdentity`,
 /// `decryptWithPassphrase`, `openVaultWithPassphrase` and `readEntryJSON`: no
-/// export returns decrypted data, a whole entry or the vault identity. The
-/// per-value read exports arrive with slice S6b.
+/// ungated export returns decrypted values, a whole entry or the vault identity.
 public enum SymvaultFFI {
     /// ABI revision of the linked library.
     public static var abiVersion: UInt32 { symvault_ffi_abi_version() }
@@ -150,6 +149,24 @@ public enum SymvaultFFI {
             call([.text(vaultDir), .text(prefix), .text(identity)]) { a, out, err in
                 symvault_list_entries_json(a[0].0, a[0].1, a[1].0, a[1].1, a[2].0, a[2].1, out, err)
             })
+    }
+
+    public static func entryMetadataJSON(vaultDir: String, entryPath: String, identity: String) throws -> String {
+        try text(call([.text(vaultDir), .text(entryPath), .text(identity)]) { a, out, err in
+            symvault_entry_metadata_json(a[0].0, a[0].1, a[1].0, a[1].1, a[2].0, a[2].1, out, err)
+        })
+    }
+
+    /// Blocking: iOS callers must execute this off the main thread. The Rust
+    /// core alone owns approval. The result is one scalar or one TOTP code.
+    public static func readValueJSON(
+        vaultDir: String, entryPath: String, field: String, expectVersion: String, identity: String
+    ) throws -> String {
+        try text(call([.text(vaultDir), .text(entryPath), .text(field), .text(expectVersion), .text(identity)]) {
+            a, out, err in
+            symvault_read_value_json(a[0].0, a[0].1, a[1].0, a[1].1, a[2].0, a[2].1,
+                                     a[3].0, a[3].1, a[4].0, a[4].1, out, err)
+        })
     }
 
     public static func verifyManifestIntegrity(vaultDir: String, identity: String) throws -> Bool {

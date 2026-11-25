@@ -7,10 +7,7 @@ import SymvaultFFI
 /// cannot spawn subprocesses. All payloads cross the FFI boundary as JSON
 /// strings per ADR 0006 D2.
 ///
-/// ABI v2 (Symaira Vault design §7.5.1) removed the whole-entry read and the
-/// identity export, so this layer no longer unlocks the vault or reads field
-/// values: it lists paths and writes entries. Per-value reads arrive with the
-/// `symvault_read_value_json` export in slice S6b.
+/// ABI v2 exposes structural metadata separately from a single approved value.
 public enum MobileVaultCoreError: Error, LocalizedError, Sendable {
     case frameworkError(String)
     case invalidResponse
@@ -23,11 +20,25 @@ public enum MobileVaultCoreError: Error, LocalizedError, Sendable {
     }
 }
 
-public struct MobileVaultEntry: Sendable, Identifiable, Hashable {
-    public let id: String
+public struct MobileVaultEntry: Decodable, Sendable, Identifiable, Hashable {
+    public struct Field: Decodable, Sendable, Hashable, Identifiable {
+        public var id: String { name }
+        public let name: String
+        public let kind: String
+        public let revealable: Bool
+    }
+
+    public var id: String { path }
+    public var title: String { path.split(separator: "/").last.map(String.init) ?? path }
     public let path: String
-    public let fields: [String: String]
-    public let metadata: [String: String]
+    public let version: String
+    public let fieldCount: Int
+    public let fields: [Field]
+
+    enum CodingKeys: String, CodingKey {
+        case path, version, fields
+        case fieldCount = "field_count"
+    }
 }
 
 public struct MobileVaultCore: Sendable {
@@ -61,11 +72,13 @@ public struct MobileVaultCore: Sendable {
     /// directory cannot be prepared the call fails and nothing touches the
     /// vault.
     private func vaultCore<T>(_ body: () throws -> T) throws -> T {
-        try core {
-            let directory = try backupDirectory ?? MobileVaultBackup.defaultDirectory()
-            try MobileVaultBackup.prepare(directory)
-            return try SymvaultFFI.withBackupDirectory(directory.standardizedFileURL.path, body)
-        }
+        try core { try withVaultBackup(body) }
+    }
+
+    private func withVaultBackup<T>(_ body: () throws -> T) throws -> T {
+        let directory = try backupDirectory ?? MobileVaultBackup.defaultDirectory()
+        try MobileVaultBackup.prepare(directory)
+        return try SymvaultFFI.withBackupDirectory(directory.standardizedFileURL.path, body)
     }
 
     public func generateIdentity() throws -> String {
@@ -96,6 +109,64 @@ public struct MobileVaultCore: Sendable {
             throw MobileVaultCoreError.invalidResponse
         }
         return try JSONDecoder().decode([String].self, from: data)
+    }
+
+    func metadata(entryPath: String, identity: String) throws -> MobileVaultEntry {
+        let json = try approvalBoundary {
+            try withVaultBackup {
+                try SymvaultFFI.entryMetadataJSON(vaultDir: vaultDirectory.path, entryPath: entryPath, identity: identity)
+            }
+        }
+        let metadata = try decode(MobileVaultEntry.self, json)
+        guard metadata.path == entryPath else { throw MobileVaultCoreError.invalidResponse }
+        return metadata
+    }
+
+    func readValue(entry: MobileVaultEntry, field: String, identity: String) throws -> ApprovedVaultValue {
+        let json = try approvalBoundary {
+            try withVaultBackup {
+                try SymvaultFFI.readValueJSON(vaultDir: vaultDirectory.path, entryPath: entry.path,
+                                              field: field, expectVersion: entry.version, identity: identity)
+            }
+        }
+        return try decode(ApprovedVaultValue.self, json)
+    }
+
+    struct Listing: Sendable {
+        let entries: [MobileVaultEntry]
+        let unavailableCount: Int
+
+        var warning: String? {
+            unavailableCount > 0
+                ? L("Some entries could not be opened. Check that they are shared with this iPhone, then refresh.")
+                : nil
+        }
+    }
+
+    func listMetadata(identity: String) throws -> Listing {
+        var entries: [MobileVaultEntry] = []
+        var unavailableCount = 0
+        for path in try listEntries(identity: identity) {
+            do { entries.append(try metadata(entryPath: path, identity: identity)) }
+            catch let error as VaultApprovalError where error.code == "entry_changed" || error.code == "vault_unavailable" {
+                // F15 may enumerate a path whose ciphertext disappeared or is
+                // not shared with this key. Do not hide all the readable rows.
+                unavailableCount += 1
+            }
+        }
+        return Listing(entries: entries, unavailableCount: unavailableCount)
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        // Do not expose a decoder's context containing an untrusted payload.
+        do { return try JSONDecoder().decode(type, from: Data(json.utf8)) }
+        catch { throw MobileVaultCoreError.invalidResponse }
+    }
+
+    private func approvalBoundary(_ body: () throws -> String) throws -> String {
+        do { return try body() }
+        catch let SymvaultFFIError.go(json) { throw try decode(VaultApprovalError.self, json) }
+        catch { throw MobileVaultCoreError.invalidResponse }
     }
 
     public func verifyManifest(identity: String) throws -> Bool {

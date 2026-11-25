@@ -117,6 +117,8 @@ final class MobileVaultCoreTests: XCTestCase {
         try core.initVault(passphrase: "correct horse")
         let identity = try core.generateIdentity()
         XCTAssertTrue(identity.hasPrefix("AGE-SECRET-KEY-1"))
+        let recipient = try core.publicKey(for: identity)
+        try Data((recipient + "\n").utf8).write(to: vault.appendingPathComponent("recipients.txt"))
 
         try SymvaultFFI.writeEntryJSON(
             vaultDir: vault.path, entryPath: "site/example",

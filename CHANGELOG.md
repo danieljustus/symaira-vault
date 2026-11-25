@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The iOS vault now lists only field metadata and requires a fresh approval for
+  each reveal, copy, or TOTP code. Revealed values are masked after 30 seconds
+  and on leaving the active scene; copies are local-only and expire after 30
+  seconds. Existing device identities upgrade in place, with no deletion until
+  a replacement has been verified. Passcode-capable identity protection is an
+  explicit, weaker option.
 - `symvault access status --json` reports a `capabilities` object —
   `{"fields","reveal","copy","totp","set","create"}`, one boolean per
   capability, all six always present — so the Desktop app (design §7.4 D1) can
