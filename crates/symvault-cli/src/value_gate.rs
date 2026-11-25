@@ -1215,6 +1215,14 @@ impl ManifestApproval {
         }
     }
 
+    /// Replace just the prompt backend, never the grant, release or audit checks.
+    #[cfg(test)]
+    pub(crate) fn with_approver(vault: &Path, approver: Arc<dyn GateApprover>) -> Self {
+        Self {
+            gate: assemble_gate(vault, approver),
+        }
+    }
+
     /// Asks for the approval the manifest describes.
     ///
     /// # Errors

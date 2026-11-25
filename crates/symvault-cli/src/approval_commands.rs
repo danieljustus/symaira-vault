@@ -66,6 +66,22 @@ struct PairingPayload<'a> {
 }
 
 pub(crate) fn pair(vault: &Path, host: Option<&str>, quiet: bool) -> Result<(), String> {
+    pair_with(
+        vault,
+        host,
+        quiet,
+        crate::value_gate::ManifestApproval::new,
+        |output| print!("{output}"),
+    )
+}
+
+fn pair_with(
+    vault: &Path,
+    host: Option<&str>,
+    quiet: bool,
+    make_approval: impl FnOnce(&Path) -> crate::value_gate::ManifestApproval,
+    write_output: impl FnOnce(&str),
+) -> Result<(), String> {
     let (port, bind) = runtime_server(vault)?;
     if !bind.is_empty() && is_loopback_bind(&bind) {
         return Err(format!(
@@ -79,8 +95,13 @@ pub(crate) fn pair(vault: &Path, host: Option<&str>, quiet: bool) -> Result<(), 
     // process ask the server for a code. A refusal or an unavailable dialog
     // stops here: no request, no code, no session.
     let certificate = runtime_tls_certificate(vault)?;
-    let (approval, call) =
-        crate::grant_commands::approval_pair_grant(vault, &host, port, &certificate)?;
+    let (approval, call) = crate::grant_commands::approval_pair_grant(
+        vault,
+        &host,
+        port,
+        &certificate,
+        make_approval,
+    )?;
     crate::value_gate::record_manifest_release(vault, &approval, &call)?;
     let minted =
         mint_enroll_code(vault, port).map_err(|error| format!("mint pairing code: {error}"))?;
@@ -95,10 +116,13 @@ pub(crate) fn pair(vault: &Path, host: Option<&str>, quiet: bool) -> Result<(), 
     };
     let output = render_pair_output(&payload, &minted.expires_at, terminal_width())?;
     if !quiet {
-        print!("{output}");
+        write_output(&output);
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod wire_tests;
 
 fn is_loopback_bind(bind: &str) -> bool {
     let bind = bind.trim();

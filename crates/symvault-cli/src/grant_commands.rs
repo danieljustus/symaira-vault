@@ -101,6 +101,7 @@ pub fn approval_pair_grant(
     host: &str,
     port: u16,
     certificate: &Path,
+    make_approval: impl FnOnce(&Path) -> ManifestApproval,
 ) -> Result<(ManifestApproval, ApprovedCall), String> {
     let certificate_bytes = symvault_sync::safeio::read_bounded(certificate, 1024 * 1024)
         .map_err(|error| format!("read server TLS certificate: {error}"))?
@@ -133,7 +134,7 @@ pub fn approval_pair_grant(
         .reason("pair an approval device with this vault")
         .note(host_note.as_str())
         .note(port_note.as_str());
-    let approval = ManifestApproval::new(vault);
+    let approval = make_approval(vault);
     let call = approval
         .authorize(&manifest, &mut snapshot, &prompt)
         .map_err(|error| value_gate::gate_failure(vault, error))?;
