@@ -1,0 +1,135 @@
+# Draft release note — Symaira Vault 0.26.0
+
+> **Draft, not published.** This is a documentation slice (`v1/s11b`) prepared
+> from the merged `v1/int6` source at `64a074bf`. It is not a tag, a GitHub
+> release, or a claim that the 0.26.0 release gate has passed. Items marked
+> **Pending (V1 gate item, not in this build)** are design targets, not shipped
+> behaviour. See [docs/access-approval.md](access-approval.md) for the full
+> description and [ADR 0053](adr/0053-adr-a-final-v1-approvals.md) for the
+> ratified decisions.
+
+## What's changed (draft)
+
+### Added
+
+- A hidden `symvault access` command group: `status`, `fields`, `reveal`,
+  `copy`, `totp`, `clipboard-clear`, `set`, `set --clear` and `create`. Every
+  refusal is one JSON document on stdout with empty stderr; `status` reports
+  the six capabilities this binary actually implements. The group is absent
+  from frozen help, completion and manual pages.
+- `access copy` writes one approved field to the concealed pasteboard without
+  printing it; `access clipboard-clear` re-checks the guarded copy. Writes use
+  compare-and-set on the ciphertext version token and a verified receipt.
+- Automatic migration of secret-bearing `config.yaml` values into reserved
+  entries under `_config/`: journaled, resumable after a crash, with a
+  plaintext copy kept until verification and a fail-closed conflict report.
+  `config list` shows references or `***`; `config get` resolves only with one
+  `config_reveal` approval.
+- OAuth grants require an OS dialog through `symvault mcp oauth approve --flow
+  <id>`; a TTY answer, a browser field or an API call can no longer issue a
+  grant. Every grant approval needs the dialog even on a gate-off vault.
+- FFI ABI v2: 18 exported symbols; F22 returns metadata and F23 returns exactly
+  one approved scalar. F07, F09, F16, F17 and the test-only F21 are absent from
+  the release symbol contract.
+
+### Changed
+
+- Secret-bearing `config.yaml` values no longer stay in plaintext, and default
+  backups no longer contain `config.yaml` or MCP tokens. `backup
+  --include-config` refuses plaintext secrets; `--include-secrets` names the
+  extra members and needs one approval.
+- Every value release now passes through one gate operation and a fail-closed
+  audit row set sharing a `req_id`. `find`/`search` default to path and field
+  *name* matching; `--scope values` asks for one bulk approval before scanning.
+- Gate state is observable: `symvault doctor` reports `value_approval`,
+  `value_gate`, `approval` and `passphrase_env`, and now exits non-zero on any
+  FAIL row. An explicit `off` is reported `off (unauthenticated)` because no
+  gate MAC exists yet.
+- On iOS the library resolves value approval as required regardless of a
+  synced `off`, and one F23 call carries one presence evaluation, one
+  in-flight slot and a compiled 60-second deadline. The app UI that consumes
+  this contract is still pending.
+
+### Security
+
+> Draft wording required by design §5.11, with the §3.0 and §7.5.3 qualifiers:
+
+"Symaira Vault 0.26.0: value access needs your approval at this Mac — Touch ID,
+or your macOS account password (the account-password fallback is weaker). Your
+unlocked session is kept for up to 8 hours in a protected Keychain store other
+programs cannot read, and it ends when the Mac sleeps, locks or you log out.
+Programs you run can still ask for values, and each value still needs your
+approval; this protects Symaira Vault's own entry points (Desktop, the command
+line, MCP and the iPhone app) **on the condition that no program running as you
+holds your vault passphrase or your vault identity file** — a program that does
+can decrypt the vault with other tools. Keep the vault passphrase out of agent
+environments. Unattended agents must use a separate vault with value approval
+off ([docs/access-approval.md](access-approval.md)). On iPhone the check is
+enforced by the app's own code, not by the operating system: it stops accidental
+and agent-driven reads inside the app, but a modified or self-built app that
+holds the vault identity can still read the vault. Backups no longer include
+`config.yaml` or MCP tokens unless you ask for them; secret values in
+`config.yaml` move into the vault automatically on upgrade. After upgrading,
+run `symvault hardening migrate`. Editing `config.yaml` by hand is detected,
+not blocked."
+
+The quoted paragraph is the **release-gate wording**, not a statement that
+every sentence is true of `v1/int6`. In this build, the following parts of it
+are still design promises:
+
+> **Pending (V1 gate item, not in this build)** — No helper/XPC session, no
+> data-protection Keychain store, no 8-hour session lifetime and no sleep/lock/
+> logout invalidation exist yet; `doctor`'s `idle_lock` line is informational
+> only. `symvault hardening migrate` is not a registered command. Gate MAC
+> detection of a hand-edited `off` (HK4), a separate agent vault with headless
+> protected storage and `access migrate` (S14), the Hermes launcher cutover and
+> passphrase rotation (H1), the Desktop D1–D8 consumer changes, and the iOS app
+> per-value approve flow (S6c/HK7) are pending. iOS code signing and the app
+> sandbox — not the gate — are the controls against a modified or self-built
+> library. Approved prompts do not survive release: values remain in the
+> process, terminal, editor, child or pasteboard after disclosure. A person who
+> approves a prompt caused by an agent releases that value to the agent (the
+> sheet marks the caller unverified).
+
+### Fixes
+
+- Approval refusals keep their exit class (5) and one JSON envelope; the hidden
+  group's Linux `/dev/tty` prompt no longer leaves prose on stderr.
+- `access status` reports the policy-effective approval method and the
+  capabilities of the installed command table rather than a fixed list.
+- F23 re-checks application state and the version token after the prompt and
+  releases a TOTP code instead of refusing the whole `totp` field.
+
+### Tests
+
+- Test inventory and hidden-group absence checks (S11a).
+- Contract tests for the access group, OAuth grants, backup opt-ins, config
+  migration, MCP single-owner gate and the FFI ABI.
+- Integration gate `v1/int6` recorded formatting, clippy, 3,090 tests, doctests,
+  frozen fixtures, ordered MCP fixtures, docs, the release symbol contract, the
+  iOS shim host type-check and the S19 release seam with rc 0. Real native
+  sheets, the real pasteboard, signed binaries and a device were not exercised.
+
+### CI & Docs
+
+- New [value-approval guide](access-approval.md), [draft release note](release-notes-v0.26.0-draft.md)
+  and final approval ADR ([ADR 0053](adr/0053-adr-a-final-v1-approvals.md)).
+
+### Release probes (design §8.2)
+
+These probes are release-gate requirements, not results of this docs slice.
+
+| Probe | Status from `v1/int6` evidence |
+|---|---|
+| 1–3 test-double builds/markers for CLI, MCP, FFI | Source guards and tests exist; negative release builds are a release-gate step |
+| 4 FFI staticlib marker | Covered by the 18-symbol contract check (`08a`, rc 0) |
+| 5–6 no gate-disable path, trybuild/clippy allow-list | Source and tests exist; not re-run here |
+| 7 entitlements, hardened runtime, no `get-task-allow`, injection/attach probes | Pending HK1/HK5 signing and notarisation |
+| 8–9 exact 18 exported symbols, abi v2, F21 absent | `08a-ffi-release-symbols` rc 0 on the staticlib |
+| 10 shipped XCFramework slices | Script checks both slices (ADR 0050); no shipped framework was built here |
+| 11 `NSFaceIDUsageDescription` naming per-value approval | Current Info.plist text names approval decisions but not *per-value* approval; wording/T-I9 pending |
+| 12 signed TestFlight build with T-I1–T-I25 | Pending HK7 device evidence |
+| 13 release-binary backup default and restore | Source and tests exist; release-binary probe pending |
+
+**Full Changelog**: pending — no v0.26.0 tag or GitHub release was created by
+this documentation slice.
