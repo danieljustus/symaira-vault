@@ -85,11 +85,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that tracks `config.yaml` is untracked before the plaintext copy is deleted.
   See `docs/configuration.md#config-secrets-live-in-the-vault-not-in-configyaml`
   and `docs/adr/0047-slice-s18-config-secret-migration.md`.
-- `symvault restore` is exempt from the first-command config-secret migration:
-  a refused archive (one carrying `.config-secret-migration.json` or
-  `config.yaml.pre-migration`) leaves the vault byte-identical instead of
-  finding `config.yaml` already migrated, and a restored archive's plaintext
-  config is migrated by the next command.
+- `symvault restore` and `symvault backup` are exempt from the first-command
+  config-secret migration: a refused archive (one carrying
+  `.config-secret-migration.json` or `config.yaml.pre-migration`) leaves the
+  vault byte-identical instead of finding `config.yaml` already migrated, and a
+  backup snapshots the vault it finds instead of rewriting `config.yaml` (and
+  creating `_config/` entries) first — which also keeps the
+  `config_has_secrets` refusal of `backup --include-config` reachable. A
+  restored or snapshotted plaintext config is migrated by the next command.
 - `symvault sync --push` prints `Warning: push blocked: …` on stderr when the
   pre-push scan refuses, and a pull that would write a secret-bearing
   `config.yaml` or a token store into the worktree is refused before anything

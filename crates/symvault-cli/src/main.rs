@@ -1523,19 +1523,26 @@ fn run_cli() -> ExitCode {
     // writes nothing; a locked vault defers the migration to the next command
     // that can unlock without prompting.
     //
-    // Three commands are exempt because they own the same work themselves:
+    // Four commands are exempt because they own the same work themselves:
     // `doctor` inspects the migration state and reports a conflict as a FAIL row
     // (design §5.11; addendum A9 makes that row authoritative for its exit
-    // code), `config migrate-secrets` is the explicit form of this rule, and
-    // `restore` replaces the vault's files wholesale (S17). A restore that is
-    // refused — a crafted archive carrying `.config-secret-migration.json` or
-    // `config.yaml.pre-migration` — must leave the vault byte-identical, so no
-    // migration may rewrite `config.yaml` before it runs; a restored archive's
-    // plaintext config is migrated by the next command instead.
+    // code), `config migrate-secrets` is the explicit form of this rule,
+    // `restore` replaces the vault's files wholesale (S17), and `backup` is the
+    // read-only snapshot whose own policy reports a plaintext secret
+    // (`config_has_secrets`, design §5.9.1).
+    //
+    // The last two are integration-level decisions (branch int5): a migration
+    // writes entries and rewrites `config.yaml`, so running it first would (a)
+    // make a refused restore's promise — "no file was written" — false, and
+    // (b) mutate the very vault an operator is snapshotting and make the
+    // `config_has_secrets` refusal unreachable, because the plaintext value it
+    // names is migrated before `backup` ever reads the document. A restored or
+    // snapshotted plaintext config is migrated by the next command instead.
     let owns_migration = matches!(
         cli.command,
         Some(Command::Doctor { .. })
             | Some(Command::Restore { .. })
+            | Some(Command::Backup { .. })
             | Some(Command::Config {
                 command: ConfigCommand::MigrateSecrets { .. }
             })

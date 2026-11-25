@@ -530,11 +530,18 @@ fn a_backup_and_restore_round_trip_keeps_a_migrated_reference_consistent() {
         "the interrupted migration left no copy"
     );
 
-    // The default backup resumes the migration with its own startup hook and then
-    // archives: the sequence the S17 allow-list has to hold for.
+    // The default backup does not resume the migration (branch int5 exempts
+    // `backup`: it is a read-only snapshot, so it archives exactly the state it
+    // finds). The journal and the 0600 copy therefore still exist after it and
+    // the member rule is what keeps them out of the archive — the exclusion is
+    // exercised, not vacuous.
     let archive = fixture.root.join("default");
     let backup = fixture.run(&["backup", archive.to_str().expect("utf8")]);
     assert_eq!(backup.status.code(), Some(0), "{}", stderr_of(&backup));
+    assert!(
+        fixture.vault.join(JOURNAL).is_file() && fixture.vault.join(COPY).is_file(),
+        "a backup resumed the migration instead of snapshotting the vault"
+    );
     let archive = fixture.root.join("default.tar.gz");
     let members = archive_members(&archive);
     for denied in [JOURNAL, COPY, "config.yaml"] {
