@@ -69,6 +69,17 @@ readable by `config list` only through a name-based mask.
 
 ## Consequences
 
+- `access` reports a G2 target collision as `config_secret_conflict` and journal
+  evidence drift as `config_migration_conflict`; both exit 9. A G2 collision
+  never overwrites the target or `config.yaml`, but earlier journaled entries
+  may remain. Journal evidence drift is refused before migration writes.
+- `doctor` checks G2 targets using a promptless identity and a store read that
+  does not recover or migrate files. Different existing values produce a
+  `config_secrets` FAIL naming only the colliding keys; byte-identical targets
+  are not conflicts. A locked vault retains the pending warning and explains
+  that the check was deferred. Running only this check also skips unrelated
+  doctor checks that can write their own state.
+
 - **A multi-document `config.yaml` stops every command but `config get --file`.**
   Row 38 refuses the whole stream: `config list` prints nothing, the migration
   writes nothing, the Git/backup classifiers call the document secret-bearing and

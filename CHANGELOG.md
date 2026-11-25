@@ -85,8 +85,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `symvault access status` now reports the approval method the vault's value
   gate can use. It reports `none` when approval is off and no longer advertises
   `device_password` when the configured fallback forbids it.
+- `symvault access` distinguishes a config-secret target collision
+  (`config_secret_conflict`) from journal evidence drift (`config_migration_conflict`).
+  Both still exit 9. `symvault doctor` names colliding keys without showing values
+  or writing migration files. A locked vault reports that the check was deferred.
 
 ### Security
+- Linux `passphrase_tty` value approval now verifies each typed answer by
+  decrypting the selected vault's identity. An empty or incorrect answer denies
+  the request (`approval_denied`, exit 5), counts toward the limiter, and releases
+  no value.
 - The config-secret classifier is now an **allow-list**, and a YAML shape it
   does not positively understand is **opaque** and fails closed on every
   surface. Understood: mappings whose keys are plain or quoted string scalars

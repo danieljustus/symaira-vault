@@ -466,8 +466,8 @@ fn t_k8_migrate_secrets_command_migrates_explicitly() {
     assert!(!fixture.config_text().contains(API_KEY));
 }
 
-/// T-K8: an entry that already holds a different value stops the run with a
-/// conflict that names the key, and nothing is written or overwritten.
+/// T-K8: a different value stops G2 without overwriting the target or config.
+/// The journal and any earlier writes may remain.
 #[test]
 fn t_k8_a_different_existing_value_is_a_conflict() {
     let fixture = Fixture::with_plaintext_secrets("conflict");
@@ -493,6 +493,142 @@ fn t_k8_a_different_existing_value_is_a_conflict() {
         Some("p-other-value-9999".to_owned()),
         "an existing value is never overwritten"
     );
+}
+
+fn s11c_collision_fixture(label: &str, target_value: &str) -> Fixture {
+    let fixture = Fixture::with_plaintext_secrets(label);
+    write_field(
+        &fixture.vault,
+        &identity(&fixture.vault),
+        "_config/perplexity/api_key",
+        "credential",
+        target_value,
+    );
+    fixture
+}
+
+#[test]
+fn s11c_access_distinguishes_target_collision_from_journal_hash_drift() {
+    let other = "s11c-existing-target-value";
+    let fixture = s11c_collision_fixture("access-conflict", other);
+    let before = fixture.config_bytes();
+    let out = fixture.run(&["access", "status"]);
+    assert_eq!(out.status.code(), Some(9));
+    assert!(out.stderr.is_empty());
+    assert_no_values("access collision", &out);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["error"]["exit_code"], 9);
+    assert_eq!(json["error"]["code"], "config_secret_conflict");
+    assert!(!stdout_of(&out).contains(other));
+    assert_eq!(fixture.config_bytes(), before);
+    assert_eq!(
+        fixture
+            .entry_value("_config/perplexity/api_key", "credential")
+            .as_deref(),
+        Some(other)
+    );
+    assert_eq!(
+        fixture
+            .entry_value("_config/acme/token", "credential")
+            .as_deref(),
+        Some(ACME_TOKEN)
+    );
+    let journal = fixture.journal().expect("partially applied G2 recorded");
+    assert_eq!(journal["phase"], "journaled");
+    assert_eq!(journal["entries"][0]["key"], "mcp.acme.token");
+    assert_eq!(journal["entries"][0]["created"], true);
+
+    fixture.append_config("# change the journal-bound hash\n");
+    let changed = fixture.config_bytes();
+    let journal = fixture.journal_bytes();
+    let out = fixture.run(&["access", "status"]);
+    assert_eq!(out.status.code(), Some(9));
+    assert!(out.stderr.is_empty());
+    assert_no_values("access hash drift", &out);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["error"]["exit_code"], 9);
+    assert_eq!(json["error"]["code"], "config_migration_conflict");
+    assert!(!stdout_of(&out).contains(other));
+    assert_eq!(fixture.config_bytes(), changed);
+    assert_eq!(fixture.journal_bytes(), journal);
+}
+
+#[test]
+fn s11c_doctor_detects_target_collision_read_only_when_promptless() {
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).expect("vault directory") {
+            let entry = entry.expect("vault member");
+            let path = entry.path();
+            if entry.file_type().expect("file type").is_dir() {
+                files.push((path.clone(), None));
+                files.extend(snapshot(&path));
+            } else {
+                files.push((path.clone(), Some(fs::read(&path).expect("vault file"))));
+            }
+        }
+        files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    fn doctor_row(out: &Output, other: &str) -> serde_json::Value {
+        assert_no_values("doctor collision", out);
+        assert!(!stdout_of(out).contains(other));
+        assert!(!stderr_of(out).contains(other));
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor JSON");
+        let rows = json["results"].as_array().expect("doctor rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "config.secrets");
+        rows[0].clone()
+    }
+
+    let args = [
+        "doctor",
+        "--no-network",
+        "--only",
+        "config.secrets",
+        "--json",
+    ];
+    let other = "s11c-existing-target-value";
+    let fixture = s11c_collision_fixture("doctor-conflict", other);
+    for journaled in [false, true] {
+        if journaled {
+            assert_eq!(fixture.run(&["list"]).status.code(), Some(9));
+            assert_eq!(fixture.journal_phase().as_deref(), Some("journaled"));
+        }
+        let before = snapshot(&fixture.vault);
+        let out = fixture.run(&args);
+        let row = doctor_row(&out, other);
+        assert_eq!(row["status"], "fail", "{row}");
+        assert!(
+            snapshot(&fixture.vault) == before,
+            "doctor changed vault files"
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let message = row["message"].as_str().expect("diagnosis");
+        assert!(message.contains("config_secret_conflict"), "{message}");
+        assert!(message.contains("mcp.perplexity.api_key"), "{message}");
+        assert!(!message.contains("mcp.acme.token"), "{message}");
+
+        let out = fixture.run_locked(&args);
+        let row = doctor_row(&out, other);
+        assert_eq!(snapshot(&fixture.vault), before);
+        assert_eq!(row["status"], "warn", "{row}");
+        assert_eq!(out.status.code(), Some(0));
+        let message = row["message"].as_str().expect("diagnosis");
+        assert!(message.contains("vault locked"), "{message}");
+        assert!(!message.contains("config_secret_conflict"), "{message}");
+    }
+
+    let identical = s11c_collision_fixture("doctor-identical", API_KEY);
+    let before = snapshot(&identical.vault);
+    let out = identical.run(&args);
+    let row = doctor_row(&out, other);
+    assert_eq!(row["status"], "warn", "{row}");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(snapshot(&identical.vault), before);
 }
 
 /// T-K8: injected G3 and G4 failures roll back — the plaintext document is

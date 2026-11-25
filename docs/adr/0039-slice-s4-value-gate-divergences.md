@@ -37,6 +37,12 @@ because the first version of it said less (review-s4-int M3).
 
 ## Consequences
 
+- On Linux, `passphrase_tty` freshly authenticates the typed answer by
+  decrypting the selected vault's `identity.age`. A cached unlock or a nonempty
+  answer is not proof; an empty or incorrect answer yields `approval_denied`
+  (exit 5), charges the limiter, and writes the requested/denied audit rows
+  without a grant or release. The `access` prompt stays on `/dev/tty`, not stderr.
+
 - `status` and `doctor` can now say `off (unauthenticated)`: before slice HK4
   seals the gate state with a gate MAC (§4.3), an explicit `off` is honoured but
   reported as unauthenticated, and a *failed* seal resolves back to `required`.

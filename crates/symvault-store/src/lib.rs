@@ -764,6 +764,14 @@ impl Store {
         Ok(store)
     }
 
+    /// Opens an existing vault for inspection without recovery or migration.
+    ///
+    /// Use only non-mutating operations on this handle; it observes files as
+    /// they are and does not recover any pending re-encryption journal.
+    pub fn open_for_inspection(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_root_acquisition(root, |_: &Path| {}, false)
+    }
+
     /// Opens a vault the way Go's package-level `List`, `WriteEntry` and
     /// `VerifyManifestIntegrity` use it: they never read `identity.age`, and a
     /// missing `config.yaml` means default settings (`loadVaultConfig` maps
