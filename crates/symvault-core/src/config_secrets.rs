@@ -1,0 +1,1570 @@
+#![deny(unsafe_code)]
+
+//! Config-secret migration contracts (design §5.9.2, §5.9.2a; slice S18).
+//!
+//! A `symvault://` reference is what `config.yaml` keeps after the automatic
+//! migration; the value itself lives in a vault entry under the reserved
+//! `_config/` prefix. This module holds the parts of that contract that must be
+//! identical on every surface and testable without a vault:
+//!
+//! - the reference form `symvault://_config/<provider>/<leaf>#credential` and
+//!   the reserved entry prefix the user-facing writers refuse;
+//! - the key classifier's application to a whole document
+//!   ([`plaintext_candidates`]), which names the keys but never returns them
+//!   unless the caller asked for the value-bearing [`Candidate`];
+//! - the journal document ([`Journal`]) and the pure resume decision
+//!   ([`decide`]) of §5.9.2a, so the state machine is pinned by table tests
+//!   rather than by filesystem probes;
+//! - the atomic-rewrite helper that turns each migrated value into its
+//!   reference.
+//!
+//! Nothing here reads a vault, prompts, decrypts or prints a value. The
+//! execution of G0–G7 lives in the CLI (`config_secret_migration`), which owns
+//! the store, the write lock and the identity.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use zeroize::Zeroizing;
+
+/// The scheme of a config reference value.
+pub const REFERENCE_PREFIX: &str = "symvault://";
+/// The reserved entry prefix: user writers (`set`, `create`) refuse it.
+pub const RESERVED_ENTRY_PREFIX: &str = "_config/";
+/// The field a migrated config value is stored in (design §5.9.2).
+pub const CREDENTIAL_FIELD: &str = "credential";
+/// The journal file name inside the vault.
+pub const JOURNAL_FILE: &str = ".config-secret-migration.json";
+/// The plaintext copy kept next to the rewritten config until G6.
+pub const PRE_MIGRATION_FILE: &str = "config.yaml.pre-migration";
+/// The config file name inside the vault directory.
+pub const CONFIG_FILE: &str = "config.yaml";
+/// Schema of the journal document.
+pub const JOURNAL_SCHEMA: u32 = 1;
+/// Deepest provider path the entry form addresses (`_config/a/b/c/<leaf>`).
+const MAX_PROVIDER_SEGMENTS: usize = 3;
+/// Longest entry-path segment the generator writes.
+const MAX_SEGMENT_LEN: usize = 64;
+
+/// The reason code for a config reference that resolves to nothing.
+pub const REFERENCE_UNRESOLVED: &str = "config_reference_unresolved";
+/// The reason code for an entry that already holds a different value.
+pub const SECRET_CONFLICT: &str = "config_secret_conflict";
+/// The reason code for a config that is neither the old nor the new document.
+pub const MIGRATION_CONFLICT: &str = "config_migration_conflict";
+/// The reason code for a `config_rewritten` journal without a rollback copy.
+pub const ROLLBACK_UNAVAILABLE: &str = "config_secret_rollback_unavailable";
+
+/// A parsed `symvault://_config/<provider>/<leaf>#<field>` reference.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ConfigSecretRef {
+    /// Entry path below `_config/` (for example `_config/perplexity/api_key`).
+    pub path: String,
+    /// Field inside that entry (`credential`).
+    pub field: String,
+}
+
+/// Why a value is not a usable reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigSecretRefError {
+    /// The value does not carry the `symvault://` scheme.
+    NotAReference,
+    /// The path is empty, has an empty component or leaves `_config/`.
+    InvalidPath(String),
+    /// The `#field` part is missing or empty.
+    MissingField,
+}
+
+impl fmt::Display for ConfigSecretRefError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAReference => write!(f, "not a symvault:// reference"),
+            Self::InvalidPath(path) => write!(f, "invalid config reference path: {path}"),
+            Self::MissingField => write!(f, "config reference has no #field component"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigSecretRefError {}
+
+impl ConfigSecretRef {
+    /// Parses a reference value.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigSecretRefError`] for a value without the scheme, an empty or
+    /// escaping path, or a missing field.
+    pub fn parse(value: &str) -> Result<Self, ConfigSecretRefError> {
+        let rest = value
+            .strip_prefix(REFERENCE_PREFIX)
+            .ok_or(ConfigSecretRefError::NotAReference)?;
+        let (path, field) = rest
+            .split_once('#')
+            .ok_or(ConfigSecretRefError::MissingField)?;
+        if field.is_empty() || field.contains(['#', '/']) {
+            return Err(ConfigSecretRefError::MissingField);
+        }
+        if !path.starts_with(RESERVED_ENTRY_PREFIX)
+            || path
+                .split('/')
+                .any(|component| component.is_empty() || component == "." || component == "..")
+            || path.chars().any(|character| u32::from(character) < 0x20)
+        {
+            return Err(ConfigSecretRefError::InvalidPath(path.to_owned()));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            field: field.to_owned(),
+        })
+    }
+
+    /// Renders the reference in its canonical form.
+    #[must_use]
+    pub fn to_reference(&self) -> String {
+        format!("{REFERENCE_PREFIX}{}#{}", self.path, self.field)
+    }
+}
+
+impl fmt::Display for ConfigSecretRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_reference())
+    }
+}
+
+/// Whether a config value is a `symvault://` reference.
+///
+/// Only the scheme is checked here: a malformed reference must still be
+/// recognised as "not a plaintext secret" so the migration never overwrites it
+/// with a new value, and the resolver refuses it as `config_reference_unresolved`.
+#[must_use]
+pub fn is_reference(value: &str) -> bool {
+    value.starts_with(REFERENCE_PREFIX)
+}
+
+/// Whether an entry path belongs to the reserved `_config/` namespace.
+#[must_use]
+pub fn is_reserved_entry_path(path: &str) -> bool {
+    path.replace('\\', "/").starts_with(RESERVED_ENTRY_PREFIX)
+}
+
+/// One config leaf that must move into the vault.
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    /// Dotted config key (`mcp.perplexity.api_key`).
+    pub key: String,
+    /// Target entry path (`_config/perplexity/api_key`).
+    pub path: String,
+    /// Target field (`credential`).
+    pub field: &'static str,
+    /// The plaintext value, wiped on drop.
+    pub value: Zeroizing<String>,
+}
+
+impl Candidate {
+    /// The reference that replaces the plaintext value.
+    #[must_use]
+    pub fn reference(&self) -> String {
+        ConfigSecretRef {
+            path: self.path.clone(),
+            field: self.field.to_owned(),
+        }
+        .to_reference()
+    }
+}
+
+/// Sanitises one path segment: entry paths may carry any byte above 0x1f, but a
+/// generated name must stay stable, readable and free of `/`, `.` and `#`.
+fn segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SEGMENT_LEN));
+    for character in raw.chars() {
+        let safe = character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.');
+        out.push(if safe { character } else { '_' });
+        if out.len() >= MAX_SEGMENT_LEN {
+            break;
+        }
+    }
+    if out.is_empty() || out == "." || out == ".." {
+        out.push('_');
+    }
+    out
+}
+
+/// The entry path of one config key: `_config/<provider>/<leaf>`.
+///
+/// The provider is the dotted path without the leaf and without a leading
+/// `mcp.`, so `mcp.perplexity.api_key` becomes `_config/perplexity/api_key` and
+/// a top-level `token` becomes `_config/token`. A deeper provider keeps its last
+/// three segments.
+#[must_use]
+pub fn entry_path_for(key: &str) -> String {
+    let mut parts: Vec<&str> = key.split('.').filter(|part| !part.is_empty()).collect();
+    let leaf = parts.pop().unwrap_or_default();
+    if parts.first() == Some(&"mcp") {
+        parts.remove(0);
+    }
+    let mut path = String::from(RESERVED_ENTRY_PREFIX);
+    let keep = parts.len().saturating_sub(MAX_PROVIDER_SEGMENTS);
+    for part in parts.iter().skip(keep) {
+        path.push_str(&segment(part));
+        path.push('/');
+    }
+    path.push_str(&segment(leaf));
+    path
+}
+
+/// One scalar leaf the classifier found under a secret-bearing name.
+#[derive(Clone, Debug)]
+pub struct SecretLeaf {
+    /// Dotted path of the leaf. A sequence element carries its index
+    /// (`mcp.providers.0.api_key`), which `yaml_edit` (and therefore every
+    /// rewriter) addresses the same way.
+    pub key: String,
+    /// The entry path the migration would use for this leaf.
+    pub path: String,
+    /// What the leaf holds.
+    pub kind: LeafKind,
+    /// The scalar text, wiped on drop; `None` for a non-string scalar.
+    pub value: Option<Zeroizing<String>>,
+}
+
+/// What a secret-bearing leaf holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafKind {
+    /// A non-empty plaintext string that is not a `symvault://` reference: the
+    /// one kind the migration moves into the vault.
+    Plaintext,
+    /// Any other scalar (number, bool, timestamp) under a secret-bearing name.
+    /// The migration does not move it — only a string can hold a reference —
+    /// but `config list` must still not print it.
+    OtherScalar,
+    /// A `symvault://` reference: structure, not a value.
+    Reference,
+    /// An empty string or a null.
+    Blank,
+}
+
+impl LeafKind {
+    /// Whether printing this leaf would disclose a value.
+    #[must_use]
+    pub const fn discloses_a_value(self) -> bool {
+        matches!(self, Self::Plaintext | Self::OtherScalar)
+    }
+}
+
+fn leaf_of(key: &str, value: Option<String>, kind: LeafKind) -> SecretLeaf {
+    SecretLeaf {
+        path: entry_path_for(key),
+        key: key.to_owned(),
+        kind,
+        value: value.map(Zeroizing::new),
+    }
+}
+
+fn scalar_leaf(key: &str, value: &serde_yaml_ng::Value) -> SecretLeaf {
+    match value {
+        serde_yaml_ng::Value::String(text) if is_reference(text) => {
+            leaf_of(key, None, LeafKind::Reference)
+        }
+        serde_yaml_ng::Value::String(text) if text.is_empty() => {
+            leaf_of(key, None, LeafKind::Blank)
+        }
+        serde_yaml_ng::Value::String(text) => leaf_of(key, Some(text.clone()), LeafKind::Plaintext),
+        serde_yaml_ng::Value::Null => leaf_of(key, None, LeafKind::Blank),
+        // No text is kept for a non-string scalar: nothing consumes it, and
+        // the masker only needs to know that the leaf discloses a value.
+        _ => leaf_of(key, None, LeafKind::OtherScalar),
+    }
+}
+
+/// Every secret-bearing leaf of a config document, in document order.
+///
+/// One traversal for every consumer (review S18-C3): the migration's candidate
+/// set, `config list`'s mask and the backup classifier all walk the same tree,
+/// so a value cannot be visible to one and invisible to another. It descends
+/// mappings and sequences alike:
+///
+/// - a scalar under a secret-bearing name is a leaf;
+/// - a sequence under a secret-bearing name is a list of *values*, so each
+///   scalar element is a leaf (`api_keys: [a, b]` ⇒ `api_keys.0`, `api_keys.1`);
+/// - a mapping is descended and its own names decide
+///   (`mcp.perplexity.api_key`, and `providers: [{api_key: …}]` ⇒
+///   `providers.0.api_key`).
+///
+/// # Errors
+///
+/// A document that is not UTF-8 or does not parse yields the cause; the caller
+/// refuses rather than acting on a document it cannot read completely.
+pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
+    use serde_yaml_ng::Value;
+
+    fn walk_mapping(mapping: &serde_yaml_ng::Mapping, prefix: &str, out: &mut Vec<SecretLeaf>) {
+        for (key, child) in mapping {
+            let Some(name) = key.as_str() else {
+                continue;
+            };
+            let dotted = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            let secret = crate::config::leaf_is_secret_bearing(name);
+            match child {
+                Value::Mapping(_) => walk_mapping(
+                    child.as_mapping().expect("just matched a mapping"),
+                    &dotted,
+                    out,
+                ),
+                Value::Sequence(sequence) => walk_sequence(sequence, &dotted, secret, out),
+                scalar => {
+                    if secret {
+                        out.push(scalar_leaf(&dotted, scalar));
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_sequence(sequence: &[Value], prefix: &str, secret: bool, out: &mut Vec<SecretLeaf>) {
+        for (index, item) in sequence.iter().enumerate() {
+            let dotted = format!("{prefix}.{index}");
+            match item {
+                Value::Mapping(_) => walk_mapping(
+                    item.as_mapping().expect("just matched a mapping"),
+                    &dotted,
+                    out,
+                ),
+                Value::Sequence(nested) => walk_sequence(nested, &dotted, secret, out),
+                scalar => {
+                    // Only a sequence the *key* made secret is a list of
+                    // values; a list of base URLs stays printable.
+                    if secret {
+                        out.push(scalar_leaf(&dotted, scalar));
+                    }
+                }
+            }
+        }
+    }
+
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    let document: Value = serde_yaml_ng::from_str(source)
+        .map_err(|error| format!("the document does not parse: {error}"))?;
+    let mut out = Vec::new();
+    if let Value::Mapping(mapping) = &document {
+        walk_mapping(mapping, "", &mut out);
+    }
+    Ok(out)
+}
+
+/// Every plaintext secret-bearing leaf that still has to move into the vault.
+///
+/// A leaf is a candidate when [`crate::config::leaf_is_secret_bearing`] matches
+/// its name and its value is a non-empty string that is not already a
+/// `symvault://` reference.
+///
+/// # Errors
+///
+/// As [`secret_leaves`].
+pub fn plaintext_candidates(bytes: &[u8]) -> Result<Vec<Candidate>, String> {
+    Ok(secret_leaves(bytes)?
+        .into_iter()
+        .filter(|leaf| leaf.kind == LeafKind::Plaintext)
+        .map(|leaf| Candidate {
+            key: leaf.key,
+            path: leaf.path,
+            field: CREDENTIAL_FIELD,
+            value: leaf.value.unwrap_or_else(|| Zeroizing::new(String::new())),
+        })
+        .collect())
+}
+
+/// The dotted keys the masker must replace, without values.
+///
+/// # Errors
+///
+/// As [`secret_leaves`].
+pub fn disclosing_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
+    Ok(secret_leaves(bytes)?
+        .into_iter()
+        .filter(|leaf| leaf.kind.discloses_a_value())
+        .map(|leaf| leaf.key)
+        .collect())
+}
+
+/// The dotted keys of every plaintext secret-bearing leaf, without values.
+///
+/// # Errors
+///
+/// As [`plaintext_candidates`].
+pub fn plaintext_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
+    Ok(plaintext_candidates(bytes)?
+        .into_iter()
+        .map(|candidate| candidate.key)
+        .collect())
+}
+
+/// Rewrites a config document so every named key holds `replacement`.
+///
+/// The edit is positional: every byte outside the replaced scalars stays as it
+/// was, so comments, key order and unrelated values survive. The caller
+/// canonicalises indentation afterwards, exactly as `config set` does.
+///
+/// # Errors
+///
+/// A document that does not parse or a key the editor cannot address.
+pub fn rewrite_values(bytes: &[u8], replacements: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    use yaml_edit::path::YamlPath;
+
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(source)
+        .map_err(|error| format!("the document cannot be edited: {error}"))?;
+    let document = file
+        .documents()
+        .next()
+        .ok_or_else(|| "the document holds no YAML document".to_owned())?;
+    for (key, value) in replacements {
+        document
+            .try_set_path(key, value)
+            .map_err(|error| format!("the key {key:?} cannot be rewritten: {error}"))?;
+    }
+    Ok(document.to_string().into_bytes())
+}
+
+/// The migration phases of §5.9.2a.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// G1 journaled; entries may be partially created.
+    Journaled,
+    /// G2 finished: every entry exists, the config is still plaintext.
+    EntriesCreated,
+    /// G3 finished: references only, the plaintext copy exists.
+    ConfigRewritten,
+    /// G4/G5 finished: verified, cleanup pending.
+    Verified,
+    /// Cleanup finished.
+    Complete,
+    /// G7 restored the config and deleted the journaled entries.
+    RolledBack,
+}
+
+impl Phase {
+    /// Stable journal spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Journaled => "journaled",
+            Self::EntriesCreated => "entries_created",
+            Self::ConfigRewritten => "config_rewritten",
+            Self::Verified => "verified",
+            Self::Complete => "complete",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+
+    /// Parses the journal spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "journaled" => Self::Journaled,
+            "entries_created" => Self::EntriesCreated,
+            "config_rewritten" => Self::ConfigRewritten,
+            "verified" => Self::Verified,
+            "complete" => Self::Complete,
+            "rolled_back" => Self::RolledBack,
+            _ => return None,
+        })
+    }
+
+    /// Whether the journal at this phase is finished (rule 1b of §5.9.2).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::RolledBack)
+    }
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One migrated key as the journal records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalEntry {
+    /// Dotted config key.
+    pub key: String,
+    /// Entry path the migration wrote or is about to write.
+    pub path: String,
+    /// Field inside that entry.
+    pub field: String,
+    /// Whether this run (or an earlier one) completed the write. `false` means
+    /// the path was recorded before its write and the entry must be treated as
+    /// possibly absent.
+    pub created: bool,
+    /// Whether the entry already existed with the byte-identical value before
+    /// this migration (G2 "skip when present and byte-identical").
+    ///
+    /// A pre-existing entry is not the migration's to delete: G7 removes only
+    /// the entries this migration owns.
+    #[serde(default)]
+    pub preexisting: bool,
+}
+
+/// The `.config-secret-migration.json` document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Journal {
+    /// Document schema.
+    pub schema: u32,
+    /// Current phase.
+    pub phase: Phase,
+    /// `sha256` of `config.yaml` before G3.
+    pub old_hash: String,
+    /// `sha256` of the rewritten `config.yaml`, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_hash: Option<String>,
+    /// Which file holds the plaintext: `config.yaml` before G3,
+    /// `config.yaml.pre-migration` after it.
+    pub plaintext_source: String,
+    /// Every key the journal owns.
+    #[serde(default)]
+    pub entries: Vec<JournalEntry>,
+}
+
+/// Which plaintext file the journal points at.
+pub const SOURCE_CONFIG: &str = CONFIG_FILE;
+/// The only other file the journal may name as its plaintext source.
+pub const SOURCE_PRE_MIGRATION: &str = PRE_MIGRATION_FILE;
+
+/// The length of a `sha256` in lowercase hex.
+const HASH_LEN: usize = 64;
+
+/// Whether `value` is a lowercase-hex `sha256` digest.
+#[must_use]
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == HASH_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+impl Journal {
+    /// A fresh `journaled` journal (G1).
+    #[must_use]
+    pub fn journaled(old_hash: String) -> Self {
+        Self {
+            schema: JOURNAL_SCHEMA,
+            phase: Phase::Journaled,
+            old_hash,
+            new_hash: None,
+            plaintext_source: SOURCE_CONFIG.to_owned(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Parses the journal document and validates it.
+    ///
+    /// The journal is on-disk state that an attacker may be able to write (a
+    /// restored archive, a compromised vault directory), and every field of it
+    /// drives a filesystem or store mutation. [`Self::validate`] therefore runs
+    /// here, so no caller can use an unvalidated journal.
+    ///
+    /// # Errors
+    ///
+    /// A malformed document, an unknown schema or phase, or any semantic
+    /// violation [`Self::validate`] names.
+    pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
+        let journal: Self = serde_json::from_slice(bytes)
+            .map_err(|error| format!("the journal does not parse: {error}"))?;
+        if journal.schema != JOURNAL_SCHEMA {
+            return Err(format!(
+                "unsupported journal schema {} (expected {JOURNAL_SCHEMA})",
+                journal.schema
+            ));
+        }
+        journal.validate()?;
+        Ok(journal)
+    }
+
+    /// The semantic contract of a journal: what a reader may believe.
+    ///
+    /// The journal is untrusted input (review S18-C1). Shape checks alone let a
+    /// forged journal name files outside the vault as plaintext input and
+    /// arbitrary entries for deletion, so every value that reaches a read, a
+    /// write or a delete is constrained here:
+    ///
+    /// - `plaintext_source` is one of the two fixed in-vault names
+    ///   (`config.yaml`, `config.yaml.pre-migration`) — never a path fragment,
+    ///   so `vault.join(source)` cannot leave the vault;
+    /// - both hashes are lowercase hex `sha256` digests;
+    /// - the phase, the source and `new_hash` agree: the copy becomes the
+    ///   source only once G3 has recorded the rewritten document's hash, and the
+    ///   phases after the rename must name both;
+    /// - every entry path is *derived* from its key (`path ==
+    ///   entry_path_for(key)`), stays inside the reserved `_config/` namespace
+    ///   and is neither absolute nor traversing;
+    /// - every field is `credential`, keys and paths are unique, and a
+    ///   `preexisting` entry is necessarily `created`.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the field and the reason; the caller fails closed.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != JOURNAL_SCHEMA {
+            return Err(format!(
+                "unsupported journal schema {} (expected {JOURNAL_SCHEMA})",
+                self.schema
+            ));
+        }
+        if !is_sha256_hex(&self.old_hash) {
+            return Err(format!(
+                "the journal's old_hash is not a sha256 digest: {:?}",
+                self.old_hash
+            ));
+        }
+        if let Some(new_hash) = self.new_hash.as_deref()
+            && !is_sha256_hex(new_hash)
+        {
+            return Err(format!(
+                "the journal's new_hash is not a sha256 digest: {new_hash:?}"
+            ));
+        }
+        let source_ok = match self.phase {
+            Phase::Journaled | Phase::RolledBack => self.plaintext_source == SOURCE_CONFIG,
+            // G3 records the copy and the new hash *before* it flips the phase
+            // (ADR 0047 row 18), so both sources are legal here.
+            Phase::EntriesCreated => {
+                self.plaintext_source == SOURCE_CONFIG
+                    || self.plaintext_source == SOURCE_PRE_MIGRATION
+            }
+            Phase::ConfigRewritten | Phase::Verified | Phase::Complete => {
+                self.plaintext_source == SOURCE_PRE_MIGRATION
+            }
+        };
+        if !source_ok {
+            return Err(format!(
+                "the journal names {:?} as plaintext_source, which phase {} does not allow",
+                self.plaintext_source, self.phase
+            ));
+        }
+        match self.phase {
+            Phase::ConfigRewritten | Phase::Verified | Phase::Complete => {
+                if self.new_hash.is_none() {
+                    return Err(format!(
+                        "the journal has phase {} without new_hash",
+                        self.phase
+                    ));
+                }
+                if self.entries.is_empty() {
+                    return Err(format!(
+                        "the journal has phase {} without entries",
+                        self.phase
+                    ));
+                }
+            }
+            Phase::Journaled => {}
+            Phase::EntriesCreated | Phase::RolledBack => {
+                if self.entries.is_empty() {
+                    return Err(format!(
+                        "the journal has phase {} without entries",
+                        self.phase
+                    ));
+                }
+            }
+        }
+        for entry in &self.entries {
+            check_journal_key(&entry.key)?;
+            if entry.field != CREDENTIAL_FIELD {
+                return Err(format!(
+                    "the journal names field {:?} for {}; only {CREDENTIAL_FIELD:?} is a config secret",
+                    entry.field, entry.key
+                ));
+            }
+            let expected = entry_path_for(&entry.key);
+            if entry.path != expected {
+                return Err(format!(
+                    "the journal names {:?} for {}; a config secret lives at {expected:?}",
+                    entry.path, entry.key
+                ));
+            }
+            if entry.preexisting && !entry.created {
+                return Err(format!(
+                    "the journal calls {} preexisting without recording its write",
+                    entry.path
+                ));
+            }
+        }
+        for (index, entry) in self.entries.iter().enumerate() {
+            if self.entries[..index]
+                .iter()
+                .any(|other| other.key == entry.key)
+            {
+                return Err(format!("the journal names {} twice", entry.key));
+            }
+            if self.entries[..index]
+                .iter()
+                .any(|other| other.path == entry.path)
+            {
+                return Err(format!(
+                    "the journal names the entry {} twice ({} and {})",
+                    entry.path,
+                    self.entries[..index]
+                        .iter()
+                        .find(|other| other.path == entry.path)
+                        .map_or("", |other| other.key.as_str()),
+                    entry.key
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Renders the journal document.
+    ///
+    /// # Errors
+    ///
+    /// A serialisation failure (not reachable for this document shape).
+    pub fn to_json(&self) -> Result<String, String> {
+        let mut rendered = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
+        rendered.push('\n');
+        Ok(rendered)
+    }
+
+    /// The journaled entry for one key.
+    #[must_use]
+    pub fn entry_for(&self, key: &str) -> Option<&JournalEntry> {
+        self.entries.iter().find(|entry| entry.key == key)
+    }
+
+    /// Every reference the journal promises, as `(key, path, field)`.
+    #[must_use]
+    pub fn references(&self) -> Vec<(String, String, String)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.key.clone(), entry.path.clone(), entry.field.clone()))
+            .collect()
+    }
+
+    /// The hashes a resume accepts for `config.yaml`.
+    #[must_use]
+    pub fn known_hashes(&self) -> Vec<&str> {
+        let mut hashes = vec![self.old_hash.as_str()];
+        if let Some(new_hash) = self.new_hash.as_deref() {
+            hashes.push(new_hash);
+        }
+        hashes
+    }
+}
+
+/// What a startup must do, decided from disk state alone (§5.9.2a).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// No journal, no plaintext secret: nothing to do.
+    Idle,
+    /// No journal, plaintext secret: start G0.
+    Start,
+    /// `journaled`: re-run G2 from `plaintext_source`, then G3–G6.
+    ResumeFromG2,
+    /// `entries_created`: G3–G6.
+    ResumeFromG3,
+    /// `config_rewritten` with the rollback copy present: G4–G6, rollback on
+    /// failure.
+    ResumeFromG4,
+    /// `config_rewritten` without the copy: G4, and a failure is a conflict.
+    ResumeFromG4NoRollback,
+    /// `verified`: the pre-push scan and one resolve, then G6.
+    ResumeFromG6,
+    /// A terminal journal whose evidence matched: remove it and re-evaluate.
+    RemoveTerminalJournal,
+    /// A state the migration must not touch.
+    Conflict(Conflict),
+}
+
+/// The conflicts of §5.9.2a, each with its own reason code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conflict {
+    /// `sha256(config.yaml)` matches neither journaled hash.
+    ConfigEdited,
+    /// A terminal `complete` journal whose references or document no longer
+    /// hold up.
+    TerminalEvidenceMismatch,
+    /// A terminal `rolled_back` journal whose config is not the old document.
+    RolledBackEvidenceMismatch,
+    /// `config_rewritten` and no rollback copy: the failure cannot be undone.
+    RollbackUnavailable,
+}
+
+impl Conflict {
+    /// The reason code reported to the user.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::ConfigEdited
+            | Self::TerminalEvidenceMismatch
+            | Self::RolledBackEvidenceMismatch => MIGRATION_CONFLICT,
+            Self::RollbackUnavailable => ROLLBACK_UNAVAILABLE,
+        }
+    }
+}
+
+/// The inputs of [`decide`]: what the startup found on disk.
+#[derive(Clone, Copy, Debug)]
+pub struct State<'a> {
+    /// The journal, when one exists.
+    pub journal: Option<&'a Journal>,
+    /// `sha256` of `config.yaml`, or `None` when the file is absent.
+    pub config_hash: Option<&'a str>,
+    /// Whether `config.yaml` holds a plaintext secret-bearing value.
+    pub plaintext_present: bool,
+    /// Whether `config.yaml.pre-migration` exists.
+    pub pre_migration_present: bool,
+    /// Whether a terminal `complete` journal's references still resolve (the
+    /// caller evaluated them; unused for every other phase).
+    pub terminal_evidence_ok: bool,
+}
+
+/// The pure resume decision of §5.9.2a.
+#[must_use]
+pub fn decide(state: State<'_>) -> Decision {
+    let Some(journal) = state.journal else {
+        return if state.plaintext_present {
+            Decision::Start
+        } else {
+            Decision::Idle
+        };
+    };
+    if journal.phase == Phase::RolledBack {
+        // Rule 1b: the rollback is only believed when the config is the old
+        // document again; otherwise the journal is evidence of a conflict.
+        return if state.config_hash == Some(journal.old_hash.as_str()) {
+            Decision::RemoveTerminalJournal
+        } else {
+            Decision::Conflict(Conflict::RolledBackEvidenceMismatch)
+        };
+    }
+    if journal.phase == Phase::Complete {
+        return if state.terminal_evidence_ok {
+            Decision::RemoveTerminalJournal
+        } else {
+            Decision::Conflict(Conflict::TerminalEvidenceMismatch)
+        };
+    }
+    // Every non-terminal phase accepts the old or the new document. A config
+    // that is neither was edited by someone else while the journal was open.
+    if !state
+        .config_hash
+        .is_some_and(|hash| journal.known_hashes().contains(&hash))
+    {
+        return Decision::Conflict(Conflict::ConfigEdited);
+    }
+    match journal.phase {
+        Phase::Journaled => Decision::ResumeFromG2,
+        Phase::EntriesCreated => Decision::ResumeFromG3,
+        Phase::ConfigRewritten => {
+            if state.pre_migration_present {
+                Decision::ResumeFromG4
+            } else {
+                Decision::ResumeFromG4NoRollback
+            }
+        }
+        Phase::Verified => Decision::ResumeFromG6,
+        Phase::Complete | Phase::RolledBack => unreachable!("terminal phases returned above"),
+    }
+}
+
+/// `sha256` of a document, lowercase hex.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// The reference form of one journaled entry.
+#[must_use]
+pub fn reference_for(path: &str, field: &str) -> String {
+    ConfigSecretRef {
+        path: path.to_owned(),
+        field: field.to_owned(),
+    }
+    .to_reference()
+}
+
+/// Whether `config.yaml` carries any plaintext secret-bearing value.
+#[must_use]
+pub fn has_plaintext_secret(bytes: &[u8]) -> bool {
+    plaintext_candidates(bytes).is_ok_and(|candidates| !candidates.is_empty())
+}
+
+/// Whether one journaled key is a well-formed dotted config key.
+fn check_journal_key(key: &str) -> Result<(), String> {
+    let well_formed = !key.is_empty()
+        && !key.starts_with('.')
+        && !key.ends_with('.')
+        && !key.contains("..")
+        && !key.contains('/')
+        && !key.chars().any(|character| u32::from(character) < 0x20);
+    if !well_formed {
+        return Err(format!(
+            "the journal names {key:?}, which is not a config key"
+        ));
+    }
+    Ok(())
+}
+
+/// Reads one dotted path out of a config document.
+///
+/// A numeric segment addresses a sequence element when the value there is a
+/// sequence, exactly as the masker and the rewriter address it; otherwise it is
+/// a mapping key. This is the read half of the one shared traversal, so a
+/// sequence-nested secret that the migration rewrote is also the one the
+/// verification reads back.
+#[must_use]
+pub fn lookup_dotted<'a>(
+    value: &'a serde_yaml_ng::Value,
+    key: &str,
+) -> Option<&'a serde_yaml_ng::Value> {
+    let mut current = value;
+    for part in key.split('.') {
+        current = match current {
+            serde_yaml_ng::Value::Sequence(sequence) => {
+                sequence.get(part.parse::<usize>().ok()?)?
+            }
+            other => other.get(part)?,
+        };
+    }
+    Some(current)
+}
+
+/// Whether the journal actually describes the document in front of it.
+///
+/// `decide` compares hashes; this is the second half of the binding and the
+/// reason a forged journal cannot name entries the config does not own: every
+/// journaled key must be present in the document, and a key that already holds
+/// a reference must hold *this* entry's reference. A journal that names a file
+/// outside the vault, or an entry no config key maps to, never reaches a read,
+/// a write or a delete.
+///
+/// # Errors
+///
+/// The first journaled key the document does not carry, does not hold as a
+/// scalar, or holds as a different reference.
+pub fn check_journal_binding(journal: &Journal, config: &[u8]) -> Result<(), String> {
+    let source =
+        std::str::from_utf8(config).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    let document: serde_yaml_ng::Value = serde_yaml_ng::from_str(source)
+        .map_err(|error| format!("the document does not parse: {error}"))?;
+    for entry in &journal.entries {
+        let Some(value) = lookup_dotted(&document, &entry.key) else {
+            return Err(format!(
+                "the journal names {} which {CONFIG_FILE} does not hold",
+                entry.key
+            ));
+        };
+        match value {
+            serde_yaml_ng::Value::String(text) => {
+                let is_plaintext = !is_reference(text);
+                if !is_plaintext && *text != reference_for(&entry.path, &entry.field) {
+                    return Err(format!(
+                        "the journal names {} for {}, but {CONFIG_FILE} holds a different reference",
+                        entry.path, entry.key
+                    ));
+                }
+            }
+            serde_yaml_ng::Value::Number(_) | serde_yaml_ng::Value::Bool(_) => {}
+            _ => {
+                return Err(format!(
+                    "the journal names {} which {CONFIG_FILE} does not hold as a scalar",
+                    entry.key
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_roundtrips() {
+        let reference = "symvault://_config/perplexity/api_key#credential";
+        let parsed = ConfigSecretRef::parse(reference).expect("valid reference");
+        assert_eq!(parsed.path, "_config/perplexity/api_key");
+        assert_eq!(parsed.field, "credential");
+        assert_eq!(parsed.to_reference(), reference);
+    }
+
+    #[test]
+    fn reference_rejects_foreign_and_escaping_forms() {
+        for value in [
+            "plain-value",
+            "op://vault/item/field",
+            "symvault://",
+            "symvault://mcp/x#f",
+            "symvault://_config//x#f",
+            "symvault://_config/../x#f",
+            "symvault://_config/x",
+            "symvault://_config/x#",
+        ] {
+            assert!(
+                ConfigSecretRef::parse(value).is_err(),
+                "{value} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_paths_follow_the_documented_form() {
+        assert_eq!(
+            entry_path_for("mcp.perplexity.api_key"),
+            "_config/perplexity/api_key"
+        );
+        assert_eq!(entry_path_for("mcp.openai.token"), "_config/openai/token");
+        assert_eq!(entry_path_for("token"), "_config/token");
+        assert_eq!(entry_path_for("a.b.c.d.api_key"), "_config/b/c/d/api_key");
+        assert!(is_reserved_entry_path(&entry_path_for("mcp.x.api_key")));
+        assert!(!is_reserved_entry_path("mcp/x"));
+    }
+
+    #[test]
+    fn candidates_name_keys_and_keep_values_zeroized() {
+        let document = b"security:\n  value_approval: off\nmcp:\n  perplexity:\n    api_key: p-live-key\n    base_url: https://example.invalid\n    rate_limit_per_min: 30\n  tokens_ttl: 10m\nvault:\n  authMethod: passphrase\n";
+        let candidates = plaintext_candidates(document).expect("parses");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].key, "mcp.perplexity.api_key");
+        assert_eq!(candidates[0].path, "_config/perplexity/api_key");
+        assert_eq!(candidates[0].field, CREDENTIAL_FIELD);
+        assert_eq!(
+            candidates[0].reference(),
+            "symvault://_config/perplexity/api_key#credential"
+        );
+    }
+
+    #[test]
+    fn a_reference_is_not_plaintext() {
+        let document =
+            b"mcp:\n  openai:\n    api_key: symvault://_config/openai/api_key#credential\n";
+        assert!(!has_plaintext_secret(document));
+        assert!(plaintext_candidates(document).expect("parses").is_empty());
+    }
+
+    #[test]
+    fn unknown_token_keys_are_candidates() {
+        let document = b"mcp:\n  acme:\n    token: t-1\n    tokens_ttl: 5m\n";
+        let keys = plaintext_keys(document).expect("parses");
+        assert_eq!(keys, vec!["mcp.acme.token".to_owned()]);
+    }
+
+    #[test]
+    fn rewrite_replaces_only_the_named_scalars() {
+        let document = b"# keep this comment\nmcp:\n  perplexity:\n    api_key: p-live-key # inline\n    base_url: https://example.invalid\n";
+        let rewritten = rewrite_values(
+            document,
+            &[(
+                "mcp.perplexity.api_key",
+                "symvault://_config/perplexity/api_key#credential",
+            )],
+        )
+        .expect("rewrite");
+        let text = String::from_utf8(rewritten).expect("utf-8");
+        assert!(text.contains("# keep this comment"));
+        assert!(text.contains("symvault://_config/perplexity/api_key#credential"));
+        assert!(!text.contains("p-live-key"));
+        assert!(text.contains("base_url: https://example.invalid"));
+    }
+
+    fn journal(phase: Phase, new_hash: Option<&str>) -> Journal {
+        Journal {
+            schema: JOURNAL_SCHEMA,
+            phase,
+            old_hash: "old".to_owned(),
+            new_hash: new_hash.map(str::to_owned),
+            plaintext_source: SOURCE_CONFIG.to_owned(),
+            entries: vec![JournalEntry {
+                key: "mcp.perplexity.api_key".to_owned(),
+                path: "_config/perplexity/api_key".to_owned(),
+                field: CREDENTIAL_FIELD.to_owned(),
+                created: true,
+                preexisting: false,
+            }],
+        }
+    }
+
+    const OLD_HASH: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const NEW_HASH: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    /// A journal that [`Journal::validate`] accepts, for the tests that have to
+    /// get past it.
+    fn hex_journal(phase: Phase, new_hash: Option<&str>) -> Journal {
+        let source = match phase {
+            Phase::ConfigRewritten | Phase::Verified | Phase::Complete => SOURCE_PRE_MIGRATION,
+            Phase::Journaled | Phase::EntriesCreated | Phase::RolledBack => SOURCE_CONFIG,
+        };
+        Journal {
+            schema: JOURNAL_SCHEMA,
+            phase,
+            old_hash: OLD_HASH.to_owned(),
+            new_hash: new_hash.map(str::to_owned),
+            plaintext_source: source.to_owned(),
+            entries: vec![JournalEntry {
+                key: "mcp.perplexity.api_key".to_owned(),
+                path: "_config/perplexity/api_key".to_owned(),
+                field: CREDENTIAL_FIELD.to_owned(),
+                created: true,
+                preexisting: false,
+            }],
+        }
+    }
+
+    /// The §5.9.2a table, one row per line, with the decision each row must
+    /// produce.
+    #[test]
+    fn resume_table() {
+        struct Row {
+            label: &'static str,
+            phase: Option<Phase>,
+            new_hash: Option<&'static str>,
+            config_hash: Option<&'static str>,
+            plaintext: bool,
+            copy: bool,
+            terminal_ok: bool,
+            expected: Decision,
+        }
+        let rows = [
+            Row {
+                label: "no journal, plaintext",
+                phase: None,
+                new_hash: None,
+                config_hash: Some("old"),
+                plaintext: true,
+                copy: false,
+                terminal_ok: false,
+                expected: Decision::Start,
+            },
+            Row {
+                label: "no journal, references only",
+                phase: None,
+                new_hash: None,
+                config_hash: Some("new"),
+                plaintext: false,
+                copy: false,
+                terminal_ok: false,
+                expected: Decision::Idle,
+            },
+            Row {
+                label: "journaled",
+                phase: Some(Phase::Journaled),
+                new_hash: None,
+                config_hash: Some("old"),
+                plaintext: true,
+                copy: false,
+                terminal_ok: false,
+                expected: Decision::ResumeFromG2,
+            },
+            Row {
+                label: "entries_created",
+                phase: Some(Phase::EntriesCreated),
+                new_hash: None,
+                config_hash: Some("old"),
+                plaintext: true,
+                copy: false,
+                terminal_ok: false,
+                expected: Decision::ResumeFromG3,
+            },
+            Row {
+                label: "config_rewritten with copy",
+                phase: Some(Phase::ConfigRewritten),
+                new_hash: Some("new"),
+                config_hash: Some("new"),
+                plaintext: false,
+                copy: true,
+                terminal_ok: false,
+                expected: Decision::ResumeFromG4,
+            },
+            Row {
+                label: "config_rewritten without copy",
+                phase: Some(Phase::ConfigRewritten),
+                new_hash: Some("new"),
+                config_hash: Some("new"),
+                plaintext: false,
+                copy: false,
+                terminal_ok: false,
+                expected: Decision::ResumeFromG4NoRollback,
+            },
+            Row {
+                label: "verified",
+                phase: Some(Phase::Verified),
+                new_hash: Some("new"),
+                config_hash: Some("new"),
+                plaintext: false,
+                copy: true,
+                terminal_ok: false,
+                expected: Decision::ResumeFromG6,
+            },
+            Row {
+                label: "complete with evidence",
+                phase: Some(Phase::Complete),
+                new_hash: Some("new"),
+                config_hash: Some("new"),
+                plaintext: false,
+                copy: false,
+                terminal_ok: true,
+                expected: Decision::RemoveTerminalJournal,
+            },
+            Row {
+                label: "complete without evidence",
+                phase: Some(Phase::Complete),
+                new_hash: Some("new"),
+                config_hash: Some("new"),
+                plaintext: false,
+                copy: false,
+                terminal_ok: false,
+                expected: Decision::Conflict(Conflict::TerminalEvidenceMismatch),
+            },
+            Row {
+                label: "rolled_back with the old document",
+                phase: Some(Phase::RolledBack),
+                new_hash: None,
+                config_hash: Some("old"),
+                plaintext: true,
+                copy: false,
+                terminal_ok: true,
+                expected: Decision::RemoveTerminalJournal,
+            },
+            Row {
+                label: "rolled_back with a different document",
+                phase: Some(Phase::RolledBack),
+                new_hash: None,
+                config_hash: Some("other"),
+                plaintext: true,
+                copy: false,
+                terminal_ok: true,
+                expected: Decision::Conflict(Conflict::RolledBackEvidenceMismatch),
+            },
+            Row {
+                label: "journaled, config edited",
+                phase: Some(Phase::Journaled),
+                new_hash: None,
+                config_hash: Some("other"),
+                plaintext: true,
+                copy: false,
+                terminal_ok: false,
+                expected: Decision::Conflict(Conflict::ConfigEdited),
+            },
+            Row {
+                label: "verified, config missing",
+                phase: Some(Phase::Verified),
+                new_hash: Some("new"),
+                config_hash: None,
+                plaintext: false,
+                copy: true,
+                terminal_ok: false,
+                expected: Decision::Conflict(Conflict::ConfigEdited),
+            },
+        ];
+        for row in rows {
+            let journal = row.phase.map(|phase| journal(phase, row.new_hash));
+            let decision = decide(State {
+                journal: journal.as_ref(),
+                config_hash: row.config_hash,
+                plaintext_present: row.plaintext,
+                pre_migration_present: row.copy,
+                terminal_evidence_ok: row.terminal_ok,
+            });
+            assert_eq!(decision, row.expected, "{}", row.label);
+        }
+    }
+
+    #[test]
+    fn journal_roundtrips_and_rejects_unknown_fields() {
+        let mut value = hex_journal(Phase::ConfigRewritten, Some(NEW_HASH));
+        value.phase = Phase::Verified;
+        let rendered = value.to_json().expect("renders");
+        let parsed = Journal::from_json(rendered.as_bytes()).expect("parses");
+        assert_eq!(parsed, value);
+        let tampered = rendered.replace("\"schema\": ", "\"extra\": 1,\n  \"schema\": ");
+        assert!(Journal::from_json(tampered.as_bytes()).is_err());
+        // A journal written before the `preexisting` flag existed still reads:
+        // the field defaults to "the migration owns this entry", which is the
+        // pre-flag behaviour.
+        let legacy = rendered.replace(",\n      \"preexisting\": false", "");
+        let parsed = Journal::from_json(legacy.as_bytes()).expect("legacy journal parses");
+        assert!(parsed.entries.iter().all(|entry| !entry.preexisting));
+        let wrong_schema =
+            rendered.replace(&format!("\"schema\": {JOURNAL_SCHEMA}"), "\"schema\": 9");
+        assert!(Journal::from_json(wrong_schema.as_bytes()).is_err());
+        let unknown_phase = rendered.replace("\"verified\"", "\"halfway\"");
+        assert!(Journal::from_json(unknown_phase.as_bytes()).is_err());
+    }
+
+    /// Review S18-C1: the journal is untrusted input. Every field that reaches a
+    /// read, a write or a delete is validated, and a violation is an error — not
+    /// a mutation.
+    #[test]
+    fn journal_validation_rejects_every_hostile_field() {
+        // A well-formed journal is the control: it must pass.
+        for phase in [
+            Phase::Journaled,
+            Phase::EntriesCreated,
+            Phase::ConfigRewritten,
+            Phase::Verified,
+            Phase::RolledBack,
+        ] {
+            let new_hash = matches!(
+                phase,
+                Phase::ConfigRewritten | Phase::Verified | Phase::Complete
+            )
+            .then_some(NEW_HASH);
+            let journal = hex_journal(phase, new_hash);
+            assert!(
+                journal.validate().is_ok(),
+                "{phase}: {:?}",
+                journal.validate()
+            );
+        }
+
+        struct Case {
+            label: &'static str,
+            mutate: fn(&mut Journal),
+        }
+        let cases = [
+            Case {
+                label: "absolute plaintext source",
+                mutate: |journal| journal.plaintext_source = "/etc/passwd".to_owned(),
+            },
+            Case {
+                label: "traversing plaintext source",
+                mutate: |journal| {
+                    journal.plaintext_source = "../../elsewhere/config.yaml".to_owned()
+                },
+            },
+            Case {
+                label: "rollback copy named by a pre-G3 phase",
+                mutate: |journal| journal.plaintext_source = SOURCE_PRE_MIGRATION.to_owned(),
+            },
+            Case {
+                label: "old_hash that is not a digest",
+                mutate: |journal| journal.old_hash = "old".to_owned(),
+            },
+            Case {
+                label: "uppercase new_hash",
+                mutate: |journal| {
+                    journal.phase = Phase::Verified;
+                    journal.plaintext_source = SOURCE_PRE_MIGRATION.to_owned();
+                    // A real hex letter, so upper case is actually distinguishable.
+                    journal.new_hash = Some(format!("{}A", &NEW_HASH[..63]));
+                },
+            },
+            Case {
+                label: "rewritten phase without new_hash",
+                mutate: |journal| {
+                    journal.phase = Phase::Verified;
+                    journal.plaintext_source = SOURCE_PRE_MIGRATION.to_owned();
+                    journal.new_hash = None;
+                },
+            },
+            Case {
+                label: "foreign entry path",
+                mutate: |journal| {
+                    journal.entries[0].path = "identity.age".to_owned();
+                },
+            },
+            Case {
+                label: "escaping entry path",
+                mutate: |journal| {
+                    journal.entries[0].path = "_config/../../identity.age".to_owned();
+                },
+            },
+            Case {
+                label: "entry path that its key does not derive",
+                mutate: |journal| {
+                    journal.entries[0].path = "_config/somebody/else".to_owned();
+                },
+            },
+            Case {
+                label: "field other than credential",
+                mutate: |journal| journal.entries[0].field = "password".to_owned(),
+            },
+            Case {
+                label: "traversing key",
+                mutate: |journal| {
+                    journal.entries[0].key = "../mcp.perplexity.api_key".to_owned();
+                },
+            },
+            Case {
+                label: "preexisting without created",
+                mutate: |journal| {
+                    journal.entries[0].created = false;
+                    journal.entries[0].preexisting = true;
+                },
+            },
+            Case {
+                label: "duplicate key",
+                mutate: |journal| {
+                    let second = journal.entries[0].clone();
+                    journal.entries.push(second);
+                },
+            },
+            Case {
+                label: "duplicate path",
+                // `entry_path_for` keeps the last three provider segments, so
+                // these two keys share `_config/b/c/d/api_key`.
+                mutate: |journal| {
+                    journal.entries = vec![
+                        JournalEntry {
+                            key: "mcp.a.b.c.d.api_key".to_owned(),
+                            path: "_config/b/c/d/api_key".to_owned(),
+                            field: CREDENTIAL_FIELD.to_owned(),
+                            created: true,
+                            preexisting: false,
+                        },
+                        JournalEntry {
+                            key: "mcp.x.b.c.d.api_key".to_owned(),
+                            path: "_config/b/c/d/api_key".to_owned(),
+                            field: CREDENTIAL_FIELD.to_owned(),
+                            created: true,
+                            preexisting: false,
+                        },
+                    ];
+                },
+            },
+            Case {
+                label: "post-G2 phase without entries",
+                mutate: |journal| {
+                    journal.phase = Phase::EntriesCreated;
+                    journal.entries.clear();
+                },
+            },
+        ];
+        for case in cases {
+            let mut journal = hex_journal(Phase::Journaled, None);
+            (case.mutate)(&mut journal);
+            assert!(
+                journal.validate().is_err(),
+                "{}: {:?} was accepted",
+                case.label,
+                journal
+            );
+        }
+    }
+
+    /// Review S18-C1: the journal must describe the document in front of it, so
+    /// a forged journal can neither name entries the config does not own nor
+    /// point a key at a different entry.
+    #[test]
+    fn journal_binding_follows_the_config() {
+        let journal = hex_journal(Phase::ConfigRewritten, Some(NEW_HASH));
+        let reference = reference_for("_config/perplexity/api_key", CREDENTIAL_FIELD);
+        let matching = format!("mcp:\n  perplexity:\n    api_key: {reference}\n");
+        assert!(check_journal_binding(&journal, matching.as_bytes()).is_ok());
+
+        // Still plaintext (a pre-G3 phase) is allowed.
+        let plaintext = b"mcp:\n  perplexity:\n    api_key: p-live\n";
+        assert!(check_journal_binding(&journal, plaintext).is_ok());
+
+        // A key the document does not carry at all.
+        let missing = b"mcp:\n  other:\n    api_key: p-live\n";
+        assert!(check_journal_binding(&journal, missing).is_err());
+
+        // A reference to a different entry: the journal would resolve the wrong
+        // value, so this is a conflict.
+        let other =
+            "mcp:\n  perplexity:\n    api_key: symvault://_config/somebody/else#credential\n";
+        assert!(check_journal_binding(&journal, other.as_bytes()).is_err());
+
+        // A structured value where the journal expects a scalar.
+        let structured = b"mcp:\n  perplexity:\n    api_key:\n      nested: value\n";
+        assert!(check_journal_binding(&journal, structured).is_err());
+    }
+
+    #[test]
+    fn sequence_nested_secrets_are_leaves() {
+        let document = br#"mcp:
+  providers:
+    - name: first
+      api_key: p-first
+    - name: second
+      api_key: p-second
+  secret:
+    - p-plain-one
+    - p-plain-two
+  base_urls:
+    - https://one.example.invalid
+"#;
+        let leaves = secret_leaves(document).expect("parses");
+        let keys: Vec<&str> = leaves.iter().map(|leaf| leaf.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "mcp.providers.0.api_key",
+                "mcp.providers.1.api_key",
+                "mcp.secret.0",
+                "mcp.secret.1",
+            ],
+            "a sequence of mappings and a sequence of values are both traversed"
+        );
+        assert_eq!(leaves[0].path, "_config/providers/0/api_key");
+        assert!(leaves.iter().all(|leaf| leaf.kind == LeafKind::Plaintext));
+        // A list of URLs under a non-secret name stays printable.
+        assert!(!keys.iter().any(|key| key.contains("base_urls")));
+
+        // The masker's key set is the same traversal.
+        assert_eq!(
+            disclosing_keys(document).expect("parses"),
+            keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>()
+        );
+        // And the migration's candidates too.
+        assert_eq!(
+            plaintext_candidates(document)
+                .expect("parses")
+                .iter()
+                .map(|candidate| candidate.key.as_str())
+                .collect::<Vec<_>>(),
+            keys
+        );
+    }
+
+    #[test]
+    fn sequence_nested_references_are_structure() {
+        let document = b"mcp:\n  providers:\n    - api_key: symvault://_config/providers/0/api_key#credential\n    - api_key: p-still-plain\n";
+        let leaves = secret_leaves(document).expect("parses");
+        assert_eq!(leaves[0].kind, LeafKind::Reference);
+        assert_eq!(leaves[1].kind, LeafKind::Plaintext);
+        assert_eq!(
+            disclosing_keys(document).expect("parses"),
+            vec!["mcp.providers.1.api_key".to_owned()]
+        );
+        assert_eq!(plaintext_candidates(document).expect("parses").len(), 1);
+    }
+
+    #[test]
+    fn terminal_phases_are_named() {
+        assert!(Phase::Complete.is_terminal());
+        assert!(Phase::RolledBack.is_terminal());
+        for phase in [
+            Phase::Journaled,
+            Phase::EntriesCreated,
+            Phase::ConfigRewritten,
+            Phase::Verified,
+        ] {
+            assert!(!phase.is_terminal(), "{phase}");
+            assert_eq!(Phase::parse(phase.as_str()), Some(phase));
+        }
+    }
+
+    #[test]
+    fn hashes_are_lowercase_hex() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

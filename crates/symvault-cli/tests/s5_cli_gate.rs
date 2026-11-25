@@ -57,6 +57,20 @@ impl Fixture {
         self.command().args(args).output().expect("run symvault")
     }
 
+    /// A process that cannot unlock anything: no session cache (the CI keyring
+    /// is in memory and empty) and no environment passphrase. S18's config-secret
+    /// migration needs an identity, so it defers and the plaintext document stays
+    /// observable for the document-level redaction contract below.
+    fn run_locked(&self, args: &[&str]) -> Output {
+        let mut command = self.command();
+        command
+            .env_remove("SYMVAULT_PASSPHRASE")
+            .env_remove("SYMVAULT_ALLOW_ENV_PASSPHRASE")
+            .args(args)
+            .output()
+            .expect("run locked symvault")
+    }
+
     fn entry_file(&self, path: &str) -> PathBuf {
         self.vault.join("entries").join(format!("{path}.age"))
     }
@@ -266,7 +280,19 @@ fn a_gate_off_vault_releases_the_value_through_every_wired_command() {
     assert!(stdout_of(&entry).contains(&format!("password: {SECRET}")));
 
     let config_file = fixture.vault.join("config.yaml");
-    let config = fixture.run(&[
+    // The unlocked commands above ran S18's migration, so the document holds a
+    // reference now. Restore the plaintext value for the file-level case and read
+    // it from a locked process, where the migration defers.
+    let migrated = fs::read_to_string(&config_file).expect("config");
+    fs::write(
+        &config_file,
+        migrated.replace(
+            "symvault://_config/perplexity/api_key#credential",
+            CONFIG_KEY,
+        ),
+    )
+    .expect("restore plaintext config");
+    let config = fixture.run_locked(&[
         "config",
         "get",
         "mcp.perplexity.api_key",
@@ -434,10 +460,11 @@ fn a_required_vault_refuses_config_get_of_a_secret_key() {
     let file = config_file.to_str().expect("utf8");
     assert_refused(
         "config get api_key",
-        &fixture.run(&["config", "get", "mcp.perplexity.api_key", "--file", file]),
+        &fixture.run_locked(&["config", "get", "mcp.perplexity.api_key", "--file", file]),
     );
     // A non-secret key is configuration, not a value: no approval, no refusal.
-    let base_url = fixture.run(&["config", "get", "mcp.perplexity.base_url", "--file", file]);
+    let base_url =
+        fixture.run_locked(&["config", "get", "mcp.perplexity.base_url", "--file", file]);
     assert_eq!(base_url.status.code(), Some(0), "{}", stderr_of(&base_url));
     assert_eq!(stdout_of(&base_url), "https://api.example.test\n");
 }
@@ -446,7 +473,7 @@ fn a_required_vault_refuses_config_get_of_a_secret_key() {
 fn config_list_redacts_secret_values_and_never_resolves_them() {
     let fixture = fixture(false);
     let config_file = fixture.vault.join("config.yaml");
-    let list = fixture.run(&[
+    let list = fixture.run_locked(&[
         "config",
         "list",
         "--file",
@@ -594,9 +621,21 @@ fn a_release_whose_audit_row_cannot_be_appended_produces_no_plaintext() {
     );
 
     let config_file = fixture.vault.join("config.yaml");
+    // The unlocked commands above migrated the S18 config secret, so restore the
+    // plaintext document and read it from a locked process: the release path (and
+    // its fail-closed audit row) is what this case is about.
+    let migrated = fs::read_to_string(&config_file).expect("config");
+    fs::write(
+        &config_file,
+        migrated.replace(
+            "symvault://_config/perplexity/api_key#credential",
+            CONFIG_KEY,
+        ),
+    )
+    .expect("restore plaintext config");
     assert_audit_refused(
         "config get api_key",
-        &fixture.run(&[
+        &fixture.run_locked(&[
             "config",
             "get",
             "mcp.perplexity.api_key",

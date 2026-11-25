@@ -367,6 +367,21 @@ mod tests {
     }
 
     #[test]
+    fn no_tool_exposes_the_config_surface() {
+        // Design §5.9.2 (T-K9): the MCP surface has no config tool, so it cannot
+        // reveal a `symvault://` reference of `config.yaml`.
+        let names = catalog()
+            .unwrap()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            !names.iter().any(|name| name.contains("config")),
+            "an MCP tool exposes the config surface: {names:?}"
+        );
+    }
+
+    #[test]
     fn standard_filter_preserves_the_go_alias_quirk() {
         let config = ToolListConfig::for_tier("standard", true, true, true);
         let tools = list_tools(&config, true).unwrap();

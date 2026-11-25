@@ -21,6 +21,12 @@ pub enum ConfigFailure {
     /// A value-gate refusal whose sentence and exit class were already emitted
     /// (slice S5: `config get` of a secret-bearing key needs `config_reveal`).
     Gate(String),
+    /// A `symvault://` reference that does not resolve (design §5.9.2:
+    /// `config_reference_unresolved`, exit 1 — never an empty value).
+    Reference(String),
+    /// A reference that needs the vault, in a process that cannot unlock it
+    /// (exit 4, the locked class of §6.6).
+    Locked(String),
 }
 
 impl From<String> for ConfigFailure {
@@ -151,45 +157,26 @@ pub fn list(path: &Path, quiet: bool) -> Result<(), ConfigFailure> {
     Ok(())
 }
 
-/// Rewrites a config document with every secret-bearing value masked.
+/// Rewrites a config document with every plaintext secret-bearing value masked.
 ///
-/// `Ok(None)` means the document parses and holds no secret-bearing leaf, so the
-/// caller prints the original bytes unchanged. `Err` means the document —
-/// or the one leaf the classifier named — cannot be analysed, which is a refusal
-/// rather than a raw print: `config list` never prints a value (design §5.9.2).
+/// `Ok(None)` means the document parses and holds no plaintext secret-bearing
+/// leaf, so the caller prints the original bytes unchanged. A `symvault://`
+/// reference is printed as-is: it is not a value (design §5.9.2). `Err` means
+/// the document — or the one leaf the classifier named — cannot be analysed,
+/// which is a refusal rather than a raw print: `config list` never prints a
+/// value.
 ///
-/// The classifier is `symvault_core::config::leaf_is_secret_bearing`, the same
-/// one the backup switch and the migration will use.
+/// The leaf set is `symvault_core::config_secrets::disclosing_keys`, the same
+/// sequence-aware traversal the migration rewrites and the backup classifier
+/// reads (review S18-C3). A secret nested in a sequence — a list of provider
+/// objects, or a list of values under a secret-bearing key — can therefore
+/// never be masked by one consumer and printed by another.
 fn mask_secret_values(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    use serde_yaml_ng::Value;
     use yaml_edit::path::YamlPath;
-
-    fn collect(value: &Value, prefix: &str, out: &mut Vec<String>) {
-        let Value::Mapping(mapping) = value else {
-            return;
-        };
-        for (key, child) in mapping {
-            let Some(key) = key.as_str() else {
-                continue;
-            };
-            let path = if prefix.is_empty() {
-                key.to_owned()
-            } else {
-                format!("{prefix}.{key}")
-            };
-            if symvault_core::config::leaf_is_secret_bearing(key) {
-                out.push(path.clone());
-            }
-            collect(child, &path, out);
-        }
-    }
 
     let source =
         std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
-    let document: Value = serde_yaml_ng::from_str(source)
-        .map_err(|error| format!("the document does not parse: {error}"))?;
-    let mut paths = Vec::new();
-    collect(&document, "", &mut paths);
+    let paths = symvault_core::config_secrets::disclosing_keys(bytes)?;
     if paths.is_empty() {
         return Ok(None);
     }
@@ -211,15 +198,18 @@ fn mask_secret_values(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
 
 /// `config get`: one scalar, or a refusal.
 ///
-/// A secret-bearing key is a value: the plaintext leaves the vault/config only
-/// with one `config_reveal` approval whose manifest binds the config file's
-/// bytes (design §5.6, §5.9.2). Non-secret keys and `--quiet` read nothing
-/// sensitive and ask nothing.
+/// A `symvault://` reference is printed as-is and needs no approval: it is not a
+/// value (design §5.9.2). Resolving one is a value read and needs one
+/// `config_reveal` approval whose manifest binds the config file's bytes
+/// (`reveal`, §5.6). A plaintext secret-bearing value is the same value read the
+/// migration removes, and is printed only after that approval. Non-secret keys
+/// and `--quiet` read nothing sensitive and ask nothing.
 pub fn get(
     path: &Path,
     key: &str,
     output: &str,
     quiet: bool,
+    reveal: bool,
     approval: &dyn crate::value_gate::ValueApproval,
 ) -> Result<(), ConfigFailure> {
     let bytes = read_config_file(path, true)?;
@@ -237,33 +227,55 @@ pub fn get(
     if quiet {
         return Ok(());
     }
-    if symvault_core::config::is_secret_bearing_key(key) {
+    let reference = symvault_core::config_secrets::is_reference(&value);
+    if reference && !reveal {
+        // The reference itself is structural: printing it discloses no value.
+        return write_scalar(&value, key, output);
+    }
+    // A reveal is a value read whatever the key is called: the migration only
+    // writes references under secret-bearing keys, but a hand-written
+    // `symvault://` under any other key must not resolve without the same
+    // approval (otherwise renaming the key would launder the gate).
+    if reference || symvault_core::config::is_secret_bearing_key(key) {
         // The manifest binds the exact config bytes the value came from; the
         // gate re-reads them after the grant (`config_changed` on drift).
         let vault = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let request = crate::value_gate::ApprovalRequest::new(
-            symvault_core::gate::GateOperation::ConfigReveal,
-        )
-        .subject(
-            "config.yaml",
-            symvault_core::gate::SubjectKind::Config,
-            path,
-            bytes.clone(),
-        )
-        .path(&path.to_string_lossy())
-        .reason("config get");
+        let label = path.to_string_lossy();
+        let request = crate::config_secret_migration::reveal_request(&label, path, bytes.clone());
         let call = approval
             .authorize(&request)
             .map_err(|error| ConfigFailure::Gate(crate::value_gate::gate_failure(vault, error)))?;
         // Fail closed before the scalar reaches stdout (design §6.5).
         crate::value_gate::record_release(vault, approval, &call).map_err(ConfigFailure::Gate)?;
     }
+    if reference {
+        // Only an approved reveal of a reference resolves it; an unresolvable
+        // reference is an error, never an empty value.
+        let vault = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let resolved = match crate::config_secret_migration::resolve_reference(vault, &value) {
+            Ok(resolved) => resolved,
+            Err(crate::config_secret_migration::ResolveError::Locked(message)) => {
+                return Err(ConfigFailure::Locked(message));
+            }
+            Err(crate::config_secret_migration::ResolveError::Unresolved(message)) => {
+                return Err(ConfigFailure::Reference(message));
+            }
+        };
+        return write_scalar(&resolved, key, output);
+    }
+    write_scalar(&value, key, output)
+}
+
+fn write_scalar(value: &str, key: &str, output: &str) -> Result<(), ConfigFailure> {
     if output == "json" {
         let key = json_string(key)?;
-        let value = json_string(&value)?;
+        let value = json_string(value)?;
         let encoded = format!("{{{key}:{value}}}\n");
         io::stdout()
             .write_all(encoded.as_bytes())
@@ -1163,11 +1175,20 @@ fn print_json(value: &serde_json::Value, quiet: bool) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-pub fn resolve_path(file: Option<PathBuf>) -> Result<PathBuf, String> {
+pub fn resolve_path(file: Option<PathBuf>, vault_dir: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(path) = file
         && !path.as_os_str().is_empty()
     {
         return Ok(path);
+    }
+    // Addendum r9.1 A10: `config get|set|list|validate` honour `--vault`
+    // (and `SYMVAULT_VAULT`/`--profile`, resolved by the caller) instead of
+    // always reading `$HOME/.symvault/config.yaml`. The selected vault's own
+    // `config.yaml` is the file the per-vault secrets belong to.
+    if let Some(vault) = vault_dir {
+        return Ok(crate::agent_list_commands::clean_path(
+            &vault.join("config.yaml"),
+        ));
     }
     let home = env::var_os("HOME");
     let home = home
@@ -1180,6 +1201,15 @@ pub fn resolve_path(file: Option<PathBuf>) -> Result<PathBuf, String> {
     Ok(crate::agent_list_commands::clean_path(
         &PathBuf::from(home).join(".symvault").join("config.yaml"),
     ))
+}
+
+/// The canonical Go-style form of a config document: yaml.v3's two-space
+/// indentation with merged `<<` keys.
+///
+/// `config set` and the §5.9.2 G3 rewrite must produce the same bytes for the
+/// same document, so both go through this one function.
+pub(crate) fn canonical_config_text(source: &str) -> String {
+    symvault_core::config_typed::tag_merge_keys(&reindent_two_spaces(source))
 }
 
 #[cfg(test)]
