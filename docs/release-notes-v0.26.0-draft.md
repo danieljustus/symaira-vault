@@ -21,10 +21,15 @@
   printing it; `access clipboard-clear` re-checks the guarded copy. Writes use
   compare-and-set on the ciphertext version token and a verified receipt.
 - Automatic migration of secret-bearing `config.yaml` values into reserved
-  entries under `_config/`: journaled, resumable after a crash, with a
-  plaintext copy kept until verification and a fail-closed conflict report.
-  `config list` shows references or `***`; `config get` resolves only with one
-  `config_reveal` approval.
+  entries under `_config/` runs on the first eligible CLI startup that can
+  obtain the vault identity without prompting. `doctor`, `backup`, `restore`
+  and `config migrate-secrets` skip the automatic hook; the last command runs
+  the migration explicitly. A locked vault defers both new and pending
+  migrations. Unreadable or unclassifiable config can defer without a journal;
+  journal evidence failures and multi-document config are refused. See
+  [migration and existing installs](access-approval.md#51-automatic-config-secret-migration).
+  `config list` is ungated and redacts plaintext secrets; `config get` gates
+  reference resolution and plaintext-secret output under `config_reveal`.
 - OAuth grants require an OS dialog through `symvault mcp oauth approve --flow
   <id>`; a TTY answer, a browser field or an API call can no longer issue a
   grant. Every grant approval needs the dialog even on a gate-off vault.
@@ -34,13 +39,19 @@
 
 ### Changed
 
-- Secret-bearing `config.yaml` values no longer stay in plaintext, and default
-  backups no longer contain `config.yaml` or MCP tokens. `backup
-  --include-config` refuses plaintext secrets; `--include-secrets` names the
-  extra members and needs one approval.
-- Every value release now passes through one gate operation and a fail-closed
-  audit row set sharing a `req_id`. `find`/`search` default to path and field
-  *name* matching; `--scope values` asks for one bulk approval before scanning.
+- Plaintext config secrets can remain until migration can run. Default backups
+  exclude `config.yaml` and MCP tokens; they do include the plaintext public
+  recipient list `recipients.txt` when present. `backup --include-config`
+  refuses plaintext secrets; `--include-secrets` names the extra members and
+  requires one `backup_secrets` approval when the gate is required.
+- On desktop platforms, CLI and MCP value-gate releases are fail-closed if a
+  `requested`, `granted` or `released` audit append fails. All audit rows for
+  a gate operation share a `req_id`. The iOS library still gates F23 reads,
+  but has a silent core audit sink: the app contract calls for a local,
+  value-free diagnostic line, not fail-closed file audit. The app integration
+  is pending in this build.
+- `find`/`search` default to path and field *name* matching; `--scope values`
+  asks for one bulk approval before scanning.
 - Gate state is observable: `symvault doctor` reports `value_approval`,
   `value_gate`, `approval` and `passphrase_env`, and now exits non-zero on any
   FAIL row. An explicit `off` is reported `off (unauthenticated)` because no
@@ -94,7 +105,8 @@ are still design promises:
 ### Fixes
 
 - Approval refusals keep their exit class (5) and one JSON envelope; the hidden
-  group's Linux `/dev/tty` prompt no longer leaves prose on stderr.
+  group's Linux `/dev/tty` prompt no longer leaves prose on stderr. The Linux
+  prompt is not fresh verification of the vault passphrase in this build.
 - `access status` reports the policy-effective approval method and the
   capabilities of the installed command table rather than a fixed list.
 - F23 re-checks application state and the version token after the prompt and

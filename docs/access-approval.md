@@ -25,10 +25,10 @@ that call themselves a vault are not covered by this document.
 - On macOS, a gated value operation asks for Touch ID, or for the macOS account
   password when biometrics cannot be used. The account-password result is
   labelled **`device_password`** and is explicitly the weaker method.
-- On Linux, `security.value_approval: required` asks for the vault passphrase on
-  `/dev/tty` (`passphrase_tty`). There is no silent fallback: without a
-  controlling TTY the call fails with `approval_unavailable` (exit 5) before
-  reading the entry.
+- On Linux, `security.value_approval: required` has a direct CLI TTY route
+  (`passphrase_tty`) only when the process passes the test/CI guard and can
+  open its controlling terminal; see [availability](#33-availability-and-prompt-content).
+  MCP has no Linux approval route.
 - On iOS, the shipped static library performs a presence evaluation inside the
   FFI read call. The app layer that drives that call on each reveal/copy is a
   separate pending slice; see [iOS](#4-ios-what-the-library-does-and-what-the-app-does-not-yet-do).
@@ -69,11 +69,11 @@ through MCP; **B′** = a shell-capable same-user agent; **C** = other same-user
 code; **E** = a modified iOS host or a self-built library consumer. Other users,
 remote attackers, physical access and root are out of scope.
 
-Defended, given P-A–P-D: A/B/B′ obtaining a value through Symaira Vault entry
-points without a prompt naming the entry, field, operation and caller; C
-obtaining session/identity/gate secrets from a protected Keychain store (pending
-HK work); E obtaining a value through the shipped FFI build without a
-core-issued presence evaluation.
+Defended, given P-A–P-D and a working required-approval method: A/B/B′ obtaining
+a value through Symaira Vault entry points without a prompt naming the entry,
+field, operation and caller; C obtaining session/identity/gate secrets from a
+protected Keychain store (pending HK work); E obtaining a value through the
+shipped FFI build without a core-issued presence evaluation.
 
 Not defended: B′ with the passphrase or identity (P-A violated); an agent
 causing a sheet that a human approves; values after release (terminal output,
@@ -159,11 +159,15 @@ never approves a value; on an interactive vault its presence is a doctor FAIL.
 
 ### 3.3 Availability and prompt content
 
-A macOS prompt is available only in an Aqua GUI session with `CI`,
-`GITHUB_ACTIONS` and `HEADLESS` unset and LocalAuthentication able to evaluate
-the method. A missing controlling TTY is **not** evidence that Touch ID or the
-account password is unavailable. On Linux, only the presence of `/dev/tty`
-matters. Unavailability exits 5 before any entry is read or decrypted.
+Direct CLI approval first checks the process-wide test/CI guard: non-empty
+`CI`, `GITHUB_ACTIONS` or `HEADLESS`, or `SYMVAULT_TEST_KEYRING=memory`, makes
+approval unavailable. After that, macOS requires an Aqua GUI session and a
+usable LocalAuthentication method; a controlling TTY is irrelevant. On Linux,
+`passphrase_tty` requires a controlling `/dev/tty` that can be opened; the
+`access` prompt also needs it to be writable. MCP has no Linux approval route,
+even with a TTY. An unavailable method refuses the requested release with
+`approval_unavailable` (exit 5 on the CLI). The current Linux TTY prompt is
+not a fresh check of the vault passphrase; do not rely on it for that guarantee.
 
 The prompt names Symaira Vault, the entry path, the field, the operation and the
 caller. Verified Symaira Desktop callers are named as verified only when code
@@ -188,7 +192,8 @@ and only the approved scalar is released.
 | `run`, `run_command`, `execute_with_secret` | `run` | one prompt naming all references and sanitised argv |
 | `edit`, `file get`, `file use`, `export` | `edit`/`file_export`/`file_use`/`export` | per operation before the value reaches an editor, file or child |
 | `template generate` | `template_render` | one prompt over the template digest and every referenced entry |
-| `config get`/`list` secret paths | `config_reveal` | one prompt; `config list` never reveals, it prints references or `***` |
+| `config get` (resolve a reference with `--reveal`, or disclose a plaintext secret) | `config_reveal` | one prompt when approval is required; printing a reference without resolving it is ungated |
+| `config list` | — | ungated; prints references as-is, redacts plaintext secrets, never resolves |
 | `backup --include-config/--include-secrets` | `backup_secrets` | one prompt naming every extra archive member |
 | `recipients`, `device pair/accept`, `agent token`, `approve_share` | `access_grant` | one prompt before registry/token changes; a token prints only after the grant |
 | MCP sends (`execute_api_request`, `perplexity_*`, `fetch`, `prepare_payment`, `autotype`, `secret_unseal`) | per-tool operations | one prompt inside the MCP dispatch layer |
@@ -212,12 +217,13 @@ the streak. Corrupt state or a clock earlier than the recorded timestamp starts
 a cooldown. A concurrent prompt gets `approval_busy` (exit 5) immediately rather
 than a second sheet.
 
-Every operation shares one `req_id` across its audit rows:
+Every CLI or MCP gate operation shares one `req_id` across its audit rows:
 `approval.<op>.requested`, `.granted`, `.denied` and `<op>.released`. A release
-is fail-closed: if a row cannot be appended at `requested`, `granted` or
-`released`, the command exits 1 (`audit_unavailable`) without plaintext. Values,
-seeds and codes are never written to the audit log. See
-[Audit fields](#7-audit-fields) and [docs/audit-schema.md](audit-schema.md).
+through that gate is fail-closed: if a required `requested`, `granted` or
+`released` append fails, the operation is refused with `audit_unavailable`
+(exit 1 on the CLI) without emitting plaintext. The iOS file-audit exception
+is described below. Values, seeds and codes are never written to the audit log.
+See [Audit fields](#7-audit-fields) and [docs/audit-schema.md](audit-schema.md).
 
 ## 4. iOS: what the library does and what the app does not yet do
 
@@ -267,24 +273,48 @@ local-only pasteboard with a 30-second expiry.
 
 ### 5.1 Automatic config-secret migration
 
-On the first command of any kind (including an agent's first command), a
-plaintext secret-bearing value in `config.yaml` is moved into a reserved entry
-under `_config/<provider>/<leaf>` and the file keeps a
-`symvault://_config/<provider>/<leaf>#credential` reference. The migration is
-journaled in `<vault>/.config-secret-migration.json` (0600): it creates and
-verifies all entries before rewriting the config, keeps
-`config.yaml.pre-migration` (0600) until verification and a clean pre-push scan,
-rolls back a failed verification, and never prints a value. A crash at any step
-is resumed from the journal; a terminal journal is evidence-checked, removed and
-re-evaluated in the same startup. A config edited by hand so that it matches
-neither journal hash is `config_migration_conflict` (exit 9): nothing is written
-or deleted and `doctor` reports the conflict.
+The automatic hook runs before normal command dispatch on the first eligible
+startup that can obtain the vault identity without prompting. It also runs
+for hidden `access` invocations other than help, and on CLI-driven MCP server
+startup. The ordinary CLI exempts `doctor` (diagnoses the state), `backup`
+(snapshots the existing vault), `restore` (applies its own archive checks), and
+`config migrate-secrets` (runs the rule explicitly and reports its result).
 
-`config list` prints references as-is and `***` for plaintext secrets;
-`config get <secret key>` prints the reference and resolves it only with the
-hidden `--reveal` flag, which asks for one `config_reveal` approval. An
-unresolvable reference is `config_reference_unresolved` (exit 1), never an empty
-value.
+If the vault is locked and no identity can be loaded without a prompt, a new
+migration leaves secrets in plaintext and an in-progress journal waits for the
+next eligible unlocked startup. A completed journal also waits if its evidence
+check needs an identity. Without a journal, an unreadable or unclassifiable
+config can defer to the command's own error handling; with a journal, those
+failures are migration conflicts. Multi-document YAML is refused even without
+a journal, and the explicit migration command refuses an unclassifiable
+readable document. Startup itself does not prompt.
+
+Migration creates encrypted entries under `_config/<provider>/<leaf>` and
+replaces each plaintext value in `config.yaml` with a
+`symvault://_config/<provider>/<leaf>#credential` reference. The journal
+`<vault>/.config-secret-migration.json` (0600) tracks the entries created before
+the rewrite. After rewriting, migration verifies the references and values;
+it keeps `config.yaml.pre-migration` (0600) until verification, a further
+successful resolve, and a clean pre-push scan. If verification fails and
+valid rollback evidence is available, the original config can be restored.
+Startup resumes interrupted work from the journal. A terminal journal is
+removed only after its evidence check, then startup re-evaluates the config.
+
+For an in-progress journal, an edited config that matches neither recorded
+hash is `config_migration_conflict` (exit 9): the evidence check refuses before
+changing the config, journal, rollback copy or entries; `doctor` reports the
+mismatch. A reserved target that holds a different value is
+`config_secret_conflict` (exit 9): that value and `config.yaml` are not
+overwritten, but the journal and entries created for earlier keys may remain
+for a later resume or rollback. `doctor` can report the pending phase without
+recognising the target collision.
+
+`config list` is ungated: it prints references as-is, redacts plaintext
+secrets as `***`, and never resolves a reference. `config get` prints a
+reference without approval; resolving it with `--reveal` uses `config_reveal`.
+The same gate applies when `config get` would print a plaintext secret, even
+without `--reveal`. An unresolvable reference is
+`config_reference_unresolved` (exit 1), never an empty value.
 
 > **Pending (V1 gate item, not in this build)** — The design allows a
 > `config_downgrade` approval to protect a deliberate gate weakening. In this
@@ -294,15 +324,16 @@ value.
 
 ### 5.2 Backups and restores
 
-A default `backup` now contains only encrypted vault content: `identity.age`,
-`manifest.age`, `entries/**`, `versions/**`, `templates/**` and the store's own
-recipients/legacy entry files. **`config.yaml` and `mcp-token*` are not in the
-default archive.** `backup --include-config` adds `config.yaml` only when every
-secret-bearing leaf is a `symvault://` reference; a plaintext secret makes it
-refuse with `config_has_secrets` (exit 1) naming the keys and pointing at
-`config migrate-secrets`. `--include-secrets` implies `--include-config`, admits
-plaintext values and token stores, and names the extra members in the sheet and
-warning — never their values.
+A default `backup` contains allow-listed vault content: `identity.age`,
+`manifest.age`, `entries/**`, `versions/**`, `templates/**`, store-enumerated
+legacy `*.age` entries, and `recipients.txt` when present. `recipients.txt` is
+a plaintext list of public recipients, not an encrypted file. **`config.yaml`
+and `mcp-token*` are not in the default archive.** `backup --include-config`
+adds `config.yaml` only when every secret-bearing leaf is a `symvault://`
+reference; a plaintext secret causes `config_has_secrets` (exit 1), naming
+only the keys and pointing at `config migrate-secrets`. `--include-secrets`
+implies `--include-config` and admits plaintext values and token stores. The
+sheet and warning name the extra members, never their values.
 
 `restore` accepts an archive without `config.yaml`: it writes a minimal config
 with no `security` block (⇒ `required` on macOS) and keeps an existing target
@@ -349,15 +380,20 @@ classes follow [docs/cli-exit-codes.md](cli-exit-codes.md): 1 state/IO drift,
 | `field_not_found` | 2 | Missing field; check `access fields` |
 | `copy_not_found` | 2 | No pending copy with that id |
 | `locked` | 4 | Unlock the vault first |
-| `approval_unavailable` | 5 | No usable method here (headless, non-Aqua, no TTY, unsupported platform); no entry was read |
+| `approval_unavailable` | 5 | No usable method here (headless, non-Aqua, unusable terminal, unsupported platform); no value was released |
 | `approval_busy` | 5 | Another prompt is in flight or the limiter is cooling down; retry shortly |
 | `approval_denied` | 5 | The person or policy declined; do not auto-retry |
 | `approval_timeout` | 5 | 60-second prompt deadline elapsed |
 | `policy_denied` | 5 | Agent/profile policy vetoed the operation |
-| `config_invalid`, `config_migration_conflict`, `config_reference_unresolved` | 6/9/1 | Config states; see the doctor line and §5.1 |
+| `config_invalid`, `config_reference_unresolved` | 6/1 | Invalid config or unresolved reference; see §5.1 |
 | `invalid_value`, `invalid_version`, `invalid_manifest`, `required_field`, `entry_exists` | 9 | Bad request; `--expect-version` is 16 hex characters |
 | `oauth_flow_invalid`, `oauth_flow_changed` | 9 | Pending OAuth flow unusable or changed; restart the authorization |
-| `config_migration_conflict`, `config_secret_conflict` | 9 | Migration evidence mismatch; nothing was written or deleted |
+| `config_migration_conflict` | 9 | Migration evidence or classification conflict. A hash mismatch when resuming an in-progress journal leaves the config, journal, rollback copy and entries unchanged. |
+| `config_secret_conflict` | 9 | Reserved target holds a different value. It and `config.yaml` are not overwritten; the journal and earlier entries may remain. |
+
+The hidden `access` group currently reports both migration conflicts as
+`error.code: config_migration_conflict`. For a target collision, the specific
+`config_secret_conflict` reason appears in `error.message`.
 
 The FFI v2 error document uses `{"code","reason"}` with stable codes
 `invalid_thread`, `approval_unavailable`, `approval_busy`, `approval_denied`,
@@ -383,7 +419,7 @@ store code:
 | `share_id`, `from_agent`, `to_agent`, `share_action` | Sharing events | optional |
 | `dur_ms` | Duration in milliseconds | optional |
 | `token_id`, `sess_id` | MCP token/session correlation | optional |
-| `req_id` | 32-hex request id shared by all rows of one operation | gated operations |
+| `req_id` | Shared by all audit rows of one operation. CLI uses the 32-hex core ID; MCP uses its Go-compatible 16-hex call ID when present, otherwise the core ID. | CLI/MCP gate audit rows |
 | `kid` | HMAC key generation | when keyed |
 | `hmac` | Chained SHA-256 HMAC | when a key is available |
 | `argv_hash` | Sanitised argv digest on `run` rows | conditional |

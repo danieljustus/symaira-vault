@@ -85,15 +85,15 @@ A secret-bearing `config.yaml` value — any leaf whose name matches
 passphrases|secret|secrets|credential|credentials|webhook|webhooks|private_key|
 private_keys` (`base_url`, `rate_limit_per_min` and `allow_private` are
 configuration, not secrets, and so is a plural of a non-secret name such as
-`hosts`) — belongs in the vault. The **first command of any kind** moves it
-there: `symvault list`, a `get`, an MCP server start, an agent's first call.
+`hosts`) — belongs in the vault. Migration runs on the first eligible startup
+that obtains the vault identity without prompting. The automatic hook skips
 `symvault backup`, `symvault restore`, `symvault doctor` and
-`symvault config migrate-secrets` are exempt: a backup and a restore act on the
-vault as they find it (a refused archive changes nothing, and
-`backup --include-config` still refuses a plaintext secret), `doctor` reports
-the migration state instead of aborting on it, and `config migrate-secrets` runs
-the rule explicitly. A restored or snapshotted plaintext config is migrated by
-the next command.
+`symvault config migrate-secrets`: backup and restore do not run migration
+before their own checks, `doctor` diagnoses migration state, and
+`config migrate-secrets` runs the rule explicitly. Starting the MCP server via
+`symvault mcp` runs the hook before it serves requests. See
+[automatic config-secret migration](access-approval.md#51-automatic-config-secret-migration)
+for when migration is deferred or refused.
 
 After the migration `config.yaml` holds a reference instead of the value:
 
@@ -106,8 +106,9 @@ mcp:
 
 The value lives in the entry `_config/<provider>/<leaf>` in the field
 `credential`, byte-identical to what the document carried. `_config/` is
-reserved: `set` and `import` refuse it, and `.gitignore` plus the
-credential-path deny-list keep it out of Git and out of backups.
+reserved: `set` and `import` refuse it. These are encrypted vault entries,
+so the normal Git and backup allow-lists can include their ciphertext; the
+plaintext config and migration artefacts are not default backup members.
 
 The migration is idempotent and journaled in `.config-secret-migration.json`
 (`0600`). It keeps the plaintext document as `config.yaml.pre-migration`
@@ -123,12 +124,16 @@ symvault config migrate-secrets           # key names and phases, never a value
 symvault config migrate-secrets --json
 ```
 
-A migration that needs an operator — the document was edited while the journal
-was open, or an entry the journal named already holds a different value — writes
-nothing, deletes nothing, and exits `9` with `config_migration_conflict` or
-`config_secret_conflict`. `symvault doctor` reports the same state as a
-`config_secrets` FAIL row. A locked vault simply defers the migration: the
-startup rule never raises an approval prompt on its own.
+A migration that needs an operator exits `9`. A config hash that matches
+neither hash of an in-progress journal is `config_migration_conflict`: the
+migration refuses before changing the config, migration journal, rollback copy
+or entries, and `symvault doctor` reports the evidence mismatch as a FAIL.
+A different value at a reserved target is `config_secret_conflict`: the target
+and `config.yaml` are not overwritten, but a journal and earlier entries can
+already exist.
+The hidden `access` group uses `config_migration_conflict` in `error.code` for
+both refusals, with the specific reason in `error.message`. `doctor` can
+report a pending phase without detecting the encrypted entry collision.
 
 Reading a secret back:
 

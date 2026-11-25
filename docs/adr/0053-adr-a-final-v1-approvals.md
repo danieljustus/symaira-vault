@@ -1,12 +1,12 @@
 # ADR 0053: final V1 ADR-A — value approval, output hardening, Keychain hardening and the FFI host approver
 
-Status: **Accepted for the decided parts only** (documentation slice `v1/s11b`,
-base `v1/int6` at `64a074bf`). This is the "ADR-A final" of design §8.3. It
-collects and ratifies the decisions already accepted in ADRs 0038–0050; it does
-not introduce a new product decision, change a fixture, or assert that pending
-V1 gate slices have shipped. Number 0053 is used because the parallel slices
-based on the same integration commit reserve 0051 (iOS S6c) and 0052 (value
-inventory S11a); this collecting decision is distinct from both.
+Status: **Accepted for the previously accepted rows only** (documentation slice
+`v1/s11b`, base `v1/int6` at `64a074bf`). This is the "ADR-A final" of design
+§8.3. It consolidates accepted decisions and records implemented but still
+proposed rows for context. It does not ratify proposals 0043, 0047 or 0048,
+change a fixture, or assert that pending V1 gate slices have shipped. Number
+0053 is used because the parallel slices based on the same integration commit
+reserve 0051 (iOS S6c) and 0052 (value inventory S11a).
 
 ## Context
 
@@ -22,32 +22,35 @@ is the contract for work that has not landed.
 
 ## Decision
 
-The following ratified classes stay as implemented. A reversal requires a new
-ADR that supersedes the row in the slice ADR named here; frozen Go recordings
-remain pinned and are projected in replay tests where the Rust behaviour is
-stricter.
+The status column is copied from each source ADR. Accepted rows are
+consolidated here; the Proposed and Proposed for acceptance rows describe
+current implementation but remain outside this ADR's accepted decision.
+Reversing an accepted row requires a superseding ADR. Frozen Go recordings
+remain pinned and are projected in replay tests where Rust behaviour is stricter.
 
-| Slice ADR | Ratified decision collected here |
-|---|---|
-| [0038](0038-slice-s1-output-hardening-divergences.md) | One ungated metadata allow-list; every structured `get` value masked without `--print`; TOTP object reduced to algorithm/digits/period; wider sensitive-name list for writes; exposure audit on every release branch |
-| [0039](0039-slice-s4-value-gate-divergences.md) | Closed `GateOperation` vocabulary, tri-state `security.value_approval` and `security.approval_fallback`, `doctor` gate rows with a real `passphrase_env` presence probe and non-zero status on FAIL, fail-closed audit seam, `auth_change` fail closed |
-| [0040](0040-slice-s5-cli-gate-divergences.md) | `get`, `run`, `edit`, `file get`/`use`, `export` and `config get`/`list` go through the gate before the first decrypt; gate-off replay vaults carry the policy in their own config; default backup excludes `config.yaml` |
-| [0041](0041-slice-s16-manifests-divergences.md) | Per-class manifests and compare-and-set subjects, the persisted OAuth flow record with two `K_gate` MACs, remote URL sanitisation |
-| [0042](0042-slice-s6-cli-gate-broker-ffi-removal.md) | `find` defaults to path/field-name scope; `template generate` and the TUI are gated; one human-started broker approval; `access_grant` before trust-set changes; removal of F07/F09/F16/F17 and F21 from the release ABI |
-| [0043](0043-slice-s15-sync-git-policy-divergences.md) | One staging allow-list and one credential-path deny-list, conflict copies in `.quarantine/`, fail-closed pre-push scan and remote-userinfo refusal |
-| [0044](0044-slice-s7-mcp-value-gate.md) | One MCP gate owner in the dispatch layer; `Store::release(&ApprovedCall)` as the only value capability; canary classification after the grant; policy deny kept, `require_biometry` suppressed for gated tools; all catalog tools mapped |
-| [0045](0045-slice-s8-access-group.md) | Hidden pre-clap `access` group, parser-level JSON envelope with empty stderr, mandatory `--expect-version`, one ciphertext snapshot for `fields`, capability object derived from the command table; Linux prompt prose on `/dev/tty` |
-| [0046](0046-slice-s17-backup-optin-divergences.md) | Allow-listed default archive, opted-in config/token classes with a named manifest and one approval, restore without `config.yaml`, archived secrets restored only on request |
-| [0047](0047-slice-s18-config-secret-migration.md) | Journal-authoritative config-secret migration with G0–G7 resume, terminal-journal evidence cleanup, `_config/` entries, byte-identical resolution, `config list`/`get` redaction and `--vault` support |
-| [0048](0048-slice-s9-s10-access-copy-and-write.md) | Concealed pasteboard copy with a durable ledger and guarded detached clearer; `access set`/`set --clear`/`create` compare-and-set writes and a verified receipt; `_config/` reserved for writes |
-| [0049](0049-slice-s19-oauth-grant-approval.md) | Persisted, MAC-bound flow; OS-dialog-only `oauth_grant`; no `Approved` consent variant, no TTY/browser passphrase route; exact redirect and challenge binding; grant lineage on refresh tokens |
-| [0050](0050-slice-s6b-ffi-abi-v2.md) | ABI v2 with 18 exports, core-owned presence evaluation inside F23, thread/application-state checks, single flight, compiled 60-second deadline with `invalidate()`, silent iOS audit sink, in-memory iOS limiter, generated TOTP code per call |
+| Slice ADR | Source status | Decision or implemented proposal |
+|---|---|---|
+| [0038](0038-slice-s1-output-hardening-divergences.md) | Accepted | One ungated metadata allow-list; every structured `get` value masked without `--print`; TOTP object reduced to algorithm/digits/period; wider sensitive-name list for writes; exposure audit on every release branch |
+| [0039](0039-slice-s4-value-gate-divergences.md) | Accepted | Closed `GateOperation` vocabulary, tri-state `security.value_approval` and `security.approval_fallback`, `doctor` gate rows with a real `passphrase_env` presence probe and non-zero status on FAIL, fail-closed audit seam, `auth_change` fail closed |
+| [0040](0040-slice-s5-cli-gate-divergences.md) | Accepted | Value-releasing `get`, `run`, `edit`, `file get`/`use` and `export` use the gate before decrypt. `config get` uses `config_reveal` before resolving a reference with `--reveal` or disclosing a plaintext secret; `config list` redacts plaintext secrets and never gates or resolves references. Gate-off replay vaults carry the policy in their own config; default backup excludes `config.yaml` |
+| [0041](0041-slice-s16-manifests-divergences.md) | Accepted | Per-class manifests and compare-and-set subjects, the persisted OAuth flow record with two `K_gate` MACs, remote URL sanitisation |
+| [0042](0042-slice-s6-cli-gate-broker-ffi-removal.md) | Accepted | `find` defaults to path/field-name scope; `template generate` and the TUI are gated; one human-started broker approval; `access_grant` before trust-set changes; removal of F07/F09/F16/F17 and F21 from the release ABI |
+| [0043](0043-slice-s15-sync-git-policy-divergences.md) | Proposed | One staging allow-list and one credential-path deny-list, conflict copies in `.quarantine/`, fail-closed pre-push scan and remote-userinfo refusal |
+| [0044](0044-slice-s7-mcp-value-gate.md) | Accepted | One MCP gate owner in the dispatch layer; `Store::release(&ApprovedCall)` as the only value capability; canary classification after the grant; policy deny kept, `require_biometry` suppressed for gated tools; all catalog tools mapped |
+| [0045](0045-slice-s8-access-group.md) | Accepted | Hidden pre-clap `access` group, parser-level JSON envelope with empty stderr, mandatory `--expect-version`, one ciphertext snapshot for `fields`, capability object derived from the command table; Linux prompt prose on `/dev/tty` |
+| [0046](0046-slice-s17-backup-optin-divergences.md) | Accepted | Allow-listed default archive (including plaintext public recipients in `recipients.txt`), opted-in config/token classes with a named manifest and one approval, restore without `config.yaml`, archived secrets restored only on request |
+| [0047](0047-slice-s18-config-secret-migration.md) | Proposed | Journal-authoritative config-secret migration with G0–G7 resume, terminal-journal evidence cleanup, `_config/` entries, byte-identical resolution, `config list`/`get` redaction and `--vault` support |
+| [0048](0048-slice-s9-s10-access-copy-and-write.md) | Proposed for acceptance | Concealed pasteboard copy with a durable ledger and guarded detached clearer; `access set`/`set --clear`/`create` compare-and-set writes and a verified receipt; `_config/` reserved for writes |
+| [0049](0049-slice-s19-oauth-grant-approval.md) | Accepted | Persisted, MAC-bound flow; OS-dialog-only `oauth_grant`; no `Approved` consent variant, no TTY/browser passphrase route; exact redirect and challenge binding; grant lineage on refresh tokens |
+| [0050](0050-slice-s6b-ffi-abi-v2.md) | Accepted | ABI v2 with 18 exports, core-owned presence evaluation inside F23, thread/application-state checks, single flight, compiled 60-second deadline with `invalidate()`, silent iOS audit sink, in-memory iOS limiter, generated TOTP code per call |
 
 The audit vocabulary is closed by `GateOperation::ALL` and
 `GateOperation::audit_action`: `approval.<op>.requested|granted|denied` and
-`<op>.released`, all rows of one operation sharing a 32-hex `req_id`. The
-`LogEntry` field list is in [docs/audit-schema.md](../audit-schema.md) and the
-user-facing summary in [docs/access-approval.md](../access-approval.md).
+`<op>.released`. All audit rows of one operation share a `req_id`: CLI rows
+use the core's 32-hex ID; MCP gate rows use the outer Go-compatible 16-hex
+call ID when present and the core ID otherwise. The `LogEntry` field list is
+in [docs/audit-schema.md](../audit-schema.md) and the user-facing summary in
+[docs/access-approval.md](../access-approval.md).
 
 Alternatives rejected (design §8.3): opt-in-only approval; MCP-only or
 Desktop-only gates; process confinement; JXA/osascript as an approval route;
@@ -97,6 +100,7 @@ boundary, because the host holds the key material.
 
 Users can audit which operations release values and why; scripts can map the
 exit classes; the Desktop and iOS consumers can handshake with `access status`.
-Reversing any ratified row means a new maintainer decision and a superseding
-ADR, not a config edit. Pending items must not be described as shipped until
-their own slices and release gates have evidence.
+Reversing an accepted row means a new maintainer decision and a superseding
+ADR, not a config edit. The three proposed rows retain their source status;
+pending implementation must not be described as shipped without evidence from
+its own slices and release gates.
