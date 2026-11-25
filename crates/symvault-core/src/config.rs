@@ -266,16 +266,29 @@ pub const INVALID_SECURITY_VALUE_WARNING: &str = "security: an unrecognised valu
 
 /// The leaf names the config-secret rule treats as secret-bearing (design
 /// §5.9.2): a leaf ending in one of these is a value, not configuration.
-const SECRET_LEAF_SUFFIXES: [&str; 9] = [
+///
+/// The plural of a secret name is the same value shape — a list of credentials
+/// is credentials (review S18-F2, ADR 0047 row 32) — so `api_keys`, `tokens`,
+/// `credentials` and `webhooks` are listed beside their singulars.
+const SECRET_LEAF_SUFFIXES: [&str; 18] = [
     "api_key",
+    "api_keys",
     "apikey",
+    "apikeys",
     "token",
+    "tokens",
     "password",
+    "passwords",
     "passphrase",
+    "passphrases",
     "secret",
+    "secrets",
     "credential",
+    "credentials",
     "webhook",
+    "webhooks",
     "private_key",
+    "private_keys",
 ];
 
 /// The documented non-secret leaves: they look like secrets but are not.
@@ -284,14 +297,17 @@ const NON_SECRET_LEAVES: [&str; 3] = ["base_url", "rate_limit_per_min", "allow_p
 /// Whether one config leaf name is secret-bearing (design §5.9.2).
 ///
 /// The rule is the documented one: case-insensitive suffix match on
-/// `api_key|apikey|token|password|passphrase|secret|credential|webhook|private_key`,
-/// minus the three documented non-secret leaves. It is deliberately the *only*
-/// classifier: `config list` redaction, `backup --include-config`,
-/// `config migrate-secrets` and the pre-push scan must agree, so there is one
+/// `api_key|api_keys|apikey|apikeys|token|tokens|password|passwords|passphrase|
+/// passphrases|secret|secrets|credential|credentials|webhook|webhooks|
+/// private_key|private_keys`, minus the three documented non-secret leaves. It
+/// is deliberately the *only* classifier: `config list` redaction,
+/// `backup --include-config`, `config get`'s reveal gate, the G2 candidate set,
+/// `config migrate-secrets` and every Git scan must agree, so there is one
 /// function rather than four predicates.
 ///
-/// A leaf, not a dotted path: `mcp.perplexity.api_key` and a top-level
-/// `token` are both secret-bearing, and `mcp.tokens_ttl` is not.
+/// A leaf, not a dotted path: `mcp.perplexity.api_key` and a top-level `token`
+/// are both secret-bearing, and `mcp.tokens_ttl` is not. A plural of a
+/// non-secret name (`hosts`, `scan_patterns`) stays configuration.
 #[must_use]
 pub fn leaf_is_secret_bearing(leaf: &str) -> bool {
     let lower = leaf.to_ascii_lowercase();
@@ -4417,6 +4433,18 @@ mod tests {
             "aws.credential",
             "hooks.webhook",
             "tls.private_key",
+            // Review S18-F2: the plural of a secret name is the same value
+            // shape — a list of credentials is credentials.
+            "mcp.perplexity.api_keys",
+            "mcp.anything.tokens",
+            "github.apikeys",
+            "db.passwords",
+            "db.passphrases",
+            "signing.secrets",
+            "aws.credentials",
+            "hooks.webhooks",
+            "tls.private_keys",
+            "mcp.tokens",
         ] {
             assert!(is_secret_bearing_key(secret), "{secret} must be secret");
         }
@@ -4428,8 +4456,11 @@ mod tests {
             "mcp.tokens_ttl",
             "audit.max_file_size",
             "git.auto_push",
-            // A suffix must end the leaf: `tokens` is not `token`.
-            "mcp.tokens",
+            // A plural of a non-secret name stays configuration.
+            "hosts",
+            "mcp.allowed_hosts",
+            "scan_patterns",
+            "audit.max_events",
         ] {
             assert!(!is_secret_bearing_key(plain), "{plain} must not be secret");
         }

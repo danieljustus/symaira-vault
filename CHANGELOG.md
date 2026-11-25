@@ -71,11 +71,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`config.yaml.pre-migration`, 0600) until the rewrite is verified and the
   pre-push scan is clean, rolls back a failed verification, and never prints a
   value. `config list` prints references as-is and `***` for a plaintext secret,
-  including a secret nested in a sequence (`providers[0].api_key`), through the
-  same traversal the migration uses;
+  including a secret nested in a sequence (`providers[0].api_key`) and one under
+  a plural name (`api_keys: [k1, k2]`, `credentials: k`, `webhooks`, `tokens`,
+  `secrets`, `passwords`, `passphrases`, `apikeys`, `private_keys` — a plural of
+  a non-secret name such as `hosts` stays printable), through the same traversal
+  the migration uses; the Git history, pre-push and pull scans use that same
+  traversal, so a document whose only plaintext sits in a sequence is an
+  exposure instead of passing as clean;
   `config get <secret key>` prints the reference and resolves only with the new
   hidden `--reveal` flag (one `config_reveal` approval); an unresolvable
-  reference is `config_reference_unresolved` (exit 1). `config get/set/list/
+  reference is `config_reference_unresolved` (exit 1). Verification compares
+  against the plaintext source the journal names and refuses to complete without
+  it (only the documented no-copy state verifies on resolution alone), so a
+  replaced or unreadable copy keeps the migration pending with a `doctor` FAIL
+  instead of deleting the only plaintext. `config get/set/list/
   validate` now honour `--vault`/`SYMVAULT_VAULT`/`--profile` instead of always
   reading `$HOME/.symvault/config.yaml`, and `symvault config migrate-secrets`
   runs the migration explicitly. `symvault doctor` reports the migration state,

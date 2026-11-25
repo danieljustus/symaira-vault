@@ -814,3 +814,128 @@ fn a_hex_named_path_does_not_steal_the_commit_attribution() {
         "{hits:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review S18-F1: the history, outgoing and pre-push scans use the one
+// sequence-aware classifier, not a second mapping-only walker.
+// ---------------------------------------------------------------------------
+
+/// S18-F1: a committed `config.yaml` whose only plaintext values sit in a
+/// provider-object sequence and a plural secret-valued list is an exposure. The
+/// history report names it, the outgoing scan finds it and the push is refused —
+/// with key names only, never a value.
+#[test]
+fn sequence_only_plaintext_is_a_history_and_pre_push_exposure() {
+    const PROVIDER: &str = "p-seq-provider-0001";
+    const LISTED: &str = "p-seq-list-0002";
+
+    let root = tempfile::Builder::new()
+        .prefix("symvault-s18-sequence-")
+        .tempdir()
+        .expect("temporary root");
+    let remote = bare_remote(root.path(), "remote.git");
+    let vault = Vault::new("sequence-config");
+    vault
+        .repo
+        .add_remote("origin", remote.to_str().expect("remote path"))
+        .expect("add remote");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  providers:\n    - name: first\n      api_key: p-seq-provider-0001\n  rotation:\n    secret:\n      - p-seq-list-0002\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(
+        vault.path(),
+        &["commit", "--quiet", "-m", "sequence config"],
+    );
+    let head = vault.head();
+
+    let hits = vault.repo.history_denied_paths(50).expect("history scan");
+    assert_eq!(
+        hits.len(),
+        1,
+        "a sequence-only secret config is a history hit"
+    );
+    assert_eq!(hits[0].path, "config.yaml");
+    assert_eq!(hits[0].commit, head);
+    assert_eq!(
+        hits[0].keys,
+        vec![
+            "mcp.providers.0.api_key".to_owned(),
+            "mcp.rotation.secret.0".to_owned(),
+        ],
+        "the provider-object sequence and the secret-valued list are both named: {hits:?}"
+    );
+    let message = hits[0].message();
+    assert!(
+        !message.contains(PROVIDER) && !message.contains(LISTED),
+        "{message}"
+    );
+
+    // The same commit is what a first push would publish, and the scan blocks it.
+    let outgoing = vault.repo.outgoing_denied_paths("origin").expect("scan");
+    assert_eq!(outgoing.len(), 1, "{outgoing:?}");
+    assert_eq!(outgoing[0].path, "config.yaml");
+    let push = vault.repo.push("origin");
+    assert!(!push.success, "{push:?}");
+    let error = push.error.expect("refusal");
+    assert!(error.contains("config.yaml"), "{error}");
+    assert!(
+        !error.contains(PROVIDER) && !error.contains(LISTED),
+        "the refusal must never name the value: {error}"
+    );
+}
+
+/// The control for S18-F1: the same shapes holding references only are not an
+/// exposure, so the wider traversal does not turn structure into a secret.
+#[test]
+fn a_reference_only_sequence_config_is_not_an_exposure() {
+    let vault = Vault::new("reference-sequences");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  providers:\n    - name: first\n      api_key: symvault://_config/providers/0/api_key#credential\n  api_keys:\n    - symvault://_config/api_keys/0#credential\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(
+        vault.path(),
+        &["commit", "--quiet", "-m", "reference sequences"],
+    );
+    assert!(
+        vault
+            .repo
+            .history_denied_paths(50)
+            .expect("history scan")
+            .is_empty()
+    );
+}
+
+/// S18-F2 in the Git consumer: a plural secret leaf's plaintext value is an
+/// exposure too, so the history report names it and no value appears.
+#[test]
+fn plural_secret_values_are_a_git_exposure() {
+    const KEY: &str = "p-plural-git-0003";
+    const CREDENTIAL: &str = "p-plural-git-0004";
+
+    let vault = Vault::new("plural-config");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_keys:\n      - p-plural-git-0003\n    credentials: p-plural-git-0004\nhosts:\n  - one.example.invalid\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(vault.path(), &["commit", "--quiet", "-m", "plural config"]);
+
+    let hits = vault.repo.history_denied_paths(50).expect("history scan");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].path, "config.yaml");
+    assert_eq!(
+        hits[0].keys,
+        vec![
+            "mcp.perplexity.api_keys.0".to_owned(),
+            "mcp.perplexity.credentials".to_owned(),
+        ],
+        "a plural secret leaf is named: {hits:?}"
+    );
+    let message = hits[0].message();
+    assert!(!message.contains(KEY), "{message}");
+    assert!(!message.contains(CREDENTIAL), "{message}");
+}

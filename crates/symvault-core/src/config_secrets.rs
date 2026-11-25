@@ -1545,6 +1545,43 @@ mod tests {
         assert_eq!(plaintext_candidates(document).expect("parses").len(), 1);
     }
 
+    /// Review S18-F2: a plural secret list derives one distinct entry per
+    /// element and keeps the name it indexes, so two top-level lists cannot
+    /// collapse into the same entry.
+    #[test]
+    fn plural_sequence_elements_keep_distinct_entry_paths() {
+        for (key, path) in [
+            ("mcp.tokens.0", "_config/tokens/0"),
+            ("mcp.api_keys.0", "_config/api_keys/0"),
+            ("mcp.secrets.1", "_config/secrets/1"),
+            ("mcp.rotation.secrets.0", "_config/rotation/secrets/0"),
+            ("mcp.perplexity.api_keys.0", "_config/perplexity/api_keys/0"),
+            ("mcp.providers.0.api_key", "_config/providers/0/api_key"),
+            ("mcp.perplexity.api_key", "_config/perplexity/api_key"),
+            ("token", "_config/token"),
+        ] {
+            assert_eq!(entry_path_for(key), path, "{key}");
+        }
+        // Two different top-level lists keep two different entries.
+        assert_ne!(
+            entry_path_for("mcp.tokens.0"),
+            entry_path_for("mcp.secrets.0")
+        );
+        let document = b"mcp:
+  tokens:
+    - t-one
+  secrets:
+    - s-one
+";
+        let mut paths: Vec<String> = plaintext_candidates(document)
+            .expect("parses")
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["_config/secrets/0", "_config/tokens/0"]);
+    }
+
     #[test]
     fn terminal_phases_are_named() {
         assert!(Phase::Complete.is_terminal());
