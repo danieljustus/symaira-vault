@@ -2019,3 +2019,120 @@ fn s18_f2_plural_secret_leaves_are_masked_and_migrated() {
         stdout_of(&json)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review S18-F3: G4 compares against the plaintext source the journal names.
+// ---------------------------------------------------------------------------
+
+/// S18-F3: only the documented `config_rewritten`-without-copy row may verify
+/// without a plaintext source. A copy that parses but no longer carries the
+/// journaled values, and one that cannot be read at all, must fail closed: no
+/// `verified`, no `complete`, no copy deletion, and `doctor` reports the
+/// conflict.
+#[test]
+fn s18_f3_g4_requires_the_plaintext_source_it_was_given() {
+    // (a) The copy parses but holds none of the journaled plaintext: the old
+    // path compared nothing and completed.
+    let fixture = Fixture::with_plaintext_secrets("g4-corrupt-copy");
+    assert_eq!(
+        fixture.kill_startup_at("after_g3").as_deref(),
+        Some("config_rewritten")
+    );
+    let rewritten = fixture.config_bytes();
+    fs::write(fixture.vault.join(COPY), b"vault: {}\n").expect("corrupt the copy");
+
+    let out = fixture.run(&["list"]);
+    assert_eq!(out.status.code(), Some(9), "{}", stderr_of(&out));
+    let stderr = stderr_of(&out);
+    assert!(stderr.contains("config_migration_conflict"), "{stderr}");
+    assert!(!stderr.contains(API_KEY), "{stderr}");
+    assert_eq!(
+        fixture.journal_phase().as_deref(),
+        Some("config_rewritten"),
+        "a source without the journaled values never completes"
+    );
+    assert_eq!(
+        fixture.config_bytes(),
+        rewritten,
+        "the reference-only document is kept"
+    );
+    assert_eq!(
+        fixture.copy_bytes(),
+        b"vault: {}\n",
+        "the copy is left for the operator"
+    );
+    assert_eq!(
+        fixture.entry_value("_config/perplexity/api_key", "credential"),
+        Some(API_KEY.to_owned()),
+        "the entries are kept"
+    );
+
+    let doctor = fixture.run(&[
+        "doctor",
+        "--no-network",
+        "--only",
+        "config.secrets",
+        "--json",
+    ]);
+    // A failing check is a non-zero doctor (A9): the row is a FAIL, not the
+    // pending WARN the state would carry with usable evidence.
+    assert_eq!(doctor.status.code(), Some(1), "{}", stderr_of(&doctor));
+    let report: serde_json::Value = serde_json::from_str(&stdout_of(&doctor)).expect("doctor json");
+    let rows = report["results"].as_array().expect("doctor rows");
+    assert_eq!(
+        rows.first().map(|row| &row["status"]),
+        Some(&serde_json::Value::String("fail".to_owned())),
+        "doctor must fail on the unusable source: {report}"
+    );
+
+    // (b) An unreadable copy: the read error is never a "no copy" state.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::with_plaintext_secrets("g4-unreadable-copy");
+        assert_eq!(
+            fixture.kill_startup_at("after_g3").as_deref(),
+            Some("config_rewritten")
+        );
+        let rewritten = fixture.config_bytes();
+        fs::set_permissions(fixture.vault.join(COPY), fs::Permissions::from_mode(0o000))
+            .expect("make the copy unreadable");
+        if fs::read(fixture.vault.join(COPY)).is_ok() {
+            // A privileged runner can read mode 000; the case needs an
+            // unreadable file, not a different code path.
+            eprintln!("skipped: this user can read a 0000 copy");
+        } else {
+            let out = fixture.run(&["list"]);
+            assert_eq!(out.status.code(), Some(9), "{}", stderr_of(&out));
+            assert!(
+                stderr_of(&out).contains("pre-migration"),
+                "{}",
+                stderr_of(&out)
+            );
+            assert_eq!(
+                fixture.journal_phase().as_deref(),
+                Some("config_rewritten"),
+                "an unreadable source never completes"
+            );
+            assert_eq!(fixture.config_bytes(), rewritten);
+            let doctor = fixture.run(&[
+                "doctor",
+                "--no-network",
+                "--only",
+                "config.secrets",
+                "--json",
+            ]);
+            assert_eq!(doctor.status.code(), Some(1), "{}", stderr_of(&doctor));
+            let report: serde_json::Value =
+                serde_json::from_str(&stdout_of(&doctor)).expect("doctor json");
+            let rows = report["results"].as_array().expect("doctor rows");
+            assert_eq!(
+                rows.first().map(|row| &row["status"]),
+                Some(&serde_json::Value::String("fail".to_owned())),
+                "doctor must fail on the unreadable copy: {report}"
+            );
+        }
+        let _ = fs::set_permissions(fixture.vault.join(COPY), fs::Permissions::from_mode(0o600));
+    }
+}

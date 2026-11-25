@@ -615,7 +615,7 @@ fn migrate(
     if let Err(cause) = rewrite_config(session, vault, journal, original, &candidates) {
         return rollback(session, vault, journal, cause);
     }
-    verify(session, vault, journal, report)?;
+    verify(session, vault, journal, report, PlaintextSource::Required)?;
     cleanup(session, vault, journal, report)?;
     Ok(())
 }
@@ -667,7 +667,14 @@ fn resume(
         }
     }
     if decision != Decision::ResumeFromG6 {
-        verify(session, vault, &mut journal, report)?;
+        // Only the documented no-copy row may verify resolution-only; every
+        // other resume brings the plaintext source it must compare against.
+        let requirement = if decision == Decision::ResumeFromG4NoRollback {
+            PlaintextSource::Optional
+        } else {
+            PlaintextSource::Required
+        };
+        verify(session, vault, &mut journal, report, requirement)?;
     }
     cleanup(session, vault, &journal, report)?;
     Ok(())
@@ -952,6 +959,69 @@ fn canonical_config_bytes(bytes: &[u8]) -> Result<Vec<u8>, MigrationError> {
     Ok(rendered.into_bytes())
 }
 
+/// Whether G4 must compare against the plaintext source the journal names.
+///
+/// Only the documented `config_rewritten`-without-copy row (§5.9.2a,
+/// design.md:441; review S18-I4/F3) may verify without one. Every other state
+/// has, or must have, the document the journal recorded, and a missing,
+/// unreadable or replaced source fails closed instead of silently degrading
+/// into resolution-only verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaintextSource {
+    /// G4 of this run and every resume row but one: the source is evidence.
+    Required,
+    /// `ResumeFromG4NoRollback`: the copy is legitimately absent.
+    Optional,
+}
+
+impl PlaintextSource {
+    /// Applies the rule to one source read.
+    ///
+    /// An error is never "no copy": it is the same conflict the caller would
+    /// report for an unreadable document.
+    fn resolve(
+        self,
+        read: Result<Option<Vec<u8>>, MigrationError>,
+        name: &str,
+    ) -> Result<Option<Vec<u8>>, MigrationError> {
+        match read {
+            Ok(Some(bytes)) => Ok(Some(bytes)),
+            Ok(None) if self == Self::Optional => Ok(None),
+            Ok(None) => Err(MigrationError::conflict(format!(
+                "config secret migration conflict ({}): {name} is missing and {CONFIG_FILE} was rewritten; \
+                 nothing was written or deleted, the entries and the journal are kept for 'symvault doctor'",
+                config_secrets::MIGRATION_CONFLICT
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The plaintext candidates a journaled document must still carry.
+///
+/// G4's byte comparison is only evidence when the source still holds every
+/// value the journal recorded (review S18-F3): a document that parses but no
+/// longer carries a journaled key would otherwise compare nothing and pass.
+fn plaintext_evidence(
+    bytes: &[u8],
+    journal: &Journal,
+) -> Result<Vec<config_secrets::Candidate>, String> {
+    let candidates = config_secrets::plaintext_candidates(bytes)
+        .map_err(|cause| format!("the plaintext source cannot be read back: {cause}"))?;
+    for entry in &journal.entries {
+        if !candidates
+            .iter()
+            .any(|candidate| candidate.key == entry.key)
+        {
+            return Err(format!(
+                "the plaintext source no longer holds the value of {}",
+                entry.key
+            ));
+        }
+    }
+    Ok(candidates)
+}
+
 /// G4/G5: the config parses, every reference resolves, the values match, the
 /// document validates. A failure rolls back (G7) through the pre-migration copy.
 fn verify(
@@ -959,6 +1029,7 @@ fn verify(
     vault: &Path,
     journal: &mut Journal,
     report: &mut Report,
+    requirement: PlaintextSource,
 ) -> Result<(), MigrationError> {
     let config_path = vault.join(CONFIG_FILE);
     let bytes = read_optional(&config_path)
@@ -966,12 +1037,28 @@ fn verify(
         .ok_or_else(|| {
             MigrationError::config(format!("{CONFIG_FILE} is missing after the rewrite"))
         })?;
-    // The plaintext source, when the phase still has one. A missing source is
-    // the documented G4-without-rollback path (`source: None` ⇒ resolution is
-    // the only evidence).
-    let source = read_plaintext_source(vault, &journal.plaintext_source)
-        .ok()
-        .flatten();
+    // The plaintext source, when this state must have one. A missing source is
+    // only the documented G4-without-rollback path (`source: None` ⇒ resolution
+    // is the only evidence); every read or type error is a conflict.
+    let name = plaintext_source_name(&journal.plaintext_source)?;
+    let source = requirement.resolve(
+        read_plaintext_source(vault, &journal.plaintext_source),
+        name,
+    )?;
+    // The source is evidence only when it still carries every journaled value.
+    // This runs before the injected-failure hook and outside the rollback path:
+    // a copy that is not the recorded document must be reported as that
+    // conflict, not as a rollback refusal (review S18-F3).
+    let plaintext = match source.as_deref() {
+        Some(bytes) => Some(plaintext_evidence(bytes, journal).map_err(|cause| {
+            MigrationError::conflict(format!(
+                "config secret migration conflict ({}): {cause}; nothing was written or deleted, \
+                 the entries and the journal are kept for 'symvault doctor'",
+                config_secrets::MIGRATION_CONFLICT
+            ))
+        })?),
+        None => None,
+    };
     if fail_point("g4") {
         return rollback(
             session,
@@ -980,7 +1067,7 @@ fn verify(
             MigrationError::config("injected failure at G4 (SYMVAULT_TEST_FAIL_AT)"),
         );
     }
-    let result = verify_inner(session, vault, &bytes, source.as_deref(), journal);
+    let result = verify_inner(session, vault, &bytes, plaintext.as_deref(), journal);
     match result {
         Ok(()) => {
             journal.phase = Phase::Verified;
@@ -1002,7 +1089,7 @@ fn verify_inner(
     session: &VaultSession,
     vault: &Path,
     bytes: &[u8],
-    source: Option<&[u8]>,
+    plaintext: Option<&[config_secrets::Candidate]>,
     journal: &Journal,
 ) -> Result<(), MigrationError> {
     // (a) the document parses and validates.
@@ -1039,10 +1126,7 @@ fn verify_inner(
     }
     // (c) every reference resolves, and each resolved value is byte-identical
     // to what the plaintext document carried. Nothing is printed.
-    if let Some(source) = source {
-        let plaintext = config_secrets::plaintext_candidates(source).map_err(|cause| {
-            MigrationError::config(format!("the plaintext source cannot be re-read: {cause}"))
-        })?;
+    if let Some(plaintext) = plaintext {
         for candidate in plaintext {
             let entry = journal.entry_for(&candidate.key).ok_or_else(|| {
                 MigrationError::config(format!(
@@ -1432,10 +1516,14 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
     };
     let hash = config_secrets::sha256_hex(&config);
     let keys = config_secrets::plaintext_keys(&config).unwrap_or_default();
-    let pre_migration_present = matches!(
-        artifact_state(&vault.join(PRE_MIGRATION_FILE), PRE_MIGRATION_FILE),
-        Ok(Artifact::File)
-    );
+    // A copy that exists but is not a regular file is the conflict the startup
+    // reports, not the legitimate no-copy row (reviews S18-C1/F3).
+    let pre_migration_present =
+        match artifact_state(&vault.join(PRE_MIGRATION_FILE), PRE_MIGRATION_FILE) {
+            Ok(Artifact::File) => true,
+            Ok(Artifact::Absent) => false,
+            Err(error) => return Inspection::Conflict(error.message),
+        };
     let inspection = match config_secrets::decide(config_secrets::State {
         journal: journal.as_ref(),
         config_hash: Some(&hash),
@@ -1479,6 +1567,19 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
     if let Some(journal) = journal.as_ref()
         && !matches!(inspection, Inspection::Conflict(_))
         && let Err(cause) = config_secrets::check_journal_binding(journal, &config)
+    {
+        return Inspection::Conflict(format!("{}: {cause}", config_secrets::MIGRATION_CONFLICT));
+    }
+    // The `config_rewritten` row whose copy is present must hold the evidence
+    // `verify` compares against. `doctor` reports the same conflict the next
+    // command would hit instead of a pending state nothing can settle
+    // (review S18-F3).
+    if let Some(journal) = journal.as_ref()
+        && journal.phase == Phase::ConfigRewritten
+        && pre_migration_present
+        && let Err(cause) = fs::read(vault.join(PRE_MIGRATION_FILE))
+            .map_err(|error| format!("cannot read {PRE_MIGRATION_FILE}: {error}"))
+            .and_then(|bytes| plaintext_evidence(&bytes, journal))
     {
         return Inspection::Conflict(format!("{}: {cause}", config_secrets::MIGRATION_CONFLICT));
     }
@@ -1587,6 +1688,83 @@ mod tests {
             "journal phase config_rewritten"
         );
         assert!(Inspection::Conflict("config_migration_conflict".to_owned()).is_failure());
+    }
+
+    /// Review S18-F3: only the documented no-copy row may verify without a
+    /// source; every other state treats a missing or unreadable one as a
+    /// conflict, never as "nothing to compare".
+    #[test]
+    fn only_the_no_copy_row_verifies_without_a_plaintext_source() {
+        let missing = || Ok(None);
+        let unreadable = || {
+            Err(MigrationError::conflict(
+                "config secret migration conflict (config_migration_conflict): cannot read \
+                 config.yaml.pre-migration: permission denied"
+                    .to_owned(),
+            ))
+        };
+        assert_eq!(
+            PlaintextSource::Required
+                .resolve(Ok(Some(b"vault: {}\n".to_vec())), PRE_MIGRATION_FILE)
+                .expect("a present source is evidence")
+                .as_deref(),
+            Some(&b"vault: {}\n"[..])
+        );
+        assert!(
+            PlaintextSource::Optional
+                .resolve(missing(), PRE_MIGRATION_FILE)
+                .expect("the no-copy row verifies resolution-only")
+                .is_none()
+        );
+        for requirement in [PlaintextSource::Required, PlaintextSource::Optional] {
+            // A read error is never the no-copy state, even in the row that
+            // tolerates an absent copy.
+            let error = requirement
+                .resolve(unreadable(), PRE_MIGRATION_FILE)
+                .expect_err("an unreadable source must fail closed");
+            assert_eq!(error.code, CONFLICT_EXIT);
+            assert!(error.message.contains("cannot read"), "{}", error.message);
+        }
+        let error = PlaintextSource::Required
+            .resolve(missing(), PRE_MIGRATION_FILE)
+            .expect_err("a missing source is not evidence");
+        assert_eq!(error.code, CONFLICT_EXIT);
+        assert!(
+            error.message.contains("config_migration_conflict"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains(PRE_MIGRATION_FILE),
+            "{}",
+            error.message
+        );
+    }
+
+    /// A source that parses but no longer carries a journaled value is not
+    /// evidence: the comparison would otherwise run over zero candidates.
+    #[test]
+    fn a_source_without_the_journaled_values_is_not_evidence() {
+        let journal = Journal {
+            entries: vec![JournalEntry {
+                key: "mcp.perplexity.api_key".to_owned(),
+                path: "_config/perplexity/api_key".to_owned(),
+                field: "credential".to_owned(),
+                created: true,
+                preexisting: false,
+            }],
+            ..Journal::journaled("0".repeat(64))
+        };
+        let error = plaintext_evidence(b"vault: {}\n", &journal)
+            .expect_err("no journaled value in the source");
+        assert!(
+            error.contains("no longer holds the value of mcp.perplexity.api_key"),
+            "{error}"
+        );
+        let source = b"mcp:\n  perplexity:\n    api_key: p-canary\n";
+        let candidates = plaintext_evidence(source, &journal).expect("the value is there");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].value.as_str(), "p-canary");
     }
 
     #[test]
