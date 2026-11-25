@@ -115,10 +115,16 @@ pub(super) fn open_lock(root: &fs::File, display: &Path) -> Result<fs::File, Sto
     };
     let mut last = Errno::NOENT;
     for _ in 0..8 {
+        // `CLOEXEC` matters: a command that spawns a child while it holds the
+        // lock (a git pull, an editor, an attachment's shred step) must not hand
+        // the locked open file description to that child. Without it the child
+        // keeps the lock alive past the parent's drop, and a child that works
+        // on the vault itself waits on a lock it already owns (review fix-2 N4
+        // found this with the write-transaction tests).
         match openat(
             root,
             ".lock",
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         ) {
             Ok(file) => return Ok(fs::File::from(file)),
@@ -128,7 +134,7 @@ pub(super) fn open_lock(root: &fs::File, display: &Path) -> Result<fs::File, Sto
         match openat(
             root,
             ".lock",
-            OFlags::RDWR | OFlags::NOFOLLOW,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
             Ok(file) => return Ok(fs::File::from(file)),

@@ -3110,6 +3110,20 @@ impl Store {
         self.with_write_lock(|store| store.delete_entry_at(path, Some(identity)))
     }
 
+    /// [`Self::delete_entry_with_identity`] for a caller that already holds
+    /// [`Store::with_write_lock`] (review fix-2 N4: a promotion deletes the
+    /// quarantine entry in the same transaction that wrote the destination).
+    ///
+    /// # Errors
+    /// See [`Self::delete_entry_at`].
+    pub fn delete_entry_with_identity_locked(
+        &self,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<(), StoreError> {
+        self.delete_entry_at(path, Some(identity))
+    }
+
     /// Rewrites every entry under `entries/` to its HMAC-derived path.
     ///
     /// `pseudonymize_paths` must already be enabled in the vault config. Every

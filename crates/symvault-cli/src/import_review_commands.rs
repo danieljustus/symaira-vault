@@ -64,8 +64,11 @@ pub(crate) fn promote(
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| error.to_string())?;
     let prefix = format!("quarantine/{import_id}/");
-    let reader = store.read_session(identity);
-    let entries: Vec<String> = reader
+    // The batch listing is a snapshot for iteration. Every individual promotion
+    // re-reads both sides under the vault lock, so an entry that moved in the
+    // meantime is decided by the state the promotion actually sees.
+    let entries: Vec<String> = store
+        .read_session(identity)
         .list()
         .map_err(|error| format!("list quarantine batch: {error}"))?
         .into_iter()
@@ -88,64 +91,91 @@ pub(crate) fn promote(
             continue;
         }
 
-        match reader.get(dest_path) {
-            Ok(_) => {
-                if !overwrite {
-                    if !quiet {
-                        println!(
-                            "Warning: skipping {dest_path} \u{2014} destination already exists (use --overwrite)"
-                        );
-                    }
-                    had_error = true;
-                    continue;
+        // One locked transaction per entry for the destination check, the read
+        // of the quarantine entry, the write and the quarantine delete
+        // (review fix-2 N4): a concurrent writer between the check and the
+        // write would either be overwritten or leave both copies behind.
+        let step = store
+            .with_write_lock(|store| {
+                match store.get(dest_path, identity) {
+                    Ok(_) if !overwrite => return Ok(PromoteStep::DestinationExists),
+                    Ok(_) => {}
+                    Err(StoreError::EntryNotFound(_)) => {}
+                    Err(error) if error.is_resource_failure() => return Err(error),
+                    Err(error) => return Ok(PromoteStep::CheckFailed(error.to_string())),
                 }
+
+                let entry = match store.get(&entry_path, identity) {
+                    Ok(entry) => entry,
+                    Err(error) if error.is_resource_failure() => return Err(error),
+                    Err(error) => return Ok(PromoteStep::ReadFailed(error.to_string())),
+                };
+
+                if let Err(error) = store.write_entry_with_recipients_locked(
+                    dest_path,
+                    &entry,
+                    identity,
+                    &GoTime::now().to_rfc3339_nano(),
+                    None,
+                ) {
+                    return Ok(PromoteStep::WriteFailed(error.to_string()));
+                }
+
+                // Go: a failed quarantine delete only warns — the promote itself
+                // succeeded, so had_error stays untouched.
+                Ok(PromoteStep::Promoted {
+                    delete_failed: store
+                        .delete_entry_with_identity_locked(&entry_path, identity)
+                        .err()
+                        .map(|error| error.to_string()),
+                })
+            })
+            .map_err(|error| error.to_string())?;
+
+        match step {
+            PromoteStep::DestinationExists => {
+                if !quiet {
+                    println!(
+                        "Warning: skipping {dest_path} \u{2014} destination already exists (use --overwrite)"
+                    );
+                }
+                had_error = true;
+                continue;
             }
-            Err(StoreError::EntryNotFound(_)) => {}
-            Err(error) if error.is_resource_failure() => return Err(error.to_string()),
-            Err(error) => {
+            PromoteStep::CheckFailed(error) => {
                 if !quiet {
                     println!("Warning: cannot check destination {dest_path}: {error}");
                 }
                 had_error = true;
                 continue;
             }
-        }
-
-        let entry = match reader.get(&entry_path) {
-            Ok(entry) => entry,
-            Err(error) if error.is_resource_failure() => return Err(error.to_string()),
-            Err(error) => {
+            PromoteStep::ReadFailed(error) => {
                 if !quiet {
                     println!("Warning: failed to read {entry_path}: {error}");
                 }
                 had_error = true;
                 continue;
             }
-        };
-
-        if let Err(error) = store.write_entry_with_recipients_at(
-            dest_path,
-            &entry,
-            identity,
-            &GoTime::now().to_rfc3339_nano(),
-            None,
-        ) {
-            if !quiet {
-                println!("Warning: failed to write {dest_path}: {error}");
+            PromoteStep::WriteFailed(error) => {
+                if !quiet {
+                    println!("Warning: failed to write {dest_path}: {error}");
+                }
+                had_error = true;
+                continue;
             }
-            had_error = true;
-            continue;
-        }
-        auto_commit(&store, identity, dest_path, "Update");
-
-        // Go: a failed quarantine delete only warns — the promote itself
-        // succeeded, so had_error stays untouched.
-        if let Err(error) = store.delete_entry_with_identity(&entry_path, identity) {
-            if !quiet {
-                println!("Warning: failed to delete quarantine entry {entry_path}: {error}");
+            PromoteStep::Promoted { delete_failed } => {
+                auto_commit(&store, identity, dest_path, "Update");
+                match delete_failed {
+                    Some(error) => {
+                        if !quiet {
+                            println!(
+                                "Warning: failed to delete quarantine entry {entry_path}: {error}"
+                            );
+                        }
+                    }
+                    None => auto_commit(&store, identity, &entry_path, "Delete"),
+                }
             }
-        } else {
-            auto_commit(&store, identity, &entry_path, "Delete");
         }
 
         if !quiet {
@@ -157,4 +187,14 @@ pub(crate) fn promote(
         return Err("some entries could not be promoted".to_owned());
     }
     Ok(())
+}
+
+/// What one locked promotion transaction decided, so the warnings and the
+/// auto-commits stay outside the vault lock.
+enum PromoteStep {
+    DestinationExists,
+    CheckFailed(String),
+    ReadFailed(String),
+    WriteFailed(String),
+    Promoted { delete_failed: Option<String> },
 }

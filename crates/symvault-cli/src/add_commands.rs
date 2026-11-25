@@ -242,9 +242,31 @@ pub fn add(root: &Path, identity: &Identity, options: &AddOptions) -> Result<(),
     entry.metadata.created = now.clone();
     entry.metadata.updated = now.clone();
     entry.metadata.version = 1;
-    store
-        .write_entry_with_recipients_at(&options.path, &entry, identity, &now, None)
+    // The pre-check above keeps Go's error ordering (a duplicate fails before
+    // any prompt or value work); the write re-checks under the lock, so a
+    // concurrent `add` cannot be overwritten and the `already exists` refusal
+    // is decided by the state the write actually sees (review fix-2 N4).
+    let written = store
+        .with_write_lock(|store| {
+            if store.entry_exists(&options.path, identity)? {
+                return Ok(false);
+            }
+            store.write_entry_with_recipients_locked(
+                &options.path,
+                &entry,
+                identity,
+                &now,
+                None,
+            )?;
+            Ok(true)
+        })
         .map_err(|error| format!("cannot create entry: {error}"))?;
+    if !written {
+        return Err(format!(
+            "entry {:?} already exists (use 'set' to update or 'edit' to modify)",
+            options.path
+        ));
+    }
 
     // Go treats auto-commit failure as a warning after the entry is durable.
     crate::write_commands::auto_commit(&store, identity, &options.path, "Add");

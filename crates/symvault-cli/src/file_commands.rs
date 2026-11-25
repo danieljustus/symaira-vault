@@ -164,39 +164,51 @@ pub fn add(
 
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| error.to_string())?;
-    let mut entry = match store.get(&options.path, identity) {
-        Ok(entry) => entry,
-        Err(StoreError::EntryNotFound(_)) => Entry::default(),
-        Err(error) => return Err(format!("cannot read entry: {error}")),
-    };
-    entry
-        .data
-        .insert(options.field.clone(), Value::String(encoded));
-    entry.secret_metadata.attachments.insert(
-        options.field.clone(),
-        AttachmentInfo {
-            filename: filename.clone(),
-            size: content.len() as i64,
-            sha256: sha256.clone(),
-        },
-    );
-    if entry.secret_metadata.secret_type.is_empty() {
-        entry.secret_metadata.secret_type = options.secret_type.clone();
-    }
-    // Go's file add mutates Version before WriteEntry, whose preparation
-    // increments it again. Preserve that observable two-step update.
-    entry.metadata.version = entry.metadata.version.wrapping_add(1);
-    // Go's file command calls WriteEntry directly, so it does not add a
-    // pending write-history record here.
+    // One locked transaction for the read, the attach and the write: a
+    // concurrent writer between the read and the write would lose its update
+    // (review fix-2 N4). The source file is already read and hashed.
+    let mut read_failure = None;
     store
-        .write_entry_with_recipients_at(
-            &options.path,
-            &entry,
-            identity,
-            &GoTime::now().to_rfc3339_nano(),
-            None,
-        )
+        .with_write_lock(|store| {
+            let mut entry = match store.get(&options.path, identity) {
+                Ok(entry) => entry,
+                Err(StoreError::EntryNotFound(_)) => Entry::default(),
+                Err(error) => {
+                    read_failure = Some(format!("cannot read entry: {error}"));
+                    return Ok(());
+                }
+            };
+            entry
+                .data
+                .insert(options.field.clone(), Value::String(encoded.clone()));
+            entry.secret_metadata.attachments.insert(
+                options.field.clone(),
+                AttachmentInfo {
+                    filename: filename.clone(),
+                    size: content.len() as i64,
+                    sha256: sha256.clone(),
+                },
+            );
+            if entry.secret_metadata.secret_type.is_empty() {
+                entry.secret_metadata.secret_type = options.secret_type.clone();
+            }
+            // Go's file add mutates Version before WriteEntry, whose preparation
+            // increments it again. Preserve that observable two-step update.
+            entry.metadata.version = entry.metadata.version.wrapping_add(1);
+            // Go's file command calls WriteEntry directly, so it does not add a
+            // pending write-history record here.
+            store.write_entry_with_recipients_locked(
+                &options.path,
+                &entry,
+                identity,
+                &GoTime::now().to_rfc3339_nano(),
+                None,
+            )
+        })
         .map_err(|error| format!("cannot write attachment: {error}"))?;
+    if let Some(message) = read_failure {
+        return Err(message);
+    }
     crate::write_commands::auto_commit(
         &store,
         identity,

@@ -54,9 +54,9 @@ pub fn edit(
     let exists = store
         .ciphertext(&options.path, identity)
         .map_err(|error| format!("cannot read entry {}: {error}", options.path))?;
-    if exists.is_none() {
+    let Some(opened_from) = exists else {
         return Err(format!("entry not found: {}", options.path));
-    }
+    };
     let request = ApprovalRequest::single(GateOperation::Edit, &options.path)
         .path(&options.path)
         .reason("edit");
@@ -74,7 +74,14 @@ pub fn edit(
     // (design §6.5, review S5-I1).
     crate::value_gate::record_release(root, approval, &call)?;
 
-    edit_document(&store, identity, options, entry, "Edit")
+    edit_document(
+        &store,
+        identity,
+        options,
+        entry,
+        SavedFrom::Bytes(opened_from),
+        "Edit",
+    )
 }
 
 pub(crate) fn add_from_editor(
@@ -103,8 +110,36 @@ pub(crate) fn add_from_editor(
             editor: String::new(),
         },
         entry,
+        SavedFrom::Nothing,
         "Add",
     )
+}
+
+/// What the save must still find when it re-reads the entry under the lock.
+///
+/// The editor is not inside the vault lock (it is a human session), so the save
+/// re-reads the entry and refuses on any change instead of overwriting a write
+/// that landed while the document was open (review fix-2 N4).
+enum SavedFrom {
+    /// The ciphertext the editor's document was rendered from.
+    Bytes(Vec<u8>),
+    /// A create: nothing may exist at the path yet.
+    Nothing,
+}
+
+impl SavedFrom {
+    fn matches(&self, current: Option<&[u8]>) -> bool {
+        match self {
+            Self::Bytes(bytes) => current == Some(bytes.as_slice()),
+            Self::Nothing => current.is_none(),
+        }
+    }
+}
+
+/// The result of the locked save: written, or refused because the entry moved.
+enum SaveOutcome {
+    Saved,
+    Changed,
 }
 
 fn edit_document(
@@ -112,6 +147,7 @@ fn edit_document(
     identity: &Identity,
     options: &EditOptions,
     entry: Entry,
+    opened_from: SavedFrom,
     action: &str,
 ) -> Result<EditResult, String> {
     let initial =
@@ -144,15 +180,33 @@ fn edit_document(
         if edited.data.is_empty() {
             edited.data = Default::default();
         }
-        store
-            .write_entry_with_recipients_at(
-                &options.path,
-                &edited,
-                identity,
-                &GoTime::now().to_rfc3339_nano(),
-                None,
-            )
+        // One locked transaction for the re-read and the write: the entry the
+        // editor started from must still be the entry on disk, otherwise the
+        // save would silently overwrite a concurrent write (review fix-2 N4).
+        // The lock is not held while the editor runs — only from this check to
+        // the write.
+        let now = GoTime::now().to_rfc3339_nano();
+        let outcome = store
+            .with_write_lock(|store| {
+                if !opened_from.matches(store.ciphertext(&options.path, identity)?.as_deref()) {
+                    return Ok(SaveOutcome::Changed);
+                }
+                store.write_entry_with_recipients_locked(
+                    &options.path,
+                    &edited,
+                    identity,
+                    &now,
+                    None,
+                )?;
+                Ok(SaveOutcome::Saved)
+            })
             .map_err(|error| format!("cannot save entry: {error}"))?;
+        if matches!(outcome, SaveOutcome::Changed) {
+            return Err(format!(
+                "entry_changed: {} was modified while the editor was open; nothing was written",
+                options.path
+            ));
+        }
         crate::write_commands::auto_commit(store, identity, &options.path, action);
         Ok(EditResult {
             path: options.path.clone(),
