@@ -218,7 +218,6 @@ fn refusal_expectation(
 
 const PLACEHOLDER_ARCHIVE: &str = "<generated-archive>";
 const PLACEHOLDER_REWRITE: &str = "<rewritten>";
-
 #[derive(Debug, Deserialize)]
 struct Oracle {
     commit: String,
@@ -657,6 +656,64 @@ mod replay {
             (nodes, raw)
         }
 
+        /// The bytes of one subtree, as `relative path → kind:digest`.
+        ///
+        /// Read-only: unlike [`Sandbox::snapshot`] it never widens a mode, so it
+        /// can be taken around a step without changing what the final tree
+        /// comparison sees. It is how a refused restore is proven to have
+        /// written nothing (review S17-F3).
+        fn bytes_of(&self, subtree: &Path) -> BTreeMap<String, String> {
+            let mut out = BTreeMap::new();
+            self.collect_bytes(subtree, subtree, &mut out);
+            out
+        }
+
+        fn collect_bytes(&self, root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+            let key = |path: &Path| {
+                path.strip_prefix(root)
+                    .map_or_else(
+                        |_| path.to_string_lossy().into_owned(),
+                        |relative| relative.to_string_lossy().into_owned(),
+                    )
+                    .replace('\\', "/")
+            };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                out.insert(
+                    format!("{}/<unreadable>", key(dir)),
+                    "unreadable".to_owned(),
+                );
+                return;
+            };
+            let mut names: Vec<_> = entries.flatten().map(|entry| entry.file_name()).collect();
+            names.sort();
+            for name in names {
+                let path = dir.join(&name);
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    out.insert(key(&path), "vanished".to_owned());
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&path).unwrap_or_default();
+                    out.insert(
+                        key(&path),
+                        format!("symlink:{}", self.normalize(&target.to_string_lossy())),
+                    );
+                } else if meta.is_dir() {
+                    out.insert(key(&path), "dir".to_owned());
+                    self.collect_bytes(root, &path, out);
+                } else {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            out.insert(key(&path), format!("file:{}", digest(&bytes)));
+                        }
+                        Err(_) => {
+                            out.insert(key(&path), "unreadable-file".to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
         fn visit(
             &self,
             dir: &Path,
@@ -1028,6 +1085,71 @@ mod replay {
     pub static PROJECTED_MEMBERS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    /// How many refused or failed restores had their destination compared byte
+    /// for byte. The full run asserts it is non-zero, so the all-or-nothing
+    /// claim cannot silently lose its guard (review S17-F3).
+    pub static REFUSED_DESTINATIONS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// How many later steps were skipped because they read a destination a
+    /// refused restore targeted. Every other step keeps its full comparison;
+    /// the count makes the skip set visible instead of a blanket `cascaded`
+    /// flag (review S17-F3).
+    pub static DEPENDENT_SKIPS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Paths the restore *command* establishes before it reads the archive,
+    /// not the restore itself: the Rust marker and its git exclusion
+    /// (ADR 0030 decision 1) and the vault write lock the marker's store handle
+    /// takes. They are documented D1 artifacts, so the destination guard ignores
+    /// them — everything else in the destination must stay byte-identical.
+    fn pre_restore_artifact(path: &str) -> bool {
+        matches!(
+            path,
+            ".symvault-rust" | ".lock" | ".git/info" | ".git/info/exclude"
+        )
+    }
+
+    /// A destination byte map without the pre-restore artifacts.
+    fn guarded_bytes(bytes: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        bytes
+            .iter()
+            .filter(|(path, _)| !pre_restore_artifact(path))
+            .map(|(path, value)| (path.clone(), value.clone()))
+            .collect()
+    }
+
+    /// What a restore that wrote nothing changed in its destination, or `None`
+    /// when every byte is unchanged.
+    ///
+    /// The round-1 replay only *removed* a destination from the tree comparison,
+    /// which cannot tell "untouched" from "written and ignored". This is the
+    /// guard that can, and `the_destination_guard_is_a_mutation_control` proves
+    /// it reports a single written file.
+    pub fn destination_drift(
+        before: &BTreeMap<String, String>,
+        after: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        if before == after {
+            return None;
+        }
+        let mut changes = Vec::new();
+        for (path, digest) in after {
+            match before.get(path) {
+                Some(previous) if previous == digest => {}
+                Some(_) => changes.push(format!("changed {path}")),
+                None => changes.push(format!("created {path}")),
+            }
+        }
+        for path in before.keys() {
+            if !after.contains_key(path) {
+                changes.push(format!("removed {path}"));
+            }
+        }
+        changes.sort();
+        Some(changes.join(", "))
+    }
+
     /// Materializes the documented gate-off fixture on top of the frozen seed
     /// (design §8.1): the replay vault owns a config that says
     /// `security.value_approval: off`, so no case reaches a real approval sheet.
@@ -1104,6 +1226,51 @@ mod replay {
         PathBuf::from(sandbox.expand("{ROOT}/xdg-data/symaira-vault"))
     }
 
+    /// Whether this step is a restore that must have written nothing: the archive
+    /// was refused or unreadable by the policy pass, or the restore failed once the
+    /// policy had admitted it. Both cases owe an untouched destination.
+    fn refused_step(contract: &Option<RestoreContract>, actual: &Expected, step: &Step) -> bool {
+        match contract {
+            Some(RestoreContract::Refused(_) | RestoreContract::ScanError(_)) => true,
+            None => actual.exit != 0 && step.argv.iter().any(|arg| arg == "restore"),
+        }
+    }
+
+    /// Whether a later step's stream can only match the recording if a restore that
+    /// wrote nothing had succeeded: the step names a vault, an archive or any other
+    /// path inside a destination such a restore targeted.
+    ///
+    /// This is the mechanical replacement for the round-1 `cascaded` flag (review
+    /// S17-F3): a step that does not touch the failed destination keeps its full
+    /// exit/stdout/stderr comparison, and every skip is counted.
+    fn step_depends_on_failed_restore(
+        sandbox: &Sandbox,
+        case: &Case,
+        step: &Step,
+        failed: &[String],
+    ) -> bool {
+        if failed.is_empty() {
+            return false;
+        }
+        let mut named: Vec<PathBuf> = vec![restore_destination(sandbox, case, step)];
+        for value in step
+            .argv
+            .iter()
+            .map(|arg| sandbox.expand(arg))
+            .chain(sandbox.environment(case).into_values())
+        {
+            if value.starts_with('/') {
+                named.push(PathBuf::from(value));
+            }
+        }
+        failed.iter().any(|destination| {
+            let root = sandbox.root.join(destination);
+            named
+                .iter()
+                .any(|path| path == &root || path.starts_with(&root))
+        })
+    }
+
     pub fn replay_case(
         binary: &str,
         seeds: &BTreeMap<String, Vec<FileSpec>>,
@@ -1126,10 +1293,10 @@ mod replay {
         let (before_nodes, before_raw) = sandbox.snapshot(None);
         // Destinations a restore step must leave byte-identical: a refused archive
         // (review S17-C1) and any restore that failed, because the contract is
-        // all-or-nothing. The steps after such a step run against a vault that was
-        // never restored, so their streams are not comparable to the recording.
+        // all-or-nothing. The steps after such a step that read that destination
+        // cannot be compared to the recording; every other step keeps its full
+        // comparison (review S17-F3).
         let mut failed_destinations: Vec<String> = Vec::new();
-        let mut cascaded = false;
 
         for (index, (step, expected)) in case.steps.iter().zip(&case.results).enumerate() {
             // A recording whose restore never reached the archive (a flag or argv
@@ -1158,7 +1325,21 @@ mod replay {
             } else {
                 None
             };
-            match sandbox.run_step(binary, case, step) {
+            // The destination a restore step targets, and its bytes before the
+            // step: a restore that refuses or fails must leave it byte-identical
+            // (review S17-F3).
+            let guard_destination = step
+                .argv
+                .iter()
+                .any(|arg| arg == "restore")
+                .then(|| restore_destination(&sandbox, case, step));
+            let destination_before = guard_destination
+                .as_ref()
+                .map(|destination| sandbox.bytes_of(destination));
+            // Borrowed so the destination guard below can still read the
+            // outcome of the step.
+            let outcome = sandbox.run_step(binary, case, step);
+            match &outcome {
                 Ok(actual) => {
                     let contract_planned = S5_CONTRACT_STEPS
                         .iter()
@@ -1168,7 +1349,6 @@ mod replay {
                         // allow-list, so the whole archive is refused, every
                         // refused member is named, and nothing is written.
                         (Some(RestoreContract::Refused(refusal)), _) => {
-                            cascaded = true;
                             if actual.exit != 1 {
                                 note(format!(
                                     "step {index} {:?}: exit {} want the allow-list refusal 1",
@@ -1207,7 +1387,6 @@ mod replay {
                         // The archive cannot be read as a vault archive at all; the
                         // scan's error is the contract and nothing was written.
                         (Some(RestoreContract::ScanError(message)), _) => {
-                            cascaded = true;
                             if actual.exit != 1 {
                                 note(format!(
                                     "step {index} {:?}: exit {} want the scan refusal 1",
@@ -1238,13 +1417,25 @@ mod replay {
                                 ));
                             }
                         }
-                        (None, None) if cascaded => {}
+                        // Only a step that reads a destination a refused or
+                        // failed restore targeted can depend on the content that
+                        // was never restored; its skips are counted, not
+                        // blanket-skipped (review S17-F3).
+                        (None, None)
+                            if step_depends_on_failed_restore(
+                                &sandbox,
+                                case,
+                                step,
+                                &failed_destinations,
+                            ) =>
+                        {
+                            DEPENDENT_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         (None, None) => {
                             // A restore that fails leaves the destination
                             // untouched (all-or-nothing), while the recording may
                             // hold whatever Go had written before it failed.
                             if actual.exit != 0 && step.argv.iter().any(|arg| arg == "restore") {
-                                cascaded = true;
                                 let destination = restore_destination(&sandbox, case, step);
                                 failed_destinations.push(
                                     destination.strip_prefix(&sandbox.root).map_or_else(
@@ -1283,6 +1474,25 @@ mod replay {
                     }
                 }
                 Err(error) => note(format!("step {index}: {error}")),
+            }
+            if let Ok(actual) = &outcome {
+                if refused_step(&contract, actual, step) {
+                    if let (Some(before), Some(destination)) =
+                        (&destination_before, &guard_destination)
+                    {
+                        REFUSED_DESTINATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let after = sandbox.bytes_of(destination);
+                        if let Some(drift) =
+                            destination_drift(&guarded_bytes(before), &guarded_bytes(&after))
+                        {
+                            note(format!(
+                                "step {index} {:?}: a restore that wrote nothing changed its \
+                             destination: {drift}",
+                                step.argv
+                            ));
+                        }
+                    }
+                }
             }
             // A restored vault is a fixture too: the harness owns its policy
             // (design §8.1), so the follow-up `get`/`export` steps of a
@@ -1419,6 +1629,45 @@ mod replay {
 
 #[cfg(unix)]
 #[test]
+fn the_destination_guard_is_a_mutation_control() {
+    // The refused-restore guard must fail if a restore writes *anything*: this
+    // is the unit-level control for the replay's destination comparison
+    // (review S17-F3). A single new file, a single changed byte and a single
+    // removal are each reported; an identical tree is not.
+    let mut before = std::collections::BTreeMap::new();
+    before.insert("identity.age".to_owned(), "file:aa".to_owned());
+    before.insert("entries".to_owned(), "dir".to_owned());
+    before.insert("entries/login.age".to_owned(), "file:bb".to_owned());
+
+    assert!(
+        replay::destination_drift(&before, &before.clone()).is_none(),
+        "an unchanged destination is not drift"
+    );
+
+    let mut planted = before.clone();
+    planted.insert(
+        ".config-secret-migration.json".to_owned(),
+        "file:cc".to_owned(),
+    );
+    let drift = replay::destination_drift(&before, &planted).expect("a planted member is drift");
+    assert!(
+        drift.contains("created .config-secret-migration.json"),
+        "{drift}"
+    );
+
+    let mut rewritten = before.clone();
+    rewritten.insert("identity.age".to_owned(), "file:dd".to_owned());
+    let drift = replay::destination_drift(&before, &rewritten).expect("a rewritten byte is drift");
+    assert!(drift.contains("changed identity.age"), "{drift}");
+
+    let mut emptied = before.clone();
+    emptied.remove("entries/login.age");
+    let drift = replay::destination_drift(&before, &emptied).expect("a removal is drift");
+    assert!(drift.contains("removed entries/login.age"), "{drift}");
+}
+
+#[cfg(unix)]
+#[test]
 fn export_backup_restore_match_frozen_go_oracle() {
     let fixture = load_fixture();
     assert_eq!(fixture.cases.len(), CASE_COUNT, "recorded case count");
@@ -1445,6 +1694,18 @@ fn export_backup_restore_match_frozen_go_oracle() {
         assert!(
             replay::PROJECTED_MEMBERS.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "the backup allow-list projection dropped nothing"
+        );
+        // Every refused or failed restore in the corpus must have had its
+        // destination compared byte for byte, and the later steps that were
+        // skipped must be the dependent ones only (review S17-F3).
+        assert!(
+            replay::REFUSED_DESTINATIONS.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "no refused destination was compared"
+        );
+        assert!(
+            replay::DEPENDENT_SKIPS.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "the corpus has refused restores with follow-up steps, so the dependent skip set \
+             cannot be empty"
         );
     }
     if differences.is_empty() {

@@ -96,12 +96,17 @@ symvault backup ~/backups/symvault-$(date +%Y%m%d).tar.gz
 symvault backup ~/backups/symvault-$(date +%Y%m%d).tar.gz --exclude-git
 ```
 
-A backup archive carries the vault's **encrypted** content only:
-`identity.age`, `entries/**`, `manifest.age`, `versions/**` and `templates/**`.
-`config.yaml`, `config.yaml.pre-migration`, `mcp-token*`, `mcp-tokens.json`,
-`mcp-tokens/**`, `*.token`, the runtime and rotation state, quarantine copies,
-logs and `.git/` are never members — an archive is not a second, unprotected copy
-of your secrets.
+A backup archive carries the vault's **content** only: `identity.age`,
+`manifest.age`, `entries/**`, `versions/**`, `templates/**`, `recipients.txt` and
+a legacy vault's `*.age` entries at any depth (the two file classes are the ones
+the store itself enumerates, so an archive cannot drift from what a vault
+reads). `recipients.txt` is the age recipients of your paired devices — it is
+public-key authority, not a secret, and a backup without it cannot be used to
+pair a device or recover after losing every local key. `config.yaml`,
+`config.yaml.pre-migration`, `mcp-token*`, `mcp-tokens.json`, `mcp-tokens/**`,
+`*.token`, the runtime and rotation state, quarantine copies, logs and `.git/`
+are never members — an archive is not a second, unprotected copy of your
+secrets.
 
 Two switches add the unencrypted local state deliberately. Each prints a warning
 naming the files and configuration keys, never a value, and each is covered by one
@@ -150,7 +155,7 @@ symvault list
 
 ### Important Warnings
 
-- **Sensitive data**: A default archive contains the encrypted vault files (`identity.age`, `entries/**`, `manifest.age`) and nothing else. An archive made with `--include-config` or `--include-secrets` also contains unencrypted configuration or bearer tokens; treat it with the same care as the vault itself.
+- **Sensitive data**: A default archive contains the vault's content — the encrypted files (`identity.age`, `entries/**`, `manifest.age`, `versions/**`, `templates/**`), the legacy `*.age` entries and `recipients.txt` — and nothing else. An archive made with `--include-config` or `--include-secrets` also contains unencrypted configuration or bearer tokens; treat it with the same care as the vault itself.
 - **Test restores**: Always verify that restore works before relying on backups. An untested backup is not a backup.
 - **Git history caution**: If your vault is committed to Git, be aware that Git history may contain sensitive files that were tracked before being added to `.gitignore`. The `mcp-token*` files, `config.yaml` and other runtime files are deny-listed and should never be committed (`symvault sync migrate-config` untracks legacy ones).
 
