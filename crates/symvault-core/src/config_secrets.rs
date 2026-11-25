@@ -261,7 +261,7 @@ fn leaf_of(key: &str, value: Option<String>, kind: LeafKind) -> SecretLeaf {
 }
 
 fn scalar_leaf(key: &str, value: &serde_yaml_ng::Value) -> SecretLeaf {
-    match value {
+    match untag(value) {
         serde_yaml_ng::Value::String(text) if is_reference(text) => {
             leaf_of(key, None, LeafKind::Reference)
         }
@@ -274,6 +274,22 @@ fn scalar_leaf(key: &str, value: &serde_yaml_ng::Value) -> SecretLeaf {
         // the masker only needs to know that the leaf discloses a value.
         _ => leaf_of(key, None, LeafKind::OtherScalar),
     }
+}
+
+/// The value a tag wraps (review S18-F5).
+///
+/// `serde_yaml_ng` resolves the standard tags (`!!seq`, `!!map`, `!!str`, …)
+/// into the plain node and keeps only an application tag (`!custom`) as a
+/// [`serde_yaml_ng::Value::Tagged`] wrapper. A tag describes the node, it does
+/// not change what the node holds, so every consumer treats the wrapped value as
+/// the leaf: `!custom [k]` is the same list of values `[k]` is, and
+/// `!custom p-canary` is the same plaintext `p-canary` is. Nested tags are
+/// unwrapped one at a time.
+fn untag(mut value: &serde_yaml_ng::Value) -> &serde_yaml_ng::Value {
+    while let serde_yaml_ng::Value::Tagged(tagged) = value {
+        value = &tagged.value;
+    }
+    value
 }
 
 /// Every secret-bearing leaf of a config document, in document order.
@@ -289,6 +305,13 @@ fn scalar_leaf(key: &str, value: &serde_yaml_ng::Value) -> SecretLeaf {
 /// - a mapping is descended and its own names decide
 ///   (`mcp.perplexity.api_key`, and `providers: [{api_key: …}]` ⇒
 ///   `providers.0.api_key`).
+///
+/// A tag is not a shape (review S18-F5): `!!seq`/`!!map` and an application tag
+/// are unwrapped with [`untag`], so `api_keys: !custom [k]` is the same list of
+/// leaves `api_keys: [k]` is and a tagged scalar is the scalar it holds. An
+/// alias is read as the anchored value it names, which is what this traversal
+/// and `serde_yaml_ng` both see (the alias itself is never printed by
+/// `config get`, which shows the alias name).
 ///
 /// # Errors
 ///
@@ -308,12 +331,8 @@ pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
                 format!("{prefix}.{name}")
             };
             let secret = crate::config::leaf_is_secret_bearing(name);
-            match child {
-                Value::Mapping(_) => walk_mapping(
-                    child.as_mapping().expect("just matched a mapping"),
-                    &dotted,
-                    out,
-                ),
+            match untag(child) {
+                Value::Mapping(mapping) => walk_mapping(mapping, &dotted, out),
                 Value::Sequence(sequence) => walk_sequence(sequence, &dotted, secret, out),
                 scalar => {
                     if secret {
@@ -327,12 +346,8 @@ pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
     fn walk_sequence(sequence: &[Value], prefix: &str, secret: bool, out: &mut Vec<SecretLeaf>) {
         for (index, item) in sequence.iter().enumerate() {
             let dotted = format!("{prefix}.{index}");
-            match item {
-                Value::Mapping(_) => walk_mapping(
-                    item.as_mapping().expect("just matched a mapping"),
-                    &dotted,
-                    out,
-                ),
+            match untag(item) {
+                Value::Mapping(mapping) => walk_mapping(mapping, &dotted, out),
                 Value::Sequence(nested) => walk_sequence(nested, &dotted, secret, out),
                 scalar => {
                     // Only a sequence the *key* made secret is a list of
@@ -442,8 +457,23 @@ fn scalar_discloses(scalar: &yaml_edit::Scalar) -> bool {
 /// with the same branches as [`secret_leaves`]: a mapping is descended and its
 /// own names decide, a sequence under a secret name is a list of values, a
 /// sequence of mappings is descended element by element, and a reference, an
-/// empty value or a null discloses nothing. An alias discloses nothing either:
-/// `lookup_scalar` prints the alias name, never the anchored value.
+/// empty value or a null discloses nothing.
+///
+/// A tag is not a shape (review S18-F5). `yaml_edit` keeps **every** tag as a
+/// `TaggedNode` — `!!seq`, `!!map`, `!!str` and an application tag alike — so
+/// the branch looks through the tag to the collection or scalar it wraps, using
+/// the same mapping/sequence branches and the same enclosing secret flag as an
+/// untagged node. A tag the traversal cannot see through (a tag on an alias, or
+/// a node kind it does not know) under a secret-bearing name is **fail-closed**:
+/// the path is treated as secret-bearing and masked, never printed.
+///
+/// An alias is read as the anchored value it names, with [`yaml_edit::AnchorRegistry`],
+/// because that is the value `serde_yaml_ng` puts in its tree and therefore the
+/// leaf [`secret_leaves`] masks and the migration moves. `lookup_scalar` still
+/// prints only the alias name, so the value behind the alias stays unreadable on
+/// both sides; the branch exists so the gate and the mask cannot disagree about
+/// a path. A branch that would expand an anchor twice (a cycle such as
+/// `a: &x [*x]`) stops and, under a secret-bearing name, fails closed.
 ///
 /// It is iterative on purpose. `config get` still reads a document nested up to
 /// yaml_edit's parser limit, while [`secret_leaves`] refuses anything deeper
@@ -459,6 +489,47 @@ fn scalar_discloses(scalar: &yaml_edit::Scalar) -> bool {
 fn disclosing_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
     use yaml_edit::YamlNode;
 
+    /// The stack entry: the node, its dotted path, whether the enclosing key
+    /// made the value secret, and the anchors this branch already expanded.
+    type Pending = (YamlNode, String, bool, Vec<usize>);
+
+    /// Push every child of `mapping`, each with its own secret flag: the names
+    /// inside a subtree decide, whichever node kind carried the subtree.
+    fn push_children(
+        stack: &mut Vec<Pending>,
+        mapping: &yaml_edit::Mapping,
+        dotted: &str,
+        chain: &[usize],
+    ) {
+        for (key, value) in mapping.iter() {
+            let YamlNode::Scalar(name) = key else {
+                continue;
+            };
+            let name = name.as_string();
+            let secret = crate::config::leaf_is_secret_bearing(&name);
+            let child = if dotted.is_empty() {
+                name
+            } else {
+                format!("{dotted}.{name}")
+            };
+            stack.push((value, child, secret, chain.to_vec()));
+        }
+    }
+
+    /// Push every item of a sequence, all under the flag its own key set: a
+    /// sequence under a secret name is a list of *values*.
+    fn push_items<I: IntoIterator<Item = YamlNode>>(
+        stack: &mut Vec<Pending>,
+        items: I,
+        dotted: &str,
+        secret: bool,
+        chain: &[usize],
+    ) {
+        for (index, item) in items.into_iter().enumerate() {
+            stack.push((item, format!("{dotted}.{index}"), secret, chain.to_vec()));
+        }
+    }
+
     let source =
         std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
     let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(source)
@@ -471,40 +542,31 @@ fn disclosing_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
         // readable through `config get`.
         return Ok(Vec::new());
     };
-    // (node, dotted path, whether the enclosing key made the value secret)
-    let mut stack: Vec<(YamlNode, String, bool)> = Vec::new();
-    for (key, value) in mapping.iter() {
-        let YamlNode::Scalar(name) = key else {
-            continue;
-        };
-        let name = name.as_string();
-        let secret = crate::config::leaf_is_secret_bearing(&name);
-        stack.push((value, name, secret));
-    }
+    let anchors = yaml_edit::AnchorRegistry::from_document(&document);
+    let mut stack: Vec<Pending> = Vec::new();
+    push_children(&mut stack, &mapping, "", &[]);
     let mut out = Vec::new();
-    while let Some((node, dotted, secret)) = stack.pop() {
+    while let Some((node, dotted, secret, chain)) = stack.pop() {
         match node {
-            YamlNode::Mapping(mapping) => {
-                for (key, value) in mapping.iter() {
-                    let YamlNode::Scalar(name) = key else {
-                        continue;
-                    };
-                    let name = name.as_string();
-                    let child = format!("{dotted}.{name}");
-                    let secret = crate::config::leaf_is_secret_bearing(&name);
-                    stack.push((value, child, secret));
-                }
-            }
+            YamlNode::Mapping(mapping) => push_children(&mut stack, &mapping, &dotted, &chain),
             YamlNode::Sequence(sequence) => {
-                for (index, item) in sequence.values().enumerate() {
-                    stack.push((item, format!("{dotted}.{index}"), secret));
-                }
+                push_items(&mut stack, sequence.values(), &dotted, secret, &chain);
             }
             YamlNode::TaggedNode(tagged) => {
-                if let Some(scalar) = tagged.value()
-                    && secret
-                    && scalar_discloses(&scalar)
-                {
+                if let Some(mapping) = tagged.as_mapping() {
+                    // A tag on a collection is not a shape: descend it exactly
+                    // as the untagged mapping, so the same names decide.
+                    push_children(&mut stack, &mapping, &dotted, &chain);
+                } else if let Some(sequence) = tagged.as_sequence() {
+                    push_items(&mut stack, sequence.values(), &dotted, secret, &chain);
+                } else if let Some(scalar) = tagged.value() {
+                    if secret && scalar_discloses(&scalar) {
+                        out.push(dotted);
+                    }
+                } else if secret {
+                    // A tag the traversal cannot see through (on an alias, a
+                    // `!!set` with no mapping view, …): fail closed rather than
+                    // print a value nobody classified.
                     out.push(dotted);
                 }
             }
@@ -513,7 +575,31 @@ fn disclosing_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
                     out.push(dotted);
                 }
             }
-            YamlNode::Alias(_) => {}
+            YamlNode::Alias(alias) => {
+                match anchors.resolve_alias(&alias) {
+                    Ok(resolved) => {
+                        let start = resolved.byte_range().start as usize;
+                        if chain.contains(&start) {
+                            // The branch never ends here; the value is not
+                            // readable, so a secret name fails closed.
+                            if secret {
+                                out.push(dotted);
+                            }
+                        } else {
+                            let mut chain = chain;
+                            chain.push(start);
+                            stack.push((resolved, dotted, secret, chain));
+                        }
+                    }
+                    Err(_) => {
+                        // An undefined anchor: `secret_leaves` refuses the
+                        // document and this one has no value to classify.
+                        if secret {
+                            out.push(dotted);
+                        }
+                    }
+                }
+            }
         }
     }
     out.sort();
@@ -1054,20 +1140,23 @@ fn check_journal_key(key: &str) -> Result<(), String> {
 /// sequence, exactly as the masker and the rewriter address it; otherwise it is
 /// a mapping key. This is the read half of the one shared traversal, so a
 /// sequence-nested secret that the migration rewrote is also the one the
-/// verification reads back.
+/// verification reads back. A tag is not a shape (review S18-F5): the caller
+/// gets the value the tag wraps, the same node [`secret_leaves`] classified, so
+/// a `!custom`-tagged value is verified like an untagged one instead of being
+/// reported as "not a scalar".
 #[must_use]
 pub fn lookup_dotted<'a>(
     value: &'a serde_yaml_ng::Value,
     key: &str,
 ) -> Option<&'a serde_yaml_ng::Value> {
-    let mut current = value;
+    let mut current = untag(value);
     for part in key.split('.') {
-        current = match current {
+        current = untag(match current {
             serde_yaml_ng::Value::Sequence(sequence) => {
                 sequence.get(part.parse::<usize>().ok()?)?
             }
             other => other.get(part)?,
-        };
+        });
     }
     Some(current)
 }

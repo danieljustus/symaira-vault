@@ -836,6 +836,14 @@ fn lookup_scalar(source: &str, path: &str) -> Result<String, String> {
     let value = match &current {
         yaml_edit::YamlNode::Scalar(scalar) => scalar.as_string(),
         yaml_edit::YamlNode::Alias(alias) => alias.name(),
+        // A tag on a scalar is not a value of its own (review S18-F5): the
+        // scalar it wraps is printed exactly as the untagged scalar would be, so
+        // `api_key: !!str k` reads as `k` and a tagged `symvault://` reference is
+        // recognised — and therefore gated — as the reference it is.
+        yaml_edit::YamlNode::TaggedNode(tagged) => match tagged.value() {
+            Some(scalar) => scalar.as_string(),
+            None => normalize_node_text_for_node(source, &current),
+        },
         _ => normalize_node_text_for_node(source, &current),
     };
     Ok(value)
@@ -848,8 +856,21 @@ fn lookup_scalar(source: &str, path: &str) -> Result<String, String> {
 /// `symvault_core::config_secrets::lookup_dotted` uses to read a migrated value
 /// back. Without it a sequence element stayed unreadable, so the classifier had
 /// nothing to classify and `config get ...api_keys.0` answered `not found`
-/// (review S18-F4).
+/// (review S18-F4). A tagged collection is addressed as the collection it wraps
+/// and the tag stays on the parent, exactly as `yaml_edit`'s own path API
+/// descends it (review S18-F5): `api_keys: !!seq [k]` is read like
+/// `api_keys: [k]`, and the gate classifies the same leaves either way.
 fn child_node(current: &yaml_edit::YamlNode, part: &str) -> Option<yaml_edit::YamlNode> {
+    if let Some(tagged) = current.as_tagged() {
+        if let Some(sequence) = tagged.as_sequence() {
+            return sequence.get(part.parse::<usize>().ok()?);
+        }
+        if let Some(mapping) = tagged.as_mapping() {
+            return mapping.get(part);
+        }
+        // A tagged scalar or an alias under a tag: a scalar has no children.
+        return None;
+    }
     if current.is_sequence() {
         return current.get_item(part.parse::<usize>().ok()?);
     }

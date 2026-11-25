@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- A YAML **tag** is no longer a way past the config reveal gate: `api_keys:
+  !!seq [k]`, `credentials: !!map {token: k}` and an application tag
+  (`secrets: !custom [k]`) were classified only when the tag wrapped a scalar,
+  so `config get` printed the tagged collection — and its plaintext — in text
+  and `--json` without `config_reveal`. The read-side classifier
+  (`path_discloses_secret`/`disclosing_paths`/`child_node`) and the shared
+  `secret_leaves` now look through `!!` and application tags to the collection
+  or scalar they wrap, for the gate, the `config list` mask, the migration and
+  the Git/backup scans alike; an anchored value reached through an alias is
+  classified like the anchor it names (the alias name is still all
+  `config get` prints), a tag the traversal cannot see through under a
+  secret-bearing name fails closed, and a cyclic anchor cannot loop the read
+  side. `config get` also prints a tagged scalar as the scalar it holds, so a
+  tagged `symvault://` reference is recognised and gated as a reference.
 - `symvault config get` classifies a dotted path by the leaf it **resolves**,
   not by its final segment: a sequence element (`mcp.perplexity.api_keys.0`), a
   leaf inside a sequence of mappings (`mcp.credentials.1.token`) and a path that
