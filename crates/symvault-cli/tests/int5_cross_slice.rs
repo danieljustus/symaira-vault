@@ -905,3 +905,141 @@ fn the_hidden_access_group_obeys_the_first_command_migration_rule() {
         stderr_of(&list)
     );
 }
+
+// ---------------------------------------------------------------------------
+// S18 x S17: the opt-in backup classifies sequence and plural plaintext
+// ---------------------------------------------------------------------------
+
+/// INT5-F2: `backup --include-config` consumes the same S18 classifier the mask,
+/// the migration and the Git scans use. A config whose only plaintext values are
+/// a provider sequence and a secret-valued plural is refused by key name, with
+/// no archive and no manifest; the reference-only version of the same shapes is
+/// accepted (and warns), and `--include-secrets` is the deliberate opt-in.
+#[test]
+fn the_opt_in_backup_classifies_sequence_and_plural_plaintext() {
+    const KEY_ONE: &str = "p-int5-seq-key-5001";
+    const KEY_TWO: &str = "p-int5-seq-key-5002";
+    const PROVIDER_TOKEN: &str = "t-int5-provider-token-5003";
+    const ROTATION_SECRET: &str = "s-int5-rotation-secret-5004";
+    const CANARIES: [&str; 4] = [KEY_ONE, KEY_TWO, PROVIDER_TOKEN, ROTATION_SECRET];
+    const KEYS: [&str; 4] = [
+        "mcp.perplexity.api_keys.0",
+        "mcp.perplexity.api_keys.1",
+        "mcp.providers.0.token",
+        "mcp.rotation.secrets.0",
+    ];
+
+    let plaintext = format!(
+        "mcp:\n  perplexity:\n    api_keys:\n      - {KEY_ONE}\n      - {KEY_TWO}\n    base_url: https://api.example.invalid\n  providers:\n    - name: first\n      token: {PROVIDER_TOKEN}\n  rotation:\n    secrets:\n      - {ROTATION_SECRET}\n"
+    );
+    let references = "mcp:\n  perplexity:\n    api_keys:\n      - symvault://_config/perplexity/api_keys/0#credential\n      - symvault://_config/perplexity/api_keys/1#credential\n    base_url: https://api.example.invalid\n  providers:\n    - name: first\n      token: symvault://_config/providers/0/token#credential\n  rotation:\n    secrets:\n      - symvault://_config/rotation/secrets/0#credential\n";
+
+    // `backup` is exempt from the startup migration (int5), so the classifier
+    // sees exactly the document the operator wrote.
+    let fixture = Fixture::with_plaintext_secret("backup-sequence");
+    let seeded = format!(
+        "mcp:\n  perplexity:\n    api_key: {API_KEY}\n    base_url: https://api.example.invalid\n"
+    );
+    let base = fixture.config_text();
+    assert!(
+        base.contains(&seeded),
+        "the seeded block is missing: {base}"
+    );
+    fs::write(fixture.config_path(), base.replace(&seeded, &plaintext))
+        .expect("write the sequence/plural config");
+    fixture.gate_off();
+
+    // (a) Plaintext: refused, key names only, nothing written.
+    let refused = fixture.root.join("sequence-refused");
+    let backup = fixture.run(&[
+        "backup",
+        refused.to_str().expect("utf8"),
+        "--include-config",
+    ]);
+    assert_eq!(backup.status.code(), Some(1), "{}", stderr_of(&backup));
+    let stderr = stderr_of(&backup);
+    assert!(stderr.contains("config_has_secrets"), "{stderr}");
+    for key in KEYS {
+        assert!(
+            stderr.contains(key),
+            "the refusal must name {key}: {stderr}"
+        );
+    }
+    let printed = format!("{}{}", stdout_of(&backup), stderr);
+    for canary in CANARIES {
+        assert!(
+            !printed.contains(canary),
+            "the refusal leaked {canary}: {printed}"
+        );
+    }
+    assert!(
+        !fixture.root.join("sequence-refused.tar.gz").exists(),
+        "a refused backup wrote an archive"
+    );
+    assert!(
+        !fixture.root.join("sequence-refused.manifest.json").exists(),
+        "a refused backup wrote a manifest"
+    );
+
+    // (b) The same shapes as references are configuration: the opt-in class
+    // adds the document and warns, and no value is named.
+    fs::write(
+        fixture.config_path(),
+        fixture.config_text().replace(&plaintext, references),
+    )
+    .expect("write the reference-only config");
+    let accepted = fixture.root.join("sequence-references");
+    let backup = fixture.run(&[
+        "backup",
+        accepted.to_str().expect("utf8"),
+        "--include-config",
+    ]);
+    assert_eq!(backup.status.code(), Some(0), "{}", stderr_of(&backup));
+    assert!(
+        stderr_of(&backup).contains("Warning: Including config.yaml"),
+        "{}",
+        stderr_of(&backup)
+    );
+    let members = archive_members(&fixture.root.join("sequence-references.tar.gz"));
+    assert!(
+        members.iter().any(|member| member == "config.yaml"),
+        "the opt-in archive has no config.yaml: {members:?}"
+    );
+    for canary in CANARIES {
+        assert!(
+            !stderr_of(&backup).contains(canary) && !stdout_of(&backup).contains(canary),
+            "the opt-in run leaked {canary}"
+        );
+    }
+
+    // (c) `--include-secrets` is the deliberate opt-in: it succeeds and names
+    // the same keys, still without a value.
+    fs::write(
+        fixture.config_path(),
+        fixture.config_text().replace(references, &plaintext),
+    )
+    .expect("restore the plaintext config");
+    let opted_in = fixture.root.join("sequence-opted-in");
+    let backup = fixture.run(&[
+        "backup",
+        opted_in.to_str().expect("utf8"),
+        "--include-secrets",
+    ]);
+    assert_eq!(backup.status.code(), Some(0), "{}", stderr_of(&backup));
+    let stderr = stderr_of(&backup);
+    for key in KEYS {
+        assert!(stderr.contains(key), "the opt-in must name {key}: {stderr}");
+    }
+    let printed = format!("{}{}", stdout_of(&backup), stderr);
+    for canary in CANARIES {
+        assert!(
+            !printed.contains(canary),
+            "the opt-in leaked {canary}: {printed}"
+        );
+    }
+    let members = archive_members(&fixture.root.join("sequence-opted-in.tar.gz"));
+    assert!(
+        members.iter().any(|member| member == "config.yaml"),
+        "{members:?}"
+    );
+}
