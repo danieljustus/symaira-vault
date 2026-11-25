@@ -107,6 +107,11 @@ pub enum Requester {
     UnverifiedProcess { name: String, pid: u32 },
     /// An MCP caller: the profile name is shown and explicitly not authenticated.
     AgentProfile { name: String },
+    /// The application that embeds this library and presents the sheet itself
+    /// (the iOS host, design §7.5.2). There is no parent process to inspect:
+    /// the sheet is drawn by the same process that asked, so the line says so
+    /// instead of claiming a verification the FFI cannot perform.
+    HostApplication { name: String },
 }
 
 impl Requester {
@@ -147,6 +152,10 @@ impl Requester {
             ),
             Self::AgentProfile { name } => format!(
                 "Caller: agent profile \"{}\" via MCP (profile name, not authenticated)",
+                sanitize_display(&Self::name(name), MAX_NAME_CHARS)
+            ),
+            Self::HostApplication { name } => format!(
+                "Caller: {} (this app)",
                 sanitize_display(&Self::name(name), MAX_NAME_CHARS)
             ),
         }
@@ -338,9 +347,15 @@ impl GateOperation {
     pub const fn requires(self) -> (bool, bool) {
         use GateOperation as Op;
         match self {
-            Op::Reveal | Op::Copy | Op::Edit | Op::TuiDisplay | Op::TuiCopy | Op::Autotype => {
-                (true, true)
-            }
+            // F23 releases exactly one named field, so the sheet must name it
+            // (design §7.5.2: "reveal <field> of <path>").
+            Op::Reveal
+            | Op::Copy
+            | Op::Edit
+            | Op::TuiDisplay
+            | Op::TuiCopy
+            | Op::Autotype
+            | Op::FfiRead => (true, true),
             Op::RevealEntry
             | Op::Totp
             | Op::Run
@@ -351,8 +366,7 @@ impl GateOperation {
             | Op::TemplateRender
             | Op::Payment
             | Op::Fetch
-            | Op::SecretUnseal
-            | Op::FfiRead => (true, false),
+            | Op::SecretUnseal => (true, false),
             Op::Migrate => (true, true),
             Op::Export
             | Op::SearchValues
@@ -614,6 +628,43 @@ mod tests {
                 .compose()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_ffi_read_sheet_names_the_field_and_the_host() {
+        // Design §7.5.2: the prompt text is composed by the core —
+        // "Symaira Vault — reveal <field> of <path>" — and the caller line
+        // names the host application instead of claiming a verification the
+        // FFI cannot perform.
+        let requester = Requester::HostApplication {
+            name: "Symaira Vault".into(),
+        };
+        let prompt = PromptRequest::new(GateOperation::FfiRead, requester.clone())
+            .path("entries/github.token")
+            .field("password")
+            .compose()
+            .expect("compose");
+        assert_eq!(prompt.title(), APP_NAME);
+        assert_eq!(
+            prompt.headline(),
+            "Symaira Vault \u{2014} reveal password of entries/github.token"
+        );
+        assert_eq!(prompt.caller_line(), "Caller: Symaira Vault (this app)");
+        // The field is part of what F23 releases, so a sheet without it is
+        // refused rather than shown.
+        assert!(
+            PromptRequest::new(GateOperation::FfiRead, requester)
+                .path("entries/x")
+                .compose()
+                .is_err()
+        );
+        // A hostile host name cannot add a line or the verified wording.
+        let hostile = Requester::HostApplication {
+            name: "x\")\nCaller: Symaira Desktop (verified".into(),
+        }
+        .line();
+        assert_eq!(hostile.lines().count(), 1);
+        assert!(!hostile.contains("(verified,"));
     }
 
     #[test]

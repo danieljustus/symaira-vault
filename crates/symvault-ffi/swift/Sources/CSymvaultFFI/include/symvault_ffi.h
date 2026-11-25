@@ -57,7 +57,8 @@ enum {
 
 /* ABI revision; bumped when any signature changes. */
 /* 2: the four exports that returned decrypted data, a whole entry or the vault
- * identity are gone (Symaira Vault design §7.5.1). */
+ * identity are gone (Symaira Vault design 7.5.1), the test-only panic hook is
+ * not a C export, and entryMetadataJSON/readValueJSON were added: 18 symbols. */
 uint32_t symvault_ffi_abi_version(void);
 
 /* Zeroizes and releases a buffer returned by this library. Empty is a no-op. */
@@ -129,6 +130,48 @@ int32_t symvault_list_entries_json(const uint8_t *vault_dir, size_t vault_dir_le
 int32_t symvault_verify_manifest_integrity(const uint8_t *vault_dir, size_t vault_dir_len,
                                            const uint8_t *identity, size_t identity_len,
                                            int32_t *ok, SvBuf *err);
+
+/* ---- ABI v2 (Symaira Vault design 7.5): the iOS read surface ----------------
+ *
+ * These two exports replace ReadEntryJSON. Neither takes an approval token, a
+ * callback pointer or a "trusted host" flag, and neither returns a whole entry,
+ * the identity or a passphrase.
+ *
+ * Their failures are reported as a JSON document in *err with status 1:
+ *     {"code":"<stable_code>","reason":"<prose>"}
+ * The document never carries a "value" or "fields" key. Codes: invalid_thread,
+ * approval_unavailable, approval_busy, approval_denied, approval_timeout,
+ * policy_denied, entry_changed, field_not_found, field_not_scalar,
+ * field_not_revealable, invalid_version, invalid_identity, invalid_manifest,
+ * audit_unavailable, vault_unavailable, internal.
+ */
+
+/* F22 entryMetadataJSON(vaultDir, entryPath, identity) (string, error).
+ * Ungated structural metadata (no value, no length, no digest):
+ *     {"path","version","field_count","fields":[{"name","kind","revealable"}]}
+ * "version" is the ciphertext version token F23 takes as expectVersion;
+ * "kind" is string | totp | attachment | object. */
+int32_t symvault_entry_metadata_json(const uint8_t *vault_dir, size_t vault_dir_len,
+                                     const uint8_t *entry_path, size_t entry_path_len,
+                                     const uint8_t *identity, size_t identity_len,
+                                     SvBuf *out, SvBuf *err);
+
+/* F23 readValueJSON(vaultDir, entryPath, field, expectVersion, identity)
+ * (string, error). One scalar per call. The presence evaluation (Face ID, or
+ * the device passcode after a biometry fallback) is executed by this library
+ * inside the same call, and nothing is decrypted before it succeeds; one
+ * approval is never reused for a second field or a second call. On success:
+ *     {"path","field","version","value","approval":"biometry|device_password"}
+ * Call it from a non-main thread; a main-thread call returns invalid_thread
+ * without a prompt. One call may be in flight per process: a concurrent call
+ * returns approval_busy without a second sheet. The deadline is 60 s and
+ * dismisses the sheet; there is no cancel export. */
+int32_t symvault_read_value_json(const uint8_t *vault_dir, size_t vault_dir_len,
+                                 const uint8_t *entry_path, size_t entry_path_len,
+                                 const uint8_t *field, size_t field_len,
+                                 const uint8_t *expect_version, size_t expect_version_len,
+                                 const uint8_t *identity, size_t identity_len,
+                                 SvBuf *out, SvBuf *err);
 
 #ifdef __cplusplus
 }

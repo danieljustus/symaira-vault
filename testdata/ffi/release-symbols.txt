@@ -1,6 +1,7 @@
 symvault_buf_free
 symvault_encrypt_with_passphrase
 symvault_encrypt_with_public_key
+symvault_entry_metadata_json
 symvault_ffi_abi_version
 symvault_generate_identity
 symvault_identity_public_key
@@ -9,6 +10,7 @@ symvault_list_entries_json
 symvault_pop_thread_backup_dir
 symvault_public_key_fingerprint
 symvault_push_thread_backup_dir
+symvault_read_value_json
 symvault_set_backup_dir
 symvault_set_thread_backup_dir
 symvault_unwind_thread_backup_dir

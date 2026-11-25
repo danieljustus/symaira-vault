@@ -16,6 +16,7 @@ pub mod concealed_clipboard;
 pub mod desktop_commands;
 pub mod get_clipboard;
 pub mod go_exec;
+pub mod mobile;
 pub mod presence;
 pub mod requester;
 #[cfg(feature = "approver-test-double")]
@@ -34,6 +35,16 @@ pub use text_clipboard::{
     OwnedClipboardHandle, OwnedTextClipboard, native_command_clipboard, native_text_clipboard,
 };
 mod focus;
+/// The iOS presence backend and application-state seams (design §7.5.2a).
+///
+/// `ios-shim-check` compiles the same module on a macOS host so its Objective-C
+/// message sends are type-checked without an iOS toolchain; the framework link
+/// attributes stay iOS-only, so that build never links UIKit. The feature
+/// changes nothing else and is refused in a release build below.
+#[cfg(any(target_os = "ios", feature = "ios-shim-check"))]
+#[allow(unsafe_code)]
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod ios_shim;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod local_auth;

@@ -161,9 +161,11 @@ pub unsafe extern "C" fn symvault_buf_free(buf: SvBuf) {
 #[unsafe(no_mangle)]
 pub extern "C" fn symvault_ffi_abi_version() -> u32 {
     // ABI v2: the four exports that returned decrypted data, a whole entry or
-    // the vault identity are gone (design §7.5.1, §7.5.3). Slice S6b adds
-    // `entry_metadata_json` and `read_value_json`; the release set is the
-    // nine remaining exports plus those two.
+    // the vault identity are gone (design §7.5.1, §7.5.3) and the test-only
+    // F21 is not a C export at all. The shipped set is F01–F21 without F07,
+    // F09, F16, F17 and F21, plus F22 (`entry_metadata_json`) and F23
+    // (`read_value_json`): 18 symbols, pinned in
+    // `testdata/ffi/release-symbols.txt`.
     2
 }
 
@@ -491,6 +493,94 @@ pub unsafe extern "C" fn symvault_verify_manifest_integrity(
             let vault_dir = text(vault_dir, vault_dir_len, "vaultDir")?;
             let identity = text(identity, identity_len, "identity")?;
             Ok(api::verify_manifest_integrity(vault_dir, identity).map(Payload::Flag))
+        })
+    }
+}
+
+/// F22: `entryMetadataJSON(vaultDir, entryPath, identity) (string, error)`.
+///
+/// The ungated, value-free projection of one entry (design §7.5.1, §5.10):
+/// `{"path","version","field_count","fields":[{"name","kind","revealable"}]}`.
+/// `version` is the ciphertext version token F23 takes as `expectVersion`.
+///
+/// On failure the error JSON `{"code","reason"}` is written to `*err` with
+/// status 1 — the ABI's error channel, carrying a stable code instead of Go
+/// prose because this export has no Go counterpart.
+///
+/// # Safety
+/// Pointer/length pairs must be valid; out-parameters null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn symvault_entry_metadata_json(
+    vault_dir: *const u8,
+    vault_dir_len: usize,
+    entry_path: *const u8,
+    entry_path_len: usize,
+    identity: *const u8,
+    identity_len: usize,
+    out: *mut SvBuf,
+    err: *mut SvBuf,
+) -> i32 {
+    // SAFETY: forwarded contract.
+    unsafe {
+        run(out, err, std::ptr::null_mut(), || {
+            let vault_dir = text(vault_dir, vault_dir_len, "vaultDir")?;
+            let entry_path = text(entry_path, entry_path_len, "entryPath")?;
+            let identity = text(identity, identity_len, "identity")?;
+            match crate::value::entry_metadata_json(vault_dir, entry_path, identity) {
+                Ok(document) => Ok(Ok(Payload::Bytes(Zeroizing::new(document.into_bytes())))),
+                Err(error) => Ok(Err(error.to_json())),
+            }
+        })
+    }
+}
+
+/// F23: `readValueJSON(vaultDir, entryPath, field, expectVersion, identity)
+/// (string, error)`.
+///
+/// One scalar per call, released only after the presence evaluation this
+/// library performs itself (design §7.5.1, §7.5.2). No approval token, callback
+/// pointer or host flag crosses the boundary. Success:
+/// `{"path","field","version","value","approval"}`; refusal: `{"code","reason"}`
+/// in `*err` with status 1.
+///
+/// # Safety
+/// Pointer/length pairs must be valid; out-parameters null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn symvault_read_value_json(
+    vault_dir: *const u8,
+    vault_dir_len: usize,
+    entry_path: *const u8,
+    entry_path_len: usize,
+    field: *const u8,
+    field_len: usize,
+    expect_version: *const u8,
+    expect_version_len: usize,
+    identity: *const u8,
+    identity_len: usize,
+    out: *mut SvBuf,
+    err: *mut SvBuf,
+) -> i32 {
+    // SAFETY: forwarded contract.
+    unsafe {
+        run(out, err, std::ptr::null_mut(), || {
+            let vault_dir = text(vault_dir, vault_dir_len, "vaultDir")?;
+            let entry_path = text(entry_path, entry_path_len, "entryPath")?;
+            let field = text(field, field_len, "field")?;
+            let expect_version = text(expect_version, expect_version_len, "expectVersion")?;
+            let identity = text(identity, identity_len, "identity")?;
+            match crate::value::read_value_json(
+                vault_dir,
+                entry_path,
+                field,
+                expect_version,
+                identity,
+                crate::value::FFI_APPROVAL_TIMEOUT,
+            ) {
+                Ok(document) => Ok(Ok(Payload::Bytes(Zeroizing::new(
+                    document.as_bytes().to_vec(),
+                )))),
+                Err(error) => Ok(Err(error.to_json())),
+            }
         })
     }
 }
