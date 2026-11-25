@@ -11,7 +11,7 @@ use time::{Duration, OffsetDateTime};
 use crate::http::HttpResponse;
 use crate::oauth_pending::{
     is_allowed_redirect_uri, live_count, read_record_bytes, read_verified, remove_record,
-    unix_seconds, valid_client_id, write_record,
+    revalidate_request, sweep_expired_except, unix_seconds, valid_client_id, write_record,
 };
 
 const AUTH_CODE_TTL: Duration = Duration::minutes(5);
@@ -469,6 +469,10 @@ fn poll(state: &OAuthState, query: &str, now: OffsetDateTime) -> OAuthResponse {
     let Some(key) = state.gate_key.as_deref() else {
         return OAuthResponse::Http(error(400, "invalid_request"));
     };
+    // Review S19-M4: every poll sweeps the directory of expired and unparseable
+    // flows, not only the one it was asked about (design §5.12.3). The target
+    // stays: an expired flow still owes its own `access_denied` answer.
+    sweep_expired_except(&state.root, unix_seconds(now), Some(&flow_id));
     // Single use: the approval is taken before anything can fail, so a second
     // poll — or a poll racing the first — finds nothing to issue from.
     let approval = state
@@ -502,6 +506,14 @@ fn poll(state: &OAuthState, query: &str, now: OffsetDateTime) -> OAuthResponse {
             "access_denied",
             record.request().state(),
         ));
+    }
+    // Review S19-I4: the persisted request is revalidated against the live
+    // client registry on every poll, not only by the approval CLI before the
+    // prompt. A client removed, expired or re-registered with another redirect
+    // after the handoff can therefore not receive a code.
+    if let Err(refusal) = revalidate_request(&state.root, record.request(), now) {
+        let _ = remove_record(&state.root, &flow_id);
+        return OAuthResponse::Http(error(400, refusal.reason()));
     }
     let Some(approval) = approval else {
         return OAuthResponse::Http(pending_response());
@@ -564,13 +576,20 @@ fn approval(
     let Some(key) = state.gate_key.as_deref() else {
         return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
     };
-    let verified = match read_verified(&state.root, &flow_id, key, unix_seconds(now)) {
-        Ok((_, verified)) => verified,
+    let (record, verified) = match read_verified(&state.root, &flow_id, key, unix_seconds(now)) {
+        Ok(pair) => pair,
         Err(_) => {
             let _ = remove_record(&state.root, &flow_id);
             return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
         }
     };
+    // Review S19-I4: the server revalidates the request it is about to approve
+    // itself (client still registered and unexpired, the exact registered
+    // redirect, the scope rule) instead of trusting the CLI's earlier verdict.
+    if let Err(refusal) = revalidate_request(&state.root, record.request(), now) {
+        let _ = remove_record(&state.root, &flow_id);
+        return OAuthResponse::Http(error(400, refusal.reason()));
+    }
     let handoff = match verified.accept_handoff(
         key,
         &post.flow_id,
@@ -1689,6 +1708,115 @@ mod tests {
         }
     }
 
+    /// Review S19-I4: the approval and the poll revalidate the persisted request
+    /// against the live client registry, so a client that was removed, expired,
+    /// re-registered with another redirect or left behind a corrupt store after
+    /// the CLI's earlier verdict cannot receive a code.
+    #[test]
+    fn a_client_store_change_after_the_cli_verdict_is_refused_at_approval_and_at_poll() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+
+        fn stored(client_id: &str, redirect: &str, expires_at: Option<&str>) -> String {
+            let mut entry = serde_json::json!({
+                "client_id": client_id,
+                "redirect_uris": [redirect],
+                "created_at": "2027-01-15T08:00:00Z",
+            });
+            if let Some(expires_at) = expires_at {
+                entry["expires_at"] = serde_json::Value::String(expires_at.to_owned());
+            }
+            serde_json::json!({ "version": 1, "clients": { client_id: entry } }).to_string()
+        }
+
+        /// The store body for one case, and the error the refusal must name.
+        fn case(label: &str, client_id: &str) -> (&'static str, String) {
+            let cases = [
+                (
+                    "client removed",
+                    r#"{"version":1,"clients":{}}"#.to_owned(),
+                    "invalid_client",
+                ),
+                (
+                    "redirect changed",
+                    stored(client_id, "http://localhost/other", None),
+                    "invalid_redirect_uri",
+                ),
+                (
+                    "client expired",
+                    stored(client_id, REDIRECT, Some("2020-01-01T00:00:00Z")),
+                    "invalid_client",
+                ),
+                ("store corrupt", "not json".to_owned(), "invalid_client"),
+            ];
+            cases
+                .into_iter()
+                .find(|(name, _, _)| *name == label)
+                .map(|(_, body, error)| (error, body))
+                .expect("the case is listed")
+        }
+
+        fn rewrite(directory: &std::path::Path, label: &str, client_id: &str) -> &'static str {
+            let (expected_error, body) = case(label, client_id);
+            std::fs::write(directory.join("mcp-oauth-clients.json"), body).expect("rewrite");
+            expected_error
+        }
+
+        for label in [
+            "client removed",
+            "redirect changed",
+            "client expired",
+            "store corrupt",
+        ] {
+            // (a) the client changed between the CLI's read and the approval POST.
+            let directory = tempfile::tempdir().unwrap();
+            let state = pending_state(directory.path());
+            let client_id = register(&state);
+            let flow_id = open_flow(&state, &client_id, now, "s");
+            let expected_error = rewrite(directory.path(), label, &client_id);
+            let (status, response) = response_body(approve(&state, &flow_id, now));
+            assert_eq!(status, 400, "approval, {label}: {response}");
+            assert_eq!(response["error"], expected_error, "approval, {label}");
+            assert!(
+                state.approvals.lock().unwrap().is_empty(),
+                "approval, {label}: nothing is approved"
+            );
+            assert!(
+                state.codes.lock().unwrap().is_empty(),
+                "approval, {label}: no code"
+            );
+            assert!(
+                !oauth_pending::exists(directory.path(), &FlowId::parse(&flow_id).unwrap()),
+                "approval, {label}: the flow is consumed"
+            );
+
+            // (b) the client changed between a successful handoff and the poll.
+            let directory = tempfile::tempdir().unwrap();
+            let state = pending_state(directory.path());
+            let client_id = register(&state);
+            let flow_id = open_flow(&state, &client_id, now, "s");
+            let (status, response) = response_body(approve(&state, &flow_id, now));
+            assert_eq!(
+                status, 200,
+                "poll, {label}: the control approval succeeds {response}"
+            );
+            let expected_error = rewrite(directory.path(), label, &client_id);
+            let (status, response) = response_body(poll_flow(&state, &flow_id, now));
+            assert_eq!(status, 400, "poll, {label}: {response}");
+            assert_eq!(response["error"], expected_error, "poll, {label}");
+            assert!(
+                state.codes.lock().unwrap().is_empty(),
+                "poll, {label}: no code is minted"
+            );
+            assert!(
+                !oauth_pending::exists(directory.path(), &FlowId::parse(&flow_id).unwrap()),
+                "poll, {label}: the flow is consumed"
+            );
+            // ... and a second poll finds nothing at all.
+            let (status, _) = response_body(poll_flow(&state, &flow_id, now));
+            assert_eq!(status, 400, "poll, {label}: single use");
+        }
+    }
+
     /// Every answer that could issue a token is gone once the record's bytes stop
     /// authenticating (T-O10/T-O12 at the server boundary).
     #[test]
@@ -2181,5 +2309,87 @@ mod tests {
         );
         let far = OffsetDateTime::from_unix_timestamp(4_000_000_000).unwrap();
         approve_and_redeem(&state, &client_id, far);
+    }
+    /// Review S19-M4: a poll sweeps every expired or unparseable flow in the
+    /// directory — not only the flow it was asked about (design §5.12.3) — and
+    /// still answers for its own target, including the `access_denied` redirect
+    /// an expired target owes.
+    #[test]
+    fn a_poll_sweeps_the_other_expired_flows_and_still_answers_its_own() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = pending_state(directory.path());
+        let client_id = register(&state);
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let live = open_flow(&state, &client_id, now, "live");
+        let stale_flow = FlowId::parse(&"ef".repeat(32)).unwrap();
+        let stale = OAuthPendingRecord::seal(
+            OAuthRequest::new(
+                &client_id,
+                REDIRECT,
+                Vec::new(),
+                "default",
+                "stale",
+                CHALLENGE,
+            )
+            .expect("request"),
+            stale_flow.clone(),
+            unix_seconds(now) - 600,
+            unix_seconds(now) - 1,
+            &gate_key(),
+        )
+        .expect("sealed");
+        write_record(directory.path(), &stale).expect("write");
+        let garbage = directory.path().join(oauth_pending::OAUTH_PENDING_DIR);
+        // A flow-id-named file that is not a record can never be approved, so the
+        // sweep removes it; a file the sweep could not have written is left alone,
+        // because the directory is not a general-purpose scratch space.
+        let unreadable = garbage.join(format!("{}.json", "12".repeat(32)));
+        std::fs::write(&unreadable, b"{}").unwrap();
+        let foreign = garbage.join("notes.txt");
+        std::fs::write(&foreign, b"keep").unwrap();
+        assert!(oauth_pending::exists(directory.path(), &stale_flow));
+
+        let (status, _) = response_body(poll_flow(&state, &live, now));
+        assert_eq!(status, 202, "the requested flow is answered");
+        assert!(
+            !oauth_pending::exists(directory.path(), &stale_flow),
+            "the poll swept the expired sibling"
+        );
+        assert!(
+            !unreadable.exists(),
+            "the poll swept the unreadable flow-named entry"
+        );
+        assert!(
+            foreign.exists(),
+            "an unrelated file is not the sweep's business"
+        );
+        assert!(
+            oauth_pending::exists(directory.path(), &FlowId::parse(&live).unwrap()),
+            "the requested flow is kept: it is still waiting for its approval"
+        );
+        assert_eq!(
+            oauth_pending::live_count(directory.path(), unix_seconds(now)),
+            1,
+            "nothing but the requested flow is left"
+        );
+
+        // The requested flow itself is never swept before it is read: an expired
+        // target still answers its own `access_denied` redirect.
+        let directory = tempfile::tempdir().unwrap();
+        let state = pending_state(directory.path());
+        let client_id = register(&state);
+        let expired = open_flow(&state, &client_id, now - time::Duration::minutes(6), "late");
+        assert!(oauth_pending::exists(
+            directory.path(),
+            &FlowId::parse(&expired).unwrap()
+        ));
+        let OAuthResponse::Redirect(location) = poll_flow(&state, &expired, now) else {
+            panic!("an expired flow redirects");
+        };
+        assert!(location.contains("error=access_denied"), "{location}");
+        assert!(!oauth_pending::exists(
+            directory.path(),
+            &FlowId::parse(&expired).unwrap()
+        ));
     }
 }

@@ -221,6 +221,15 @@ pub fn remove_record(root: &Path, flow_id: &FlowId) -> Result<(), GateError> {
 /// either a half-written file this build never produced or tampering; neither
 /// can ever be approved, so both are swept.
 pub fn sweep_expired(root: &Path, now_unix: u64) -> usize {
+    sweep_expired_except(root, now_unix, None)
+}
+
+/// [`sweep_expired`] for a caller that is about to answer for one flow itself.
+///
+/// The poll sweeps on every request (design §5.12.3, review S19-M4) but must
+/// keep the requested record: an expired flow still owes its `access_denied`
+/// redirect, which only the record's authenticated bytes can supply.
+pub fn sweep_expired_except(root: &Path, now_unix: u64, keep: Option<&FlowId>) -> usize {
     let dir = pending_dir(root);
     let Ok(entries) = fs::read_dir(&dir) else {
         return 0;
@@ -234,6 +243,9 @@ pub fn sweep_expired(root: &Path, now_unix: u64) -> usize {
         let Ok(flow_id) = FlowId::parse(stem) else {
             continue;
         };
+        if keep.is_some_and(|keep| keep == &flow_id) {
+            continue;
+        }
         let path = entry.path();
         let expired = match read_record_bytes(root, &flow_id) {
             Ok(bytes) => OAuthPendingRecord::from_json(&bytes)
@@ -313,14 +325,16 @@ pub fn valid_client_id(value: &str) -> bool {
     value.len() == CLIENT_ID_HEX_LEN && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Exact registered-redirect match, with the trailing-slash tolerance the
-/// shipping `GET /authorize` uses.
+/// Byte-exact registered-redirect match (design §5.12.3; review S19-I5).
+///
+/// No normalisation of any kind: a trailing slash added or removed, a different
+/// case, an equivalent percent-encoding or an explicit-versus-default port is a
+/// different redirect. `/token` already compares the approved value exactly, so
+/// `/authorize`, the approval revalidation and redemption now agree; the Go
+/// implementation's trailing-slash tolerance is deliberately not inherited.
 #[must_use]
 pub fn is_allowed_redirect_uri(uri: &str, allowed: &[String]) -> bool {
-    let normalized = uri.strip_suffix('/').unwrap_or(uri);
-    allowed
-        .iter()
-        .any(|candidate| candidate.strip_suffix('/').unwrap_or(candidate) == normalized)
+    allowed.iter().any(|candidate| candidate == uri)
 }
 
 #[cfg(test)]
@@ -394,19 +408,39 @@ mod tests {
         });
     }
 
+    /// Review S19-M2: the symlink case must refuse the link *for being a link*.
+    ///
+    /// The link is created at a flow id's own path and points at a valid,
+    /// readable record, so the guarded read can only refuse it because of
+    /// `O_NOFOLLOW`: a plain `fs::read` of the same path succeeds, and removing
+    /// the flag makes this assertion fail (mutation-checked).
     #[test]
-    fn the_read_refuses_a_symlink_a_wide_mode_and_a_foreign_owner_marker() {
+    fn the_read_refuses_a_symlinked_record_and_a_wide_mode() {
         let dir = tempdir();
         let record = record(NOW + 300);
         write_record(dir.path(), &record).expect("write");
         let path = record_path(dir.path(), &flow());
+        let linked_flow = FlowId::parse(&"cd".repeat(32)).expect("flow");
+        let link = record_path(dir.path(), &linked_flow);
 
-        let link = dir.path().join(".oauth-pending").join("link.json");
         std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        let target_bytes = std::fs::read(&path).expect("the record is readable");
         assert_eq!(
-            read_record_bytes(dir.path(), &FlowId::parse(&"cd".repeat(32)).expect("flow")).err(),
+            std::fs::read(&link).expect("the link resolves to the record"),
+            target_bytes,
+            "the symlink must point at a real record, so the refusal below cannot be \
+             a missing file"
+        );
+        assert!(std::fs::metadata(&link).expect("stat").is_file());
+        assert_eq!(
+            read_record_bytes(dir.path(), &linked_flow).err(),
             Some(GateError::OAuthFlowInvalid),
-            "a symlinked flow id is refused"
+            "a record reached through a symlink is refused (O_NOFOLLOW)"
+        );
+        // The link is the only thing refused: the target flow still reads.
+        assert_eq!(
+            read_record_bytes(dir.path(), &flow()).expect("the real record reads"),
+            target_bytes
         );
 
         let mut permissions = std::fs::metadata(&path).expect("stat").permissions();
@@ -560,7 +594,7 @@ mod tests {
         assert!(!valid_client_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
         assert!(is_allowed_redirect_uri(
             "http://localhost/callback",
-            &["http://localhost/callback/".to_owned()]
+            &["http://localhost/callback".to_owned()]
         ));
         assert!(!is_allowed_redirect_uri(
             "http://localhost/callback?x=1",
@@ -571,5 +605,53 @@ mod tests {
             5
         );
         assert!(pending_dir(std::path::Path::new("/v")).ends_with(OAUTH_PENDING_DIR));
+    }
+
+    /// Review S19-I5: the registered-redirect comparison is byte-exact. The
+    /// same helper serves `GET /authorize` and the approval revalidation, and
+    /// `/token` compares the approved value exactly, so a variant that is
+    /// "equivalent" to a URL parser is still a different redirect here.
+    #[test]
+    fn the_registered_redirect_match_is_byte_exact() {
+        const REGISTERED: &str = "http://localhost/callback";
+        let allowed = [REGISTERED.to_owned()];
+        assert!(
+            is_allowed_redirect_uri(REGISTERED, &allowed),
+            "the registered value itself"
+        );
+        for (label, candidate) in [
+            ("trailing slash added", "http://localhost/callback/"),
+            ("scheme case", "HTTP://localhost/callback"),
+            ("host case", "http://LOCALHOST/callback"),
+            ("path case", "http://localhost/CALLBACK"),
+            ("percent-encoded path", "http://localhost/%63allback"),
+            ("encoded letter in the host", "http://%6cocalhost/callback"),
+            ("default port spelled out", "http://localhost:80/callback"),
+            ("query added", "http://localhost/callback?x=1"),
+            ("fragment added", "http://localhost/callback#f"),
+            ("path resolved", "http://localhost/x/../callback"),
+            ("empty", ""),
+        ] {
+            assert!(
+                !is_allowed_redirect_uri(candidate, &allowed),
+                "{label}: {candidate} must not match {REGISTERED}"
+            );
+        }
+        // ... and the reverse direction is just as strict: a registered URI with
+        // a trailing slash does not accept the slash-less form either.
+        let slashed = [format!("{REGISTERED}/")];
+        assert!(is_allowed_redirect_uri(&format!("{REGISTERED}/"), &slashed));
+        assert!(
+            !is_allowed_redirect_uri(REGISTERED, &slashed),
+            "a registered trailing slash is part of the value, not a normalisation"
+        );
+        // One of several registered values still matches exactly.
+        let several = [
+            "http://localhost/other".to_owned(),
+            REGISTERED.to_owned(),
+            "symvault:callback".to_owned(),
+        ];
+        assert!(is_allowed_redirect_uri(REGISTERED, &several));
+        assert!(is_allowed_redirect_uri("symvault:callback", &several));
     }
 }
