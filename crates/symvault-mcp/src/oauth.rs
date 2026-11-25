@@ -1825,6 +1825,31 @@ mod tests {
         assert!(state.codes.lock().unwrap().is_empty());
     }
 
+    /// T-O6: a client registration alone yields no code and no token.
+    #[test]
+    fn a_registration_alone_yields_no_code_and_no_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = pending_state(directory.path());
+        let client_id = register(&state);
+        assert!(
+            valid_client_id(&client_id),
+            "registration returns the DCR client id"
+        );
+        assert!(state.codes.lock().unwrap().is_empty(), "no code exists");
+        assert!(
+            state.approvals.lock().unwrap().is_empty(),
+            "nothing is approved"
+        );
+        assert!(
+            !directory.path().join(".oauth-pending").exists(),
+            "no flow exists"
+        );
+        assert!(
+            fs::read_to_string(directory.path().join(token_registry::TOKEN_REGISTRY_FILE)).is_err(),
+            "no token store exists"
+        );
+    }
+
     #[test]
     fn registration_rejects_custom_scheme_userinfo_like_go() {
         let directory = tempfile::tempdir().unwrap();
