@@ -62,15 +62,17 @@ cannot forge, and a release artefact whose symbol set is checked per slice.
   about the system notification.
 - **The built XCFramework** (this round, with the iOS targets installed):
   `builds/symaira-vault/v1-s6b/xcframework/SymvaultFFI.xcframework`, three
-  slices (`macos-arm64`, `ios-arm64`, `ios-arm64-simulator`), 216 MiB of
-  `libsymvault_ffi.a` in total. Each slice was symbol-checked (18 exports equal
-  `testdata/ffi/release-symbols.txt`, no removed export, no test-double marker)
-  and linked into a stub executable with the platform framework set and all 18
-  exports kept. The artefact is **unsigned and un-uploaded**; signing, the
-  shipped-slice probe on a TestFlight build and the device runs are HK1/HK7.
-  The iOS-Simulator fixture replay (`make ffi-ios-simulator-test`) is not part
-  of this slice's gate set; it needs a CoreSimulator runtime and is recorded as
-  a residual.
+  slices (`macos-arm64`, `ios-arm64`, `ios-arm64-simulator`), 215 311 840 bytes
+  (205 MiB) of `libsymvault_ffi.a` in total. Each slice was symbol-checked (18
+  exports equal `testdata/ffi/release-symbols.txt`, no removed export, no
+  test-double marker) and linked into a stub executable with the platform
+  framework set and all 18 exports kept. The artefact is **unsigned and
+  un-uploaded**; signing, the shipped-slice probe on a TestFlight build and the
+  device runs are HK1/HK7. The probe reads the archives with the rust
+  toolchain's `llvm-nm`, because Apple's `nm` cannot parse the LLVM 22 objects
+  that rust 1.98.1 emits ("Unknown attribute kind"). The iOS-Simulator fixture
+  replay (`make ffi-ios-simulator-test`) is not part of this slice's gate set;
+  it needs a CoreSimulator runtime and is recorded as a residual.
 - **Swift wrapper methods for F22/F23** and the `NSFaceIDUsageDescription`
   text: S6c, which owns the SwiftUI surface and the Info.plist.
 
