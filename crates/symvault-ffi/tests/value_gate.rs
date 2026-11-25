@@ -119,8 +119,7 @@ fn read_at(
         field,
         version,
         &fixture.identity,
-        FFI_APPROVAL_TIMEOUT,
-        now_unix,
+        symvault_ffi::value::ReadOptions::at(FFI_APPROVAL_TIMEOUT, now_unix),
     )
     .map(|document| serde_json::from_str(&document).expect("success JSON"))
 }

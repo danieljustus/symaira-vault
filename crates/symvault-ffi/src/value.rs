@@ -812,6 +812,38 @@ fn totp_code(value: &Value, now_unix: i64) -> Result<Zeroizing<String>, FfiError
     })
 }
 
+/// How long a read may take and as of when it reads the clock.
+///
+/// Kept apart from the five arguments that name the value so that the C export
+/// still maps one-to-one onto `(vaultDir, entryPath, field, expectVersion,
+/// identity)` while each Rust read keeps one signature under clippy's argument
+/// ceiling.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadOptions {
+    /// The deadline of the whole call, presence evaluation included.
+    pub timeout: Duration,
+    /// The wall clock a generated TOTP code is derived from.
+    pub now_unix: i64,
+}
+
+impl ReadOptions {
+    /// A read that starts now and must finish within `timeout`.
+    #[must_use]
+    pub fn now(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            now_unix: unix_seconds(),
+        }
+    }
+
+    /// A read with an explicit clock: only the TOTP regression vectors use this
+    /// (RFC 6238's published times), and nothing in the ABI can reach it.
+    #[must_use]
+    pub const fn at(timeout: Duration, now_unix: i64) -> Self {
+        Self { timeout, now_unix }
+    }
+}
+
 /// F23 `symvault_read_value_json`: one scalar, one prompt, one call.
 ///
 /// `{"path","field","version","value","approval"}` on success, where `value` is
@@ -866,12 +898,11 @@ pub fn read_value_json_with(
         field_name,
         expect_version,
         identity_text,
-        timeout,
-        unix_seconds(),
+        ReadOptions::now(timeout),
     )
 }
 
-/// [`read_value_json_with`] with an explicit wall clock.
+/// [`read_value_json_with`] with an explicit deadline and wall clock.
 ///
 /// The clock is a parameter only so a TOTP regression test can pin the RFC 6238
 /// vector; the release path reads [`unix_seconds`] and nothing in the ABI lets a
@@ -887,9 +918,9 @@ pub fn read_value_json_at(
     field_name: &str,
     expect_version: &str,
     identity_text: &str,
-    timeout: Duration,
-    now_unix: i64,
+    options: ReadOptions,
 ) -> Result<Zeroizing<String>, FfiError> {
+    let ReadOptions { timeout, now_unix } = options;
     // (0) The system background observer is installed before this call reads
     // any application state or generation (design §7.5.2a): a transition that
     // happens after the first state read must find an observer that invalidates
