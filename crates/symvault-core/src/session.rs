@@ -36,12 +36,16 @@ pub fn gate_key_item(vault: &str) -> String {
 }
 
 /// The test-only `K_gate` override, `SYMVAULT_TEST_GATE_KEY` as 64 hex
-/// characters (design §5.12.3 note in ADR 0049).
+/// characters (design §5.12.3 note in ADR 0049 row 21).
 ///
-/// Only read while `SYMVAULT_TEST_KEYRING=memory` is set, the same switch that
-/// keeps every test off the login keychain: an integration test needs the
-/// server and the approval command to agree on one key, and separate processes
-/// cannot share an in-memory keyring.
+/// Only compiled with the `test-gate-key` feature, and only read while
+/// `SYMVAULT_TEST_KEYRING=memory` is set, the same switch that keeps every test
+/// off the login keychain: an integration test needs the server and the
+/// approval command to agree on one key, and separate processes cannot share an
+/// in-memory keyring. Review S19-C2: a release build does not contain this
+/// function (or the variable name) at all, so the two environment switches can
+/// never hand a known key to a shipped binary.
+#[cfg(feature = "test-gate-key")]
 fn test_gate_key_override() -> Option<Vec<u8>> {
     if std::env::var("SYMVAULT_TEST_KEYRING").as_deref() != Ok("memory") {
         return None;
@@ -76,9 +80,11 @@ pub fn load_or_create_gate_key(
     item: &str,
 ) -> Result<crate::gate::GateMacKey, SessionError> {
     // Test harness seam: one synthetic key shared by the serving process and
-    // the approval command of an integration test. Honoured only together with
+    // the approval command of an integration test. Compiled only with the
+    // `test-gate-key` feature and honoured only together with
     // `SYMVAULT_TEST_KEYRING=memory`, which already forces the in-memory
-    // keyring; no release path sets either variable.
+    // keyring; a release build contains neither (review S19-C2).
+    #[cfg(feature = "test-gate-key")]
     if let Some(bytes) = test_gate_key_override() {
         return crate::gate::GateMacKey::new(bytes)
             .ok_or_else(|| SessionError::Malformed("the approval key is empty".to_owned()));

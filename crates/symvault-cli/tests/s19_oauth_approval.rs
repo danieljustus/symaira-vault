@@ -5,6 +5,12 @@
 //! No system sheet is presented: the gate is unavailable in a CI process, which
 //! is exactly what T-O4 asserts. The code path after a granted prompt is
 //! exercised by the in-crate approval tests (`src/oauth_approval/tests.rs`).
+//!
+//! The tests that compute a handoff MAC also need the two processes to share
+//! one `K_gate`, which only the `test-gate-key` build seam provides
+//! (`SYMVAULT_TEST_GATE_KEY`; ADR 0049 row 21). They are compiled only with
+//! that feature — a release build has no such read (review S19-C2) — while
+//! T-O4 and T-O7 need no key and run in every build.
 
 #![cfg(unix)]
 #![allow(unsafe_code)]
@@ -20,12 +26,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "test-gate-key")]
 use symvault_core::gate::{FlowId, GateMacKey, OAuthPendingRecord, OsPresence, handoff_mac};
 
 const PASSPHRASE: &str = "s19-oauth-acceptance-passphrase";
 const REDIRECT: &str = "http://localhost/callback";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+/// The synthetic `K_gate` the `test-gate-key` build seam hands both processes.
+#[cfg(feature = "test-gate-key")]
 const GATE_KEY_HEX: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
 fn certs_dir() -> PathBuf {
@@ -47,11 +56,14 @@ fn base_command(home: &Path) -> Command {
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env("CI", "1")
         .env("SYMVAULT_TEST_KEYRING", "memory")
-        .env("SYMVAULT_TEST_GATE_KEY", GATE_KEY_HEX)
         .env("SYMVAULT_PASSPHRASE", PASSPHRASE)
         .env("SYMVAULT_ALLOW_ENV_PASSPHRASE", "1")
         .env("SYMVAULT_NO_ENV_WARNING", "1")
         .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    // The seam that lets two processes share one `K_gate`; absent from a build
+    // without the feature, where the variable is simply ignored (review S19-C2).
+    #[cfg(feature = "test-gate-key")]
+    command.env("SYMVAULT_TEST_GATE_KEY", GATE_KEY_HEX);
     command
 }
 
@@ -104,6 +116,7 @@ impl Vault {
             .expect("run symvault")
     }
 
+    #[cfg(feature = "test-gate-key")]
     fn gate_key() -> GateMacKey {
         let (pairs, _) = GATE_KEY_HEX.as_bytes().as_chunks::<2>();
         let bytes = pairs
@@ -331,12 +344,14 @@ fn poll(http: &reqwest::blocking::Client, port: u16, flow_id: &str) -> reqwest::
 }
 
 /// The handoff a granted approval posts, computed from the record on disk.
+#[cfg(feature = "test-gate-key")]
 fn post_approval(vault: &Vault, port: u16, flow_id: &str) -> reqwest::blocking::Response {
     post_approval_as(vault, port, flow_id, OsPresence::TouchId)
 }
 
 /// The handoff as a given method claims it: the server must refuse anything the
 /// OS dialog cannot produce (S19-C1).
+#[cfg(feature = "test-gate-key")]
 fn post_approval_as(
     vault: &Vault,
     port: u16,
@@ -370,6 +385,7 @@ fn post_approval_as(
 /// T-O4, T-O11 and T-O13 across a real restart: the flow survives, the separate
 /// approval process is refused for availability (exit 5) without consuming it,
 /// the MAC handoff approves it, and one redemption yields a token.
+#[cfg(feature = "test-gate-key")]
 #[test]
 fn the_flow_survives_a_restart_and_needs_the_handoff_before_any_code() {
     let vault = Vault::init();
@@ -482,6 +498,7 @@ fn the_flow_survives_a_restart_and_needs_the_handoff_before_any_code() {
 /// cannot produce (`passphrase_tty`, a gate-off `none`) approves nothing — 403
 /// `approval_unavailable`, the flow stays pending, no code exists — and a real
 /// OS-dialog handoff still works afterwards.
+#[cfg(feature = "test-gate-key")]
 #[test]
 fn an_approval_post_naming_a_non_os_method_issues_nothing() {
     let vault = Vault::init();

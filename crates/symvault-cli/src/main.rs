@@ -9,6 +9,15 @@ compile_error!(
     "feature `approver-test-double` is a test double and must never be enabled in a release build (design §8.2 item 1)"
 );
 
+// Review S19-C2: the same guard for the S19 test seam. `test-gate-key` forwards
+// to `symvault-core`, which refuses to compile in release; this copy keeps the
+// refusal even if a future dependency graph stops rebuilding core for a release
+// CLI, so no shipped `symvault` can carry `SYMVAULT_TEST_GATE_KEY`.
+#[cfg(all(feature = "test-gate-key", not(debug_assertions)))]
+compile_error!(
+    "feature `test-gate-key` is a test harness seam and must never be enabled in a release build (design §5.12.3; ADR 0049 row 21)"
+);
+
 mod access_commands;
 mod add_commands;
 mod agent_audit_commands;

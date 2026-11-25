@@ -175,6 +175,23 @@ value-gate:
 value-gate-selftest:
 	python3 -B scripts/rust-port/test_valuegate.py
 
+# S19-C2: no release artifact may carry the `SYMVAULT_TEST_GATE_KEY` seam.
+# Builds the release CLI and proves the variable name is absent from it, proves
+# a release build with the `test-gate-key` feature refuses to compile (CLI and
+# the library the FFI/MCP artifacts link), then runs one sealed pending flow
+# against a seam-enabled debug binary (exit 5 `approval_unavailable`, i.e. the
+# record verified) and against the release binary (exit 9 `oauth_flow_invalid`,
+# i.e. the override was ignored). The second run is what stops the check from
+# passing vacuously. Never touches the login keychain.
+S19_TEST_GATE_KEY_LOG_DIR ?= $(CARGO_TARGET_DIR)/s19-gate-key-check
+S19_GATE_KEY_CARGO ?= $(CARGO)
+.PHONY: s19-test-gate-key-release-check
+s19-test-gate-key-release-check:
+	@mkdir -p "$(S19_TEST_GATE_KEY_LOG_DIR)"
+	python3 -B scripts/rust-port/test_gate_key_release_check.py \
+		--cargo '$(S19_GATE_KEY_CARGO)' \
+		--log-dir "$(S19_TEST_GATE_KEY_LOG_DIR)"
+
 # Frozen oracle fixtures for the Rust port. They are verified, never regenerated, by
 # `make fixtures-verify` (sha256 manifest + git-resolvable oracle pins). The generators
 # live at tag legacy/go-oracle; see docs/rust-port/go-oracle-archive.md.
