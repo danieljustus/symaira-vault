@@ -177,13 +177,6 @@ the two agree again (then the case moves back into the ordinary comparison).
   descended and its own names decide (`api_keys: {note: p}` stays printable), so
   a document that hides a value under a non-secret inner name is unchanged — and
   the inner mapping is exactly the shape the allow-list understands.
-- **`doctor`'s `config.secrets` row can still say `none` for a document it
-  cannot classify.** `inspect` reads `plaintext_keys(..).unwrap_or_default()`,
-  so an opaque document reports no pending keys (as an unparsable one always
-  did). `doctor` prints no value, and every value-reading or value-writing
-  surface refuses (row 37), so this is a state-report inaccuracy rather than a
-  disclosure; changing it would alter the frozen `doctor` recordings for the
-  deep explicit-key case, which this row does not.
 - **Opaque means "not understood", not "dangerous".** A plain key starting like
   a number (`-x`, `.hidden`, `1_000`) is treated as opaque although
   `serde_yaml_ng` reads it as a string, because the classifier must not be more
