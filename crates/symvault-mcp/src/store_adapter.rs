@@ -4079,6 +4079,7 @@ impl StoreReadOnlyRuntime {
         PerplexitySend {
             api_key: crate::perplexity::api_key_from_config_bytes(bytes),
             transport: self.perplexity_config_from(bytes),
+            refusal: crate::perplexity::config_classification(bytes).err(),
         }
     }
 
@@ -4267,6 +4268,13 @@ impl StoreReadOnlyRuntime {
                  needs an approval (design §5.4)",
             ));
         };
+        // The snapshot must be one the shared allow-list understands (review
+        // S18-F12): a key or host read from a document no classifier agrees on
+        // is refused before any credential is resolved and before any request.
+        if let Some(refusal) = &send.refusal {
+            self.append_audit("perplexity_search", "<config-unclassifiable>", false);
+            return Ok(ToolCallResult::error(refusal.clone()));
+        }
         let api_key = match self.resolve_perplexity_api_key(call, send) {
             Ok(credential) => {
                 if matches!(&credential, PerplexityCredential::Config(_)) {
@@ -4367,6 +4375,13 @@ impl StoreReadOnlyRuntime {
                  an approval (design §5.4)",
             ));
         };
+        // The snapshot must be one the shared allow-list understands (review
+        // S18-F12): a key or host read from a document no classifier agrees on
+        // is refused before any credential is resolved and before any request.
+        if let Some(refusal) = &send.refusal {
+            self.append_audit("perplexity_ask", "<config-unclassifiable>", false);
+            return Ok(ToolCallResult::error(refusal.clone()));
+        }
         let api_key = match self.resolve_perplexity_api_key(call, send) {
             Ok(credential) => {
                 if matches!(&credential, PerplexityCredential::Config(_)) {
@@ -4917,6 +4932,11 @@ impl PerplexityCredential {
 struct PerplexitySend {
     api_key: std::option::Option<String>,
     transport: crate::perplexity::PerplexityRuntimeConfig,
+    /// Why this snapshot may not be used at all: its `config.yaml` bytes are
+    /// outside the shared allow-list (review S18-F12). A send whose key or host
+    /// came from a document no classifier agrees on is refused before any
+    /// request, with a value-free reason.
+    refusal: std::option::Option<String>,
 }
 
 /// One planned gated call: the capability plus the value snapshot the handler
@@ -5261,6 +5281,14 @@ impl StoreReadOnlyRuntime {
                 // here so the resolver can release it under this approval.
                 let config_path = self.share_root.join("config.yaml");
                 let bytes = fs::read(&config_path).unwrap_or_default();
+                // The snapshot is classified before it can name a credential or
+                // a host (review S18-F12): a document outside the shared
+                // allow-list refuses the call here, so no approval is asked for
+                // a send that could not run and no config-derived value is used.
+                if let Err(refusal) = crate::perplexity::config_classification(&bytes) {
+                    self.append_audit(name, "<config-unclassifiable>", false);
+                    return Err(crate::call::PlanStop::Tool(ToolCallResult::error(refusal)));
+                }
                 if !bytes.is_empty() {
                     manifest.bind_subject(
                         symvault_core::gate::CONFIG_SUBJECT,

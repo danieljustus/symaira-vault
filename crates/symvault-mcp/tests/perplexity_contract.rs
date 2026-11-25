@@ -944,3 +944,166 @@ fn a_reference_swapped_to_another_entry_after_the_gate_is_config_changed() {
         rows.rows.lock().expect("rows")
     );
 }
+
+// ---------------------------------------------------------------------------
+// S18-F12 (review round 6): the Perplexity path consumed `mcp.perplexity` from
+// the config bytes without the shared allow-list, so a document the universal
+// classifier rejects could still name the key and the host of a send.
+// ---------------------------------------------------------------------------
+
+/// One vault whose `config.yaml` is the given document, plus the runtime that
+/// reads it. The transport seam points at the loopback mock, so any request that
+/// leaves the process is observable.
+fn config_vault_runtime(
+    config: &str,
+    port: u16,
+    ca: reqwest::Certificate,
+) -> (tempfile::TempDir, Arc<StoreReadOnlyRuntime>) {
+    let root = tempdir().expect("synthetic disposable vault");
+    // The store reads `config.yaml` through serde, which refuses more than one
+    // document: the vault is opened against a bootstrap document and the case's
+    // own document is written afterwards, exactly as an edit after startup is.
+    fs::write(
+        root.path().join("config.yaml"),
+        "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n",
+    )
+    .expect("write bootstrap config");
+    fs::write(
+        root.path().join("identity.age"),
+        b"synthetic identity marker",
+    )
+    .expect("identity marker");
+    fs::create_dir(root.path().join("entries")).expect("entries");
+    let identity = symvault_crypto::generate_identity();
+    let store = Store::open(
+        symvault_store::data_safety::test_support_pre_marked(root.path()),
+        &identity,
+    )
+    .expect("open synthetic store");
+    let audit = symvault_store::audit::open_with_keyring(
+        "pp-unclassifiable",
+        root.path(),
+        &MemoryKeyring::new(),
+        RotationConfig::default(),
+    )
+    .expect("open synthetic audit logger");
+    let mut tools = read_only_tool_names();
+    tools.extend(["perplexity_search".to_owned(), "perplexity_ask".to_owned()]);
+    let runtime = StoreReadOnlyRuntime::from_store_with_audit(
+        store,
+        identity,
+        ReadOnlyRuntimeConfig {
+            server_name: "symvault".into(),
+            server_version: "1.0.0".into(),
+            transport: "stdio".into(),
+            agent_name: "pp-unclassifiable".into(),
+            tier: "admin".into(),
+            allowed_paths: vec!["*".into()],
+            approval_mode: "none".into(),
+            available_tools: tools,
+            vault_dir: "<fixture-vault>".into(),
+            vault_unlocked: true,
+            ..ReadOnlyRuntimeConfig::default()
+        },
+        None,
+        Some(Arc::new(Mutex::new(audit))),
+    )
+    .expect("construct synthetic runtime")
+    .with_perplexity_config(Some(PerplexityRuntimeConfig {
+        base_url: format!("https://127.0.0.1:{port}"),
+        rate_limit_per_min: 100,
+        allow_private: true,
+    }))
+    .with_api_transport_options(ApiTransportOptions {
+        upstream_root_certificates: vec![ca],
+        dns_server: None,
+    });
+    fs::write(root.path().join("config.yaml"), config).expect("write the case config");
+    (root, Arc::new(runtime))
+}
+
+/// S18-F12 (Important): before a verified config snapshot may supply the key or
+/// the host of a send, the bytes pass the **same** allow-list every other
+/// consumer uses. A document the classifier rejects refuses the call with a
+/// value-free `config_unclassifiable` reason and no request; an ordinary
+/// document still sends (the S7-fix snapshot binding is unchanged).
+#[test]
+fn s18_f12_an_unclassifiable_config_is_refused_before_any_request() {
+    const KEY_CANARY: &str = "p-f12-unclassifiable-key-6001";
+    let cases = [
+        // An opaque node anywhere in the document: serde's fixed-field read
+        // ignored it and used the key beside it.
+        (
+            "opaque sibling",
+            format!(
+                "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n\
+                 mcp:\n  perplexity:\n    api_key: {KEY_CANARY}\nhosts: !!set\n  x: null\n"
+            ),
+        ),
+        // A literal dotted name: the path grammar cannot address it.
+        (
+            "dotted name",
+            format!(
+                "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n\
+                 \"a.b\": 1\nmcp:\n  perplexity:\n    api_key: {KEY_CANARY}\n"
+            ),
+        ),
+        // More than one document: no single classification exists.
+        (
+            "multi-document",
+            format!(
+                "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n\
+                 mcp:\n  perplexity:\n    api_key: {KEY_CANARY}\n---\nhosts: [h]\n"
+            ),
+        ),
+    ];
+
+    for (label, config) in cases {
+        reset_rate_limiter_for_tests();
+        let pki = pki();
+        let ca = reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap();
+        let mock = Mock::start(&pki, ok_reply());
+        let (_root, runtime) = config_vault_runtime(&config, mock.port, ca);
+
+        let frames = perplexity_call(runtime, label);
+        let text = frames.join("\n");
+        assert!(
+            text.contains("config_unclassifiable"),
+            "{label}: the call must name the refusal: {text}"
+        );
+        assert!(
+            !text.contains(KEY_CANARY),
+            "{label}: the refusal leaked the config value: {text}"
+        );
+        assert_eq!(
+            mock.finish(),
+            Vec::new(),
+            "{label}: no request may leave the process"
+        );
+    }
+}
+
+/// The control for S18-F12: a config the allow-list understands still supplies
+/// the key and the host of the send.
+#[test]
+fn s18_f12_a_classifiable_config_still_sends() {
+    reset_rate_limiter_for_tests();
+    let pki = pki();
+    let ca = reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap();
+    let mock = Mock::start(&pki, ok_reply());
+    let config = "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n\
+                  mcp:\n  perplexity:\n    api_key: p-f12-classified-key-6002\n";
+    let (_root, runtime) = config_vault_runtime(config, mock.port, ca);
+
+    let frames = perplexity_call(runtime, "classifiable");
+    assert!(
+        !frames.join("\n").contains("config_unclassifiable"),
+        "{frames:?}"
+    );
+    let upstream = mock.finish();
+    assert_eq!(upstream.len(), 1, "exactly one send: {upstream:?}");
+    assert_eq!(
+        upstream[0].authorization,
+        "Bearer p-f12-classified-key-6002"
+    );
+}
