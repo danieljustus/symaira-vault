@@ -468,6 +468,17 @@ mod tests {
             ),
             Some(Vec::new())
         );
+        // Review S18-F2: a plural secret name classifies its leaves exactly as
+        // the singular does, and a plural of a non-secret name does not.
+        assert_eq!(
+            secret_bearing_config_keys(
+                b"mcp:\n  api_keys:\n    - p-two\n  perplexity:\n    credentials: p-three\nhosts:\n  - one.example.invalid\n"
+            ),
+            Some(vec![
+                "mcp.api_keys.0".to_owned(),
+                "mcp.perplexity.credentials".to_owned(),
+            ])
+        );
     }
 
     #[test]

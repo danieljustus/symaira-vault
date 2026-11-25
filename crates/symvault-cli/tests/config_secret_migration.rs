@@ -1892,3 +1892,130 @@ fn s18_f1_a_sequence_only_git_exposure_is_reported_by_doctor() {
         "doctor must report the sequence-only history exposure: {report}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review S18-F2: plural secret leaves are the same values as their singular
+// forms — masked, migrated and never printed.
+// ---------------------------------------------------------------------------
+
+/// S18-F2: `api_keys`, `credentials`, `webhooks`, `tokens` and `secrets` are
+/// secret-bearing exactly as `api_key`, `credential`, `webhook`, `token` and
+/// `secret` are: `config list` masks each leaf (never the document), the
+/// migration moves it, and a non-secret plural (`hosts`) is untouched.
+#[test]
+fn s18_f2_plural_secret_leaves_are_masked_and_migrated() {
+    const KEY_ONE: &str = "p-plural-key-2001";
+    const KEY_TWO: &str = "p-plural-key-2002";
+    const CREDENTIAL: &str = "p-plural-credential-2003";
+    const WEBHOOK: &str = "https://hooks.example.invalid/T000/p-plural-webhook-2004";
+    const TOKEN: &str = "t-plural-token-2005";
+    const SECRET: &str = "s-plural-secret-2006";
+    const HOST_ONE: &str = "host-one.example.invalid";
+
+    let fixture = Fixture::new("plural-leaves");
+    fixture.append_config(&format!(
+        "mcp:\n  perplexity:\n    api_keys:\n      - {KEY_ONE}\n      - {KEY_TWO}\n    credentials: {CREDENTIAL}\n  hooks:\n    webhooks:\n      - {WEBHOOK}\n  tokens:\n    - {TOKEN}\n  rotation:\n    secrets:\n      - {SECRET}\nhosts:\n  - {HOST_ONE}\n  - host-two.example.invalid\n"
+    ));
+    let secrets = [KEY_ONE, KEY_TWO, CREDENTIAL, WEBHOOK, TOKEN, SECRET];
+
+    // Locked: the plaintext document stays, and every plural leaf is masked.
+    let locked = fixture.run_locked(&["config", "list"]);
+    assert_eq!(locked.status.code(), Some(0), "{}", stderr_of(&locked));
+    let listed = stdout_of(&locked);
+    for secret in secrets {
+        assert!(
+            !listed.contains(secret),
+            "config list leaked a plural secret: {listed}"
+        );
+    }
+    assert_eq!(
+        listed.matches("***").count(),
+        6,
+        "every plural leaf is masked once: {listed}"
+    );
+    // A non-secret plural is configuration, not a value.
+    assert!(
+        listed.contains(HOST_ONE) && listed.contains("host-two.example.invalid"),
+        "a non-secret plural stays printable: {listed}"
+    );
+
+    // The JSON output of one plural key discloses nothing either.
+    let json = fixture.run_locked(&["config", "get", "mcp.perplexity.credentials", "--json"]);
+    assert!(
+        !stdout_of(&json).contains(CREDENTIAL),
+        "{}",
+        stdout_of(&json)
+    );
+    assert!(
+        !stderr_of(&json).contains(CREDENTIAL),
+        "{}",
+        stderr_of(&json)
+    );
+
+    // The migration moves the same leaves; the values stay byte-identical.
+    let migrated = fixture.run(&["list"]);
+    assert_eq!(migrated.status.code(), Some(0), "{}", stderr_of(&migrated));
+    assert_no_values("plural migration", &migrated);
+    let config = fixture.config_text();
+    for reference in [
+        "symvault://_config/perplexity/api_keys/0#credential",
+        "symvault://_config/perplexity/api_keys/1#credential",
+        "symvault://_config/perplexity/credentials#credential",
+        "symvault://_config/hooks/webhooks/0#credential",
+        "symvault://_config/tokens/0#credential",
+        "symvault://_config/rotation/secrets/0#credential",
+    ] {
+        assert!(config.contains(reference), "missing {reference}: {config}");
+    }
+    // The non-secret plural is neither masked nor moved.
+    assert!(
+        config.contains(&format!("- {HOST_ONE}")),
+        "the non-secret plural must stay in the document: {config}"
+    );
+    assert!(
+        fixture
+            .entry_value("_config/hosts/0", "credential")
+            .is_none(),
+        "a non-secret plural must not be migrated"
+    );
+    for (path, value) in [
+        ("_config/perplexity/api_keys/0", KEY_ONE),
+        ("_config/perplexity/api_keys/1", KEY_TWO),
+        ("_config/perplexity/credentials", CREDENTIAL),
+        ("_config/hooks/webhooks/0", WEBHOOK),
+        ("_config/tokens/0", TOKEN),
+        ("_config/rotation/secrets/0", SECRET),
+    ] {
+        assert_eq!(
+            fixture.entry_value(path, "credential"),
+            Some(value.to_owned()),
+            "{path} must hold the migrated value"
+        );
+    }
+    assert_eq!(fixture.journal_phase().as_deref(), Some("complete"));
+    assert!(!fixture.copy_present(), "the copy is cleaned up");
+
+    // `config list` and the JSON output now print references, never a value.
+    let after = fixture.run(&["config", "list"]);
+    assert_eq!(after.status.code(), Some(0), "{}", stderr_of(&after));
+    let text = stdout_of(&after);
+    for secret in secrets {
+        assert!(!text.contains(secret), "config list leaked: {text}");
+    }
+    assert!(
+        text.contains("symvault://_config/tokens/0#credential"),
+        "{text}"
+    );
+    let json = fixture.run(&["config", "get", "mcp.perplexity.credentials", "--json"]);
+    assert_eq!(json.status.code(), Some(0), "{}", stderr_of(&json));
+    assert!(
+        !stdout_of(&json).contains(CREDENTIAL),
+        "{}",
+        stdout_of(&json)
+    );
+    assert!(
+        stdout_of(&json).contains("symvault://_config/perplexity/credentials#credential"),
+        "{}",
+        stdout_of(&json)
+    );
+}

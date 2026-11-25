@@ -842,3 +842,34 @@ fn a_reference_only_sequence_config_is_not_an_exposure() {
             .is_empty()
     );
 }
+
+/// S18-F2 in the Git consumer: a plural secret leaf's plaintext value is an
+/// exposure too, so the history report names it and no value appears.
+#[test]
+fn plural_secret_values_are_a_git_exposure() {
+    const KEY: &str = "p-plural-git-0003";
+    const CREDENTIAL: &str = "p-plural-git-0004";
+
+    let vault = Vault::new("plural-config");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_keys:\n      - p-plural-git-0003\n    credentials: p-plural-git-0004\nhosts:\n  - one.example.invalid\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(vault.path(), &["commit", "--quiet", "-m", "plural config"]);
+
+    let hits = vault.repo.history_denied_paths(50).expect("history scan");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].path, "config.yaml");
+    assert_eq!(
+        hits[0].keys,
+        vec![
+            "mcp.perplexity.api_keys.0".to_owned(),
+            "mcp.perplexity.credentials".to_owned(),
+        ],
+        "a plural secret leaf is named: {hits:?}"
+    );
+    let message = hits[0].message();
+    assert!(!message.contains(KEY), "{message}");
+    assert!(!message.contains(CREDENTIAL), "{message}");
+}
