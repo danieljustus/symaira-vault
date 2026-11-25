@@ -75,6 +75,13 @@ static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 pub trait ExecutionHost: Send + Sync {
     /// Whether the calling thread is the UI thread.
     fn on_main_thread(&self) -> bool;
+    /// Installs the system background observer before any state is read
+    /// (design §7.5.2a).
+    ///
+    /// The default is a no-op so a host without an application lifecycle needs
+    /// nothing here; iOS overrides it, and the tests count the call to prove
+    /// the production host reaches the platform entry point.
+    fn ensure_background_observer(&self) {}
     /// Whether the application is in the foreground.
     fn application_active(&self) -> bool;
     /// A counter bumped on every background transition.
@@ -145,6 +152,11 @@ pub mod testing {
         main_thread: AtomicBool,
         active: AtomicBool,
         generation: AtomicU64,
+        observer_installs: AtomicUsize,
+        /// The host calls this process made, in order: `observer`, `state`,
+        /// `generation`, `approver`. It proves the observer is installed before
+        /// the first state read.
+        calls: Mutex<Vec<&'static str>>,
         approver: Arc<dyn GateApprover>,
     }
 
@@ -156,6 +168,8 @@ pub mod testing {
                 main_thread: AtomicBool::new(false),
                 active: AtomicBool::new(true),
                 generation: AtomicU64::new(0),
+                observer_installs: AtomicUsize::new(0),
+                calls: Mutex::new(Vec::new()),
                 approver,
             })
         }
@@ -175,16 +189,38 @@ pub mod testing {
         pub fn to_foreground(&self) {
             self.active.store(true, Ordering::SeqCst);
         }
+
+        /// How often the FFI asked this host to install the observer.
+        #[must_use]
+        pub fn observer_installs(&self) -> usize {
+            self.observer_installs.load(Ordering::SeqCst)
+        }
+
+        /// The host calls made so far, in order.
+        #[must_use]
+        pub fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().expect("calls lock").clone()
+        }
+
+        fn record(&self, call: &'static str) {
+            self.calls.lock().expect("calls lock").push(call);
+        }
     }
 
     impl ExecutionHost for ScriptedHost {
         fn on_main_thread(&self) -> bool {
             self.main_thread.load(Ordering::SeqCst)
         }
+        fn ensure_background_observer(&self) {
+            self.observer_installs.fetch_add(1, Ordering::SeqCst);
+            self.record("observer");
+        }
         fn application_active(&self) -> bool {
+            self.record("state");
             self.active.load(Ordering::SeqCst)
         }
         fn background_generation(&self) -> u64 {
+            self.record("generation");
             self.generation.load(Ordering::SeqCst)
         }
         fn approver(&self) -> Arc<dyn GateApprover> {
@@ -720,6 +756,13 @@ fn approval_label(method: ApprovalMethod) -> Result<&'static str, FfiError> {
     }
 }
 
+/// The wall clock F23 generates a TOTP code from (Unix seconds).
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+}
+
 /// F23 `symvault_read_value_json`: one scalar, one prompt, one call.
 ///
 /// `{"path","field","version","value","approval"}` on success;
@@ -766,6 +809,42 @@ pub fn read_value_json_with(
     identity_text: &str,
     timeout: Duration,
 ) -> Result<Zeroizing<String>, FfiError> {
+    read_value_json_at(
+        host,
+        vault_dir,
+        entry_path,
+        field_name,
+        expect_version,
+        identity_text,
+        timeout,
+        unix_seconds(),
+    )
+}
+
+/// [`read_value_json_with`] with an explicit wall clock.
+///
+/// The clock is a parameter only so a TOTP regression test can pin the RFC 6238
+/// vector; the release path reads [`unix_seconds`] and nothing in the ABI lets a
+/// host move the time.
+///
+/// # Errors
+///
+/// Those of [`read_value_json`].
+pub fn read_value_json_at(
+    host: &dyn ExecutionHost,
+    vault_dir: &str,
+    entry_path: &str,
+    field_name: &str,
+    expect_version: &str,
+    identity_text: &str,
+    timeout: Duration,
+    _now_unix: i64,
+) -> Result<Zeroizing<String>, FfiError> {
+    // (0) The system background observer is installed before this call reads
+    // any application state or generation (design §7.5.2a): a transition that
+    // happens after the first state read must find an observer that invalidates
+    // the in-flight context.
+    host.ensure_background_observer();
     // (1) Thread: a main-thread call would block the run loop for the whole
     // sheet, so it is refused before anything is read (design §7.5.2a).
     if host.on_main_thread() {

@@ -103,6 +103,28 @@ fn read(
     .map(|document| serde_json::from_str(&document).expect("success JSON"))
 }
 
+/// [`read_value_json_at`] against a named entry and a pinned clock.
+fn read_at(
+    host: &ScriptedHost,
+    fixture: &Fixture,
+    path: &str,
+    field: &str,
+    version: &str,
+    now_unix: i64,
+) -> Result<serde_json::Value, symvault_ffi::value::FfiError> {
+    symvault_ffi::value::read_value_json_at(
+        host,
+        &fixture.dir,
+        path,
+        field,
+        version,
+        &fixture.identity,
+        FFI_APPROVAL_TIMEOUT,
+        now_unix,
+    )
+    .map(|document| serde_json::from_str(&document).expect("success JSON"))
+}
+
 // ---------------------------------------------------------------------------
 // F22 — ungated metadata (design §5.10, D10)
 // ---------------------------------------------------------------------------
@@ -160,6 +182,60 @@ fn metadata_is_value_free_and_names_the_allow_listed_keys_only() {
             "the metadata projection carried {forbidden:?}: {text}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// T-A20 — F22 takes token and field view from one snapshot (review A2)
+// ---------------------------------------------------------------------------
+
+const SECOND_ENTRY: &str = "entries/second.token";
+const SECOND_ENTRY_JSON: &str = r#"{"data":{"username":"bob","password":"hunter2","nested":{"a":"b"}}}"#;
+
+#[test]
+fn metadata_takes_the_token_and_the_field_view_from_one_snapshot() {
+    let _serial = serial();
+    let fixture = fixture();
+    // A second, three-field entry in the same vault: its ciphertext is
+    // decryptable with the same identity, so it can stand in for a concurrent
+    // writer's replacement.
+    symvault_ffi::api::write_entry_json(
+        &fixture.dir,
+        SECOND_ENTRY,
+        SECOND_ENTRY_JSON,
+        &fixture.identity,
+    )
+    .expect("second entry");
+    let second_file = fixture
+        .root()
+        .join("entries")
+        .join(format!("{SECOND_ENTRY}.age"));
+    let replacement = std::fs::read(&second_file).expect("replacement bytes");
+    let entry_file = fixture.entry_file();
+    // The hook acts between two reads exactly: a single-read caller never
+    // reaches ordinal 2 and keeps the four-field snapshot it hashed.
+    let _hook = symvault_store::test_hooks::install_ciphertext_read_hook({
+        let entry_file = entry_file.clone();
+        move |ordinal, _path| {
+            if ordinal == 2 {
+                std::fs::write(&entry_file, &replacement).expect("rewrite");
+            }
+        }
+    });
+    let text = symvault_ffi::value::entry_metadata_json(&fixture.dir, ENTRY, &fixture.identity)
+        .expect("metadata");
+    let document: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let reads = symvault_store::test_hooks::ciphertext_reads();
+    assert_eq!(reads, 1, "F22 must read the entry once, not once per field set");
+    assert_eq!(
+        document["version"], fixture.version,
+        "the token still describes the bytes the projection came from"
+    );
+    assert_eq!(
+        document["field_count"], 4,
+        "the field view must come from the bytes the token describes"
+    );
+    assert_eq!(document["path"], ENTRY);
+    assert_eq!(document["fields"].as_array().expect("fields").len(), 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +485,65 @@ fn the_single_flight_flag_is_released_after_a_refusal() {
 // T-I12 — background
 // ---------------------------------------------------------------------------
 
+/// A1 (review round 1): the *production* host must reach the platform's
+/// observer entry point, not only a scripted host. This runs the real
+/// [`symvault_ffi::value::SystemHost`] (`pthread_main_np`, the platform
+/// `applicationState`/generation reads, the platform approver) against a real
+/// vault, and counts the installation the platform layer observed.
+///
+/// What it proves here: the call site exists and runs **before** the first
+/// application-state read on the path a shipped library takes. What only a
+/// device or simulator can prove is that the registered block is delivered and
+/// that `invalidate()` dismisses a live sheet (T-I12 on hardware, HK7).
+#[test]
+fn the_production_host_installs_the_background_observer_before_a_read() {
+    let _serial = serial();
+    let fixture = fixture();
+    let before = symvault_platform::mobile::background_observer_installations();
+    let error = read_value_json_with(
+        &symvault_ffi::value::SystemHost,
+        &fixture.dir,
+        ENTRY,
+        "password",
+        &fixture.version,
+        &fixture.identity,
+        Duration::from_millis(50),
+    )
+    .expect_err("this host has no presence backend");
+    let after = symvault_platform::mobile::background_observer_installations();
+    assert_eq!(
+        after,
+        before + 1,
+        "the production host must reach symvault_platform::mobile::install_background_observer"
+    );
+    // It got past the thread and state checks and refused in the gate, which is
+    // what the missing presence backend on a desktop host produces.
+    assert_eq!(error.code().as_str(), "approval_unavailable");
+}
+
+#[test]
+fn the_ffi_entry_installs_the_observer_before_reading_application_state() {
+    let _serial = serial();
+    let fixture = fixture();
+    let approver = ScriptedGateApprover::granting(ApprovalMethod::TouchId, 1);
+    let host = ScriptedHost::foreground(approver);
+    read(&host, &fixture, "password", FFI_APPROVAL_TIMEOUT).expect("value");
+    assert_eq!(host.observer_installs(), 1);
+    let calls = host.calls();
+    let observer = calls
+        .iter()
+        .position(|call| *call == "observer")
+        .unwrap_or_else(|| panic!("the observer was never installed: {calls:?}"));
+    let state = calls
+        .iter()
+        .position(|call| *call == "state")
+        .unwrap_or_else(|| panic!("no state read: {calls:?}"));
+    assert!(
+        observer < state,
+        "the observer must be installed before the first state read: {calls:?}"
+    );
+}
+
 #[test]
 fn a_background_transition_during_the_prompt_drops_the_grant() {
     let _serial = serial();
@@ -481,20 +616,100 @@ fn an_expired_prompt_is_approval_timeout_and_releases_nothing() {
 // Field policy, run on the decrypted snapshot after the grant
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// TOTP — one approval per generated code (review A4, design §7.5.2)
+// ---------------------------------------------------------------------------
+
+/// The RFC 6238 SHA-1 vector: `"12345678901234567890"` in Base32. At T=59 with
+/// six digits the code is `287082` (eight digits: `94287082`).
+const RFC_SEED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+const TOTP_ENTRY: &str = "entries/rfc.totp";
+
+fn totp_entry(fixture: &Fixture) -> String {
+    let json = format!(
+        r#"{{"data":{{"username":"alice","totp":{{"type":"totp","secret":"{RFC_SEED}","digits":6,"period":30}}}}}}"#
+    );
+    symvault_ffi::api::write_entry_json(&fixture.dir, TOTP_ENTRY, &json, &fixture.identity)
+        .expect("write TOTP entry");
+    let text = symvault_ffi::value::entry_metadata_json(&fixture.dir, TOTP_ENTRY, &fixture.identity)
+        .expect("metadata");
+    let document: serde_json::Value = serde_json::from_str(&text).expect("metadata JSON");
+    document["version"].as_str().expect("version").to_owned()
+}
+
 #[test]
-fn a_totp_seed_is_not_a_scalar() {
+fn a_totp_field_releases_one_rfc_vector_code_and_never_the_seed() {
     let _serial = serial();
     let fixture = fixture();
+    let version = totp_entry(&fixture);
     let approver = ScriptedGateApprover::granting(ApprovalMethod::TouchId, 1);
     let host = ScriptedHost::foreground(approver.clone());
-    let error = read(&host, &fixture, "otp", FFI_APPROVAL_TIMEOUT).expect_err("totp seed");
-    assert_eq!(error.code().as_str(), "field_not_scalar");
-    assert!(!error.to_json().contains("S3CRETSEED"));
+    let document = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 59).expect("code");
     assert_eq!(
         approver.calls(),
         1,
-        "the field rule runs after the approval"
+        "one approval, then one generated code"
     );
+    let object = document.as_object().expect("object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["approval", "field", "path", "value", "version"]);
+    assert_eq!(document["value"], "287082");
+    assert_eq!(document["field"], "totp");
+    assert_eq!(document["approval"], "biometry");
+    let text = document.to_string();
+    assert!(!text.contains(RFC_SEED), "the seed crossed the ABI: {text}");
+    assert!(
+        !text.contains("12345678901234567890"),
+        "the decoded seed crossed the ABI: {text}"
+    );
+}
+
+#[test]
+fn every_totp_code_costs_its_own_approval() {
+    let _serial = serial();
+    let fixture = fixture();
+    let version = totp_entry(&fixture);
+    let approver = ScriptedGateApprover::granting(ApprovalMethod::TouchId, 2);
+    let host = ScriptedHost::foreground(approver.clone());
+    let first = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 59).expect("first code");
+    let second = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 59).expect("second code");
+    assert_eq!(approver.calls(), 2, "no approval is reused for a second code");
+    assert_eq!(first["value"], "287082");
+    assert_eq!(second["value"], "287082");
+    // The next period is a different code: the value is generated, not stored.
+    let next = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 89).expect("next period");
+    assert_eq!(next["value"], "359152");
+}
+
+#[test]
+fn a_denied_totp_prompt_releases_no_code() {
+    let _serial = serial();
+    let fixture = fixture();
+    let version = totp_entry(&fixture);
+    let approver = ScriptedGateApprover::refusing(RefusalClass::Denied, 1);
+    let host = ScriptedHost::foreground(approver.clone());
+    let error = read_at(&host, &fixture, TOTP_ENTRY, "totp", &version, 59).expect_err("denied");
+    assert_eq!(error.code().as_str(), "approval_denied");
+    assert!(!error.to_json().contains("287082"));
+    assert!(!error.to_json().contains(RFC_SEED));
+    assert_eq!(approver.calls(), 1);
+}
+
+#[test]
+fn a_short_seed_still_yields_a_code_and_never_the_seed() {
+    let _serial = serial();
+    let fixture = fixture();
+    // `otp` in the base fixture carries a short, unpadded seed: it decodes, so
+    // the release is a generated code — never the stored object.
+    let approver = ScriptedGateApprover::granting(ApprovalMethod::TouchId, 1);
+    let host = ScriptedHost::foreground(approver.clone());
+    let document = read(&host, &fixture, "otp", FFI_APPROVAL_TIMEOUT).expect("code");
+    let value = document["value"].as_str().expect("value");
+    assert_eq!(value.len(), 6, "{value}");
+    assert!(value.chars().all(|c| c.is_ascii_digit()), "{value}");
+    assert!(!document.to_string().contains("S3CRETSEED"));
+    assert_eq!(approver.calls(), 1);
 }
 
 #[test]

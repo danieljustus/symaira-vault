@@ -593,7 +593,13 @@ mod tests {
     struct Scripted {
         evaluable: [bool; 2],
         results: Mutex<VecDeque<Option<BackendFailure>>>,
-        seen: Mutex<Vec<ApprovalPolicy>>,
+        /// How long each `evaluatePolicy` call appears to take before it
+        /// answers. `Some(delay)` sleeps `min(delay, timeout)`; a delay at or
+        /// past the timeout reports [`BackendFailure::TimedOut`], which is what
+        /// a held system sheet does.
+        delays: Mutex<VecDeque<Duration>>,
+        /// Policy and deadline of every call, in order.
+        seen: Mutex<Vec<(ApprovalPolicy, Duration)>>,
     }
 
     impl Scripted {
@@ -601,8 +607,18 @@ mod tests {
             Self {
                 evaluable,
                 results: Mutex::new(results.into()),
+                delays: Mutex::new(VecDeque::new()),
                 seen: Mutex::new(Vec::new()),
             }
+        }
+
+        fn with_delays(mut self, delays: Vec<Duration>) -> Self {
+            self.delays = Mutex::new(delays.into());
+            self
+        }
+
+        fn seen(&self) -> Vec<(ApprovalPolicy, Duration)> {
+            self.seen.lock().unwrap().clone()
         }
     }
 
@@ -617,9 +633,22 @@ mod tests {
             &self,
             policy: ApprovalPolicy,
             _: &str,
-            _: Duration,
+            timeout: Duration,
         ) -> Result<(), BackendFailure> {
-            self.seen.lock().unwrap().push(policy);
+            {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push((policy, timeout));
+            }
+            let delay = self.delays.lock().unwrap().pop_front().unwrap_or_default();
+            if !delay.is_zero() {
+                // A sheet that is held for the whole deadline is a timeout; a
+                // shorter one answers with the scripted result afterwards.
+                if delay >= timeout {
+                    std::thread::sleep(timeout);
+                    return Err(BackendFailure::TimedOut);
+                }
+                std::thread::sleep(delay);
+            }
             match self
                 .results
                 .lock()
@@ -744,6 +773,57 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// A5 (review round 1): one call has **one** deadline. A biometry failure
+    /// that arrives late must not hand the fallback sheet the original full
+    /// timeout, or F23 could stay outstanding for almost twice the compiled 60 s.
+    #[test]
+    fn the_device_password_fallback_never_exceeds_the_one_call_deadline() {
+        use std::time::Instant;
+
+        let timeout = Duration::from_millis(300);
+        let backend = Scripted::new(
+            [true, true],
+            vec![
+                Some(BackendFailure::Refused(super::ApprovalFailure::new(
+                    la_error::BIOMETRY_LOCKOUT,
+                ))),
+                // The fallback sheet is held far beyond the call deadline.
+                Some(BackendFailure::Refused(super::ApprovalFailure::new(
+                    la_error::USER_CANCEL,
+                ))),
+            ],
+        )
+        .with_delays(vec![
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        ]);
+        let subject = SystemPresenceApprover::new(backend);
+        let request = ApprovalRequest {
+            reason: "reason",
+            timeout,
+            allow_device_password: true,
+        };
+
+        let started = Instant::now();
+        let refusal = subject.approve(&request).expect_err("held sheet");
+        let elapsed = started.elapsed();
+
+        assert_eq!(refusal.refusal, Refusal::Timeout);
+        assert_eq!(refusal.gate_error(), GateError::ApprovalTimeout);
+        assert!(
+            elapsed < timeout + Duration::from_millis(120),
+            "the fallback shared the one deadline ({elapsed:?} against {timeout:?})"
+        );
+        let seen = subject.backend().seen();
+        assert_eq!(seen.len(), 2, "biometry once, then the fallback once");
+        assert_eq!(seen[0], (ApprovalPolicy::Biometrics, timeout));
+        let remaining = seen[1].1;
+        assert!(
+            remaining < timeout && remaining <= Duration::from_millis(150),
+            "the fallback got only the remaining time ({remaining:?})"
+        );
     }
 
     #[test]
