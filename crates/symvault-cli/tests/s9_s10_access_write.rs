@@ -51,6 +51,7 @@ const SECRET: &str = "S9-Canary-SECRET-4417";
 const USERNAME: &str = "s9-user";
 const LOGIN: &str = "s9/login";
 const TYPED: &str = "s9/typed";
+const TYPED_NO_PASSWORD: &str = "s9/typed-no-password";
 
 struct Fixture {
     root: test_temp_root::TempRoot,
@@ -78,12 +79,19 @@ impl Fixture {
             .stderr(Stdio::piped());
         let mut child = command.spawn().expect("spawn symvault");
         if let Some(stdin) = stdin {
-            child
+            // A bounded reader refuses `limit + 1` without draining the rest,
+            // so the write side can see EPIPE for an oversized document. That
+            // is the behaviour under test, not a harness failure.
+            match child
                 .stdin
                 .take()
                 .expect("stdin pipe")
                 .write_all(stdin.as_bytes())
-                .expect("write stdin");
+            {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                Err(error) => panic!("write stdin: {error}"),
+            }
         }
         child.wait_with_output().expect("run symvault")
     }
@@ -168,6 +176,15 @@ fn fixture(gate_off: bool) -> Fixture {
             ("password".to_owned(), serde_json::json!(SECRET)),
             ("username".to_owned(), serde_json::json!(USERNAME)),
         ]),
+    );
+    // A `password`-typed entry that has no `password` field: the existence
+    // check must come before the type's own requirement (review M1).
+    write_entry(
+        &fixture.vault,
+        &identity,
+        TYPED_NO_PASSWORD,
+        "password",
+        BTreeMap::from([("notes".to_owned(), serde_json::json!("only a note"))]),
     );
     // A typed entry: `password` is the primary field of type `password`, so
     // `set --clear` must refuse to remove it.
@@ -741,6 +758,221 @@ fn the_reserved_config_prefix_is_never_written() {
         None,
     );
     assert_refusal("nothing exists there", &missing, "entry_not_found", 2);
+
+    // Review I4: one storage location on a case-insensitive volume, many
+    // spellings. Every one of them is refused before the vault is opened, so
+    // the token is deliberately stale: a write that got as far as the store
+    // would answer `entry_changed` instead.
+    for spelling in [
+        "_CONFIG/mcp.example.api_key",
+        "_Config/mcp.example.api_key",
+        "./_config/mcp.example.api_key",
+        "_config//mcp.example.api_key",
+        "_config\\mcp.example.api_key",
+    ] {
+        let created = fixture.run(
+            &["access", "create", spelling, "--json"],
+            Some(r#"{"api_key":"nope"}"#),
+        );
+        assert_refusal(spelling, &created, "invalid_value", 9);
+        let set = fixture.run(
+            &[
+                "access",
+                "set",
+                spelling,
+                "--field",
+                "api_key",
+                "--expect-version",
+                &token,
+                "--json",
+            ],
+            Some("nope"),
+        );
+        assert_refusal(spelling, &set, "invalid_value", 9);
+        let clear = fixture.run(
+            &[
+                "access",
+                "set",
+                spelling,
+                "--field",
+                "api_key",
+                "--clear",
+                "--expect-version",
+                &token,
+                "--json",
+            ],
+            None,
+        );
+        assert_refusal(spelling, &clear, "invalid_value", 9);
+    }
+}
+
+/// Review S9/S10 I7: `set` and `create` read stdin through explicit ceilings,
+/// so an unbounded document cannot be buffered before the vault is opened.
+#[test]
+fn an_oversized_stdin_is_refused_before_the_vault_is_opened() {
+    let fixture = fixture(true);
+    let token = token_of(&fixture, LOGIN);
+
+    let oversized_value = "a".repeat(5_000);
+    let set = fixture.run(
+        &[
+            "access",
+            "set",
+            LOGIN,
+            "--field",
+            "password",
+            "--expect-version",
+            &token,
+            "--json",
+        ],
+        Some(&oversized_value),
+    );
+    assert_refusal("oversized set", &set, "invalid_value", 9);
+    assert_eq!(
+        token_of(&fixture, LOGIN),
+        token,
+        "nothing was written by the refused set"
+    );
+
+    let huge_document = format!(r#"{{"notes":"{}"}}"#, "b".repeat(70 * 1024));
+    let create = fixture.run(
+        &["access", "create", "s9/oversized", "--json"],
+        Some(&huge_document),
+    );
+    assert_refusal("oversized create", &create, "invalid_value", 9);
+    let missing = fixture.run(&["access", "fields", "s9/oversized", "--json"], None);
+    assert_refusal("nothing was created", &missing, "entry_not_found", 2);
+}
+
+/// Review S9/S10 M3: a typed create must carry its own primary field, and a
+/// TOTP seed is not a scalar create target.
+#[test]
+fn a_typed_create_needs_its_primary_field_and_refuses_a_totp_seed() {
+    let fixture = fixture(true);
+
+    let missing_primary = fixture.run(
+        &[
+            "access",
+            "create",
+            "s9/api-typed",
+            "--type",
+            "api_key",
+            "--json",
+        ],
+        Some(r#"{"note":"no api key here"}"#),
+    );
+    assert_refusal(
+        "typed create without its field",
+        &missing_primary,
+        "required_field",
+        9,
+    );
+    let absent = fixture.run(&["access", "fields", "s9/api-typed", "--json"], None);
+    assert_refusal("nothing was created", &absent, "entry_not_found", 2);
+
+    let totp = fixture.run(
+        &[
+            "access",
+            "create",
+            "s9/totp-by-create",
+            "--type",
+            "totp_seed",
+            "--json",
+        ],
+        Some(r#"{"seed":"JBSWY3DPEHPK3PXP"}"#),
+    );
+    assert_refusal("totp seed on the scalar surface", &totp, "invalid_value", 9);
+    let message = json_of(&totp)["error"]["message"]
+        .as_str()
+        .expect("message")
+        .to_owned();
+    assert!(
+        message.contains("add --totp-secret"),
+        "the refusal names the surface that enrolls a seed: {message}"
+    );
+
+    // A typed create that carries its field still passes.
+    let valid = fixture.run(
+        &[
+            "access",
+            "create",
+            "s9/api-typed",
+            "--type",
+            "api_key",
+            "--json",
+        ],
+        Some(r#"{"api_key":"typed-canary-2"}"#),
+    );
+    assert_eq!(valid.status.code(), Some(0), "{}", stderr_of(&valid));
+    assert_eq!(json_of(&valid)["field_count"], 1);
+}
+
+/// Review S9/S10 M1: an absent field is a miss, whatever the type requires;
+/// `custom` declares no required field, so its `password` is clearable.
+#[test]
+fn an_absent_primary_field_is_a_miss_and_a_custom_entry_is_clearable() {
+    let fixture = fixture(true);
+    let token = token_of(&fixture, TYPED_NO_PASSWORD);
+
+    let absent = fixture.run(
+        &[
+            "access",
+            "set",
+            TYPED_NO_PASSWORD,
+            "--field",
+            "password",
+            "--clear",
+            "--expect-version",
+            &token,
+            "--json",
+        ],
+        None,
+    );
+    assert_refusal(
+        "absent password on a password-typed entry",
+        &absent,
+        "field_not_found",
+        2,
+    );
+    assert_eq!(
+        token_of(&fixture, TYPED_NO_PASSWORD),
+        token,
+        "nothing was written"
+    );
+
+    // An untyped `create` is `custom`: no field is required, so the password it
+    // was given can be cleared.
+    let created = fixture.run(
+        &["access", "create", "s9/custom-clear", "--json"],
+        Some(r#"{"password":"custom-canary","note":"kept"}"#),
+    );
+    assert_eq!(created.status.code(), Some(0), "{}", stderr_of(&created));
+    let custom_token = json_of(&created)["version"]
+        .as_str()
+        .expect("version")
+        .to_owned();
+    let cleared = fixture.run(
+        &[
+            "access",
+            "set",
+            "s9/custom-clear",
+            "--field",
+            "password",
+            "--clear",
+            "--expect-version",
+            &custom_token,
+            "--json",
+        ],
+        None,
+    );
+    assert_write_receipt(
+        "custom clear",
+        &cleared,
+        "s9/custom-clear",
+        Some("password"),
+    );
+    assert_eq!(json_of(&cleared)["field_count"], 1);
 }
 
 #[test]

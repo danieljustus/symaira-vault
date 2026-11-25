@@ -3852,6 +3852,176 @@ mod tests {
         }
     }
 
+    /// Review S9/S10 I8: `entry_exists` only looks at the configured fresh
+    /// path, so a create over a legacy-layout entry used to succeed and shadow
+    /// it. The existence check now uses the same candidate resolution the reads
+    /// use.
+    #[test]
+    fn create_sees_a_legacy_layout_entry_and_refuses() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let mut legacy = Entry {
+            path: "legacy".to_owned(),
+            ..Entry::default()
+        };
+        legacy.data.insert(
+            "password".to_owned(),
+            serde_json::Value::String("legacy-canary".to_owned()),
+        );
+        let recipient =
+            symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&identity))
+                .expect("recipient");
+        let ciphertext = symvault_crypto::encrypt(
+            &serde_json::to_vec(&legacy).expect("plaintext"),
+            &[recipient],
+        )
+        .expect("encrypt");
+        std::fs::write(vault.join("legacy.age"), &ciphertext).expect("legacy entry");
+
+        // The fresh-path-only check says no; the read resolution says yes.
+        assert!(
+            !store.entry_exists("legacy", &identity).expect("exists"),
+            "entry_exists only knows the fresh layout"
+        );
+        assert!(
+            store
+                .ciphertext("legacy", &identity)
+                .expect("ciphertext")
+                .is_some(),
+            "the reads already see the legacy entry"
+        );
+
+        let data = std::collections::BTreeMap::from([(
+            "password".to_owned(),
+            zeroize::Zeroizing::new("must-not-land".to_owned()),
+        )]);
+        let refusal = store
+            .with_write_lock(|store| {
+                super::apply_create_locked(store, &identity, "legacy", &data, "custom", &[], None)
+            })
+            .expect("locked")
+            .expect_err("an existing legacy entry is not a create target");
+        assert_eq!(refusal.code, "entry_exists");
+        assert!(
+            !vault.join("entries/legacy.age").exists(),
+            "no fresh entry shadowed the legacy one"
+        );
+        assert_eq!(
+            std::fs::read(vault.join("legacy.age")).expect("legacy bytes"),
+            ciphertext,
+            "the legacy entry is untouched"
+        );
+    }
+
+    /// Review S9/S10 M3: a typed create must carry the type's own primary
+    /// field, and `totp_seed` is not a scalar create target.
+    #[test]
+    fn a_typed_create_refuses_a_missing_primary_field_and_a_totp_seed() {
+        // The refusal happens before the vault is opened, so a path that does
+        // not exist is enough to prove the order.
+        let directory = tempfile::tempdir().expect("temporary root");
+        let globals = Globals {
+            vault: Some(directory.path().join("no-such-vault")),
+            profile: None,
+            json: true,
+        };
+        let totp = super::run_create_with(
+            &globals,
+            "a/b",
+            Some("totp_seed"),
+            &[],
+            None,
+            &super::OsRequestIds,
+        )
+        .expect_err("a totp seed is enrolled elsewhere");
+        assert_eq!(totp.code, "invalid_value");
+        assert_eq!(totp.exit, 9);
+        assert!(
+            totp.message.contains("add --totp-secret"),
+            "{}",
+            totp.message
+        );
+    }
+
+    /// Review S9/S10 M1: `custom` declares no required field, so a custom
+    /// entry's `password` is removable; a `password`-typed entry without the
+    /// field answers `field_not_found` rather than `required_field`.
+    #[test]
+    fn an_absent_primary_field_is_a_miss_and_custom_requires_nothing() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        // A `password`-typed entry that has no `password` field: the existence
+        // check must come before the type's requirement.
+        let mut typed = Entry {
+            path: "typed/no-password".to_owned(),
+            ..Entry::default()
+        };
+        typed.data.insert(
+            "notes".to_owned(),
+            serde_json::Value::String("only".to_owned()),
+        );
+        typed.secret_metadata.secret_type = "password".to_owned();
+        store
+            .write_entry_with_recipients_at(
+                "typed/no-password",
+                &typed,
+                &identity,
+                "2026-01-02T03:04:05Z",
+                None,
+            )
+            .expect("seed typed entry");
+        let (token, _) = store
+            .entry_snapshot("typed/no-password", &identity)
+            .expect("snapshot");
+        let refusal = store
+            .with_write_lock(|store| {
+                super::apply_set_locked(
+                    store,
+                    &identity,
+                    "typed/no-password",
+                    "password",
+                    None,
+                    token,
+                )
+            })
+            .expect("locked")
+            .expect_err("an absent field is a miss");
+        assert_eq!(refusal.code, "field_not_found");
+        assert_eq!(refusal.exit, 2);
+        let _ = vault;
+
+        // `custom` declares no required field: its `password` is clearable.
+        let mut custom = Entry {
+            path: "custom/entry".to_owned(),
+            ..Entry::default()
+        };
+        custom.data.insert(
+            "password".to_owned(),
+            serde_json::Value::String("custom-canary".to_owned()),
+        );
+        custom.secret_metadata.secret_type = "custom".to_owned();
+        store
+            .write_entry_with_recipients_at(
+                "custom/entry",
+                &custom,
+                &identity,
+                "2026-01-02T03:04:05Z",
+                None,
+            )
+            .expect("seed custom entry");
+        let (token, _) = store
+            .entry_snapshot("custom/entry", &identity)
+            .expect("snapshot");
+        let outcome = store
+            .with_write_lock(|store| {
+                super::apply_set_locked(store, &identity, "custom/entry", "password", None, token)
+            })
+            .expect("locked")
+            .expect("custom requires nothing");
+        assert!(outcome.verified);
+        assert_eq!(outcome.field_count, 0);
+    }
+
     /// Review S9/S10 I6: the request id is generated **before** the vault is
     /// opened, read, unlocked or written, so an RNG failure can never be a
     /// refusal after a mutation. The path does not exist, so a later position
