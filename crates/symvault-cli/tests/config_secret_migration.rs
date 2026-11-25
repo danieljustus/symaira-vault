@@ -528,17 +528,13 @@ fn s11c_access_distinguishes_target_collision_from_journal_hash_drift() {
             .as_deref(),
         Some(other)
     );
-    assert_eq!(
-        fixture
-            .entry_value("_config/acme/token", "credential")
-            .as_deref(),
-        Some(ACME_TOKEN)
-    );
-    let journal = fixture.journal().expect("partially applied G2 recorded");
-    assert_eq!(journal["phase"], "journaled");
-    assert_eq!(journal["entries"][0]["key"], "mcp.acme.token");
-    assert_eq!(journal["entries"][0]["created"], true);
 
+    // Produce a real pending journal on a separate vault so this case cannot
+    // be mistaken for another target collision or depend on G2 key order.
+    let fixture = Fixture::with_plaintext_secrets("access-hash-drift");
+    let mut child = fixture.spawn_with(&["list"], &[("SYMVAULT_TEST_CRASH_AT", "after_g1")]);
+    assert_eq!(fixture.kill_at(&mut child), "after_g1");
+    assert_eq!(fixture.journal_phase().as_deref(), Some("journaled"));
     fixture.append_config("# change the journal-bound hash\n");
     let changed = fixture.config_bytes();
     let journal = fixture.journal_bytes();
