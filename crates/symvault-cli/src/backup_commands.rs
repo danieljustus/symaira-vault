@@ -214,7 +214,15 @@ pub fn plan(root: &Path, options: BackupOptions) -> Result<BackupPlan, String> {
             // approval bind one.
             Ok(meta) if meta.file_type().is_symlink() => {}
             Ok(meta) if meta.is_file() => opt_in.push(OptInMember::of("config.yaml", &meta)),
-            Ok(_) | Err(_) => {}
+            Ok(_) => {}
+            // An absent config is a legitimate plan; any *other* metadata
+            // failure is not "no member" (review S17-F1): swallowing it would
+            // plan an archive without the class the caller asked for, and the
+            // command would then report success for a backup it did not make.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("backup failed: lstat {}: {error}", path.display()));
+            }
         }
     }
     if members.includes_agent_tokens() {
@@ -437,11 +445,14 @@ pub fn run<A: BackupApproval + ?Sized>(
 
 /// Writes the archive a plan describes, plus its manifest.
 ///
-/// A failure of an **approved** archive removes the partial archive and manifest:
-/// an archive the approval did not cover must not be left behind for a later
-/// restore (review S17-I2). A default backup keeps Go's observable behaviour — a
-/// walk or read failure leaves the members written so far — because no approval
-/// covers it and the recorded oracle pins that shape.
+/// A failure of an **opt-in** archive removes the partial archive and manifest:
+/// the approval did not cover what was written, so nothing may be left behind
+/// for a later restore (reviews S17-I2 and S17-F1). That includes the empty-plan
+/// race — a switch was given, nothing existed at plan time, and a member
+/// appeared during the write — because `requests_opt_in` is about the switch,
+/// not about the plan's size. A default backup keeps Go's observable behaviour —
+/// a walk or read failure leaves the members written so far — because no
+/// approval covers it and the recorded oracle pins that shape.
 ///
 /// # Errors
 /// The writer's `backup failed: ...`.
@@ -465,7 +476,7 @@ pub fn execute(
             config_secret_keys,
         }),
         Err(error) => {
-            if !plan.is_empty() {
+            if plan.members.requests_opt_in() {
                 discard_partial(destination);
             }
             Err(format!("backup failed: {error}"))
@@ -640,13 +651,17 @@ pub fn restore_with(
 ///
 /// Three things happen before the first byte is written (review S17-C1):
 ///
-/// 1. [`archive::scan`] validates every header — traversal, absolute paths,
+/// 1. the archive is captured **once** into a private, unlinked file whose
+///    digest is verified (review S17-F4), so validation and extraction read the
+///    same immutable bytes — a path replaced between the two passes cannot plant
+///    content;
+/// 2. [`archive::scan_file`] validates every header — traversal, absolute paths,
 ///    unsupported/symlink/hardlink/device entries, the size caps and duplicate
 ///    members — so a malformed archive cannot be half-applied;
-/// 2. every member must be on the allow-list ([`RestoreOptions::decision`]); a
+/// 3. every member must be on the allow-list ([`RestoreOptions::decision`]); a
 ///    single denied or foreign member refuses the whole archive with
-///    [`refusal_report`];
-/// 3. the archive must carry `identity.age`, the file that makes it a vault.
+///    [`refusal_report`], and the archive must carry `identity.age`, the file
+///    that makes it a vault.
 ///
 /// An archive that fails any step leaves the target byte-identical.
 ///
@@ -657,6 +672,24 @@ pub fn restore_backup(
     source: &Path,
     options: RestoreOptions,
 ) -> Result<Vec<String>, String> {
+    restore_backup_with_hook(root, source, options, &|_| {})
+}
+
+/// [`restore_backup`] with a seam that runs after the whole archive has been
+/// validated and before the first target byte is written.
+///
+/// The seam exists for the S17-F4 regression: the test replaces the archive path
+/// between the two passes and proves the extraction still reads the captured
+/// bytes. Product code passes a no-op.
+///
+/// # Errors
+/// [`restore_backup`]'s errors, unchanged.
+pub fn restore_backup_with_hook(
+    root: &Path,
+    source: &Path,
+    options: RestoreOptions,
+    after_validation: &dyn Fn(&Path),
+) -> Result<Vec<String>, String> {
     fs::metadata(source).map_err(|error| {
         format!(
             "archive not found: stat {}: {}",
@@ -664,7 +697,11 @@ pub fn restore_backup(
             archive::go_reason(&error)
         )
     })?;
-    let members = archive::scan(source).map_err(|error| format!("restore failed: {error}"))?;
+    let spool = archive::ArchiveSpool::capture(source)
+        .map_err(|error| format!("restore failed: {error}"))?;
+    let members = spool
+        .scan(source)
+        .map_err(|error| format!("restore failed: {error}"))?;
     let mut rejected = Vec::new();
     for member in &members {
         if let MemberDecision::Reject(reason) = options.decision(&member.path) {
@@ -680,7 +717,11 @@ pub fn restore_backup(
     {
         return Err("restore failed: missing required file: identity.age".to_owned());
     }
-    restore_members(root, source, options)
+    after_validation(source);
+    let outcome = spool
+        .restore(source, root, true, |relative| !options.allows(relative))
+        .map_err(|error| format!("restore failed: {error}"))?;
+    finish_restore(root, outcome)
 }
 
 fn restore_members(
@@ -698,11 +739,17 @@ fn restore_members(
     let outcome =
         archive::restore_skipping(source, root, true, |relative| !options.allows(relative))
             .map_err(|error| format!("restore failed: {error}"))?;
-    // Design §5.9.1: the default archive carries no `config.yaml`, so restore
-    // accepts its absence and writes a minimal config with no `security` block
-    // — which resolves to `required` on macOS (D2). An existing target config
-    // is never overwritten by the minimal one. The identity is checked first so
-    // a restore that cannot succeed writes nothing.
+    finish_restore(root, outcome)
+}
+
+/// The checks every restore makes once its members are written.
+///
+/// Design §5.9.1: the default archive carries no `config.yaml`, so restore
+/// accepts its absence and writes a minimal config with no `security` block —
+/// which resolves to `required` on macOS (D2). An existing target config is
+/// never overwritten by the minimal one. The identity is checked first so a
+/// restore that cannot succeed writes nothing.
+fn finish_restore(root: &Path, outcome: archive::RestoreOutcome) -> Result<Vec<String>, String> {
     fs::metadata(root.join("identity.age"))
         .map_err(|_| "restore failed: missing required file: identity.age".to_owned())?;
     let config = root.join("config.yaml");

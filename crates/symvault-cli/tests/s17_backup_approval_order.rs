@@ -24,8 +24,19 @@ mod backup_commands;
 use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 use backup_commands::{BackupApproval, BackupOptions, BackupPlan, BackupReport};
+
+/// The content-read counter is process-wide, so the cases that assert on it run
+/// one at a time (`nextest` isolates them by process; `cargo test` threads them).
+static READ_COUNTER: Mutex<()> = Mutex::new(());
+
+fn counter_lock() -> MutexGuard<'static, ()> {
+    READ_COUNTER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 
 const CONFIG: &str = "vault_dir: .\nmcp:\n  perplexity:\n    api_key: canary-value-0042\n";
 const TOKENS: &str = "{\"version\":2,\"tokens\":{\"work\":\"tok-canary-0042\"}}";
@@ -111,6 +122,7 @@ fn run(root: &Path, destination: &Path, approval: &FakeApproval) -> Result<Backu
 /// S17-I1: a refused approval reads no secret-bearing file at all.
 #[test]
 fn a_refused_approval_reads_no_member_content() {
+    let _counter = counter_lock();
     let temp = tempfile::tempdir().expect("temp");
     let vault_dir = temp.path().join("vault");
     vault(&vault_dir);
@@ -150,6 +162,7 @@ fn a_refused_approval_reads_no_member_content() {
 /// S17-I1: the plan binds exactly the members, from metadata only.
 #[test]
 fn the_plan_binds_the_member_set_without_reading_it() {
+    let _counter = counter_lock();
     let temp = tempfile::tempdir().expect("temp");
     let vault_dir = temp.path().join("vault");
     vault(&vault_dir);
@@ -185,6 +198,7 @@ fn the_plan_binds_the_member_set_without_reading_it() {
 /// carries those bytes.
 #[test]
 fn the_members_are_read_once_after_the_grant_and_archived() {
+    let _counter = counter_lock();
     let temp = tempfile::tempdir().expect("temp");
     let vault_dir = temp.path().join("vault");
     vault(&vault_dir);
@@ -213,6 +227,7 @@ fn the_members_are_read_once_after_the_grant_and_archived() {
 /// before it is read, and no archive exists.
 #[test]
 fn a_member_that_changes_after_the_approval_is_refused_before_the_read() {
+    let _counter = counter_lock();
     let temp = tempfile::tempdir().expect("temp");
     let vault_dir = temp.path().join("vault");
     vault(&vault_dir);
@@ -241,6 +256,7 @@ fn a_member_that_changes_after_the_approval_is_refused_before_the_read() {
 /// closed, and the writer's partial archive and manifest are removed.
 #[test]
 fn a_member_that_changes_after_the_snapshot_aborts_and_leaves_no_archive() {
+    let _counter = counter_lock();
     let temp = tempfile::tempdir().expect("temp");
     let vault_dir = temp.path().join("vault");
     vault(&vault_dir);
@@ -269,6 +285,7 @@ fn a_member_that_changes_after_the_snapshot_aborts_and_leaves_no_archive() {
 /// The audit failure path writes no archive: it runs before the first byte.
 #[test]
 fn an_audit_failure_writes_no_archive() {
+    let _counter = counter_lock();
     let temp = tempfile::tempdir().expect("temp");
     let vault_dir = temp.path().join("vault");
     vault(&vault_dir);
@@ -284,6 +301,7 @@ fn an_audit_failure_writes_no_archive() {
 /// still refuses an archive.
 #[test]
 fn a_plaintext_secret_config_is_refused_after_the_grant_without_an_archive() {
+    let _counter = counter_lock();
     let temp = tempfile::tempdir().expect("temp");
     let vault_dir = temp.path().join("vault");
     vault(&vault_dir);

@@ -84,6 +84,58 @@ pub const MAX_ARRAY_ITEMS: usize = 1024;
 pub const MAX_VAULT_ENTRY_COUNT: usize = 100_000;
 pub const MAX_VAULT_ENTRY_PATH_DEPTH: usize = 64;
 
+/// Whether a vault-relative path is an entry file this store enumerates.
+///
+/// One rule for both layouts [`Store::entry_candidates`] reads (pre-v4 Go and
+/// current Rust): a `*.age` file under `entries/`, whose logical name is the
+/// path below `entries/`, and a **legacy** `*.age` file outside `entries/` at
+/// any depth, whose logical name is the whole relative path. The root
+/// `identity.age`/`manifest.age` are vault files, not entries, so they are not
+/// members of this class.
+///
+/// The backup writer and the restore allow-list read this function instead of
+/// keeping their own copy of the rule (review S17-F2): an archive must carry
+/// exactly the entry files the store itself will read, or a restore silently
+/// loses records.
+#[must_use]
+pub fn is_entry_path(relative: &Path) -> bool {
+    let name = relative
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    if !name.ends_with(ENTRY_EXTENSION) {
+        return false;
+    }
+    let fresh = relative.starts_with(Path::new(ENTRIES_DIR));
+    let depth = relative.components().count() - usize::from(fresh);
+    if depth > MAX_VAULT_ENTRY_PATH_DEPTH {
+        return false;
+    }
+    fresh || !matches!(name, IDENTITY_FILE | MANIFEST_FILE)
+}
+
+/// Whether a vault-relative path is the multi-recipient authority file.
+///
+/// `recipients.txt` holds the age recipients of every paired device; `device
+/// accept`/`device revoke` and zero-key recovery read it as authority, so it is
+/// vault content, not local state (review S17-F2). The vault root is the only
+/// place the store reads it from.
+#[must_use]
+pub fn is_recipients_path(relative: &Path) -> bool {
+    relative == Path::new(RECIPIENTS_FILE)
+}
+
+/// Whether a vault-relative path is content the store itself enumerates: one
+/// entry file (either layout) or the recipient authority file.
+///
+/// This is the derived half of the backup/restore allow-list (review S17-F2);
+/// `identity.age`, `manifest.age` and the `entries`/`versions`/`templates`
+/// subtrees are admitted by `symvault_sync::backup_writer` in addition.
+#[must_use]
+pub fn is_enumerated_content(relative: &Path) -> bool {
+    is_entry_path(relative) || is_recipients_path(relative)
+}
+
 /// Errors returned by the read-only store.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -962,13 +1014,10 @@ impl Store {
                 if !item.regular {
                     continue;
                 }
-                let name = relative
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or_default();
-                if !name.ends_with(ENTRY_EXTENSION)
-                    || (!fresh && matches!(name, IDENTITY_FILE | MANIFEST_FILE))
-                {
+                // One rule, shared with the backup/restore allow-list (review
+                // S17-F2): `is_entry_path` is the enumeration predicate, so an
+                // archive and the store cannot disagree about what an entry is.
+                if !is_entry_path(&relative) {
                     continue;
                 }
                 let logical = if fresh {

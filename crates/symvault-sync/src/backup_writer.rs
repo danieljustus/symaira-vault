@@ -122,11 +122,14 @@ impl BackupMembers {
         is_default_backup_member(relative)
     }
 
-    /// Whether a directory may contain members. The default rule cannot descend
-    /// into a directory outside the allow-list (its first component names the
-    /// member), but the token class is a subtree: `mcp-tokens/` and any other
-    /// `mcp-token*` directory are walked. A denied directory is never entered,
-    /// so its subtree is pruned rather than filtered file by file.
+    /// Whether a directory may contain members. The default rule cannot decide
+    /// from a directory name alone whether it holds legacy entry files (a
+    /// pre-v4 vault stores an entry at its ascii path plus `.age`, at any
+    /// depth), so the walk descends into every directory the deny list allows
+    /// and lets [`BackupMembers::is_member`] pick the members (review S17-F2).
+    /// The token class is a subtree for the same reason. A denied directory is
+    /// never entered, so its subtree is pruned rather than filtered file by
+    /// file.
     #[must_use]
     pub fn descends(self, relative: &Path) -> bool {
         if self.everything {
@@ -142,7 +145,32 @@ impl BackupMembers {
         if crate::gitpolicy::deny_class_any_component(&text).is_some() {
             return false;
         }
-        is_default_backup_member(relative)
+        true
+    }
+
+    /// Whether an opt-in class was requested, so the member set is **closed**
+    /// (review S17-F1): the archive carries exactly the members the approval
+    /// named, and any opt-in member found at write time without a captured
+    /// snapshot aborts instead of being read.
+    #[must_use]
+    pub const fn requests_opt_in(self) -> bool {
+        !self.everything && (self.config || self.agent_tokens)
+    }
+
+    /// The class of an opt-in member path, when a switch admits it.
+    #[must_use]
+    pub fn opt_in_class(self, relative: &Path) -> Option<&'static str> {
+        if self.everything {
+            return None;
+        }
+        let text = relative_text(relative);
+        if self.config && crate::gitpolicy::is_config_document(&text) {
+            return Some(CLASS_CONFIG);
+        }
+        if self.agent_tokens && crate::gitpolicy::is_agent_token_store(&text) {
+            return Some(CLASS_AGENT_TOKENS);
+        }
+        None
     }
 }
 
@@ -207,13 +235,23 @@ pub fn classes_of(members: &[String]) -> Vec<&'static str> {
     classes
 }
 
-/// The default backup member rule (design §5.9.1).
+/// The default backup member rule (design §5.9.1; review S17-F2).
 ///
-/// The archive is allow-list based: a path is included only when its first
-/// component is one of the documented members. A leading directory member
-/// (`entries`, `versions`, `templates`) includes the whole subtree; the deny
-/// list of the design is therefore structural, not a name filter that a new
-/// file could dodge.
+/// The archive is allow-list based: a path is included only when it is vault
+/// content. The content directories travel whole (`entries`, `versions`,
+/// `templates`), and the rest is **derived from the store's own enumeration**
+/// ([`symvault_store::is_enumerated_content`]) rather than spelt out again:
+///
+/// * `identity.age` and `manifest.age`, the two vault files every archive
+///   needs;
+/// * every entry in either layout — `entries/**` and the legacy `*.age` name at
+///   any depth, which `Store::entry_candidates` reads;
+/// * `recipients.txt`, the multi-recipient authority `device accept`/`revoke`
+///   and zero-key recovery read.
+///
+/// The deny list is applied here as well, so a direct caller (the recorded
+/// replay's projection, the restore policy) cannot admit `entries/config.yaml`
+/// or a conflict copy by asking this function alone.
 #[must_use]
 pub fn is_default_backup_member(relative: &Path) -> bool {
     let text = relative.to_string_lossy().replace('\\', "/");
@@ -221,10 +259,15 @@ pub fn is_default_backup_member(relative: &Path) -> bool {
     if text.is_empty() {
         return true;
     }
-    matches!(
-        text.split('/').next().unwrap_or(text),
-        "identity.age" | "manifest.age" | "entries" | "versions" | "templates"
-    )
+    if crate::gitpolicy::deny_class_any_component(text).is_some() {
+        return false;
+    }
+    let first = text.split('/').next().unwrap_or(text);
+    if matches!(first, "entries" | "versions" | "templates") {
+        return true;
+    }
+    matches!(text, "identity.age" | "manifest.age")
+        || symvault_store::is_enumerated_content(Path::new(text))
 }
 
 /// `backup` command semantics: a `.tar.gz` suffix is appended when missing and
@@ -641,6 +684,20 @@ impl Walk<'_> {
         }
         header.set_entry_type(EntryType::Regular);
         let text = relative_text(relative);
+        if let Some(class) = self.members.opt_in_class(relative) {
+            // Review S17-F1: the approved member set is closed. An opt-in
+            // member that exists at write time but was not in the plan (it
+            // appeared, or was created after an empty plan, in the window
+            // between the plan and the walk) was never approved and its content
+            // was never read: abort instead of falling through to the plain
+            // read below, which is how a config or token used to slip into an
+            // archive without an approval or the plaintext policy.
+            if !self.snapshot.contains_key(text.as_str()) {
+                return Err(format!(
+                    "member {text} ({class}) appeared after the approval"
+                ));
+            }
+        }
         if let Some(snapshot) = self.snapshot.get(text.as_str()) {
             // The approved bytes, never a fresh read of the path. A stat change
             // since the capture means the file is not the one that was approved,

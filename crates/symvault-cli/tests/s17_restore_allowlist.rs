@@ -214,7 +214,12 @@ fn every_denied_state_member_refuses_the_whole_archive_and_writes_nothing() {
     );
 }
 
-/// A crafted archive can also plant a member that is not state at all.
+/// A crafted archive can also plant a member that is not vault content at all.
+///
+/// A sparse `*.age` file outside `entries/` is a **legacy entry** the store
+/// itself enumerates (review S17-F2), so it is content here: the round trip in
+/// `s17_backup_round2.rs` proves it restores byte-identically. A plaintext
+/// script is still refused.
 #[test]
 fn an_unknown_root_member_refuses_the_archive() {
     let root = test_temp_root::TempRoot::existing("symvault-s17-c1-unknown-");
@@ -225,17 +230,17 @@ fn an_unknown_root_member_refuses_the_archive() {
         &[
             file("identity.age", b"planted-identity"),
             file("evil.sh", b"#!/bin/sh\n"),
-            file("nested/inner.age", b"ciphertext"),
+            file("nested/notes.md", b"plaintext\n"),
         ],
     );
     let error = assert_refused(&root, &vault, &crafted);
     assert!(error.contains("  - evil.sh: not vault content"), "{error}");
     assert!(
-        error.contains("  - nested/inner.age: not vault content"),
+        error.contains("  - nested/notes.md: not vault content"),
         "an archive member outside the allow-list is not reported: {error}"
     );
     assert!(
-        !root.join("evil.sh").exists(),
+        !root.join("evil.sh").exists() && !root.join("nested/notes.md").exists(),
         "the archive escaped the vault"
     );
 }

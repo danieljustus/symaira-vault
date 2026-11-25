@@ -525,15 +525,12 @@ fn go_stream_error(error: &io::Error, failure: &Failure) -> String {
 }
 
 /// `gzip.NewReader` reads and validates the header eagerly; flate2 is lazy.
-fn check_gzip_header(path: &Path) -> Result<(), ArchiveError> {
-    let open_error = |error: io::Error| {
-        restore_error(format!(
-            "open archive: open {}: {}",
-            path.display(),
-            go_reason(&error)
-        ))
-    };
-    let mut file = fs::File::open(path).map_err(open_error)?;
+///
+/// Takes an already-open handle so the caller decides which bytes are read
+/// (review S17-F4): the restore command validates and extracts from the same
+/// private capture, never from two opens of a mutable path.
+fn check_gzip_header(file: &fs::File, display: &Path) -> Result<(), ArchiveError> {
+    let mut file = rewind(file)?;
     let mut header = [0u8; 10];
     let mut filled = 0;
     while filled < header.len() {
@@ -544,7 +541,7 @@ fn check_gzip_header(path: &Path) -> Result<(), ArchiveError> {
             Err(error) => {
                 return Err(restore_error(format!(
                     "read gzip: read {}: {}",
-                    path.display(),
+                    display.display(),
                     go_reason(&error)
                 )));
             }
@@ -560,6 +557,21 @@ fn check_gzip_header(path: &Path) -> Result<(), ArchiveError> {
         return Err(restore_error("read gzip: gzip: invalid header"));
     }
     Ok(())
+}
+
+/// A second reader over the same file, positioned at byte 0.
+///
+/// A duplicated descriptor shares the file offset with the original, so each
+/// pass rewinds its own stream to the start; the passes are sequential and
+/// never interleaved.
+fn rewind(file: &fs::File) -> Result<fs::File, ArchiveError> {
+    let mut clone = file
+        .try_clone()
+        .map_err(|error| restore_error(format!("open archive: {}", go_reason(&error))))?;
+    clone
+        .seek(io::SeekFrom::Start(0))
+        .map_err(|error| restore_error(format!("read archive: {}", go_reason(&error))))?;
+    Ok(clone)
 }
 
 /// Opens an existing restore target for writing without following a symlink.
@@ -611,11 +623,152 @@ fn create_staging(dir: &Path) -> io::Result<(fs::File, tempfile::TempPath)> {
 /// archive holds more than `MAX_ARCHIVE_ENTRIES` members. Only headers are
 /// counted; a read error ends the count so the extraction pass reports it with
 /// Go's wording and ordering.
-fn check_entry_limit(input: &Path) -> Result<(), ArchiveError> {
-    let Ok(file) = fs::File::open(input) else {
-        return Ok(());
-    };
-    scan_entry_limit(GoGzip::new(file), MAX_ARCHIVE_FILE, MAX_ARCHIVE_TOTAL)
+fn check_entry_limit(file: &fs::File) -> Result<(), ArchiveError> {
+    scan_entry_limit(
+        GoGzip::new(rewind(file)?),
+        MAX_ARCHIVE_FILE,
+        MAX_ARCHIVE_TOTAL,
+    )
+}
+
+/// Opens a restore source the way Go does: `open <name>: <reason>`.
+fn open_archive(display: &Path) -> Result<fs::File, ArchiveError> {
+    fs::File::open(display).map_err(|error| {
+        restore_error(format!(
+            "open archive: open {}: {}",
+            display.display(),
+            go_reason(&error)
+        ))
+    })
+}
+
+/// A private, immutable capture of one archive file (review S17-F4).
+///
+/// The restore command used to validate the archive with one open and extract
+/// it with another, so a writer able to replace the path in between could show
+/// the policy pass an allowed archive and the extractor a denied one. The whole
+/// file is copied once into an anonymous, unlinked temporary file and its
+/// SHA-256 is verified against a second pass over the copy; every later pass
+/// reads that copy, so the bytes validated are the bytes extracted.
+#[derive(Debug)]
+pub struct ArchiveSpool {
+    file: fs::File,
+    len: u64,
+    digest: String,
+}
+
+impl ArchiveSpool {
+    /// Captures `source` once, at most `MAX_ARCHIVE_TOTAL` bytes.
+    ///
+    /// # Errors
+    /// `open archive: ...` when `source` cannot be opened, `read gzip: read
+    /// <source>: ...` when the copy fails (Go's wording for an unreadable
+    /// archive, including a directory), and the extraction limit error above
+    /// the cap.
+    pub fn capture(source: &Path) -> Result<Self, ArchiveError> {
+        let reader = open_archive(source)?;
+        let mut spool = tempfile::tempfile().map_err(|error| {
+            restore_error(format!("create archive copy: {}", go_reason(&error)))
+        })?;
+        let mut reader = io::BufReader::new(reader).take(MAX_ARCHIVE_TOTAL + 1);
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut len = 0u64;
+        loop {
+            let read = reader.read(&mut buffer).map_err(|error| {
+                restore_error(format!(
+                    "read gzip: read {}: {}",
+                    source.display(),
+                    go_reason(&error)
+                ))
+            })?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            spool.write_all(&buffer[..read]).map_err(|error| {
+                restore_error(format!("create archive copy: write: {}", go_reason(&error)))
+            })?;
+            len += read as u64;
+        }
+        if len > MAX_ARCHIVE_TOTAL {
+            return Err(restore_error(format!(
+                "archive exceeds maximum extraction size of {MAX_ARCHIVE_TOTAL} bytes"
+            )));
+        }
+        spool.flush().map_err(|error| {
+            restore_error(format!("create archive copy: write: {}", go_reason(&error)))
+        })?;
+        let digest = hex::encode(hasher.finalize());
+        // The copy is verified, not assumed: a short read, a failed write or a
+        // filesystem that silently dropped bytes would otherwise let the
+        // extraction read something the policy pass never saw.
+        spool
+            .seek(io::SeekFrom::Start(0))
+            .map_err(|error| restore_error(format!("read archive: {}", go_reason(&error))))?;
+        let mut verify = Sha256::new();
+        let mut verified = 0u64;
+        loop {
+            let read = (&mut spool)
+                .read(&mut buffer)
+                .map_err(|error| restore_error(format!("read archive: {}", go_reason(&error))))?;
+            if read == 0 {
+                break;
+            }
+            verify.update(&buffer[..read]);
+            verified += read as u64;
+        }
+        if verified != len || hex::encode(verify.finalize()) != digest {
+            return Err(restore_error(
+                "create archive copy: the private copy does not match the archive",
+            ));
+        }
+        Ok(Self {
+            file: spool,
+            len,
+            digest,
+        })
+    }
+
+    /// The captured size in bytes.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the captured archive is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The SHA-256 of the captured bytes.
+    #[must_use]
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// Validates the captured archive; `display` is the caller's path in errors.
+    ///
+    /// # Errors
+    /// [`scan_file`]'s errors.
+    pub fn scan(&self, display: &Path) -> Result<Vec<ScannedMember>, ArchiveError> {
+        scan_file(&self.file, display)
+    }
+
+    /// Extracts the captured archive; `display` is the caller's path in errors.
+    ///
+    /// # Errors
+    /// [`restore_skipping_file`]'s errors.
+    pub fn restore(
+        &self,
+        display: &Path,
+        destination: &Path,
+        overwrite: bool,
+        skip: impl FnMut(&str) -> bool,
+    ) -> Result<RestoreOutcome, ArchiveError> {
+        restore_skipping_file(&self.file, display, destination, overwrite, skip)
+    }
 }
 
 /// Counts tar headers in `reader` (an already-inflated tar stream).
@@ -672,15 +825,22 @@ pub struct ScannedMember {
 /// # Errors
 /// `restore failed: ...`, as [`restore`] words it.
 pub fn scan(input: &Path) -> Result<Vec<ScannedMember>, ArchiveError> {
-    check_gzip_header(input)?;
-    check_entry_limit(input)?;
-    let file = fs::File::open(input).map_err(|error| {
-        restore_error(format!(
-            "open archive: open {}: {}",
-            input.display(),
-            go_reason(&error)
-        ))
-    })?;
+    let file = open_archive(input)?;
+    scan_file(&file, input)
+}
+
+/// [`scan`] over an already-open archive.
+///
+/// `display` is the path used in error text (the file the caller actually
+/// named). Used by [`ArchiveSpool`], so a whole-archive validation and the
+/// extraction that follows read the **same** immutable bytes (review S17-F4).
+///
+/// # Errors
+/// [`scan`]'s errors, unchanged.
+pub fn scan_file(file: &fs::File, display: &Path) -> Result<Vec<ScannedMember>, ArchiveError> {
+    check_gzip_header(file, display)?;
+    check_entry_limit(file)?;
+    let file = rewind(file)?;
     let failure = Failure::default();
     let mut gzip = GoGzip::new(file);
     gzip.read_first_header()
@@ -806,9 +966,29 @@ pub fn restore_skipping(
     input: impl AsRef<Path>,
     destination: impl AsRef<Path>,
     overwrite: bool,
+    skip: impl FnMut(&str) -> bool,
+) -> Result<RestoreOutcome, ArchiveError> {
+    let input = input.as_ref();
+    let file = open_archive(input)?;
+    restore_skipping_file(&file, input, destination.as_ref(), overwrite, skip)
+}
+
+/// [`restore_skipping`] over an already-open archive.
+///
+/// `display` is the path error text names. [`ArchiveSpool`] passes its private
+/// capture, so the extraction reads exactly the bytes the policy pass
+/// validated (review S17-F4).
+///
+/// # Errors
+/// [`restore_skipping`]'s errors, unchanged.
+pub fn restore_skipping_file(
+    file: &fs::File,
+    display: &Path,
+    destination: &Path,
+    overwrite: bool,
     mut skip: impl FnMut(&str) -> bool,
 ) -> Result<RestoreOutcome, ArchiveError> {
-    let dest = destination.as_ref();
+    let dest = destination;
     go_safe_mkdir_all(dest, 0o700).map_err(|(path, reason)| {
         restore_error(format!(
             "create vault directory: mkdir {}: {reason}",
@@ -818,16 +998,9 @@ pub fn restore_skipping(
     if !dest.is_dir() {
         return Err(ArchiveError::NotDirectory(dest.to_path_buf()));
     }
-    let input = input.as_ref();
-    check_gzip_header(input)?;
-    check_entry_limit(input)?;
-    let file = fs::File::open(input).map_err(|error| {
-        restore_error(format!(
-            "open archive: open {}: {}",
-            input.display(),
-            go_reason(&error)
-        ))
-    })?;
+    check_gzip_header(file, display)?;
+    check_entry_limit(file)?;
+    let file = rewind(file)?;
     let failure = Failure::default();
     // Go's gzip.Reader is multistream and validates the first header eagerly.
     let mut gzip = GoGzip::new(file);
