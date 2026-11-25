@@ -46,6 +46,10 @@ const MAX_PROVIDER_SEGMENTS: usize = 3;
 /// Longest entry-path segment the generator writes.
 const MAX_SEGMENT_LEN: usize = 64;
 
+/// The cause a whole-document consumer reports for a multi-document stream.
+pub const MULTI_DOCUMENT_CAUSE: &str =
+    "the stream holds more than one YAML document, so it cannot be classified as a whole";
+
 /// The reason code for a config reference that resolves to nothing.
 pub const REFERENCE_UNRESOLVED: &str = "config_reference_unresolved";
 /// The reason code for an entry that already holds a different value.
@@ -364,11 +368,32 @@ fn plain_scalar_names_a_key(scalar: &yaml_edit::Scalar) -> bool {
     )
 }
 
+/// Whether a mapping name survives the dotted-path grammar unchanged.
+///
+/// One path string is shared by every consumer: `yaml_edit`'s `try_set_path`
+/// (the mask and the migration rewrite), `lookup_dotted` (verification and the
+/// journal binding) and the journal's own keys. That grammar reads an unescaped
+/// `.` as a separator, `\` as an escape and `[` as the start of an index, so a
+/// name carrying one of them cannot be addressed as one segment: `"a.api_key":
+/// p` used to be masked at the **nested** path `a.api_key` while the literal key
+/// kept its plaintext (review S18-F10). An empty name is not a segment either —
+/// it used to disappear from the path and leave its value at the parent.
+///
+/// A bare number is *not* on that list: the grammar reads an index on an
+/// existing mapping as the key it spells (`counters: {"0": 42}` addresses the
+/// key `"0"`), which is the documented S18-F4 control.
+fn path_segment_is_round_trippable(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|character| matches!(character, '.' | '\\' | '[') || u32::from(character) < 0x20)
+}
+
 /// The name a mapping key gives its value, when the allow-list understands it.
 fn key_name(key: &yaml_edit::YamlNode) -> Option<String> {
     use yaml_edit::YamlNode;
-    match key {
-        YamlNode::Scalar(scalar) => plain_scalar_names_a_key(scalar).then(|| scalar.as_string()),
+    let name = match key {
+        YamlNode::Scalar(scalar) => plain_scalar_names_a_key(scalar).then(|| scalar.as_string())?,
         // A tagged key is a name only when the tag says it is a string and the
         // node under it is that string (`!!str 1` is the name `1`; `!!int 1`
         // and `!custom k` are not names this traversal may use).
@@ -376,10 +401,11 @@ fn key_name(key: &yaml_edit::YamlNode) -> Option<String> {
             if tagged.resolved_tag().as_deref() != Some("!!str") {
                 return None;
             }
-            tagged.value().map(|scalar| scalar.as_string())
+            tagged.value()?.as_string()
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    path_segment_is_round_trippable(&name).then_some(name)
 }
 
 /// Whether a key is the merge key `<<` this traversal does not resolve.
@@ -615,6 +641,29 @@ pub fn opaque_nodes(bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Whether the byte stream holds more than one YAML document.
+///
+/// `config get` reads the **first** document (the frozen `get_multidoc_first`
+/// contract), but no other surface may act on one document and let the rest
+/// through: `config list` returned the original bytes whenever the first
+/// document had nothing to mask, and the migration reported "nothing to
+/// migrate" for a later document it never looked at (review S18-F9). Every
+/// whole-document consumer counts the stream once, here, and refuses a stream
+/// with a second document — including an empty or comment-only one, because it
+/// is still a document the string-based path grammar cannot address.
+///
+/// # Errors
+///
+/// The stream is not UTF-8 or does not parse, so its cardinality is unknown; the
+/// caller's own parser reports that refusal.
+pub fn is_multi_document(bytes: &[u8]) -> Result<bool, String> {
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(source)
+        .map_err(|error| format!("the document does not parse: {error}"))?;
+    Ok(file.documents().nth(1).is_some())
+}
+
 /// Every secret-bearing leaf of a config document, in document order.
 ///
 /// One traversal for every consumer (review S18-C3): the migration's candidate
@@ -709,6 +758,12 @@ pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
 
     let source =
         std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    // One document, or a refusal (review S18-F9): `serde_yaml_ng` reads the
+    // first document of a stream, so a classification of a multi-document file
+    // would describe a subset of what the file holds.
+    if is_multi_document(bytes)? {
+        return Err(MULTI_DOCUMENT_CAUSE.to_owned());
+    }
     // The allow-list runs first: a construct this traversal does not positively
     // understand is refused whole-document, never skipped entry by entry
     // (review S18-F6/F7/F8).
@@ -793,15 +848,27 @@ pub fn disclosing_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// what is left is inside the allow-list, so [`disclosing_keys`] can name it.
 ///
 /// A document whose **root** is opaque cannot be masked in place (the whole
-/// document is the construct); that is a refusal, never a raw print.
+/// document is the construct); that is a refusal, never a raw print. A stream
+/// with more than one document ([`is_multi_document`]) is a refusal too: the
+/// caller treats `None` as "print the original bytes", so a masker that even
+/// looked at one document would return the others verbatim (review S18-F9).
+///
+/// The last step proves the mask worked instead of assuming it: every
+/// secret-bearing leaf of the masked bytes must hold `***`. A path the editor
+/// addressed somewhere else — the S18-F10 dotted-name bug — would otherwise
+/// return a document that still prints the plaintext.
 ///
 /// # Errors
 ///
-/// A document that is not UTF-8, does not parse, whose root is opaque, or whose
-/// named leaves the editor cannot address.
+/// A stream that is not UTF-8 or does not parse, holds more than one document,
+/// whose root is opaque, whose named leaves the editor cannot address, or that
+/// still discloses a value after masking.
 pub fn masked_document(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     use yaml_edit::path::YamlPath;
 
+    if is_multi_document(bytes)? {
+        return Err(MULTI_DOCUMENT_CAUSE.to_owned());
+    }
     let source =
         std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
     let opaque = opaque_nodes(bytes)?;
@@ -827,26 +894,45 @@ pub fn masked_document(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
     let intermediate = document.to_string().into_bytes();
     let paths = disclosing_keys(&intermediate)?;
-    if paths.is_empty() {
-        return Ok((!opaque.is_empty()).then_some(intermediate));
+    let masked = if paths.is_empty() {
+        if opaque.is_empty() {
+            // Nothing to mask: `config list` prints the original bytes.
+            return Ok(None);
+        }
+        intermediate
+    } else {
+        let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(
+            std::str::from_utf8(&intermediate)
+                .map_err(|_| "the document is not valid UTF-8".to_owned())?,
+        )
+        .map_err(|error| format!("the document cannot be edited: {error}"))?;
+        let document = file
+            .documents()
+            .next()
+            .ok_or_else(|| "the document holds no YAML document".to_owned())?;
+        for path in paths {
+            // A path the editor cannot address is a refusal, not a visible
+            // value: the mask is the whole point of the listing.
+            document
+                .try_set_path(path.as_str(), "***")
+                .map_err(|_| format!("the secret-bearing key {path:?} cannot be masked"))?;
+        }
+        document.to_string().into_bytes()
+    };
+    // Postcondition (review S18-F10): the bytes returned to `config list` hold
+    // no disclosed value. A leaf that names a secret-bearing key and does not
+    // hold the mask is a path this masker addressed somewhere else.
+    for leaf in secret_leaves(&masked)? {
+        if leaf.kind.discloses_a_value()
+            && leaf.value.as_ref().map(|value| value.as_str()) != Some("***")
+        {
+            return Err(format!(
+                "the secret-bearing key {:?} is still readable after masking",
+                leaf.key
+            ));
+        }
     }
-    let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(
-        std::str::from_utf8(&intermediate)
-            .map_err(|_| "the document is not valid UTF-8".to_owned())?,
-    )
-    .map_err(|error| format!("the document cannot be edited: {error}"))?;
-    let document = file
-        .documents()
-        .next()
-        .ok_or_else(|| "the document holds no YAML document".to_owned())?;
-    for path in paths {
-        // A path the editor cannot address is a refusal, not a visible value:
-        // the mask is the whole point of the listing.
-        document
-            .try_set_path(path.as_str(), "***")
-            .map_err(|_| format!("the secret-bearing key {path:?} cannot be masked"))?;
-    }
-    Ok(Some(document.to_string().into_bytes()))
+    Ok(Some(masked))
 }
 
 /// Whether one requested dotted path reads a secret-bearing value.
@@ -1087,10 +1173,15 @@ pub fn plaintext_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
 ///
 /// # Errors
 ///
-/// A document that does not parse or a key the editor cannot address.
+/// A stream that holds more than one document (the caller's classification
+/// covers one document only; review S18-F9), a document that does not parse, or
+/// a key the editor cannot address.
 pub fn rewrite_values(bytes: &[u8], replacements: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     use yaml_edit::path::YamlPath;
 
+    if is_multi_document(bytes)? {
+        return Err(MULTI_DOCUMENT_CAUSE.to_owned());
+    }
     let source =
         std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
     let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(source)
@@ -2306,8 +2397,11 @@ mod tests {
     /// must name the same disclosing leaves — including the node kinds the
     /// renderer can print but a naive walker skips: tagged scalars, tagged
     /// sequences and mappings (flow and block, `!!` and application tags), flow
-    /// style, quoted keys, keys containing dots, anchors and aliases, and a
-    /// sequence of mappings.
+    /// style, quoted keys, anchors and aliases, and a sequence of mappings. A
+    /// name the path grammar cannot address (a literal dot, a backslash, a
+    /// bracket) is *not* in this corpus: `secret_leaves` refuses it whole-file
+    /// while the read side gates its parent, which is the asserted divergence of
+    /// the allow-list (review S18-F10).
     #[test]
     fn the_read_side_traversal_agrees_with_secret_leaves() {
         for document in [
@@ -2320,8 +2414,8 @@ mod tests {
             b"api_keys: !!seq\n  - k-one\ncredentials: !!map\n  token: t-one\nmcp:\n  tokens: !!map\n    primary: t-two\n".as_slice(),
             // S18-F5: the same shapes under an application tag.
             b"api_keys: !custom [k-one]\ncredentials: !custom\n  token: t-one\ntoken: !custom p-canary\n".as_slice(),
-            // Flow style, quoted keys and a key containing dots.
-            b"mcp: {perplexity: {api_key: k, base_url: https://api.example.invalid}}\n\"token\": \"t\"\n'mcp.retry.token': t-two\nhosts: [h]\n".as_slice(),
+            // Flow style, quoted keys and a quoted name with a colon.
+            b"mcp: {perplexity: {api_key: k, base_url: https://api.example.invalid}}\n\"token\": \"t\"\n\"colon:key\": t-two\nhosts: [h]\n".as_slice(),
             // Anchors and aliases: the alias is the anchored value on both
             // sides, so its path is classified, never printed.
             b"token: &t p-canary\nrefresh_token: *t\nbase_url: &u https://api.example.invalid\nmirror: *u\nmcp: &m\n  api_key: k\ncopy: *m\n".as_slice(),
@@ -2814,6 +2908,153 @@ mod tests {
             !path_discloses_secret(multi, "mcp.perplexity.api_key").expect("parses"),
             "a later document is not readable, so it is not gated"
         );
+    }
+
+    /// S18-F9: a stream with more than one YAML document cannot be classified
+    /// as a whole. `config list` interprets `Ok(None)` as "print the original
+    /// bytes", so the masker must refuse such a stream — otherwise an empty,
+    /// comment-only or benign first document returns the **later** documents
+    /// verbatim (review round 6, Critical).
+    #[test]
+    fn s18_f9_a_multi_document_stream_has_no_masked_view() {
+        // A leading `---` opens the *first* document, so an empty or
+        // comment-only first document needs its own marker pair.
+        for (label, stream) in [
+            ("plain first", "hosts: [one]\n---\napi_keys: [p-later]\n"),
+            ("empty first", "---\n---\napi_keys: [p-later]\n"),
+            (
+                "comment-only first",
+                "---\n# nothing\n---\napi_keys: [p-later]\n",
+            ),
+            (
+                "opaque later",
+                "hosts: [one]\n---\napi_keys: !!set\n  p-later:\n",
+            ),
+            ("empty later", "hosts: [one]\n---\n"),
+        ] {
+            let bytes = stream.as_bytes();
+            assert!(
+                is_multi_document(bytes).expect("parses"),
+                "{label}: the stream must count as more than one document"
+            );
+            assert!(
+                masked_document(bytes).is_err(),
+                "{label}: the masker returned a view of a multi-document stream"
+            );
+            assert!(
+                secret_leaves(bytes).is_err(),
+                "{label}: the classifier accepted a multi-document stream"
+            );
+            assert!(
+                plaintext_keys(bytes).is_err(),
+                "{label}: the plaintext scan accepted a multi-document stream"
+            );
+            // The read side keeps the frozen first-document contract: a later
+            // document is neither readable nor gated by `config get`.
+            assert!(
+                disclosing_paths(bytes)
+                    .expect("parses")
+                    .iter()
+                    .all(|path| !path.contains("later")),
+                "{label}: a later document was classified as readable"
+            );
+        }
+        // The single-document controls are unchanged.
+        assert!(
+            !is_multi_document(b"hosts: [one]\n").expect("parses"),
+            "one document is one document"
+        );
+        assert_eq!(
+            masked_document(b"hosts: [one]\n").expect("parses"),
+            None,
+            "a document without a secret still prints unchanged"
+        );
+        assert_eq!(
+            masked_document(b"").expect("parses"),
+            None,
+            "an empty stream still prints unchanged"
+        );
+    }
+
+    /// S18-F10: a mapping name the dotted-path grammar cannot round-trip is
+    /// **opaque** under the allow-list. The classifier flattens names into a
+    /// dot-joined path and `yaml_edit`'s parser reads an unescaped `.` as a
+    /// separator, `\` as an escape and `[` as an index start, so a literal
+    /// `"a.api_key"` used to be masked at a *different* path while the literal
+    /// key kept its plaintext (review round 6, Critical).
+    #[test]
+    fn s18_f10_a_name_the_path_grammar_cannot_address_is_opaque() {
+        for (label, document, canary) in [
+            (
+                "dotted leaf at the root",
+                "\"a.api_key\": p-dotted-root\n",
+                "p-dotted-root",
+            ),
+            (
+                "dotted leaf under a parent",
+                "mcp:\n  \"perplexity.api_key\": p-dotted-nested\n",
+                "p-dotted-nested",
+            ),
+            (
+                "dotted mapping under a secret name",
+                "mcp:\n  \"retry.token\": p-dotted-map\n",
+                "p-dotted-map",
+            ),
+            (
+                "literal/nested collision",
+                "\"a.b\": {api_key: p-literal}\na: {b: {api_key: p-nested}}\n",
+                "p-literal",
+            ),
+            ("backslash", "\"a\\\\b\": p-backslash\n", "p-backslash"),
+            ("bracket", "\"a[b]\": p-bracket\n", "p-bracket"),
+            ("empty name", "\"\": p-empty\n", "p-empty"),
+        ] {
+            let bytes = document.as_bytes();
+            assert!(
+                !opaque_nodes(bytes).expect("parses").is_empty(),
+                "{label}: no opaque node was named"
+            );
+            assert!(
+                secret_leaves(bytes).is_err(),
+                "{label}: the classifier accepted a name it cannot address"
+            );
+            // The read side gates the opaque ancestor in text and JSON alike,
+            // so `config get` cannot render the literal key either.
+            for parent in opaque_nodes(bytes).expect("parses") {
+                if !parent.is_empty() {
+                    assert!(
+                        path_discloses_secret(bytes, &parent).expect("parses"),
+                        "{label}: the parent {parent:?} is not gated"
+                    );
+                }
+            }
+            match masked_document(bytes) {
+                // A root-level opaque node cannot be masked in place: refusal.
+                Err(_) => {}
+                Ok(Some(masked)) => {
+                    let text = String::from_utf8(masked).expect("utf-8");
+                    assert!(
+                        !text.contains(canary),
+                        "{label}: the mask leaked {canary}: {text}"
+                    );
+                    assert!(text.contains("***"), "{label}: nothing was masked: {text}");
+                }
+                Ok(None) => panic!("{label}: the masker returned the raw document"),
+            }
+        }
+        // A quoted name the grammar can address is still an ordinary name, and
+        // a plain numeric name still resolves to the mapping key it spells.
+        for document in [
+            b"\"rate limit\": 3\nhosts: [h]\n".as_slice(),
+            b"counters:\n  \"0\": 42\n".as_slice(),
+            b"\"colon:key\": value\n".as_slice(),
+        ] {
+            assert!(
+                opaque_nodes(document).expect("parses").is_empty(),
+                "{}",
+                String::from_utf8_lossy(document)
+            );
+        }
     }
 
     /// S18-F4: `config get` reads a document nested up to yaml_edit's parser

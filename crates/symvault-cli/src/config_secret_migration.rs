@@ -99,6 +99,12 @@ pub(crate) enum Inspection {
     PreMigrationCopyPresent,
     /// The journal and the config disagree; nothing is written or deleted.
     Conflict(String),
+    /// The document cannot be classified at all — a YAML construct outside the
+    /// allow-list, a mapping entry the two parsers read differently, or more
+    /// than one document (review S18-F11). `doctor` fails with this reason
+    /// instead of reporting `none`, which used to be `unwrap_or_default()` on
+    /// the classifier's error.
+    Unclassifiable(String),
     /// The migration is settled, but the vault's Git history still contains a
     /// legacy plaintext `config.yaml` (review S18-I3).
     HistoryPlaintext(Vec<String>),
@@ -117,6 +123,7 @@ impl Inspection {
                 format!("{PRE_MIGRATION_FILE} present (0600)")
             }
             Self::Conflict(cause) => format!("conflict: {cause}"),
+            Self::Unclassifiable(cause) => format!("unclassifiable config: {cause}"),
             Self::HistoryPlaintext(paths) => format!(
                 "Git history still holds the pre-migration {}; rotate the migrated secrets and remove the path from history deliberately (this migration never rewrites history)",
                 paths.join(", ")
@@ -126,7 +133,7 @@ impl Inspection {
 
     /// Whether `doctor` must fail.
     pub(crate) fn is_failure(&self) -> bool {
-        matches!(self, Self::Conflict(_))
+        matches!(self, Self::Conflict(_) | Self::Unclassifiable(_))
     }
 }
 
@@ -191,6 +198,18 @@ pub(crate) fn run(vault: &Path) -> Result<Report, MigrationError> {
             }
         };
         let hash = config_secrets::sha256_hex(&bytes);
+        // A stream with more than one YAML document has no single
+        // classification (review S18-F9): `config list` refuses it, and a
+        // migration that acted on the first document would leave every later
+        // one untouched while the journal claimed the work was done. Refused
+        // with no journal, no copy, no entry and no rewrite.
+        if config_secrets::is_multi_document(&bytes).unwrap_or(false) {
+            return Err(MigrationError::conflict(format!(
+                "config secret migration conflict ({}): {}; nothing was written or deleted",
+                config_secrets::MIGRATION_CONFLICT,
+                config_secrets::MULTI_DOCUMENT_CAUSE
+            )));
+        }
         let candidates = match config_secrets::plaintext_candidates(&bytes) {
             Ok(candidates) => candidates,
             // A document the classifier cannot read is the command's own
@@ -558,23 +577,41 @@ pub(crate) fn command(vault: &Path, json: bool, quiet: bool) -> Result<(), (u8, 
     // classifier's allow-list refuses instead of reporting "nothing to
     // migrate" (review S18-F6/F7/F8): an opaque node may hold plaintext values
     // nobody can name, and only a classification may move or skip them.
-    if let Ok(bytes) = fs::read(vault.join(CONFIG_FILE))
-        && let Ok(opaque) = config_secrets::opaque_nodes(&bytes)
-        && let Some(first) = opaque.first()
-    {
-        let where_ = if first.is_empty() {
-            "the document root".to_owned()
-        } else {
-            format!("{first:?}")
-        };
-        return Err((
-            CONFLICT_EXIT,
-            format!(
-                "config secret migration conflict ({}): {CONFIG_FILE} holds a YAML construct the \
-                 secret classifier does not understand at {where_}; nothing was written or deleted",
-                config_secrets::MIGRATION_CONFLICT
-            ),
-        ));
+    if let Ok(bytes) = fs::read(vault.join(CONFIG_FILE)) {
+        if let Ok(opaque) = config_secrets::opaque_nodes(&bytes)
+            && let Some(first) = opaque.first()
+        {
+            let where_ = if first.is_empty() {
+                "the document root".to_owned()
+            } else {
+                format!("{first:?}")
+            };
+            return Err((
+                CONFLICT_EXIT,
+                format!(
+                    "config secret migration conflict ({}): {CONFIG_FILE} holds a YAML construct \
+                     the secret classifier does not understand at {where_}; nothing was written or \
+                     deleted",
+                    config_secrets::MIGRATION_CONFLICT
+                ),
+            ));
+        }
+        // Any other classification failure is the explicit command's to refuse
+        // (review S18-F9): `run` defers a document it cannot analyse so the
+        // command that reports the failure keeps its own error, but this
+        // command *is* the migration and has nothing else to report, so
+        // "deferred" would be a success-shaped answer for a config nothing can
+        // be moved out of — a multi-document stream in particular.
+        if let Err(cause) = config_secrets::plaintext_candidates(&bytes) {
+            return Err((
+                CONFLICT_EXIT,
+                format!(
+                    "config secret migration conflict ({}): {CONFIG_FILE} cannot be classified \
+                     ({cause}); nothing was written or deleted",
+                    config_secrets::MIGRATION_CONFLICT
+                ),
+            ));
+        }
     }
     let report = run(vault).map_err(|error| (error.code, error.message))?;
     if quiet {
@@ -1206,6 +1243,21 @@ fn verify_inner(
         }
     }
     let _ = vault;
+    // (d) The rewrite left no plaintext candidate behind (review S18-F10): a
+    //     rewrite that addressed a different path than the one the leaf came
+    //     from would verify a reference while the original value stayed
+    //     readable in the same document.
+    let remaining = config_secrets::plaintext_candidates(bytes).map_err(|cause| {
+        MigrationError::config(format!(
+            "{CONFIG_FILE} cannot be classified after the rewrite: {cause}"
+        ))
+    })?;
+    if let Some(candidate) = remaining.first() {
+        return Err(MigrationError::config(format!(
+            "{CONFIG_FILE} still holds a plaintext value for {} after the rewrite",
+            candidate.key
+        )));
+    }
     Ok(())
 }
 
@@ -1539,7 +1591,16 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
         };
     };
     let hash = config_secrets::sha256_hex(&config);
-    let keys = config_secrets::plaintext_keys(&config).unwrap_or_default();
+    // A document the classifier refuses is never "clear" (review S18-F11):
+    // `unwrap_or_default` turned every classification failure into an empty
+    // candidate set, so `decide` could answer `Idle` and `doctor` printed
+    // `config.secrets: none` for exactly the document the masker, the migration
+    // and the Git scans refuse. The reason names constructs and paths, never a
+    // value.
+    let keys = match config_secrets::plaintext_keys(&config) {
+        Ok(keys) => keys,
+        Err(cause) => return Inspection::Unclassifiable(cause),
+    };
     // A copy that exists but is not a regular file is the conflict the startup
     // reports, not the legitimate no-copy row (reviews S18-C1/F3).
     let pre_migration_present =

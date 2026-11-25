@@ -877,6 +877,29 @@ fn check_conflict_copies(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResul
 /// only an operator can resolve it.
 fn check_config_secrets(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     let inspection = crate::config_secret_migration::inspect(vault_dir);
+    // A document the classifier cannot read is its own failure (review
+    // S18-F11): `none`/OK would be a false health claim for exactly the config
+    // the masker, the migration and the Git scans refuse. The row names the
+    // reason only — never a value — and nothing is written.
+    if matches!(
+        inspection,
+        crate::config_secret_migration::Inspection::Unclassifiable(_)
+    ) {
+        return DoctorResult::new(
+            "config.secrets",
+            "config_secrets",
+            Status::Fail,
+            inspection.describe(),
+            false,
+        )
+        .with_hint(
+            "make config.yaml one YAML document whose mapping keys the secret classifier can \
+             read (plain or quoted string names, no literal dots, brackets or backslashes in a \
+             name, no !!set/!!pairs/!!omap, no tag that disagrees with its node); no value is \
+             printed and nothing was written or deleted",
+        )
+        .omit_when_ok();
+    }
     if inspection.is_failure() {
         return DoctorResult::new(
             "config.secrets",
