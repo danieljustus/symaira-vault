@@ -786,10 +786,11 @@ pub fn masked_document(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     }
     let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(source)
         .map_err(|error| format!("the document cannot be edited: {error}"))?;
-    let document = file
-        .documents()
-        .next()
-        .ok_or_else(|| "the document holds no YAML document".to_owned())?;
+    let Some(document) = file.documents().next() else {
+        // An empty document holds nothing to mask, exactly as before this rule:
+        // `config list` prints the (empty) bytes.
+        return Ok(None);
+    };
     for path in &opaque {
         document
             .try_set_path(path.as_str(), "***")
@@ -2709,6 +2710,26 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// S18-F6/F7/F8: the mask has nothing to replace in a document that holds no
+    /// node at all — `config list` keeps printing the empty (or comment-only)
+    /// bytes, as Go does (`list_empty` in `testdata/port/cli/config-inspect.json`).
+    #[test]
+    fn an_empty_document_has_nothing_to_mask() {
+        for document in [b"".as_slice(), b"\n", b"# only a comment\n", b"~\n"] {
+            assert_eq!(
+                masked_document(document).expect("classifies"),
+                None,
+                "{}",
+                String::from_utf8_lossy(document)
+            );
+            assert!(
+                opaque_nodes(document).expect("classifies").is_empty(),
+                "{}",
+                String::from_utf8_lossy(document)
+            );
         }
     }
 
