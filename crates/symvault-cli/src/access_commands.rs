@@ -234,8 +234,8 @@ operation. --expect-version is the `version` token `access fields` prints.
 A refusal is one JSON document on stdout (schema_version 1) with an empty
 stderr; with --json a success is a document too. Exit codes: 0 ok,
 1 drift, audit or an unverified write, 2 no such entry, field, copy id or
-configuration, 3 uninitialized vault, 4 locked, 5 approval, 6 configuration,
-9 invalid input.
+configuration (also malformed or unknown recovery token), 3 uninitialized
+vault, 4 locked, 5 approval, 6 configuration, 9 invalid input.
 ";
 
 /// A refusal of the `access` group, carrying the §6.6 exit class.
@@ -5403,7 +5403,7 @@ mod tests {
     fn the_usage_block_names_every_verb_this_slice_adds() {
         for line in [
             "symvault access copy   <path> --field <name> --expect-version <tok>",
-            "symvault access clipboard-clear [--copy-id <id>]",
+            "symvault access clipboard-clear [--copy-id <id> | --recovery-token TOKEN]",
             "symvault access set    <path> --field <name> --clear --expect-version <tok>",
             "symvault access create <path>",
         ] {

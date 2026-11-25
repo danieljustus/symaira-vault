@@ -539,6 +539,8 @@ fn recovery_token_validation_and_conflicts_are_value_free() {
         "0123456789abcdef0123456789abcde",
         "0123456789abcdef0123456789abcdef0",
         "0123456789abcdef0123456789abcdeg",
+        "--version",
+        "--help",
     ] {
         for args in [
             vec![
