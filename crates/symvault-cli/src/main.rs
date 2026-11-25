@@ -3206,6 +3206,15 @@ fn run_cli() -> ExitCode {
                 Err(error) if error.starts_with(CONFIG_INVALID_PREFIX) => {
                     report_failed_passphrase_read(&error, false).unwrap_or(ExitCode::from(6))
                 }
+                // A gate refusal already wrote its sentence and carries its own
+                // exit class (§6.6); the Go-doubled printing below must not
+                // swallow the class or print the marker a second time.
+                Err(error) if error.starts_with(REPORTED_PREFIX) => ExitCode::from(
+                    error
+                        .strip_prefix(REPORTED_PREFIX)
+                        .and_then(|code| code.parse().ok())
+                        .unwrap_or(5),
+                ),
                 Err(error) if doubled_errors => {
                     print_error_like_go(&error);
                     ExitCode::from(1)

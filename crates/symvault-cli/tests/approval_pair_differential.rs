@@ -596,6 +596,85 @@ fn approval_pair_rejects_loopback_server_like_go_oracle() {
     assert_eq!(oracle.calls(), 2);
 }
 
+/// Review S19-I3: `approval-pair` mints a credential, so it needs one
+/// `access_grant` before the enroll-code request. A CI process cannot present
+/// the OS dialog, so the command must stop at the approval: exit 5, no request
+/// reaching the server (the recorded handler counts them), no code printed and
+/// no ownership proof minted. The two differentials below are the attended
+/// counterparts that drive the wire path with the sheet answered.
+#[test]
+fn approval_pair_stops_at_the_grant_before_any_enroll_request() {
+    let rust_binary = PathBuf::from(env::var_os("CARGO_BIN_EXE_symvault").expect("Rust binary"));
+    let guard = tempfile::tempdir().expect("temporary directory");
+    let vault = guard.path().join("vault");
+    let home = guard.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&vault).expect("vault root");
+    let init = run(
+        &rust_binary,
+        &vault,
+        &home,
+        &["init", "--auth", "passphrase"],
+    );
+    assert!(init.status.success(), "Rust init: {init:?}");
+
+    let certs = Path::new(env!("CARGO_MANIFEST_DIR")).join(CERTS);
+    let fingerprint = certificate_fingerprint(&certs.join("server.pem"));
+    let server = RecordedHandler::start(
+        HandlerConfig {
+            secret: vec![0x5A_u8; 32],
+            fingerprint,
+        },
+        "server.pem",
+        "server.key",
+    );
+    fs::write(
+        vault.join(".runtime-port"),
+        format!(r#"{{"port":{},"bind":"0.0.0.0"}}"#, server.port),
+    )
+    .expect("runtime port");
+    fs::write(
+        vault.join(".runtime-tls-cert"),
+        serde_json::to_vec(&serde_json::json!({
+            "certificate": certs.join("server.pem"),
+        }))
+        .expect("runtime tls"),
+    )
+    .expect("runtime tls record");
+
+    let paired = run(
+        &rust_binary,
+        &vault,
+        &home,
+        &["device", "approval-pair", "--host", "192.168.1.42"],
+    );
+    assert_eq!(
+        paired.status.code(),
+        Some(5),
+        "the approval is unavailable in a test process: {paired:?}"
+    );
+    let stdout = String::from_utf8_lossy(&paired.stdout);
+    let stderr = String::from_utf8_lossy(&paired.stderr);
+    assert!(
+        !stdout.contains("Code:"),
+        "a pairing code was printed: {stdout}"
+    );
+    assert!(
+        !stderr.contains("/api/v1/devices/enroll-code"),
+        "the enroll-code request was attempted: {stderr}"
+    );
+    assert!(
+        !vault.join(ENROLL_SECRET).exists(),
+        "the ownership proof was minted before any approval"
+    );
+    assert_eq!(
+        server.requests.load(Ordering::SeqCst),
+        0,
+        "the enroll-code endpoint was contacted without a grant"
+    );
+}
+
+#[ignore = "attended: the enroll-code mint now needs a real system dialog (ADR 0049 row 11); run it in a GUI session and answer the sheet"]
 #[test]
 fn approval_pair_proves_vault_ownership_against_recorded_go_handler() {
     let rust_binary = PathBuf::from(env::var_os("CARGO_BIN_EXE_symvault").expect("Rust binary"));
@@ -714,6 +793,7 @@ fn approval_pair_proves_vault_ownership_against_recorded_go_handler() {
 /// the handler could answer (no request reaches it, no code is printed); with a
 /// client that stops pinning, the 200 response would be accepted and this test
 /// fails.
+#[ignore = "attended: the enroll-code mint now needs a real system dialog (ADR 0049 row 11); run it in a GUI session and answer the sheet"]
 #[test]
 fn approval_pair_refuses_a_server_certificate_that_is_not_the_pinned_one() {
     let rust_binary = PathBuf::from(env::var_os("CARGO_BIN_EXE_symvault").expect("Rust binary"));
