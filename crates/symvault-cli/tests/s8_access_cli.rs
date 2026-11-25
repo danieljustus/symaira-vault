@@ -299,13 +299,14 @@ fn status_approval_matches_reveal_under_the_configured_policy() {
     // A synthetic identity marker lets reveal reach the availability check.
     // The refusal must come before unlock could try to read this marker.
     fs::write(vault.join("identity.age"), "not a real identity").expect("identity marker");
+    let path: &Path = vault.as_ref();
     let run = |args: &[&str]| {
         Command::new(BIN)
             .env("CI", "1")
             .env("SYMVAULT_TEST_KEYRING", "memory")
             .arg("--vault")
-            .arg(vault.as_path())
-            .current_dir(vault.as_path())
+            .arg(path)
+            .current_dir(path)
             .args(args)
             .output()
             .expect("run guarded symvault")
