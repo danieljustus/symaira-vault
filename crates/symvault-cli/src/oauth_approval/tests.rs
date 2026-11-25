@@ -789,25 +789,70 @@ fn the_audit_rows_name_the_oauth_grant_client_flow_scopes_and_digest() {
     )));
     let poster = Recorder::default();
     let summary = approve(&flow, approver, &poster).expect("approved");
+    assert_oauth_audit_rows(
+        &flow,
+        &summary.manifest_sha256,
+        "approval.oauth_grant.granted",
+        None,
+    );
+}
+
+#[test]
+fn the_denied_oauth_audit_row_keeps_the_grant_fields_without_secrets() {
+    assert_required();
+    let flow = Flow::new();
+    let bytes = fs::read(flow.path()).expect("sealed request");
+    let digest = OAuthPendingRecord::from_json(&bytes)
+        .expect("record")
+        .verify(&key(), NOW, Some(&flow.flow_id))
+        .expect("verified")
+        .manifest_digest()
+        .as_hex();
+    let approver = Arc::new(Scripted::new(ApprovalDecision::Refused(
+        RefusalClass::Denied,
+    )));
+    let poster = Recorder::default();
+    let error = approve(&flow, approver, &poster).expect_err("denied");
+    assert!(matches!(
+        error,
+        ApprovalError::Gate(GateError::ApprovalDenied)
+    ));
+    assert!(
+        poster.posted.lock().expect("posts").is_empty(),
+        "denial sent a handoff"
+    );
+    assert_oauth_audit_rows(
+        &flow,
+        &digest,
+        "approval.oauth_grant.denied",
+        Some("approval_denied"),
+    );
+}
+
+fn assert_oauth_audit_rows(flow: &Flow, digest: &str, outcome: &str, reason: Option<&str>) {
     let log = fs::read_to_string(flow.root().join("audit-symvault.log")).expect("log");
 
     // Parse every row: a substring check would pass on a row that names the
     // operation but carries none of the required fields.
     let rows: Vec<serde_json::Value> = log
         .lines()
-        .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).expect("each audit line is JSON"))
         .collect();
-    assert_eq!(rows.len(), 2, "requested and granted, nothing else: {log}");
+    assert_eq!(
+        rows.len(),
+        2,
+        "requested and {outcome}, nothing else: {log}"
+    );
     let mut request_ids = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         assert_eq!(
             row["action"],
-            [
-                "approval.oauth_grant.requested",
-                "approval.oauth_grant.granted"
-            ][index],
+            ["approval.oauth_grant.requested", outcome][index],
             "row {index}: {row}"
+        );
+        assert_eq!(
+            row.get("reason").and_then(serde_json::Value::as_str),
+            [None, reason][index]
         );
         assert_eq!(row["client_id"], CLIENT_ID, "row {index}: {row}");
         assert_eq!(row["flow_id"], flow.flow_id.as_str(), "row {index}: {row}");
@@ -816,14 +861,17 @@ fn the_audit_rows_name_the_oauth_grant_client_flow_scopes_and_digest() {
             "row {index}: the grant's scope wording, never empty-and-omitted"
         );
         assert_eq!(
-            row["manifest_sha256"], summary.manifest_sha256,
+            row["manifest_sha256"], digest,
             "row {index}: the digest the sheet showed"
         );
         assert!(
             row.get("path").is_none(),
             "row {index}: an OAuth row names the flow, not a vault path: {row}"
         );
-        request_ids.push(row["req_id"].as_str().expect("req_id").to_owned());
+        assert_eq!(row["ok"], index == 1 && reason.is_none());
+        let request_id = row["req_id"].as_str().expect("req_id");
+        assert!(!request_id.is_empty());
+        request_ids.push(request_id);
     }
     assert_eq!(
         request_ids[0], request_ids[1],
@@ -831,7 +879,15 @@ fn the_audit_rows_name_the_oauth_grant_client_flow_scopes_and_digest() {
     );
     // The digest is contractual; the code, the verifier, the challenge and any
     // token are not.
-    for forbidden in [CHALLENGE, "access_token", "refresh_token", "code_verifier"] {
+    for forbidden in [
+        CHALLENGE,
+        "\"access_token\"",
+        "\"refresh_token\"",
+        "\"code\"",
+        "\"code_verifier\"",
+        "\"code_challenge\"",
+        "\"client_secret\"",
+    ] {
         assert!(
             !log.contains(forbidden),
             "{forbidden} is not in the trail: {log}"
