@@ -2021,6 +2021,179 @@ fn s18_f2_plural_secret_leaves_are_masked_and_migrated() {
 }
 
 // ---------------------------------------------------------------------------
+// Review S18-F4: `config get` classifies the resolved leaf, not the final
+// segment — a sequence index is a position, not a key name.
+// ---------------------------------------------------------------------------
+
+/// S18-F4: `config get mcp.perplexity.api_keys.0` used to look at the last
+/// dotted segment (`0`), decide it was not secret-bearing, and print the value
+/// in text and JSON. The classifier now answers from the shared leaf set, so a
+/// sequence element, a leaf inside a sequence of mappings and a path that
+/// selects a whole secret-bearing subtree are gated exactly like the singular
+/// leaf; a non-secret plural (`hosts.0`) and a numeric **mapping** key stay
+/// printable.
+#[test]
+fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
+    const KEY_ONE: &str = "p-f4-index-key-3001";
+    const KEY_TWO: &str = "p-f4-index-key-3002";
+    const CREDENTIAL: &str = "c-f4-nested-credential-3003";
+    const ROTATION: &str = "s-f4-rotation-secret-3004";
+    const HOST: &str = "host-f4.example.invalid";
+    const CANARIES: [&str; 4] = [KEY_ONE, KEY_TWO, CREDENTIAL, ROTATION];
+
+    let document = format!(
+        "mcp:\n  perplexity:\n    api_keys:\n      - {KEY_ONE}\n      - {KEY_TWO}\n    base_url: https://api.example.invalid\n  credentials:\n    - token: {CREDENTIAL}\n  rotation:\n    secret:\n      - {ROTATION}\nhosts:\n  - {HOST}\ncounters:\n  0: 42\n"
+    );
+
+    // A locked vault defers the migration, so `config get` sees the plaintext
+    // document — exactly the state in which the gate has to hold.
+    let fixture = Fixture::new("f4-index");
+    fixture.append_config(&document);
+    let gated: [(&str, &[&str]); 8] = [
+        (
+            "sequence index (text)",
+            &["config", "get", "mcp.perplexity.api_keys.0"],
+        ),
+        (
+            "sequence index (json)",
+            &["config", "get", "mcp.perplexity.api_keys.0", "--json"],
+        ),
+        (
+            "sequence-of-mapping leaf",
+            &["config", "get", "mcp.credentials.0.token"],
+        ),
+        (
+            "sequence-of-mapping leaf (json)",
+            &["config", "get", "mcp.credentials.0.token", "--json"],
+        ),
+        (
+            "singular list index",
+            &["config", "get", "mcp.rotation.secret.0"],
+        ),
+        (
+            "secret-bearing subtree",
+            &["config", "get", "mcp.perplexity.api_keys"],
+        ),
+        (
+            "secret-bearing subtree (json)",
+            &["config", "get", "mcp.perplexity.api_keys", "--json"],
+        ),
+        ("whole mcp subtree", &["config", "get", "mcp"]),
+    ];
+    for (label, args) in gated {
+        let out = fixture.run_locked(args);
+        assert_eq!(out.status.code(), Some(5), "{label}: {}", stderr_of(&out));
+        assert!(out.stdout.is_empty(), "{label}: {}", stdout_of(&out));
+        assert!(
+            stderr_of(&out).contains("needs approval at this Mac"),
+            "{label}: {}",
+            stderr_of(&out)
+        );
+        let everything = format!("{}{}", stdout_of(&out), stderr_of(&out));
+        for canary in CANARIES {
+            assert!(
+                !everything.contains(canary),
+                "{label} leaked {canary}: {everything}"
+            );
+        }
+    }
+
+    // Nothing in the document is secret-bearing by position: a non-secret
+    // plural and an ordinary scalar still print.
+    let printable: [(&str, &[&str], &str); 2] = [
+        ("non-secret plural", &["config", "get", "hosts.0"], HOST),
+        (
+            "sibling scalar",
+            &["config", "get", "mcp.perplexity.base_url"],
+            "https://api.example.invalid",
+        ),
+    ];
+    for (label, args, expected) in printable {
+        let out = fixture.run_locked(args);
+        assert_eq!(out.status.code(), Some(0), "{label}: {}", stderr_of(&out));
+        assert_eq!(stdout_of(&out), format!("{expected}\n"), "{label}");
+    }
+    // A numeric segment is never assumed to be a sequence index: `counters.0`
+    // addresses a numeric *mapping* key, so it is not secret-bearing by position
+    // (the classifier's answer is pinned by the `config_secrets` unit test
+    // `path_disclosure_follows_the_leaf_not_the_final_segment`).
+    let numeric = fixture.run_locked(&["config", "get", "counters.0"]);
+    assert!(
+        !stderr_of(&numeric).contains("needs approval at this Mac"),
+        "a numeric mapping key must not be gated by position: {}",
+        stderr_of(&numeric)
+    );
+
+    // The approved path: `value_approval: off` is the documented unattended
+    // fixture, and the same indexed paths then print the value.
+    let open = Fixture::new("f4-index-off");
+    open.append_config(&document);
+    open.gate_off();
+    let approved: [(&str, &[&str], &str); 3] = [
+        (
+            "approved sequence index",
+            &["config", "get", "mcp.perplexity.api_keys.0"],
+            KEY_ONE,
+        ),
+        (
+            "approved nested leaf",
+            &["config", "get", "mcp.credentials.0.token"],
+            CREDENTIAL,
+        ),
+        (
+            "approved singular list index",
+            &["config", "get", "mcp.rotation.secret.0"],
+            ROTATION,
+        ),
+    ];
+    for (label, args, expected) in approved {
+        let out = open.run_locked(args);
+        assert_eq!(out.status.code(), Some(0), "{label}: {}", stderr_of(&out));
+        assert_eq!(stdout_of(&out), format!("{expected}\n"), "{label}");
+    }
+    let json = open.run_locked(&["config", "get", "mcp.perplexity.api_keys.1", "--json"]);
+    assert_eq!(json.status.code(), Some(0), "{}", stderr_of(&json));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout_of(&json)).expect("get json");
+    assert_eq!(parsed["mcp.perplexity.api_keys.1"], KEY_TWO);
+
+    // After the migration every indexed value is a reference: it prints
+    // structurally without a reveal and resolves only behind the gate.
+    let migrated = open.run(&["list"]);
+    assert_eq!(migrated.status.code(), Some(0), "{}", stderr_of(&migrated));
+    let config = open.config_text();
+    for reference in [
+        "symvault://_config/perplexity/api_keys/0#credential",
+        "symvault://_config/perplexity/api_keys/1#credential",
+        "symvault://_config/credentials/0/token#credential",
+        "symvault://_config/rotation/secret/0#credential",
+    ] {
+        assert!(config.contains(reference), "missing {reference}: {config}");
+    }
+    let indexed = open.run(&["config", "get", "mcp.perplexity.api_keys.0"]);
+    assert_eq!(indexed.status.code(), Some(0), "{}", stderr_of(&indexed));
+    assert_eq!(
+        stdout_of(&indexed),
+        "symvault://_config/perplexity/api_keys/0#credential\n"
+    );
+    let subtree = open.run(&["config", "get", "mcp.perplexity.api_keys"]);
+    assert_eq!(subtree.status.code(), Some(0), "{}", stderr_of(&subtree));
+    let subtree_text = stdout_of(&subtree);
+    for canary in CANARIES {
+        assert!(
+            !subtree_text.contains(canary),
+            "a reference-only subtree resolved a value: {subtree_text}"
+        );
+    }
+    assert!(
+        subtree_text.contains("symvault://_config/perplexity/api_keys/1#credential"),
+        "{subtree_text}"
+    );
+    let reveal = open.run(&["config", "get", "mcp.perplexity.api_keys.1", "--reveal"]);
+    assert_eq!(reveal.status.code(), Some(0), "{}", stderr_of(&reveal));
+    assert_eq!(stdout_of(&reveal), format!("{KEY_TWO}\n"));
+}
+
+// ---------------------------------------------------------------------------
 // Review S18-F3: G4 compares against the plaintext source the journal names.
 // ---------------------------------------------------------------------------
 

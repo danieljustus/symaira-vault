@@ -391,6 +391,35 @@ pub fn disclosing_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Whether one requested dotted path reads a secret-bearing value.
+///
+/// `config get` asks this about the exact path an operator typed. The answer is
+/// derived from [`disclosing_keys`] — the same leaf set `config list` masks, the
+/// migration rewrites and the Git scans report — so the classification follows
+/// the **resolved leaf's position**, not the requested string's final segment
+/// (review S18-F4). A path that names a secret leaf (`api_keys.0`,
+/// `credentials.1.token`, `rotation.secret.0`) discloses a value, and so does a
+/// path that selects a whole secret-bearing subtree (`api_keys`, `mcp`).
+///
+/// A non-secret plural element (`hosts.0`) and a numeric *mapping* key
+/// (`counters.0: 42`) disclose nothing: only the leaf names the one classifier
+/// marks secret, and a numeric segment is never assumed to be a sequence index.
+/// A reference is not a value, so a path whose only leaves are references or
+/// blanks is not gated (the caller prints the reference structurally).
+///
+/// # Errors
+///
+/// As [`secret_leaves`]: a document that cannot be analysed is a refusal, never
+/// an unclassified value.
+pub fn path_discloses_secret(bytes: &[u8], key: &str) -> Result<bool, String> {
+    Ok(disclosing_keys(bytes)?.iter().any(|leaf| {
+        leaf == key
+            || leaf
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with('.'))
+    }))
+}
+
 /// The dotted keys of every plaintext secret-bearing leaf, without values.
 ///
 /// # Errors
@@ -1580,6 +1609,46 @@ mod tests {
             .collect();
         paths.sort();
         assert_eq!(paths, vec!["_config/secrets/0", "_config/tokens/0"]);
+    }
+
+    /// S18-F4: the read-side predicate answers from the resolved leaf, so a
+    /// sequence index, a nested sequence-of-mapping leaf and a subtree
+    /// selection are secret-bearing, while a non-secret plural element and a
+    /// numeric mapping key are not. A reference is not a value, so a reference
+    /// leaf — and a subtree whose only leaves are references — stays printable.
+    #[test]
+    fn path_disclosure_follows_the_leaf_not_the_final_segment() {
+        let document = b"mcp:\n  perplexity:\n    api_keys:\n      - k-one\n      - k-two\n    base_url: https://api.example.invalid\n  credentials:\n    - token: t-one\n  rotation:\n    secret:\n      - s-one\nhosts:\n  - host-one\ncounters:\n  0: 42\n";
+        for secret in [
+            "mcp.perplexity.api_keys.0",
+            "mcp.perplexity.api_keys.1",
+            "mcp.credentials.0.token",
+            "mcp.rotation.secret.0",
+            "mcp.perplexity.api_keys",
+            "mcp",
+        ] {
+            assert!(
+                path_discloses_secret(document, secret).expect("parses"),
+                "{secret} discloses a value"
+            );
+        }
+        for plain in [
+            "hosts.0",
+            "counters.0",
+            "mcp.perplexity.base_url",
+            "mcp.perplexity.api_keyz",
+        ] {
+            assert!(
+                !path_discloses_secret(document, plain).expect("parses"),
+                "{plain} stays printable"
+            );
+        }
+        let migrated = b"mcp:\n  perplexity:\n    api_keys:\n      - symvault://_config/perplexity/api_keys/0#credential\n";
+        assert!(!path_discloses_secret(migrated, "mcp.perplexity.api_keys.0").expect("parses"));
+        assert!(!path_discloses_secret(migrated, "mcp.perplexity.api_keys").expect("parses"));
+        // A subtree that still holds one plaintext value is a disclosure.
+        let mixed = b"mcp:\n  perplexity:\n    api_keys:\n      - symvault://_config/perplexity/api_keys/0#credential\n      - k-two\n";
+        assert!(path_discloses_secret(mixed, "mcp.perplexity.api_keys").expect("parses"));
     }
 
     #[test]

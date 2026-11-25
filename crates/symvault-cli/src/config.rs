@@ -204,6 +204,16 @@ fn mask_secret_values(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
 /// (`reveal`, §5.6). A plaintext secret-bearing value is the same value read the
 /// migration removes, and is printed only after that approval. Non-secret keys
 /// and `--quiet` read nothing sensitive and ask nothing.
+///
+/// The sensitivity test is
+/// `symvault_core::config_secrets::path_discloses_secret`, which answers from the
+/// resolved leaf's position in the shared leaf set — not from the requested
+/// string's final segment (review S18-F4). A sequence element
+/// (`mcp.perplexity.api_keys.0`), a leaf inside a sequence of mappings
+/// (`credentials.1.token`) and a path selecting a secret-bearing subtree
+/// (`mcp.perplexity.api_keys`, `mcp`) are therefore gated like the singular
+/// leaf, while `hosts.0` and a numeric mapping key stay ungated. A document the
+/// classifier cannot analyse is a refusal, never an unclassified print.
 pub fn get(
     path: &Path,
     key: &str,
@@ -232,11 +242,22 @@ pub fn get(
         // The reference itself is structural: printing it discloses no value.
         return write_scalar(&value, key, output);
     }
+    // The disclosure answer comes from the shared leaf set, not from the last
+    // dotted segment: `mcp.perplexity.api_keys.0` ends in a sequence index and
+    // `mcp.perplexity.api_keys` selects a whole list, and both read a value the
+    // one classifier marks secret (review S18-F4). An unreadable document is a
+    // refusal: a value is never printed unclassified.
+    let discloses =
+        symvault_core::config_secrets::path_discloses_secret(&bytes, key).map_err(|cause| {
+            ConfigFailure::Plain(format!(
+                "cannot read config: {cause}; no value is printed when the document cannot be analysed for secret-bearing keys"
+            ))
+        })?;
     // A reveal is a value read whatever the key is called: the migration only
     // writes references under secret-bearing keys, but a hand-written
     // `symvault://` under any other key must not resolve without the same
     // approval (otherwise renaming the key would launder the gate).
-    if reference || symvault_core::config::is_secret_bearing_key(key) {
+    if reference || discloses {
         // The manifest binds the exact config bytes the value came from; the
         // gate re-reads them after the grant (`config_changed` on drift).
         let vault = path
@@ -801,7 +822,7 @@ fn lookup_scalar(source: &str, path: &str) -> Result<String, String> {
         return Err(format!("key {:?} not found", parts[0]));
     };
     for (index, part) in parts.iter().enumerate().skip(1) {
-        let Some(value) = current.get(*part) else {
+        let Some(value) = child_node(&current, part) else {
             if current.is_scalar() || current.is_alias() {
                 return Err(format!(
                     "cannot access key {:?}: parent is a scalar node, not a mapping",
@@ -818,6 +839,21 @@ fn lookup_scalar(source: &str, path: &str) -> Result<String, String> {
         _ => normalize_node_text_for_node(source, &current),
     };
     Ok(value)
+}
+
+/// One dotted segment of a `config get` path.
+///
+/// A numeric segment selects a sequence element when the node it addresses is a
+/// sequence, and is a mapping key otherwise — the same resolution
+/// `symvault_core::config_secrets::lookup_dotted` uses to read a migrated value
+/// back. Without it a sequence element stayed unreadable, so the classifier had
+/// nothing to classify and `config get ...api_keys.0` answered `not found`
+/// (review S18-F4).
+fn child_node(current: &yaml_edit::YamlNode, part: &str) -> Option<yaml_edit::YamlNode> {
+    if current.is_sequence() {
+        return current.get_item(part.parse::<usize>().ok()?);
+    }
+    current.get(part)
 }
 
 fn normalize_node_text(text: &str) -> String {
