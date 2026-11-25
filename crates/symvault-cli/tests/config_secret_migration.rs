@@ -96,6 +96,15 @@ impl Fixture {
     /// [`base_command`] against an arbitrary `--vault` (used for a path that is
     /// not a vault directory at all).
     fn base_command_for(&self, vault: &Path, passphrase: bool) -> Command {
+        let mut command = self.bare_command(passphrase);
+        command.arg("--vault").arg(vault);
+        command
+    }
+
+    /// A command with no `--vault`: `--file` names the document, so no vault is
+    /// resolved and the automatic migration cannot run — the shape of the frozen
+    /// `get_multidoc_*` contract.
+    fn bare_command(&self, passphrase: bool) -> Command {
         let mut command = Command::new(BIN);
         command
             .env_clear()
@@ -115,8 +124,6 @@ impl Fixture {
             .env("CI", "1")
             .env("SYMVAULT_TEST_KEYRING", "memory")
             .env("SYMVAULT_NO_ENV_WARNING", "1")
-            .arg("--vault")
-            .arg(vault)
             .current_dir(&*self.root);
         if passphrase {
             command
@@ -128,6 +135,14 @@ impl Fixture {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().expect("run symvault")
+    }
+
+    /// A command that resolves no vault at all (`--file` only).
+    fn run_bare(&self, args: &[&str]) -> Output {
+        self.bare_command(false)
+            .args(args)
+            .output()
+            .expect("run bare symvault")
     }
 
     /// A command that cannot unlock: the migration must defer and the command
@@ -2193,20 +2208,59 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
     assert_eq!(reveal.status.code(), Some(0), "{}", stderr_of(&reveal));
     assert_eq!(stdout_of(&reveal), format!("{KEY_TWO}\n"));
 
-    // A multi-document file: `config get` reads the **first** document (the
-    // frozen Go contract `get_multidoc_first`), so the gate classifies that
-    // document, and the later one is neither readable nor disclosed.
+    // A multi-document file is unclassifiable as a whole (S18-F9), so **in a
+    // vault** the automatic migration rule refuses the first command with
+    // `config_migration_conflict` (exit 9) before either document is read: the
+    // later document is not disclosed, and nothing is written.
     let multi = Fixture::new("f4-multidoc");
     multi.append_config(&format!(
         "mcp:\n  perplexity:\n    api_keys:\n      - {KEY_ONE}\n---\nmcp:\n  perplexity:\n    api_key: {KEY_TWO}\n"
     ));
-    let gated = multi.run_locked(&["config", "get", "mcp.perplexity.api_keys.0"]);
-    assert_eq!(gated.status.code(), Some(5), "{}", stderr_of(&gated));
-    assert!(gated.stdout.is_empty(), "{}", stdout_of(&gated));
-    let later = multi.run_locked(&["config", "get", "mcp.perplexity.api_key"]);
-    let printed = format!("{}{}", stdout_of(&later), stderr_of(&later));
+    let before = multi.config_bytes();
+    let reads: [(&str, &[&str]); 2] = [
+        (
+            "first document",
+            &["config", "get", "mcp.perplexity.api_keys.0"],
+        ),
+        (
+            "later document",
+            &["config", "get", "mcp.perplexity.api_key"],
+        ),
+    ];
+    for (label, args) in reads {
+        let out = multi.run_locked(args);
+        assert_eq!(out.status.code(), Some(9), "{label}: {}", stderr_of(&out));
+        assert!(
+            stderr_of(&out).contains("config_migration_conflict"),
+            "{label}: {}",
+            stderr_of(&out)
+        );
+        assert!(out.stdout.is_empty(), "{label}: {}", stdout_of(&out));
+        let printed = format!("{}{}", stdout_of(&out), stderr_of(&out));
+        for canary in [KEY_ONE, KEY_TWO] {
+            assert!(
+                !printed.contains(canary),
+                "{label} disclosed a value: {printed}"
+            );
+        }
+    }
+    assert_eq!(before, multi.config_bytes(), "a refused stream was written");
+
+    // The frozen contract (`get_multidoc_first`, `get_multidoc_second_missing`)
+    // is about the **file**, not the vault: `--file` resolves no vault, so the
+    // first-command rule cannot run and `config get` reads the first document
+    // exactly as Go did (ADR 0047 row 38).
+    let file = multi.root.join("multidoc.yaml");
+    fs::write(&file, "first: one\n---\nsecond: two\n").expect("write multidoc file");
+    let path = file.to_str().expect("utf-8 path");
+    let first = multi.run_bare(&["config", "get", "first", "--file", path]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr_of(&first));
+    assert_eq!(stdout_of(&first), "one\n");
+    let second = multi.run_bare(&["config", "get", "second", "--file", path]);
+    assert_eq!(second.status.code(), Some(6), "{}", stderr_of(&second));
+    let printed = format!("{}{}", stdout_of(&second), stderr_of(&second));
     assert!(
-        !printed.contains(KEY_TWO),
+        !printed.contains("two"),
         "a later document was disclosed: {printed}"
     );
 }
