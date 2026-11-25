@@ -1652,6 +1652,7 @@ fn create_agent_token_in_registry(
         agent_name: name,
         ttl: None,
         tool_registry_hash: &registry_hash,
+        approved_manifest_hash: None,
     };
     let (record, raw_token) = token_registry::create(vault, &request, OffsetDateTime::now_utc())
         .map_err(|error| map_scoped_token_error(&error, "create token: "))?;
@@ -1950,6 +1951,7 @@ fn build_http_server_config(
             agent_name,
             ttl: Some(Duration::days(30)),
             tool_registry_hash: &registry_hash,
+            approved_manifest_hash: None,
         };
         let (record, raw) = token_registry::create(vault, &request, OffsetDateTime::now_utc())
             .map_err(|error| map_scoped_token_error(&error, "create scoped token: "))?;

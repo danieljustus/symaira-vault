@@ -37,6 +37,10 @@ struct PendingCode {
     redirect_uri: String,
     code_challenge: String,
     expires_at: OffsetDateTime,
+    /// The digest of the grant that approved this code. It becomes the issued
+    /// token's `approved_manifest_hash`, which every refresh must carry
+    /// unchanged (design §5.12.1 row 6, review S19-I2).
+    approved_manifest_hash: String,
 }
 
 /// The in-memory approval an approve POST puts in place: the verified handoff
@@ -332,6 +336,9 @@ pub(super) struct GrantApproved {
     flow_id: FlowId,
     request: OAuthRequest,
     presence: OsPresence,
+    /// Hex of the manifest digest the handoff proved; carried into the issued
+    /// token as its `approved_manifest_hash` (review S19-I2).
+    manifest_sha256: String,
 }
 
 impl GrantApproved {
@@ -350,6 +357,7 @@ impl GrantApproved {
             flow_id: handoff.flow_id().clone(),
             request: record.request().clone(),
             presence: handoff.presence(),
+            manifest_sha256: handoff.manifest().as_hex(),
         })
     }
 
@@ -367,6 +375,12 @@ impl GrantApproved {
     #[allow(dead_code)] // read by the audit-facing tests and the next slice
     fn presence(&self) -> OsPresence {
         self.presence
+    }
+
+    /// The digest of the manifest the handoff proved: what the issued token
+    /// records as its approved grant (design §5.12.1 row 6, review S19-I2).
+    fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
     }
 }
 
@@ -393,6 +407,7 @@ fn issue_code(state: &OAuthState, approved: &GrantApproved, now: OffsetDateTime)
             redirect_uri: request.redirect_uri().to_owned(),
             code_challenge: request.code_challenge().to_owned(),
             expires_at: now + AUTH_CODE_TTL,
+            approved_manifest_hash: approved.manifest_sha256().to_owned(),
         },
     );
     OAuthResponse::Redirect(redirect_uri_with_code(
@@ -807,6 +822,9 @@ fn token(state: &OAuthState, body: &str, now: OffsetDateTime) -> OAuthResponse {
                 agent_name: &state.agent_name,
                 ttl: Some(state.access_token_ttl),
                 tool_registry_hash: &registry_hash,
+                // The token descends from the grant that approved its code, and
+                // every later refresh must keep this digest (T-O8).
+                approved_manifest_hash: Some(&pending.approved_manifest_hash),
             };
             match token_registry::create_with_refresh(
                 &state.root,
@@ -834,7 +852,9 @@ fn token(state: &OAuthState, body: &str, now: OffsetDateTime) -> OAuthResponse {
             let Ok(registry_hash) = crate::toolhash::current_tool_registry_hash() else {
                 return OAuthResponse::Http(error(500, "server_error"));
             };
-            match token_registry::rotate_via_refresh_token_with_access_ttl(
+            // Only a pair that descends from an approved grant refreshes here;
+            // the lineage is carried over unchanged (review S19-I2).
+            match token_registry::rotate_oauth_refresh_token_with_access_ttl(
                 &state.root,
                 refresh,
                 state.access_token_ttl,
@@ -1595,6 +1615,106 @@ mod tests {
         ));
         assert_eq!(status, 200);
         assert!(state.approvals.lock().unwrap().is_empty());
+    }
+
+    /// T-O8 (review S19-I2): the token minted from an approved code records the
+    /// grant's manifest digest, two refreshes carry it unchanged, and a pair
+    /// whose record has no lineage cannot refresh over `/token`.
+    #[test]
+    fn a_code_minted_token_records_the_approved_grant_and_every_refresh_keeps_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = pending_state(directory.path());
+        let client_id = register(&state);
+        let now = OffsetDateTime::now_utc();
+        let flow_id = open_flow(&state, &client_id, now, "s");
+        // The digest is only readable before the poll consumes the record.
+        let bytes = oauth_pending::read_record_bytes(
+            directory.path(),
+            &FlowId::parse(&flow_id).expect("flow"),
+        )
+        .expect("bytes");
+        let expected = OAuthPendingRecord::from_json(&bytes)
+            .expect("record")
+            .manifest()
+            .expect("manifest")
+            .digest()
+            .as_hex();
+        assert!(
+            matches!(approve(&state, &flow_id, now), OAuthResponse::Http(r) if r.status == 200)
+        );
+        let code = support::code_of(poll_flow(&state, &flow_id, now));
+        let (status, body) = exchange(&state, &code, now);
+        assert_eq!(status, 200);
+        let mut refresh = body["refresh_token"].as_str().expect("refresh").to_owned();
+
+        let live = |root: &std::path::Path| -> serde_json::Value {
+            let registry: serde_json::Value = serde_json::from_slice(
+                &fs::read(root.join(token_registry::TOKEN_REGISTRY_FILE)).expect("registry"),
+            )
+            .expect("json");
+            registry["tokens"]
+                .as_object()
+                .expect("tokens")
+                .values()
+                .find(|token| token["revoked"] != true)
+                .expect("one live record")
+                .clone()
+        };
+        let issued = live(directory.path());
+        assert_eq!(issued["approved_manifest_hash"], expected.as_str());
+        assert_eq!(issued["allowed_tools"], serde_json::json!(["*"]));
+
+        for rotation in 1..=2 {
+            let (status, body) = response_body(token(
+                &state,
+                &format!("grant_type=refresh_token&refresh_token={refresh}"),
+                now,
+            ));
+            assert_eq!(status, 200, "rotation {rotation}: {body}");
+            refresh = body["refresh_token"].as_str().expect("refresh").to_owned();
+            let current = live(directory.path());
+            assert_eq!(
+                current["approved_manifest_hash"],
+                expected.as_str(),
+                "rotation {rotation}: the approved grant is carried unchanged"
+            );
+            assert_eq!(
+                current["allowed_tools"],
+                serde_json::json!(["*"]),
+                "rotation {rotation}: the scope set is the old one"
+            );
+        }
+
+        // A record with no granted lineage is refused even though it is active:
+        // `/token` only rotates pairs an approved grant minted.
+        let registry: serde_json::Value = serde_json::from_slice(
+            &fs::read(directory.path().join(token_registry::TOKEN_REGISTRY_FILE))
+                .expect("registry"),
+        )
+        .expect("json");
+        let mut without_lineage = registry.clone();
+        for token in without_lineage["tokens"]
+            .as_object_mut()
+            .expect("tokens")
+            .values_mut()
+        {
+            token
+                .as_object_mut()
+                .expect("record")
+                .remove("approved_manifest_hash");
+        }
+        fs::write(
+            directory.path().join(token_registry::TOKEN_REGISTRY_FILE),
+            serde_json::to_vec(&without_lineage).expect("json"),
+        )
+        .expect("write");
+        let (status, body) = response_body(token(
+            &state,
+            &format!("grant_type=refresh_token&refresh_token={refresh}"),
+            now,
+        ));
+        assert_eq!(status, 400, "no lineage, no refresh: {body}");
+        assert_eq!(body["error"], "invalid_grant");
     }
 
     /// T-O5: a consumed, unknown or already-issued flow id is `invalid_request`,

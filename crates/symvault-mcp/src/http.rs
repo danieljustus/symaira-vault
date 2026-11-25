@@ -4385,6 +4385,7 @@ mod tests {
                     agent_name: "default",
                     ttl,
                     tool_registry_hash: "r16",
+                    approved_manifest_hash: None,
                 },
                 time::OffsetDateTime::now_utc(),
             )

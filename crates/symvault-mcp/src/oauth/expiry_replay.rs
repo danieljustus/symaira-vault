@@ -183,10 +183,25 @@ fn authorization_code_expiry_matches_the_go_recording() {
     }
 }
 
+/// The digest an OAuth-issued pair descends from (design §5.12.1 row 6).
+const APPROVED_MANIFEST: &str = "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d";
+
 fn create_pair(
     root: &std::path::Path,
     access: Option<Duration>,
     refresh: Option<Duration>,
+) -> (token_registry::TokenRecord, String) {
+    create_pair_with_lineage(root, access, refresh, Some(APPROVED_MANIFEST))
+}
+
+/// ... with `None` for a registry record that has no approved grant behind it,
+/// which is what a pre-lineage registry or a local `agent token` record looks
+/// like to `/token` (review S19-I2).
+fn create_pair_with_lineage(
+    root: &std::path::Path,
+    access: Option<Duration>,
+    refresh: Option<Duration>,
+    approved_manifest_hash: Option<&str>,
 ) -> (token_registry::TokenRecord, String) {
     let new = NewToken {
         label: "oauth-0123456789abcdef",
@@ -194,10 +209,26 @@ fn create_pair(
         agent_name: "oauth",
         ttl: access,
         tool_registry_hash: "r16",
+        approved_manifest_hash,
     };
     let (record, _, raw_refresh) =
         token_registry::create_with_refresh(root, &new, refresh, t0()).unwrap();
     (record, raw_refresh)
+}
+
+/// The un-normalised refresh answer, for a test that needs the rotated token
+/// itself (`normalise` replaces it with a shape description).
+fn refresh_raw(state: &OAuthState, raw: &str, at: OffsetDateTime) -> (u16, serde_json::Value) {
+    let response = token(
+        state,
+        &format!("grant_type=refresh_token&refresh_token={raw}"),
+        at,
+    );
+    let OAuthResponse::Http(response) = response else {
+        panic!("expected an HTTP response");
+    };
+    let body = serde_json::from_slice(&response.body).unwrap_or_default();
+    (response.status, body)
 }
 
 fn refresh_at(state: &OAuthState, raw: &str, at: OffsetDateTime) -> OAuthResponse {
@@ -339,6 +370,89 @@ fn refresh_at_exactly_the_deadline_is_refused() {
     let (status, body, _) = http_body(refresh_at(&state, &raw, t0() + Duration::milliseconds(400)));
     assert_eq!(status, 400);
     assert_eq!(body["error"], "invalid_grant");
+}
+
+/// T-O8 (review S19-I2): a refresh pair descends from the approved grant. The
+/// digest the code carried is the issued record's `approved_manifest_hash`, both
+/// rotations keep it unchanged, a revoked pair stops refreshing, and a record
+/// with no lineage behind it — a pre-lineage registry or a local `agent token`
+/// record — cannot refresh over `/token` at all.
+#[test]
+fn the_oauth_refresh_pair_descends_from_its_approved_grant() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = state_for(directory.path());
+    let (first, raw) = create_pair(directory.path(), Some(Duration::hours(1)), None);
+    assert_eq!(
+        first.approved_manifest_hash.as_deref(),
+        Some(APPROVED_MANIFEST)
+    );
+
+    // Rotation 1 and 2: the lineage never changes and the scope set never widens.
+    let mut current_id = first.id.clone();
+    let mut raw = raw;
+    for rotation in 1..=2 {
+        let (status, body) = refresh_raw(&state, &raw, t0() + Duration::minutes(1));
+        assert_eq!(status, 200, "rotation {rotation}: {body}");
+        raw = body["refresh_token"]
+            .as_str()
+            .expect("refresh token")
+            .to_owned();
+        let tokens = registry_json(directory.path());
+        let tokens = tokens["tokens"].as_object().unwrap();
+        let current = tokens
+            .values()
+            .find(|token| token["revoked"] != true)
+            .expect("one live record");
+        assert_eq!(
+            current["approved_manifest_hash"], APPROVED_MANIFEST,
+            "rotation {rotation}: the approved grant is carried unchanged"
+        );
+        assert_eq!(
+            current["allowed_tools"],
+            serde_json::json!(["*"]),
+            "rotation {rotation}: the scope set is the old one"
+        );
+        assert_eq!(
+            current["agent_name"],
+            serde_json::json!("oauth"),
+            "rotation {rotation}"
+        );
+        assert_eq!(tokens.values().filter(|t| t["revoked"] != true).count(), 1);
+        current_id = current["id"].as_str().expect("id").to_owned();
+    }
+
+    // A revoked pair is dead, lineage or not.
+    assert!(
+        token_registry::revoke(
+            directory.path(),
+            "oauth",
+            &current_id,
+            t0() + Duration::minutes(2)
+        )
+        .expect("revoke"),
+        "the live record is revoked"
+    );
+    let (status, body) = refresh_raw(&state, &raw, t0() + Duration::minutes(2));
+    assert_eq!(status, 400, "a revoked pair cannot refresh: {body}");
+    assert_eq!(body["error"], "invalid_grant");
+
+    // A pair with no approved grant behind it is refused, and nothing rotates.
+    for (label, lineage) in [("no lineage", None), ("empty digest", Some(""))] {
+        let directory = tempfile::tempdir().unwrap();
+        let state = state_for(directory.path());
+        let (old, raw) =
+            create_pair_with_lineage(directory.path(), Some(Duration::hours(1)), None, lineage);
+        let (status, body, _) = http_body(refresh_at(&state, &raw, t0() + Duration::minutes(1)));
+        assert_eq!(status, 400, "{label}: {body}");
+        assert_eq!(body["error"], "invalid_grant", "{label}");
+        let tokens = registry_json(directory.path());
+        let tokens = tokens["tokens"].as_object().unwrap();
+        assert_eq!(tokens.len(), 1, "{label}: no replacement is minted");
+        assert_eq!(
+            tokens[&old.id]["revoked"], false,
+            "{label}: the pair is intact"
+        );
+    }
 }
 
 fn set_expiry(

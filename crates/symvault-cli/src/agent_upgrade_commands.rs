@@ -373,6 +373,7 @@ pub(crate) fn run_with_challenger(
             agent_name,
             ttl: None,
             tool_registry_hash: &registry_hash,
+            approved_manifest_hash: None,
         };
         let (record, raw_token) =
             token_registry::create(vault, &request, OffsetDateTime::now_utc()).map_err(

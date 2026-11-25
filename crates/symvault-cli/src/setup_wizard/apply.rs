@@ -301,6 +301,7 @@ fn install_agent(vault_dir: &str, selection: &AgentSelection) -> Result<(), Stri
             agent_name: &selection.agent_type,
             ttl: None,
             tool_registry_hash: &tool_registry_hash,
+            approved_manifest_hash: None,
         };
         token_registry::create(root, &request, OffsetDateTime::now_utc())
             .map_err(|error| format!("create token: {error}"))?;
