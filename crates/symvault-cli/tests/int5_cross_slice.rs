@@ -1050,7 +1050,13 @@ fn the_opt_in_backup_classifies_sequence_and_plural_plaintext() {
 /// archive, no manifest, no value in the refusal.
 #[test]
 fn the_opt_in_backup_refuses_an_unclassifiable_config() {
-    const CANARIES: [&str; 3] = ["p-f6-backup-key", "p-f7-backup-set", "p-f8-backup-str"];
+    const CANARIES: [&str; 5] = [
+        "p-f6-backup-key",
+        "p-f7-backup-set",
+        "p-f8-backup-str",
+        "p-control-backup-del",
+        "p-control-backup-nel",
+    ];
     // The constructs sit under top-level names the typed config ignores, so the
     // document still loads (and `value_approval: off` is honoured): the refusal
     // below is the content classifier, not a config-load failure.
@@ -1058,6 +1064,8 @@ fn the_opt_in_backup_refuses_an_unclassifiable_config() {
         "extra_map:\n  ? [provider, primary]\n  : {token: p-f6-backup-key}\n",
         "extra_set: !!set\n  p-f7-backup-set:\n",
         "extra_key: !!str {nested: p-f8-backup-str}\n",
+        "extra_map:\n  \"a\\x7Fb\": p-control-backup-del\n",
+        "extra_map:\n  \"a\\u0085b\": p-control-backup-nel\n",
     ];
     for (index, document) in documents.iter().enumerate() {
         let fixture = Fixture::with_plaintext_secret(&format!("backup-opaque-{index}"));

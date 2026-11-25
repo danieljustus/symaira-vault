@@ -84,6 +84,27 @@ struct RawConfig {
     mcp: Option<RawMcp>,
 }
 
+/// The reason code a config-derived Perplexity value is refused with.
+pub const CONFIG_UNCLASSIFIABLE: &str = "config_unclassifiable";
+
+/// Whether the shared config-secret allow-list understands these bytes.
+///
+/// Every config-derived Perplexity value — the credential and the transport —
+/// is read from the approved `config.yaml` bytes only after this check (review
+/// S18-F12). It is the same question `config list`, `config get`, the migration
+/// and the Git/backup scans ask, so a document whose shape none of them can read
+/// cannot name a key or a host either.
+///
+/// # Errors
+///
+/// A value-free reason: the classifier's cause names paths and constructs, never
+/// a value.
+pub fn config_classification(bytes: &[u8]) -> Result<(), String> {
+    symvault_core::config_secrets::secret_leaves(bytes)
+        .map(|_| ())
+        .map_err(|cause| format!("{CONFIG_UNCLASSIFIABLE}: {cause}"))
+}
+
 /// Loads `mcp.perplexity` from the vault config with Go's merge rules: empty
 /// strings and non-positive limits keep the defaults and `allow_private` is
 /// never read (`mergeMCPConfig` ignores it). The API key is not part of this
@@ -96,8 +117,13 @@ pub fn load_perplexity_config(config_path: &Path) -> Option<PerplexityRuntimeCon
 /// [`load_perplexity_config`] over bytes already read: the value gate binds
 /// these exact `config.yaml` bytes as its subject, so the effective transport
 /// is resolved from the bytes the person approved (design §5.6).
+///
+/// `None` when the bytes are outside the shared allow-list: a host named by a
+/// document the classifier rejects is not a value this path may use (review
+/// S18-F12), so the caller keeps its own default instead.
 #[must_use]
 pub fn load_perplexity_config_bytes(bytes: &[u8]) -> Option<PerplexityRuntimeConfig> {
+    config_classification(bytes).ok()?;
     let raw: RawConfig = serde_yaml_ng::from_slice(bytes).ok()?;
     let perplexity = raw.mcp?.perplexity?;
     Some(PerplexityRuntimeConfig {
@@ -116,8 +142,12 @@ pub fn load_perplexity_config_bytes(bytes: &[u8]) -> Option<PerplexityRuntimeCon
 /// This is the only source of a config credential: it is read after the grant
 /// from the bytes the value gate bound, never from a startup snapshot, and the
 /// send records its own fail-closed `released` row because no entry read does.
+/// A document outside the shared allow-list names no credential (review
+/// S18-F12); the caller refuses the call rather than sending with a value no
+/// classifier agreed to.
 #[must_use]
 pub fn api_key_from_config_bytes(bytes: &[u8]) -> Option<String> {
+    config_classification(bytes).ok()?;
     let raw: RawConfig = serde_yaml_ng::from_slice(bytes).ok()?;
     let key = raw.mcp?.perplexity?.api_key?;
     (!key.is_empty()).then_some(key)

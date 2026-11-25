@@ -104,6 +104,17 @@ struct OpenDivergence {
     agent_list: Option<Observation>,
 }
 
+/// A frozen case the integration branch answers differently by design: the Go
+/// bytes stay in the frozen file, our bytes are pinned here.
+#[derive(Debug)]
+struct HarnessDivergence {
+    case: &'static str,
+    command: &'static str,
+    exit_code: i32,
+    stdout: &'static str,
+    stderr: &'static str,
+}
+
 #[derive(Debug, Deserialize)]
 struct Fixture {
     schema_version: u32,
@@ -127,6 +138,16 @@ const LOAD_CASES: usize = 90;
 const SECTION_CASES: usize = 58;
 /// Inputs on which the native CLI is known to differ from Go.
 const OPEN_DIVERGENCES: usize = 34;
+/// Frozen **matching** cases whose `agent list` the integration branch answers
+/// differently by design (ADR 0047 row 38). The frozen file is never edited, so
+/// the Go bytes stay with the case and our bytes live in this table.
+const HARNESS_DIVERGENCES: &[HarnessDivergence] = &[HarnessDivergence {
+    case: "multiple_documents",
+    command: "agent_list",
+    exit_code: 9,
+    stdout: "",
+    stderr: "Error: config secret migration conflict (config_migration_conflict): the stream holds more than one YAML document, so it cannot be classified as a whole; nothing was written or deleted\n",
+}];
 /// The `nest_*` cases (ADR 0034 item 6): yaml.v3's two scanner limits of 10000.
 const NEST_CASES: usize = 26;
 
@@ -308,23 +329,62 @@ fn run_agent_list_observation(case_bytes: &[u8], expected: &Observation) -> Opti
     agent_list_observation_difference(case_bytes, expected).map(|difference| difference.message)
 }
 
-fn agent_list_observation_difference(
-    case_bytes: &[u8],
-    expected: &Observation,
-) -> Option<Difference> {
+/// The observed `agent list` output for a case: exit status, stdout, stderr.
+fn agent_list_output(case_bytes: &[u8], expected: &Observation) -> (i32, String, String) {
     let sandbox = Sandbox::new();
     let vault = sandbox.vault_dir();
     fs::create_dir_all(&vault).expect("create isolated vault directory");
     fs::write(vault.join("config.yaml"), case_bytes).expect("write isolated vault config");
     let args = substitute(&expected.args, "__VAULT__", &vault);
     let output = sandbox.run(&args);
-    compare_observation(
-        expected,
+    (
         output.status.code().unwrap_or(255),
-        &sandbox.normalize(&output.stdout),
-        &sandbox.normalize(&output.stderr),
-        None,
+        sandbox.normalize(&output.stdout),
+        sandbox.normalize(&output.stderr),
     )
+}
+
+fn agent_list_observation_difference(
+    case_bytes: &[u8],
+    expected: &Observation,
+) -> Option<Difference> {
+    let (exit_code, stdout, stderr) = agent_list_output(case_bytes, expected);
+    compare_observation(expected, exit_code, &stdout, &stderr, None)
+}
+
+/// The recorded harness-side divergence for a case and command, if any.
+fn harness_divergence(case: &str, command: &str) -> Option<&'static HarnessDivergence> {
+    HARNESS_DIVERGENCES
+        .iter()
+        .find(|divergence| divergence.case == case && divergence.command == command)
+}
+
+/// Compares a case against **our** recorded bytes instead of Go's, and keeps the
+/// entry honest: the day the native CLI reproduces Go again the comparison
+/// fails and asks for the case to be promoted.
+fn diverged_agent_list_difference(
+    divergence: &HarnessDivergence,
+    go: &Observation,
+    case_bytes: &[u8],
+) -> Option<Difference> {
+    let (exit_code, stdout, stderr) = agent_list_output(case_bytes, go);
+    if exit_code != divergence.exit_code
+        || stdout != divergence.stdout
+        || stderr != divergence.stderr
+    {
+        return Some(Difference {
+            message: format!(
+                "exit {exit_code}, native {stdout:?}/{stderr:?}, recorded {} {}/{:?}",
+                divergence.exit_code, divergence.stdout, divergence.stderr
+            ),
+            effect: exit_code != divergence.exit_code,
+        });
+    }
+    (exit_code == go.exit_code && stdout == go.stdout && stderr == go.stderr).then(|| Difference {
+        message: "the native CLI matches Go again; promote the case to a regular comparison"
+            .to_owned(),
+        effect: false,
+    })
 }
 
 /// `auth status` against a vault directory holding the case's config.yaml:
@@ -554,6 +614,7 @@ fn native_cli_matches_go_recorded_yaml_syntax_failures() {
         "fixture and the pinned comparison count disagree"
     );
     let mut compared = 0_usize;
+    let mut used_divergences = 0_usize;
     let mut failures = Vec::new();
     for case in &fixture.cases {
         let bytes = decode_hex(&case.config_hex);
@@ -573,7 +634,15 @@ fn native_cli_matches_go_recorded_yaml_syntax_failures() {
         }
         if let Some(agent_list) = &case.agent_list {
             compared += 1;
-            if let Some(difference) = run_agent_list_observation(&bytes, agent_list) {
+            let difference = match harness_divergence(&case.name, &agent_list.command) {
+                Some(divergence) => {
+                    used_divergences += 1;
+                    diverged_agent_list_difference(divergence, agent_list, &bytes)
+                        .map(|difference| difference.message)
+                }
+                None => run_agent_list_observation(&bytes, agent_list),
+            };
+            if let Some(difference) = difference {
                 failures.push(format!("{} agent list: {difference}", case.name));
             }
         }
@@ -588,11 +657,54 @@ fn native_cli_matches_go_recorded_yaml_syntax_failures() {
         compared, expected_runs,
         "every recorded Go observation must be replayed"
     );
+    assert_eq!(
+        used_divergences,
+        HARNESS_DIVERGENCES.len(),
+        "every harness-side divergence must name a case, command and observation the corpus holds"
+    );
     assert!(
         failures.is_empty(),
         "{} of {compared} comparisons differ from the Go oracle:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// ADR 0047 row 38: a config.yaml with more than one document is refused as a
+/// whole by the first-command migration rule, so `agent list` in such a vault
+/// answers `config_migration_conflict` (exit 9) instead of Go's own
+/// `load config` refusal (exit 1). The frozen case stays in `cases` with Go's
+/// bytes; `HARNESS_DIVERGENCES` pins ours and this test proves both halves.
+#[test]
+fn s18_f9_a_multi_document_vault_config_is_refused_before_agent_list_reads_it() {
+    let fixture = fixture();
+    let case = fixture
+        .cases
+        .iter()
+        .find(|case| case.name == "multiple_documents")
+        .expect("multiple_documents is part of the corpus");
+    let go = case
+        .agent_list
+        .as_ref()
+        .expect("the case records the Go agent list bytes");
+    assert_eq!(go.exit_code, 1, "the frozen Go bytes are Go's own refusal");
+    assert!(
+        go.stderr
+            .contains("config contains more than one YAML document"),
+        "{:?}",
+        go.stderr
+    );
+    let divergence = harness_divergence(&case.name, &go.command)
+        .expect("the case is recorded as a harness-side divergence");
+    assert_eq!(divergence.exit_code, 9);
+    assert!(divergence.stderr.contains("config_migration_conflict"));
+    let (exit_code, stdout, stderr) = agent_list_output(&decode_hex(&case.config_hex), go);
+    assert_eq!(exit_code, divergence.exit_code, "{stderr:?}");
+    assert_eq!(stderr, divergence.stderr, "our bytes are pinned exactly");
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert_ne!(
+        stderr, go.stderr,
+        "the frozen Go text must stay Go's, not be re-frozen as ours"
     );
 }
 

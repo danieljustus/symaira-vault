@@ -51,6 +51,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of finding no leaves. The rule lives once, in
   `config_secrets::classify_node`/`opaque_nodes`/`masked_document`, so no
   consumer can keep a per-shape branch that the others do not have.
+- A `config.yaml` with **more than one YAML document** is unclassifiable as a
+  whole: `config list` now refuses it (non-zero exit, empty stdout) instead of
+  printing the later documents verbatim, the automatic migration rule and
+  `config migrate-secrets` refuse it with `config_migration_conflict` (exit 9,
+  nothing written) instead of reporting `deferred`, the Git/backup classifiers
+  report it as secret-bearing, and `doctor` fails the `config.secrets` row.
+  `config get` keeps reading the first document, which is its frozen contract
+  (`get_multidoc_first`). A trailing `---` counts as a second (empty) document.
+- A mapping **name the dotted-path grammar cannot address** — a literal dot
+  (`"a.api_key"`, `"mcp.retry.token"`), a backslash, a bracket or an empty
+  name — is opaque under the same allow-list. Masking and the migration used to
+  rewrite the *nested* `a.api_key` and leave the literal plaintext (and its
+  canary) in place, while the migration verified the nested reference; now the
+  enclosing mapping is masked whole, `config get` gates it and the migration
+  refuses. `config list` also verifies its own output (every secret-bearing leaf
+  of the masked bytes must be `***`) and migration verification refuses a
+  rewritten document that still holds a plaintext candidate. A quoted numeric
+  name (`counters: {"0": 42}`) stays an ordinary name.
+- `symvault doctor` no longer reports `config.secrets: none` for a document the
+  classifier cannot read: a classifier error is a FAIL row
+  (`unclassifiable config: <reason>`, exit 1) with a remediation hint, in text
+  and `--json`, instead of the `Clear` state that `unwrap_or_default` produced.
+- The MCP **Perplexity** path reads `mcp.perplexity` only through that same
+  allow-list: a document outside it (an opaque node, a literal dotted name, a
+  second document) refuses the call with `config_unclassifiable` — no approval
+  prompt for a send that cannot run, no config-derived key or host, no request,
+  no `released` row. The verified-snapshot binding of the credential and the
+  host is unchanged.
 - A **typed mapping key** is part of that rule: `counters: {0: 42}` is opaque
   (the whole `counters` node is masked/gated), while the quoted
   `counters: {"0": 42}` is an ordinary name. `config get counters.0` therefore

@@ -96,6 +96,15 @@ impl Fixture {
     /// [`base_command`] against an arbitrary `--vault` (used for a path that is
     /// not a vault directory at all).
     fn base_command_for(&self, vault: &Path, passphrase: bool) -> Command {
+        let mut command = self.bare_command(passphrase);
+        command.arg("--vault").arg(vault);
+        command
+    }
+
+    /// A command with no `--vault`: `--file` names the document, so no vault is
+    /// resolved and the automatic migration cannot run — the shape of the frozen
+    /// `get_multidoc_*` contract.
+    fn bare_command(&self, passphrase: bool) -> Command {
         let mut command = Command::new(BIN);
         command
             .env_clear()
@@ -115,8 +124,6 @@ impl Fixture {
             .env("CI", "1")
             .env("SYMVAULT_TEST_KEYRING", "memory")
             .env("SYMVAULT_NO_ENV_WARNING", "1")
-            .arg("--vault")
-            .arg(vault)
             .current_dir(&*self.root);
         if passphrase {
             command
@@ -128,6 +135,14 @@ impl Fixture {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().expect("run symvault")
+    }
+
+    /// A command that resolves no vault at all (`--file` only).
+    fn run_bare(&self, args: &[&str]) -> Output {
+        self.bare_command(false)
+            .args(args)
+            .output()
+            .expect("run bare symvault")
     }
 
     /// A command that cannot unlock: the migration must defer and the command
@@ -2193,20 +2208,59 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
     assert_eq!(reveal.status.code(), Some(0), "{}", stderr_of(&reveal));
     assert_eq!(stdout_of(&reveal), format!("{KEY_TWO}\n"));
 
-    // A multi-document file: `config get` reads the **first** document (the
-    // frozen Go contract `get_multidoc_first`), so the gate classifies that
-    // document, and the later one is neither readable nor disclosed.
+    // A multi-document file is unclassifiable as a whole (S18-F9), so **in a
+    // vault** the automatic migration rule refuses the first command with
+    // `config_migration_conflict` (exit 9) before either document is read: the
+    // later document is not disclosed, and nothing is written.
     let multi = Fixture::new("f4-multidoc");
     multi.append_config(&format!(
         "mcp:\n  perplexity:\n    api_keys:\n      - {KEY_ONE}\n---\nmcp:\n  perplexity:\n    api_key: {KEY_TWO}\n"
     ));
-    let gated = multi.run_locked(&["config", "get", "mcp.perplexity.api_keys.0"]);
-    assert_eq!(gated.status.code(), Some(5), "{}", stderr_of(&gated));
-    assert!(gated.stdout.is_empty(), "{}", stdout_of(&gated));
-    let later = multi.run_locked(&["config", "get", "mcp.perplexity.api_key"]);
-    let printed = format!("{}{}", stdout_of(&later), stderr_of(&later));
+    let before = multi.config_bytes();
+    let reads: [(&str, &[&str]); 2] = [
+        (
+            "first document",
+            &["config", "get", "mcp.perplexity.api_keys.0"],
+        ),
+        (
+            "later document",
+            &["config", "get", "mcp.perplexity.api_key"],
+        ),
+    ];
+    for (label, args) in reads {
+        let out = multi.run_locked(args);
+        assert_eq!(out.status.code(), Some(9), "{label}: {}", stderr_of(&out));
+        assert!(
+            stderr_of(&out).contains("config_migration_conflict"),
+            "{label}: {}",
+            stderr_of(&out)
+        );
+        assert!(out.stdout.is_empty(), "{label}: {}", stdout_of(&out));
+        let printed = format!("{}{}", stdout_of(&out), stderr_of(&out));
+        for canary in [KEY_ONE, KEY_TWO] {
+            assert!(
+                !printed.contains(canary),
+                "{label} disclosed a value: {printed}"
+            );
+        }
+    }
+    assert_eq!(before, multi.config_bytes(), "a refused stream was written");
+
+    // The frozen contract (`get_multidoc_first`, `get_multidoc_second_missing`)
+    // is about the **file**, not the vault: `--file` resolves no vault, so the
+    // first-command rule cannot run and `config get` reads the first document
+    // exactly as Go did (ADR 0047 row 38).
+    let file = multi.root.join("multidoc.yaml");
+    fs::write(&file, "first: one\n---\nsecond: two\n").expect("write multidoc file");
+    let path = file.to_str().expect("utf-8 path");
+    let first = multi.run_bare(&["config", "get", "first", "--file", path]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr_of(&first));
+    assert_eq!(stdout_of(&first), "one\n");
+    let second = multi.run_bare(&["config", "get", "second", "--file", path]);
+    assert_eq!(second.status.code(), Some(6), "{}", stderr_of(&second));
+    let printed = format!("{}{}", stdout_of(&second), stderr_of(&second));
     assert!(
-        !printed.contains(KEY_TWO),
+        !printed.contains("two"),
         "a later document was disclosed: {printed}"
     );
 }
@@ -2742,4 +2796,397 @@ fn s18_f3_g4_requires_the_plaintext_source_it_was_given() {
         }
         let _ = fs::set_permissions(fixture.vault.join(COPY), fs::Permissions::from_mode(0o600));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Review round 6 — S18-F9/F10/F11: a stream, or a name, the classifier cannot
+// address as a whole fails closed on every surface.
+// ---------------------------------------------------------------------------
+
+/// The `config.secrets` row of one `doctor --only config.secrets --json` run.
+fn config_secrets_row(fixture: &Fixture) -> (Option<i32>, serde_json::Value) {
+    let doctor = fixture.run(&[
+        "doctor",
+        "--no-network",
+        "--only",
+        "config.secrets",
+        "--json",
+    ]);
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout_of(&doctor)).unwrap_or(serde_json::Value::Null);
+    let row = report["results"]
+        .as_array()
+        .and_then(|rows| rows.first())
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    (doctor.status.code(), row)
+}
+
+/// S18-F9 (Critical): `config list` and the migration analysed only the first
+/// YAML document, so a later secret or opaque document was printed verbatim and
+/// "migrated": `masked_document` returned `Ok(None)` — "print the original
+/// bytes" — for a stream whose first document held nothing to mask.
+///
+/// A config with more than one document is unclassifiable **as a whole**:
+/// `config list` refuses it, the automatic rule and the explicit command refuse
+/// it with `config_migration_conflict` (exit 9, nothing written), and `doctor`
+/// reports a FAIL row (exit 1) that names no value.
+#[test]
+fn s18_f9_a_multi_document_config_is_refused_whole() {
+    const LATER: &str = "p-f9-later-canary-5001";
+
+    struct Case {
+        label: &'static str,
+        document: String,
+    }
+
+    let cases = [
+        // A secret in a later document after a benign first one.
+        Case {
+            label: "f9-secret-later",
+            document: format!("hosts: [one]\n---\napi_keys: [{LATER}]\n"),
+        },
+        // A later document the allow-list cannot read at all.
+        Case {
+            label: "f9-opaque-later",
+            document: format!("hosts: [one]\n---\napi_keys: !!set\n  {LATER}:\n"),
+        },
+        // An empty or comment-only first document (the `Ok(None)` fast path).
+        // A leading `---` opens the first document, so each needs its own
+        // marker pair to be a *second* document.
+        Case {
+            label: "f9-empty-first",
+            document: format!("---\n---\napi_keys: [{LATER}]\n"),
+        },
+        Case {
+            label: "f9-comment-first",
+            document: format!("---\n# nothing to mask here\n---\napi_keys: [{LATER}]\n"),
+        },
+        // A second document that carries nothing: still two documents.
+        Case {
+            label: "f9-empty-later",
+            document: "hosts: [one]\n---\n".to_owned(),
+        },
+    ];
+
+    for case in cases {
+        let fixture = Fixture::new(case.label);
+        fixture.write_config(&case.document);
+        let original = fixture.config_bytes();
+
+        // `config list` never prints a later document.
+        let listed = fixture.run_locked(&["config", "list"]);
+        let listing = format!("{}{}", stdout_of(&listed), stderr_of(&listed));
+        assert!(
+            !listing.contains(LATER),
+            "{}: config list leaked a later document: {listing}",
+            case.label
+        );
+        assert_ne!(
+            listed.status.code(),
+            Some(0),
+            "{}: config list accepted a multi-document config: {listing}",
+            case.label
+        );
+
+        // The automatic rule refuses the first command of any kind.
+        let first = fixture.run(&["list"]);
+        assert_eq!(
+            first.status.code(),
+            Some(9),
+            "{}: {}",
+            case.label,
+            stderr_of(&first)
+        );
+        assert!(
+            stderr_of(&first).contains("config_migration_conflict"),
+            "{}: {}",
+            case.label,
+            stderr_of(&first)
+        );
+        let everything = format!("{}{}", stdout_of(&first), stderr_of(&first));
+        assert!(
+            !everything.contains(LATER),
+            "{}: the refusal leaked a value: {everything}",
+            case.label
+        );
+
+        // The explicit command refuses too — not a `deferred` success.
+        let explicit = fixture.run(&["config", "migrate-secrets"]);
+        assert_eq!(
+            explicit.status.code(),
+            Some(9),
+            "{}: {}",
+            case.label,
+            stderr_of(&explicit)
+        );
+        let stderr = stderr_of(&explicit);
+        assert!(
+            stderr.contains("config_migration_conflict"),
+            "{}: {stderr}",
+            case.label
+        );
+        assert!(
+            !format!("{}{}", stdout_of(&explicit), stderr).contains(LATER),
+            "{}: the refusal leaked a value",
+            case.label
+        );
+        assert_eq!(
+            fixture.config_bytes(),
+            original,
+            "{}: the refusal rewrote config.yaml",
+            case.label
+        );
+        assert!(
+            fixture.journal().is_none(),
+            "{}: a journal was written",
+            case.label
+        );
+        assert!(
+            !fixture.copy_present(),
+            "{}: a pre-migration copy was written",
+            case.label
+        );
+        // G1 writes the journal before G2 writes any entry, so "no journal"
+        // is also "no `_config/` entry" — and the store layer refuses this
+        // document on its own (`serde_yaml_ng` rejects a multi-document
+        // stream), which is the same fail-closed answer from below.
+
+        // `doctor` explains the state: a FAIL row, exit 1, no value.
+        let (code, row) = config_secrets_row(&fixture);
+        assert_eq!(code, Some(1), "{}: doctor must fail: {row}", case.label);
+        assert_eq!(row["id"], "config.secrets", "{}", case.label);
+        assert_eq!(row["status"], "fail", "{}: {row}", case.label);
+        let message = row["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("unclassifiable config"),
+            "{}: doctor must name the classification: {message}",
+            case.label
+        );
+        assert!(
+            !row.to_string().contains(LATER),
+            "{}: the doctor row leaked a value: {row}",
+            case.label
+        );
+    }
+
+    // The frozen contract is untouched where it applies: `config get --file`
+    // reads the first document of a multi-document *file* (`get_multidoc_first`)
+    // and no other command sees the file because no vault resolves.
+    let fixture = Fixture::new("f9-frozen-get");
+    let file = fixture.root.join("multidoc.yaml");
+    fs::write(
+        &file,
+        format!("first: one\nsecond: {LATER}\n---\nfirst: two\nsecond: three\n"),
+    )
+    .expect("write the multi-document file");
+    let get = fixture
+        .command()
+        .args(["config", "get", "first", "--file"])
+        .arg(&file)
+        .output()
+        .expect("run config get --file");
+    assert_eq!(get.status.code(), Some(0), "{}", stderr_of(&get));
+    assert_eq!(stdout_of(&get), "one\n");
+}
+
+/// S18-F10 (Critical): a literal dotted mapping key (`"a.api_key": p`,
+/// `"mcp.retry.token": t`) was flattened into an unescaped path, so masking and
+/// the migration wrote a **nested** path and left the literal plaintext in
+/// place. Such a name is now opaque under the allow-list: `config list` masks
+/// the whole node or refuses, `config get` gates the enclosing path, the
+/// migration refuses with exit 9 and writes nothing, and `doctor` fails.
+#[test]
+fn s18_f10_a_literal_dotted_key_is_opaque_on_every_surface() {
+    const CANARY: &str = "p-f10-dotted-canary-5002";
+    const NESTED: &str = "p-f10-nested-canary-5003";
+
+    struct Case {
+        label: &'static str,
+        document: String,
+        /// The `config get` path that would render the literal key.
+        path: &'static str,
+    }
+
+    let cases = [
+        Case {
+            label: "f10-dotted-provider",
+            document: format!("\"mcp.perplexity\": {{api_key: {CANARY}}}\n"),
+            path: "mcp.perplexity",
+        },
+        Case {
+            label: "f10-dotted-leaf",
+            document: format!("mcp:\n  \"perplexity.api_key\": {CANARY}\n"),
+            path: "mcp",
+        },
+        Case {
+            label: "f10-dotted-secret-map",
+            document: format!("mcp:\n  \"retry.token\": {CANARY}\n"),
+            path: "mcp",
+        },
+        // The literal/nested collision: both branches collapsed to one path.
+        Case {
+            label: "f10-literal-nested-collision",
+            document: format!("\"a.b\": {{api_key: {CANARY}}}\na: {{b: {{api_key: {NESTED}}}}}\n"),
+            path: "a",
+        },
+        Case {
+            label: "f10-bracket-name",
+            document: format!("\"api[key]\": {CANARY}\n"),
+            path: "api[key]",
+        },
+        Case {
+            label: "a-m2-del-name",
+            document: format!("mcp:\n  \"a\\x7Fb\": {CANARY}\n"),
+            path: "mcp",
+        },
+        Case {
+            label: "a-m2-c1-nel-name",
+            document: format!("mcp:\n  \"a\\u0085b\": {CANARY}\n"),
+            path: "mcp",
+        },
+    ];
+
+    for case in cases {
+        let fixture = Fixture::new(case.label);
+        fixture.write_config(&case.document);
+        let original = fixture.config_bytes();
+
+        // The mask: nothing of the literal key survives, whichever form the
+        // masker chose (whole-node mask or a refusal of the whole document).
+        let listed = fixture.run_locked(&["config", "list"]);
+        let listing = format!("{}{}", stdout_of(&listed), stderr_of(&listed));
+        for canary in [CANARY, NESTED] {
+            assert!(
+                !listing.contains(canary),
+                "{}: config list leaked {canary}: {listing}",
+                case.label
+            );
+        }
+        assert!(
+            listed.status.code() != Some(0) || stdout_of(&listed).contains("***"),
+            "{}: config list printed the document unmasked: {listing}",
+            case.label
+        );
+
+        // The gate: the enclosing path needs the approval, text and JSON.
+        for json in [false, true] {
+            let mut args = vec!["config", "get", case.path];
+            if json {
+                args.push("--json");
+            }
+            let out = fixture.run_locked(&args);
+            let label = format!("{} ({})", case.label, if json { "json" } else { "text" });
+            let printed = format!("{}{}", stdout_of(&out), stderr_of(&out));
+            for canary in [CANARY, NESTED] {
+                assert!(
+                    !printed.contains(canary),
+                    "{label}: config get leaked {canary}: {printed}"
+                );
+            }
+        }
+
+        // The migration refuses the write path and writes nothing.
+        let migrated = fixture.run(&["config", "migrate-secrets"]);
+        assert_eq!(
+            migrated.status.code(),
+            Some(9),
+            "{}: {}",
+            case.label,
+            stderr_of(&migrated)
+        );
+        assert!(
+            stderr_of(&migrated).contains("config_migration_conflict"),
+            "{}: {}",
+            case.label,
+            stderr_of(&migrated)
+        );
+        assert_eq!(
+            fixture.config_bytes(),
+            original,
+            "{}: the refusal rewrote config.yaml",
+            case.label
+        );
+        assert!(
+            fixture.journal().is_none(),
+            "{}: a journal was written",
+            case.label
+        );
+
+        // `doctor` fails instead of reporting a clean config.
+        let (code, row) = config_secrets_row(&fixture);
+        assert_eq!(code, Some(1), "{}: doctor must fail: {row}", case.label);
+        assert_eq!(row["status"], "fail", "{}: {row}", case.label);
+        let text = row.to_string();
+        for canary in [CANARY, NESTED] {
+            assert!(
+                !text.contains(canary),
+                "{}: the doctor row leaked {canary}: {text}",
+                case.label
+            );
+        }
+    }
+}
+
+/// S18-F11 (Important): `inspect` turned the classifier's error into
+/// `config.secrets: none`/OK (`unwrap_or_default`), a false health result for
+/// exactly the documents every other surface refuses. A classifier error is now
+/// a FAIL with a value-free reason and doctor's non-zero exit (A9).
+#[test]
+fn s18_f11_doctor_reports_an_unclassifiable_config_as_failing() {
+    // (a) A shape outside the allow-list.
+    let opaque = Fixture::new("f11-opaque");
+    opaque.write_config("api_keys: !!set\n  p-f11-canary-5004:\n");
+    let (code, row) = config_secrets_row(&opaque);
+    assert_eq!(code, Some(1), "doctor must exit 1: {row}");
+    assert_eq!(row["status"], "fail", "{row}");
+    let message = row["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("unclassifiable config"),
+        "doctor must name the classification: {message}"
+    );
+    assert!(
+        !message.contains("p-f11-canary-5004"),
+        "the reason must be value-free: {message}"
+    );
+    assert_ne!(message, "none", "doctor must not report a clean config");
+
+    // (b) A multi-document stream.
+    let multi = Fixture::new("f11-multidoc");
+    multi.write_config("hosts: [one]\n---\napi_keys: [p-f11-canary-5005]\n");
+    let (code, row) = config_secrets_row(&multi);
+    assert_eq!(code, Some(1), "doctor must exit 1: {row}");
+    assert_eq!(row["status"], "fail", "{row}");
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unclassifiable config"),
+        "{row}"
+    );
+
+    // (c) The controls: an ordinary config is still OK — the row is
+    // `omit_when_ok`, so `none` is the absence of a row, not a FAIL — and a
+    // config with a plaintext secret is the pending WARN it was.
+    let clean = Fixture::new("f11-clean");
+    clean.append_config("hosts:\n  - host-f11.example.invalid\n");
+    let (code, row) = config_secrets_row(&clean);
+    assert_eq!(code, Some(0), "{row}");
+    assert_eq!(
+        row,
+        serde_json::Value::Null,
+        "a clean config prints no row: {row}"
+    );
+
+    let pending = Fixture::with_plaintext_secrets("f11-pending");
+    let (code, row) = config_secrets_row(&pending);
+    assert_eq!(code, Some(0), "{row}");
+    assert_eq!(row["status"], "warn", "{row}");
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("plaintext key(s) pending"),
+        "{row}"
+    );
 }

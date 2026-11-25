@@ -991,6 +991,11 @@ fn a_tagged_collection_is_a_git_exposure() {
 /// does not understand cannot be proven clean. The history scan therefore
 /// reports it as `<unanalysable>` (a deny-list hit, fail closed) instead of
 /// finding no leaves and calling it a clean config — never by value.
+///
+/// S18-F9 rides the same rule for a stream: a second document makes the file
+/// unclassifiable as a whole, so a secret (or an opaque node, or nothing at all)
+/// behind the separator is still a Git exposure and the document is never
+/// reported clean.
 #[test]
 fn an_unclassifiable_config_shape_is_a_git_exposure() {
     for (label, canary, document) in [
@@ -1018,6 +1023,34 @@ fn an_unclassifiable_config_shape_is_a_git_exposure() {
             "str on a mapping",
             "p-f8-git-str",
             "api_key: !!str {nested: p-f8-git-str}\n".to_owned(),
+        ),
+        (
+            "DEL in mapping name",
+            "p-control-git-del",
+            "extra_map:\n  \"a\\x7Fb\": p-control-git-del\n".to_owned(),
+        ),
+        (
+            "C1 NEL in mapping name",
+            "p-control-git-nel",
+            "extra_map:\n  \"a\\u0085b\": p-control-git-nel\n".to_owned(),
+        ),
+        // S18-F9: a stream with more than one document cannot be classified as
+        // a whole, so a secret in the second document is never missed (the
+        // classifier sees one document and would call the rest clean).
+        (
+            "secret in a second document",
+            "p-f9-git-later",
+            "hosts: [one.example.invalid]\n---\napi_keys: [p-f9-git-later]\n".to_owned(),
+        ),
+        (
+            "opaque second document",
+            "p-f9-git-opaque",
+            "hosts: [one.example.invalid]\n---\napi_keys: !!set\n  p-f9-git-opaque:\n".to_owned(),
+        ),
+        (
+            "empty second document",
+            "p-f9-git-empty",
+            "api_keys: [p-f9-git-empty]\n---\n".to_owned(),
         ),
     ] {
         let vault = Vault::new(&format!("opaque-{}", label.replace(' ', "-")));
