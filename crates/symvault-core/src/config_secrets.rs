@@ -378,6 +378,7 @@ fn plain_scalar_names_a_key(scalar: &yaml_edit::Scalar) -> bool {
 /// p` used to be masked at the **nested** path `a.api_key` while the literal key
 /// kept its plaintext (review S18-F10). An empty name is not a segment either —
 /// it used to disappear from the path and leave its value at the parent.
+/// Control characters (C0, DEL and C1) make the enclosing mapping opaque too.
 ///
 /// A bare number is *not* on that list: the grammar reads an index on an
 /// existing mapping as the key it spells (`counters: {"0": 42}` addresses the
@@ -386,7 +387,7 @@ fn path_segment_is_round_trippable(name: &str) -> bool {
     !name.is_empty()
         && !name
             .chars()
-            .any(|character| matches!(character, '.' | '\\' | '[') || u32::from(character) < 0x20)
+            .any(|character| matches!(character, '.' | '\\' | '[') || character.is_control())
 }
 
 /// The name a mapping key gives its value, when the allow-list understands it.
@@ -3008,6 +3009,8 @@ mod tests {
             ("backslash", "\"a\\\\b\": p-backslash\n", "p-backslash"),
             ("bracket", "\"a[b]\": p-bracket\n", "p-bracket"),
             ("empty name", "\"\": p-empty\n", "p-empty"),
+            ("DEL", "\"a\\x7Fb\": p-del\n", "p-del"),
+            ("C1 NEL", "mcp:\n  \"a\\u0085b\": p-nel\n", "p-nel"),
         ] {
             let bytes = document.as_bytes();
             assert!(

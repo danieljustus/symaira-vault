@@ -1024,6 +1024,16 @@ fn an_unclassifiable_config_shape_is_a_git_exposure() {
             "p-f8-git-str",
             "api_key: !!str {nested: p-f8-git-str}\n".to_owned(),
         ),
+        (
+            "DEL in mapping name",
+            "p-control-git-del",
+            "extra_map:\n  \"a\\x7Fb\": p-control-git-del\n".to_owned(),
+        ),
+        (
+            "C1 NEL in mapping name",
+            "p-control-git-nel",
+            "extra_map:\n  \"a\\u0085b\": p-control-git-nel\n".to_owned(),
+        ),
         // S18-F9: a stream with more than one document cannot be classified as
         // a whole, so a secret in the second document is never missed (the
         // classifier sees one document and would call the rest clean).

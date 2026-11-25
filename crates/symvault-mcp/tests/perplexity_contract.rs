@@ -1048,6 +1048,20 @@ fn s18_f12_an_unclassifiable_config_is_refused_before_any_request() {
                  \"a.b\": 1\nmcp:\n  perplexity:\n    api_key: {KEY_CANARY}\n"
             ),
         ),
+        (
+            "DEL in mapping name",
+            format!(
+                "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n\
+                 \"a\\x7Fb\": 1\nmcp:\n  perplexity:\n    api_key: {KEY_CANARY}\n"
+            ),
+        ),
+        (
+            "C1 NEL in mapping name",
+            format!(
+                "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\n\
+                 \"a\\u0085b\": 1\nmcp:\n  perplexity:\n    api_key: {KEY_CANARY}\n"
+            ),
+        ),
         // More than one document: no single classification exists.
         (
             "multi-document",

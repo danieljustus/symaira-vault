@@ -3035,6 +3035,16 @@ fn s18_f10_a_literal_dotted_key_is_opaque_on_every_surface() {
             document: format!("\"api[key]\": {CANARY}\n"),
             path: "api[key]",
         },
+        Case {
+            label: "a-m2-del-name",
+            document: format!("mcp:\n  \"a\\x7Fb\": {CANARY}\n"),
+            path: "mcp",
+        },
+        Case {
+            label: "a-m2-c1-nel-name",
+            document: format!("mcp:\n  \"a\\u0085b\": {CANARY}\n"),
+            path: "mcp",
+        },
     ];
 
     for case in cases {
