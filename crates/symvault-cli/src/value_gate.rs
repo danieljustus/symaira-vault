@@ -608,6 +608,10 @@ pub fn passphrase_env_present() -> bool {
 #[must_use]
 #[allow(dead_code)] // wired by S5 (CLI values), S7 (MCP) and S8 (`access`)
 pub fn build_gate(vault: &Path) -> ValueGate {
+    #[cfg(test)]
+    if crate::release_fault_tests::active() {
+        return assemble_gate(vault, Arc::new(crate::release_fault_tests::Grant));
+    }
     assemble_gate(vault, approver())
 }
 

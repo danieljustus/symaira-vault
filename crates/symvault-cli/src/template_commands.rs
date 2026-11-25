@@ -95,6 +95,8 @@ pub fn generate_bytes(
         )?)
     };
 
+    #[cfg(test)]
+    crate::release_fault_tests::before_read();
     let mut values = BTreeMap::new();
     for (alias, reference) in &refs {
         let value = if dry_run {

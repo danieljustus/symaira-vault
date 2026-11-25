@@ -59,10 +59,13 @@ pub fn edit(
     };
     let request = ApprovalRequest::single(GateOperation::Edit, &options.path)
         .path(&options.path)
+        .field("all fields")
         .reason("edit");
     let call = approval
         .authorize(&request)
         .map_err(|error| crate::value_gate::gate_failure(root, error))?;
+    #[cfg(test)]
+    crate::release_fault_tests::before_read();
     let entry = store
         .get(&options.path, identity)
         .map_err(|error| match error {

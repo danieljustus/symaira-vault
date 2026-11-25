@@ -121,6 +121,8 @@ mod policy_commands;
 mod process_signals;
 mod profile_commands;
 mod recipients_commands;
+#[cfg(test)]
+mod release_fault_tests;
 mod remote_commands;
 mod run_commands;
 mod search_commands;
@@ -1543,13 +1545,16 @@ fn main() -> ExitCode {
 }
 
 fn run_cli() -> ExitCode {
+    run_cli_with_args(std::env::args_os().collect())
+}
+
+fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
     // Go's `init` in internal/cli: config deprecation warnings go to stderr.
     // Installed before anything can load a config, `__complete` included.
     symvault_core::config::set_warn_hook(config::warn_sink);
     // D1: the first mutation of a vault without a Rust marker is preceded by a
     // verified backup; the store refuses to proceed without this guard.
     symvault_sync::data_safety::install();
-    let args: Vec<OsString> = std::env::args_os().collect();
     if let Some(index) = completion_protocol::request_index(&args) {
         // Go's hidden `__complete` command runs the root PersistentPreRunE too.
         if let Some(refusal) = agent_gate::complete_preflight() {
@@ -2141,6 +2146,9 @@ fn run_cli() -> ExitCode {
                     // single value (design §6.5).
                     value_gate::record_release(&root, &approval, &call)?;
                 }
+
+                #[cfg(test)]
+                crate::release_fault_tests::before_read();
                 let environment =
                     run_commands::build_secret_environment(&env, &env_file, |reference| {
                         let resolved =
@@ -4116,6 +4124,8 @@ fn run_file(
             let call = approval
                 .authorize(&request)
                 .map_err(|error| value_gate::gate_failure(&vault, error))?;
+            #[cfg(test)]
+            crate::release_fault_tests::before_read();
             // The attachment leaves as a file or into a child: the `released`
             // row is fail-closed before either happens (design §6.5).
             value_gate::record_release(&vault, &approval, &call)
@@ -4472,6 +4482,8 @@ fn run_get(
             if let Some(call) = approved.as_ref() {
                 ensure_entry_unchanged(&store, &identity, call, target_path)?;
             }
+            #[cfg(test)]
+            crate::release_fault_tests::before_read();
             let value = match vault_commands::read_target(&reader, target_path, target_field)
                 .map_err(report_get_error)?
             {
@@ -4534,6 +4546,8 @@ fn run_get(
                 // approved with a token must still hash to that token.
                 ensure_entry_unchanged(&store, &identity, call, &path)?;
             }
+            #[cfg(test)]
+            crate::release_fault_tests::before_read();
             vault_commands::read_target(&reader, &path, field.as_deref()).map_err(|error| {
                 match error {
                     // Go reports a miss through the query the caller typed, so
@@ -5560,9 +5574,14 @@ fn run_export(
                     symvault_core::gate::GateOperation::Export,
                 )
                 .reason("export");
-                value_gate::VaultApproval::new(&vault, store, identity)
+                let result = value_gate::VaultApproval::new(&vault, store, identity)
                     .authorize(&request)
-                    .map_err(|error| value_gate::gate_failure(&vault, error))
+                    .map_err(|error| value_gate::gate_failure(&vault, error));
+                #[cfg(test)]
+                if result.is_ok() {
+                    crate::release_fault_tests::before_read();
+                }
+                result
             },
             |store, identity, call| {
                 // Every entry has been read and rendered but no byte has left:

@@ -119,6 +119,8 @@ pub fn find(
 
     // One decrypt per entry, from the same snapshot: the `--url` filter and the
     // query are answered together (design §5.6, decrypt each target once).
+    #[cfg(test)]
+    crate::release_fault_tests::before_read();
     let matches = value_matches(
         |path| reader.get(path),
         &paths_in_scope,

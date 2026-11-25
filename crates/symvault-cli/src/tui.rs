@@ -468,6 +468,8 @@ impl<'a> Model<'a> {
                 return;
             }
         };
+        #[cfg(test)]
+        crate::release_fault_tests::before_read();
         match self.store.read_session(self.identity).get(&path) {
             Ok(entry) => {
                 // The entry is decrypted and still only in memory: the
@@ -689,6 +691,8 @@ impl<'a> Model<'a> {
                 return;
             }
         };
+        #[cfg(test)]
+        crate::release_fault_tests::before_read();
         let entry = match self.store.read_session(self.identity).get(&path) {
             Ok(e) => SecretEntry(e),
             Err(_) => {
@@ -1344,6 +1348,64 @@ mod tests {
             assert!(screen(&m).contains(label));
             assert_navigation_does_not_release(&m, &clipboard);
         }
+    }
+
+    fn assert_post_grant_tui_snapshot(copy: bool) {
+        use crate::release_fault_tests::{REPLACEMENT, arm};
+        for replace in [true, false] {
+            let (root, id) = fixture();
+            gate_off(root.path());
+            let store = open_store(root.path(), &id);
+            let approval = VaultApproval::new(root.path(), &store, &id);
+            let clipboard = Arc::new(TestClipboard::default());
+            let mut m = Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
+            let path = root.path().join("entries/alpha/login.age");
+            let mut changed = Entry::default();
+            changed.data.insert("password".into(), Value::String(REPLACEMENT.into()));
+            let recipient = symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&id)).unwrap();
+            let encrypted = symvault_crypto::encrypt(&serde_json::to_vec(&changed).unwrap(), &[recipient]).unwrap();
+            let original = fs::read(&path).unwrap();
+            // Runs after authorize returns, not during the sheet callback.
+            arm(move || {
+                if replace {
+                    symvault_sync::safeio::write_atomic(&path, &encrypted).unwrap();
+                } else {
+                    assert_eq!(fs::read(path).unwrap(), original);
+                }
+            });
+            if copy {
+                m.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            } else {
+                m.key(key('r'));
+            }
+            let rendered = screen(&m);
+            let writes = clipboard.values.lock().unwrap().clone();
+            let audit = fs::read_to_string(root.path().join("audit-symvault.log")).unwrap_or_default();
+            assert!(!rendered.contains(REPLACEMENT));
+            assert!(!writes.iter().any(|value| value == REPLACEMENT.as_bytes()));
+            if replace {
+                assert!(m.status.contains("entry_changed"), "{}", m.status);
+                assert!(m.values.is_none());
+                assert!(writes.is_empty());
+                assert!(!audit.contains(".released"));
+            } else if copy {
+                assert_eq!(writes.as_slice(), [b"canary-alpha/login".to_vec()]);
+                assert!(audit.contains("tui_copy.released"));
+            } else {
+                assert!(rendered.contains("canary-alpha/login"));
+                assert!(audit.contains("tui_display.released"));
+            }
+        }
+    }
+
+    #[test]
+    fn post_grant_tui_display_refuses_a_replaced_entry() {
+        assert_post_grant_tui_snapshot(false);
+    }
+
+    #[test]
+    fn post_grant_tui_copy_refuses_a_replaced_entry() {
+        assert_post_grant_tui_snapshot(true);
     }
 
     #[test]
