@@ -1475,24 +1475,23 @@ mod replay {
                 }
                 Err(error) => note(format!("step {index}: {error}")),
             }
-            if let Ok(actual) = &outcome {
-                if refused_step(&contract, actual, step) {
-                    if let (Some(before), Some(destination)) =
-                        (&destination_before, &guard_destination)
+            match (&outcome, &destination_before, &guard_destination) {
+                (Ok(actual), Some(before), Some(destination))
+                    if refused_step(&contract, actual, step) =>
+                {
+                    REFUSED_DESTINATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let after = sandbox.bytes_of(destination);
+                    if let Some(drift) =
+                        destination_drift(&guarded_bytes(before), &guarded_bytes(&after))
                     {
-                        REFUSED_DESTINATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let after = sandbox.bytes_of(destination);
-                        if let Some(drift) =
-                            destination_drift(&guarded_bytes(before), &guarded_bytes(&after))
-                        {
-                            note(format!(
-                                "step {index} {:?}: a restore that wrote nothing changed its \
+                        note(format!(
+                            "step {index} {:?}: a restore that wrote nothing changed its \
                              destination: {drift}",
-                                step.argv
-                            ));
-                        }
+                            step.argv
+                        ));
                     }
                 }
+                _ => {}
             }
             // A restored vault is a fixture too: the harness owns its policy
             // (design §8.1), so the follow-up `get`/`export` steps of a
