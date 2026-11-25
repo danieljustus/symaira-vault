@@ -56,6 +56,7 @@ mod manpage_commands;
 mod masking;
 mod mcp_commands;
 mod migrate_kdf_commands;
+mod oauth_approval;
 mod path_migration_commands;
 mod policy_commands;
 mod process_signals;
@@ -763,6 +764,29 @@ enum McpAction {
     Token {
         #[arg(value_name = "ARGS", num_args = 0..)]
         args: Vec<String>,
+    },
+    /// Approve one pending OAuth grant (design §5.12.3).
+    ///
+    /// This is the only route that can authorize an MCP client: it runs the
+    /// Symaira Vault approval prompt in this process and hands the approved
+    /// request to the running server.
+    Oauth {
+        #[command(subcommand)]
+        action: Option<OauthAction>,
+    },
+}
+
+/// `symvault mcp oauth <action>` (design §5.12.3).
+#[derive(Debug, Subcommand)]
+enum OauthAction {
+    /// Approve the flow id the consent page named.
+    Approve {
+        /// The 64-hex flow id shown on the consent page.
+        #[arg(long = "flow", value_name = "FLOW_ID")]
+        flow: String,
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+            default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool)]
+        json: bool,
     },
 }
 
@@ -5957,6 +5981,24 @@ fn run_mcp_action(
             return run_mcp_service(explicit_vault, profile, quiet, McpService::Uninstall);
         }
         Some(McpAction::Token { args }) => return deprecated_stubs::serve_token(&args),
+        Some(McpAction::Oauth { action }) => {
+            return match action {
+                Some(OauthAction::Approve { flow, json }) => {
+                    let vault = match resolve_vault(explicit_vault, profile) {
+                        Ok(vault) => vault,
+                        Err(message) => {
+                            eprintln!("Error: {message}");
+                            return std::process::ExitCode::from(9);
+                        }
+                    };
+                    crate::oauth_approval::run(&vault, &flow, json)
+                }
+                None => {
+                    eprintln!("Error: `symvault mcp oauth` needs an action: approve --flow <id>");
+                    std::process::ExitCode::from(9)
+                }
+            };
+        }
         Some(McpAction::Serve { flags }) => flags,
         None => flags,
     };

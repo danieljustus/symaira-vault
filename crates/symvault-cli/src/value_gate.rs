@@ -1168,6 +1168,14 @@ impl ManifestApproval {
         }
     }
 
+    /// The same seam over an injected gate: tests drive a scripted approver and
+    /// keep the login keychain and the system sheet out of the run.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gate(gate: ValueGate) -> Self {
+        Self { gate }
+    }
+
     /// Asks for the approval the manifest describes.
     ///
     /// # Errors

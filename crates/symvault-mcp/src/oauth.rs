@@ -170,7 +170,7 @@ pub(super) fn handle(
     ) {
         return None;
     }
-    let required_method = if path == "/mcp/oauth/authorize" {
+    let required_method = if matches!(path, "/mcp/oauth/authorize" | "/mcp/oauth/authorize/poll") {
         "GET"
     } else {
         "POST"
@@ -193,7 +193,7 @@ pub(super) fn handle(
             Some(authorize_request(state, query, now, head_only))
         }
         ("/mcp/oauth/authorize/confirm", "POST") => Some(confirm(state, content_type, body, now)),
-        ("/mcp/oauth/authorize/poll", "POST") => Some(poll(state, query, now)),
+        ("/mcp/oauth/authorize/poll", "GET" | "HEAD") => Some(poll(state, query, now)),
         ("/mcp/oauth/approval", "POST") => Some(approval(state, content_type, body, now)),
         ("/mcp/oauth/token", "POST") => Some(token(state, body, now)),
         _ => Some(OAuthResponse::Http(error(405, "invalid_request"))),

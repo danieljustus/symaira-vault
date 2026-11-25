@@ -341,6 +341,16 @@ pub fn run(
             token_ttls,
             ..symvault_mcp::http::HttpServerOptions::default()
         };
+        // `K_gate` for the persisted OAuth flow record (design §5.12.3). The
+        // item is created on first use, so the approval command in a second
+        // process reads the same key. The path is canonicalised so both spell
+        // the item identically.
+        let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let gate_item = symvault_core::session::gate_key_item(&resolved.to_string_lossy());
+        http_options.gate_key = Some(std::sync::Arc::new(
+            symvault_core::session::load_or_create_gate_key(keyring, &gate_item)
+                .map_err(|error| format!("MCP HTTP: prepare the OAuth approval key: {error}"))?,
+        ));
         if let Some(mcp) = config.mcp.as_ref() {
             http_options.read_header_timeout = mcp.read_header_timeout;
             http_options.read_timeout = mcp.read_timeout;

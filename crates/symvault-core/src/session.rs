@@ -17,6 +17,95 @@ use zeroize::{Zeroize, Zeroizing};
 pub const SESSION_ACCOUNT: &str = "session";
 pub const IDENTITY_ACCOUNT: &str = "identity";
 pub const WRAP_KEY_ACCOUNT: &str = "wrap-key";
+/// The whole-vault gate MAC key (`K_gate`, design §4.3): 32 bytes, no presence.
+///
+/// It seals the persisted OAuth flow record (§5.12.3) and the gate state
+/// (§4.3). The signing CLI reads it; a process that cannot read the item cannot
+/// produce a record or a handoff that verifies.
+pub const GATE_KEY_ACCOUNT: &str = "gate-key";
+/// Length of `K_gate` in bytes.
+pub const GATE_KEY_LEN: usize = 32;
+
+/// The keyring item that holds `K_gate` for one vault.
+///
+/// `vault` must be the canonical path string so the serving process and the
+/// approval command resolve the same item.
+#[must_use]
+pub fn gate_key_item(vault: &str) -> String {
+    format!("symvault:{vault}|{GATE_KEY_ACCOUNT}")
+}
+
+/// The test-only `K_gate` override, `SYMVAULT_TEST_GATE_KEY` as 64 hex
+/// characters (design §5.12.3 note in ADR 0049).
+///
+/// Only read while `SYMVAULT_TEST_KEYRING=memory` is set, the same switch that
+/// keeps every test off the login keychain: an integration test needs the
+/// server and the approval command to agree on one key, and separate processes
+/// cannot share an in-memory keyring.
+fn test_gate_key_override() -> Option<Vec<u8>> {
+    if std::env::var("SYMVAULT_TEST_KEYRING").as_deref() != Ok("memory") {
+        return None;
+    }
+    let value = std::env::var("SYMVAULT_TEST_GATE_KEY").ok()?;
+    let value = value.trim();
+    if value.len() != GATE_KEY_LEN * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (pairs, _) = value.as_bytes().as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|pair| {
+            let high = (pair[0] as char).to_digit(16)?;
+            let low = (pair[1] as char).to_digit(16)?;
+            Some(u8::try_from((high << 4) | low).ok()?)
+        })
+        .collect()
+}
+
+/// Reads `K_gate`, creating it on first use.
+///
+/// A malformed existing item is refused rather than silently replaced: the
+/// previous records would stop verifying and the operator must decide.
+///
+/// # Errors
+///
+/// [`SessionError::Keyring`] when the item cannot be read or written,
+/// [`SessionError::Malformed`] when it exists but is not 32 bytes.
+pub fn load_or_create_gate_key(
+    keyring: &dyn Keyring,
+    item: &str,
+) -> Result<crate::gate::GateMacKey, SessionError> {
+    // Test harness seam: one synthetic key shared by the serving process and
+    // the approval command of an integration test. Honoured only together with
+    // `SYMVAULT_TEST_KEYRING=memory`, which already forces the in-memory
+    // keyring; no release path sets either variable.
+    if let Some(bytes) = test_gate_key_override() {
+        return crate::gate::GateMacKey::new(bytes)
+            .ok_or_else(|| SessionError::Malformed("the approval key is empty".to_owned()));
+    }
+    match keyring.get(item) {
+        Ok(bytes) => {
+            if bytes.len() != GATE_KEY_LEN {
+                return Err(SessionError::Malformed(
+                    "the approval key is not 32 bytes".to_owned(),
+                ));
+            }
+            crate::gate::GateMacKey::new(bytes)
+                .ok_or_else(|| SessionError::Malformed("the approval key is empty".to_owned()))
+        }
+        Err(SessionError::NotFound) => {
+            let mut bytes = vec![0_u8; GATE_KEY_LEN];
+            fill(&mut bytes).map_err(|_| {
+                SessionError::Keyring("the approval key could not be generated".to_owned())
+            })?;
+            keyring.set(item, &bytes)?;
+            crate::gate::GateMacKey::new(bytes)
+                .ok_or_else(|| SessionError::Malformed("the approval key is empty".to_owned()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const GO_ZERO_NANOS: i128 = -62_135_596_800_000_000_000;
 const GO_ZERO_TEXT: &str = "0001-01-01T00:00:00Z";
