@@ -2042,7 +2042,7 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
     const CANARIES: [&str; 4] = [KEY_ONE, KEY_TWO, CREDENTIAL, ROTATION];
 
     let document = format!(
-        "mcp:\n  perplexity:\n    api_keys:\n      - {KEY_ONE}\n      - {KEY_TWO}\n    base_url: https://api.example.invalid\n  credentials:\n    - token: {CREDENTIAL}\n  rotation:\n    secret:\n      - {ROTATION}\nhosts:\n  - {HOST}\ncounters:\n  0: 42\n"
+        "mcp:\n  perplexity:\n    api_keys:\n      - {KEY_ONE}\n      - {KEY_TWO}\n    base_url: https://api.example.invalid\n  credentials:\n    - token: {CREDENTIAL}\n  rotation:\n    secret:\n      - {ROTATION}\nhosts:\n  - {HOST}\ncounters:\n  \"0\": 42\n"
     );
 
     // A locked vault defers the migration, so `config get` sees the plaintext
@@ -2114,9 +2114,10 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
         assert_eq!(stdout_of(&out), format!("{expected}\n"), "{label}");
     }
     // A numeric segment is never assumed to be a sequence index: `counters.0`
-    // addresses a numeric *mapping* key, so it is not secret-bearing by position
-    // (the classifier's answer is pinned by the `config_secrets` unit test
-    // `path_disclosure_follows_the_leaf_not_the_final_segment`).
+    // addresses the *quoted* mapping key `"0"`, so it is not secret-bearing by
+    // position (the classifier's answer is pinned by the `config_secrets` unit
+    // test `path_disclosure_follows_the_leaf_not_the_final_segment`). A typed
+    // key (`0: 42`) is outside the allow-list and therefore opaque.
     let numeric = fixture.run_locked(&["config", "get", "counters.0"]);
     assert!(
         !stderr_of(&numeric).contains("needs approval at this Mac"),
@@ -2384,6 +2385,246 @@ fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
     let listed = open.run_locked(&["config", "list"]);
     assert_eq!(listed.status.code(), Some(0), "{}", stderr_of(&listed));
     assert!(!stdout_of(&listed).contains(FLOW_SEQUENCE));
+}
+
+/// S18-F6/F7/F8: the classifier is an allow-list, so a shape it does not
+/// positively understand is opaque. Opaque means fail-closed on every surface:
+/// `config get` masks it (text and JSON, whatever the enclosing name is
+/// called), `config list` masks the whole node, and the migration refuses
+/// (`config_migration_conflict`, nothing written) instead of reporting that it
+/// found nothing to do.
+#[test]
+fn s18_f6_f7_f8_unclassifiable_shapes_are_opaque_on_every_surface() {
+    const HOST: &str = "opaque-control.example.invalid";
+
+    struct Case {
+        label: &'static str,
+        document: String,
+        /// The path `config get` must gate.
+        path: &'static str,
+        canary: &'static str,
+    }
+
+    let cases = [
+        // S18-F6: mapping keys that are not plain or quoted string scalars.
+        Case {
+            label: "f6-complex-key-block",
+            document: "mcp:\n  ? [provider, primary]\n  : {token: p-f6-complex-block}\n".to_owned(),
+            path: "mcp",
+            canary: "p-f6-complex-block",
+        },
+        Case {
+            label: "f6-complex-key-flow",
+            document: "mcp: {? [provider, primary]: {token: p-f6-complex-flow}}\n".to_owned(),
+            path: "mcp",
+            canary: "p-f6-complex-flow",
+        },
+        Case {
+            label: "f6-tagged-key",
+            document: "mcp:\n  !custom token: p-f6-tagged-key\n".to_owned(),
+            path: "mcp",
+            canary: "p-f6-tagged-key",
+        },
+        Case {
+            label: "f6-typed-key",
+            document: "mcp:\n  !!int 1: p-f6-typed-key\n".to_owned(),
+            path: "mcp",
+            canary: "p-f6-typed-key",
+        },
+        Case {
+            label: "f6-alias-key",
+            document: "anchor: &k shared\nmcp:\n  ? *k\n  : p-f6-alias-key\n".to_owned(),
+            path: "mcp",
+            canary: "p-f6-alias-key",
+        },
+        // S18-F7: the standard collections that carry data in keys.
+        Case {
+            label: "f7-set",
+            document: "api_keys: !!set\n  p-f7-set:\n".to_owned(),
+            path: "api_keys",
+            canary: "p-f7-set",
+        },
+        Case {
+            label: "f7-set-nested",
+            document: "mcp:\n  tokens: !!set\n    p-f7-set-nested:\n".to_owned(),
+            path: "mcp",
+            canary: "p-f7-set-nested",
+        },
+        Case {
+            label: "f7-pairs",
+            document: "api_keys: !!pairs\n  - p-f7-pairs: null\n".to_owned(),
+            path: "api_keys",
+            canary: "p-f7-pairs",
+        },
+        Case {
+            label: "f7-omap",
+            document: "api_keys: !!omap\n  - p-f7-omap: null\n".to_owned(),
+            path: "api_keys",
+            canary: "p-f7-omap",
+        },
+        Case {
+            label: "f7-binary",
+            document: "api_keys: !!binary cC1mNy1iaW5hcnk=\n".to_owned(),
+            path: "api_keys",
+            canary: "cC1mNy1iaW5hcnk=",
+        },
+        // S18-F8: a standard tag that does not match its node.
+        Case {
+            label: "f8-str-on-flow-mapping",
+            document: "api_key: !!str {nested: p-f8-str-flow}\n".to_owned(),
+            path: "api_key",
+            canary: "p-f8-str-flow",
+        },
+        Case {
+            label: "f8-str-on-block-mapping",
+            document: "api_key: !!str\n  nested: p-f8-str-block\n".to_owned(),
+            path: "api_key",
+            canary: "p-f8-str-block",
+        },
+        Case {
+            label: "f8-seq-on-mapping",
+            document: "api_key: !!seq {nested: p-f8-seq-mapping}\n".to_owned(),
+            path: "api_key",
+            canary: "p-f8-seq-mapping",
+        },
+        Case {
+            label: "f8-map-on-sequence",
+            document: "api_key: !!map [p-f8-map-sequence]\n".to_owned(),
+            path: "api_key",
+            canary: "p-f8-map-sequence",
+        },
+        // A merge key is not resolved by this traversal, so it is opaque.
+        Case {
+            label: "f6-merge-key",
+            document: "mcp:\n  <<: {token: p-f6-merge}\n".to_owned(),
+            path: "mcp",
+            canary: "p-f6-merge",
+        },
+        // The same construct under a name no classifier calls secret.
+        Case {
+            label: "f7-set-under-non-secret-name",
+            document: "hosts_names: !!set\n  p-f7-non-secret:\n".to_owned(),
+            path: "hosts_names",
+            canary: "p-f7-non-secret",
+        },
+    ];
+
+    for case in cases {
+        let fixture = Fixture::new(case.label);
+        fixture.append_config(&case.document);
+        fixture.append_config(&format!("hosts:\n  - {HOST}\n"));
+        let original = fixture.config_bytes();
+
+        // The mask: the whole opaque node, and nothing of its subtree.
+        let listed = fixture.run_locked(&["config", "list"]);
+        assert_eq!(
+            listed.status.code(),
+            Some(0),
+            "{}: {}",
+            case.label,
+            stderr_of(&listed)
+        );
+        let mask = stdout_of(&listed);
+        assert!(
+            mask.contains("***"),
+            "{}: config list masked nothing: {mask}",
+            case.label
+        );
+        assert!(
+            !mask.contains(case.canary),
+            "{}: config list leaked {}: {mask}",
+            case.label,
+            case.canary
+        );
+
+        // The gate: text and JSON both refuse without printing.
+        for json in [false, true] {
+            let mut args = vec!["config", "get", case.path];
+            if json {
+                args.push("--json");
+            }
+            let out = fixture.run_locked(&args);
+            let label = format!("{} ({})", case.label, if json { "json" } else { "text" });
+            assert_eq!(out.status.code(), Some(5), "{label}: {}", stderr_of(&out));
+            assert!(out.stdout.is_empty(), "{label}: {}", stdout_of(&out));
+            assert!(
+                stderr_of(&out).contains("needs approval at this Mac"),
+                "{label}: {}",
+                stderr_of(&out)
+            );
+            let everything = format!("{}{}", stdout_of(&out), stderr_of(&out));
+            assert!(
+                !everything.contains(case.canary),
+                "{label} leaked {}: {everything}",
+                case.canary
+            );
+        }
+
+        // A non-secret key beside it stays readable: the gate is the shape, not
+        // the whole document.
+        let control = fixture.run_locked(&["config", "get", "hosts.0"]);
+        assert_eq!(
+            control.status.code(),
+            Some(0),
+            "{}: {}",
+            case.label,
+            stderr_of(&control)
+        );
+        assert_eq!(stdout_of(&control), format!("{HOST}\n"), "{}", case.label);
+
+        // The migration refuses the write path: no journal, no rewrite, no
+        // value in the report.
+        let migrated = fixture.run(&["config", "migrate-secrets"]);
+        assert_eq!(
+            migrated.status.code(),
+            Some(9),
+            "{}: {}",
+            case.label,
+            stderr_of(&migrated)
+        );
+        let stderr = stderr_of(&migrated);
+        assert!(
+            stderr.contains("config_migration_conflict"),
+            "{}: {stderr}",
+            case.label
+        );
+        assert!(
+            stderr.contains("does not understand"),
+            "{}: {stderr}",
+            case.label
+        );
+        assert!(
+            !format!("{}{}", stdout_of(&migrated), stderr).contains(case.canary),
+            "{}: the refusal leaked {}",
+            case.label,
+            case.canary
+        );
+        assert!(
+            fixture.journal().is_none(),
+            "{}: a journal was written",
+            case.label
+        );
+        assert_eq!(
+            fixture.config_bytes(),
+            original,
+            "{}: the refusal rewrote config.yaml",
+            case.label
+        );
+    }
+
+    // The approved path prints the subtree: the gate above is a gate, not a
+    // parse failure. (`hosts_names` is a name no classifier calls secret and a
+    // key the typed config ignores, so only the classification can hold it.)
+    let open = Fixture::new("f678-approved");
+    open.append_config("hosts_names: !!set\n  p-f6-approved:\n");
+    open.gate_off();
+    let printed = open.run_locked(&["config", "get", "hosts_names"]);
+    assert_eq!(printed.status.code(), Some(0), "{}", stderr_of(&printed));
+    assert!(
+        stdout_of(&printed).contains("p-f6-approved"),
+        "{}",
+        stdout_of(&printed)
+    );
 }
 
 // ---------------------------------------------------------------------------

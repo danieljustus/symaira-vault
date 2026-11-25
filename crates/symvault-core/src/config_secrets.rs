@@ -292,6 +292,329 @@ fn untag(mut value: &serde_yaml_ng::Value) -> &serde_yaml_ng::Value {
     value
 }
 
+/// What the config classifier can prove about one YAML node.
+///
+/// The secret classifier is an **allow-list**, not a list of rejected shapes
+/// (review S18-F6/F7/F8). It understands exactly:
+///
+/// - mappings whose keys are plain or quoted string scalars (untagged or
+///   `!!str`), with no unresolved merge key `<<`;
+/// - sequences;
+/// - scalars;
+/// - the core tags that agree with the node they wrap: `!!str`, `!!int`,
+///   `!!float`, `!!bool` and `!!null` on a scalar, `!!seq` on a sequence and
+///   `!!map` on a mapping;
+/// - anchors and aliases;
+/// - an application tag (`!custom`) that wraps exactly one scalar, sequence or
+///   mapping, which is the shape-neutral unwrap S18-F5 verified.
+///
+/// Everything else is [`NodeShape::Opaque`]: a complex, tagged, non-string or
+/// alias mapping key, the key-carrying standard collections `!!set`, `!!pairs`
+/// and `!!omap`, `!!binary` and every other tag outside the allow-list, a
+/// standard tag that does not match its node kind, an unresolved merge key, and
+/// any entry the parser hands over in a form the traversal cannot read.
+///
+/// An opaque node is **fail-closed** on every surface: `config get` treats it
+/// (and its subtree, and every ancestor that would render it) as secret, so it
+/// needs `--reveal` and an approval; `config list` masks the whole node;
+/// the migration refuses to act and the Git/backup classifiers report the
+/// document as secret-bearing. A construct nobody classified is never printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeShape {
+    /// The allow-list understands the node's own shape.
+    Understood,
+    /// The node is a construct the classifier does not understand.
+    Opaque,
+}
+
+/// Whether a plain scalar names a mapping key (`true`) or is a typed value.
+///
+/// Only a plain or quoted scalar can be a name. A plain `null`, boolean or
+/// number is not: `serde_yaml_ng` types it, and a typed key was exactly the
+/// silent skip of S18-F6 (`api_keys: {7: p-canary}` produced no leaf). The
+/// test errs towards "typed" — a plain scalar that merely starts like a number
+/// (`-x`, `.hidden`) is treated as opaque too, which fails closed.
+fn plain_scalar_names_a_key(scalar: &yaml_edit::Scalar) -> bool {
+    if scalar.is_quoted() || scalar.is_block() {
+        return true;
+    }
+    if scalar.is_null()
+        || scalar.as_bool().is_some()
+        || scalar.as_i64().is_some()
+        || scalar.as_f64().is_some()
+    {
+        return false;
+    }
+    let text = scalar.as_string();
+    // A plain key that carries a YAML indicator where no plain scalar may hold
+    // one is not a name this traversal may use. `yaml_edit` reads
+    // `*k: p-canary` as one plain key, while `serde_yaml_ng` reads the alias
+    // `*k` as the key `shared` and its value `p-canary`: two different trees for
+    // one entry, so the mapping is opaque instead of classified from one of
+    // them.
+    if text.contains(['*', '&', '[', ']', '{', '}', ',', '|', '>', '%', '@', '`'])
+        || text.contains(": ")
+        || text.ends_with(':')
+    {
+        return false;
+    }
+    !matches!(
+        text.chars().next(),
+        Some(character) if character.is_ascii_digit() || matches!(character, '+' | '-' | '.' | '~')
+    )
+}
+
+/// The name a mapping key gives its value, when the allow-list understands it.
+fn key_name(key: &yaml_edit::YamlNode) -> Option<String> {
+    use yaml_edit::YamlNode;
+    match key {
+        YamlNode::Scalar(scalar) => plain_scalar_names_a_key(scalar).then(|| scalar.as_string()),
+        // A tagged key is a name only when the tag says it is a string and the
+        // node under it is that string (`!!str 1` is the name `1`; `!!int 1`
+        // and `!custom k` are not names this traversal may use).
+        YamlNode::TaggedNode(tagged) => {
+            if tagged.resolved_tag().as_deref() != Some("!!str") {
+                return None;
+            }
+            tagged.value().map(|scalar| scalar.as_string())
+        }
+        _ => None,
+    }
+}
+
+/// Whether a key is the merge key `<<` this traversal does not resolve.
+///
+/// The quoted `"<<"` is an ordinary name; only the plain merge key is opaque,
+/// because its value's keys are the *parent's* keys and the classifier cannot
+/// name or rewrite them.
+fn is_merge_key(key: &yaml_edit::YamlNode) -> bool {
+    matches!(
+        key,
+        yaml_edit::YamlNode::Scalar(scalar)
+            if !scalar.is_quoted() && !scalar.is_block() && scalar.as_string() == "<<"
+    )
+}
+
+/// Whether the classifier understands the shape of one node.
+///
+/// This is the shared allow-list: the whole-document classifier
+/// ([`opaque_nodes`]), the read side ([`path_discloses_secret`]) and the masker
+/// ([`masked_document`]) ask the same question. The check is about the node's
+/// own tag and kind only; a mapping's keys and every child are checked by the
+/// traversal itself.
+#[must_use]
+pub fn classify_node(node: &yaml_edit::YamlNode) -> NodeShape {
+    use yaml_edit::YamlNode;
+    match node {
+        YamlNode::Scalar(_) | YamlNode::Sequence(_) | YamlNode::Mapping(_) => NodeShape::Understood,
+        // An alias is the anchored value it names. An alias whose name runs
+        // into the mapping colon (`*k: v`) is not that: `yaml_edit` reads the
+        // value as the alias `*k:` and drops the rest as trivia, while
+        // `serde_yaml_ng` reads the alias `*k` as a key and `v` as its value.
+        // Two trees for one entry is not a shape this classifier may use.
+        YamlNode::Alias(alias) => {
+            if alias.name().ends_with(':') {
+                NodeShape::Opaque
+            } else {
+                NodeShape::Understood
+            }
+        }
+        YamlNode::TaggedNode(tagged) => {
+            let Some(tag) = tagged.resolved_tag() else {
+                return NodeShape::Opaque;
+            };
+            let scalar = tagged.value().is_some();
+            let sequence = tagged.as_sequence().is_some();
+            let mapping = tagged.as_mapping().is_some();
+            if !tag.starts_with("!!") {
+                // An application tag is shape-neutral only over exactly one
+                // node the traversal can read; a tag on an alias is opaque.
+                return if scalar || sequence || mapping {
+                    NodeShape::Understood
+                } else {
+                    NodeShape::Opaque
+                };
+            }
+            match tag.as_str() {
+                "!!str" | "!!int" | "!!float" | "!!bool" | "!!null" => {
+                    if scalar {
+                        NodeShape::Understood
+                    } else {
+                        NodeShape::Opaque
+                    }
+                }
+                "!!seq" => {
+                    if sequence {
+                        NodeShape::Understood
+                    } else {
+                        NodeShape::Opaque
+                    }
+                }
+                "!!map" => {
+                    if mapping {
+                        NodeShape::Understood
+                    } else {
+                        NodeShape::Opaque
+                    }
+                }
+                // `!!set`/`!!pairs`/`!!omap` carry data in keys, `!!binary` is
+                // not a string this classifier may move, and every other
+                // standard tag is not part of the allow-list.
+                _ => NodeShape::Opaque,
+            }
+        }
+    }
+}
+
+/// Every node of the first document the allow-list does not understand.
+///
+/// The result holds the dotted path of each **outermost** opaque node, in
+/// document order, sorted and deduplicated. The empty path names the document
+/// root itself (for example a root mapping with a complex key), which cannot be
+/// masked in place and therefore refuses a masked view.
+///
+/// The traversal is iterative and shares [`classify_node`] with the read side,
+/// so a shape cannot be opaque for one consumer and transparent for another. It
+/// does not descend into an opaque node: the whole subtree is unclassified by
+/// definition. It does not expand aliases either — the anchored node is visited
+/// where it is defined, exactly the tree `serde_yaml_ng` reads.
+///
+/// # Errors
+///
+/// A document that is not UTF-8 or that `yaml_edit` cannot parse.
+pub fn opaque_nodes(bytes: &[u8]) -> Result<Vec<String>, String> {
+    use yaml_edit::YamlNode;
+
+    /// One visited node: the node, the index of its parent, and the segment
+    /// that names it under that parent. The chain materialises a path only when
+    /// an opaque node is found, so a deeply nested document costs one entry per
+    /// node rather than one path string per node.
+    struct Frame {
+        node: YamlNode,
+        parent: Option<usize>,
+        segment: String,
+    }
+
+    /// The children of a node the allow-list understands, or `None` when the
+    /// node — or an entry the parser cannot wrap — is opaque.
+    fn expand(node: &YamlNode) -> Option<Vec<(YamlNode, String)>> {
+        let mut current = node.clone();
+        loop {
+            if classify_node(&current) == NodeShape::Opaque {
+                return None;
+            }
+            match current {
+                YamlNode::Scalar(_) | YamlNode::Alias(_) => return Some(Vec::new()),
+                YamlNode::Sequence(sequence) => {
+                    let items: Vec<YamlNode> = sequence.values().collect();
+                    // `values()` silently skips an item it cannot wrap; a count
+                    // mismatch is an entry nobody can classify.
+                    if items.len() != sequence.len() {
+                        return None;
+                    }
+                    return Some(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, item)| (item, index.to_string()))
+                            .collect(),
+                    );
+                }
+                YamlNode::Mapping(mapping) => {
+                    let mut children = Vec::new();
+                    for entry in mapping.entries() {
+                        let (Some(key), Some(value)) = (entry.key_node(), entry.value_node())
+                        else {
+                            return None;
+                        };
+                        if is_merge_key(&key) {
+                            return None;
+                        }
+                        let name = key_name(&key)?;
+                        children.push((value, name));
+                    }
+                    return Some(children);
+                }
+                YamlNode::TaggedNode(tagged) => {
+                    if tagged.value().is_some() {
+                        return Some(Vec::new());
+                    }
+                    if let Some(sequence) = tagged.as_sequence() {
+                        current = YamlNode::Sequence(sequence);
+                        continue;
+                    }
+                    if let Some(mapping) = tagged.as_mapping() {
+                        current = YamlNode::Mapping(mapping);
+                        continue;
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn path_of(frames: &[Frame], index: usize) -> String {
+        let mut segments = Vec::new();
+        let mut current = Some(index);
+        while let Some(index) = current {
+            let frame = &frames[index];
+            if !frame.segment.is_empty() {
+                segments.push(frame.segment.as_str());
+            }
+            current = frame.parent;
+        }
+        segments.reverse();
+        segments.join(".")
+    }
+
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(source)
+        .map_err(|error| format!("the document does not parse: {error}"))?;
+    let Some(document) = file.documents().next() else {
+        return Ok(Vec::new());
+    };
+    let root = if let Some(mapping) = document.as_mapping() {
+        YamlNode::Mapping(mapping)
+    } else if let Some(sequence) = document.as_sequence() {
+        YamlNode::Sequence(sequence)
+    } else if let Some(scalar) = document.as_scalar() {
+        YamlNode::Scalar(scalar)
+    } else if let Some(tagged) = document.as_tagged() {
+        YamlNode::TaggedNode(tagged)
+    } else {
+        return Ok(Vec::new());
+    };
+    // The document root is visited as a node so a root mapping with a complex
+    // key is named by the empty path instead of being skipped.
+    let mut frames: Vec<Frame> = vec![Frame {
+        node: root,
+        parent: None,
+        segment: String::new(),
+    }];
+    let mut pending: Vec<usize> = vec![0];
+    let mut out = Vec::new();
+    while let Some(index) = pending.pop() {
+        let node = frames[index].node.clone();
+        match expand(&node) {
+            None => out.push(path_of(&frames, index)),
+            Some(children) => {
+                for (child, segment) in children {
+                    frames.push(Frame {
+                        node: child,
+                        parent: Some(index),
+                        segment,
+                    });
+                    pending.push(frames.len() - 1);
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// Every secret-bearing leaf of a config document, in document order.
 ///
 /// One traversal for every consumer (review S18-C3): the migration's candidate
@@ -315,8 +638,11 @@ fn untag(mut value: &serde_yaml_ng::Value) -> &serde_yaml_ng::Value {
 ///
 /// # Errors
 ///
-/// A document that is not UTF-8 or does not parse yields the cause; the caller
-/// refuses rather than acting on a document it cannot read completely.
+/// A document that is not UTF-8, does not parse, or holds a construct outside
+/// the allow-list ([`opaque_nodes`]) yields the cause; the caller refuses
+/// rather than acting on a document it cannot read completely. A silently
+/// skipped entry — the S18-F6/F7/F8 bypasses — would be a leaf set that omits a
+/// value this traversal was asked to protect, so the refusal is the contract.
 pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
     use serde_yaml_ng::Value;
 
@@ -362,6 +688,22 @@ pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
 
     let source =
         std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    // The allow-list runs first: a construct this traversal does not positively
+    // understand is refused whole-document, never skipped entry by entry
+    // (review S18-F6/F7/F8).
+    if let Some(first) = opaque_nodes(bytes)?.first() {
+        let where_ = if first.is_empty() {
+            "the document root".to_owned()
+        } else {
+            format!("{first:?}")
+        };
+        return Err(format!(
+            "the document holds a YAML construct the secret classifier does not understand at \
+             {where_} (a complex, tagged or non-string mapping key, a merge key, \
+             !!set/!!pairs/!!omap, or a tag that does not match its node), so it cannot be \
+             classified"
+        ));
+    }
     let document: Value = serde_yaml_ng::from_str(source)
         .map_err(|error| format!("the document does not parse: {error}"))?;
     let mut out = Vec::new();
@@ -397,13 +739,84 @@ pub fn plaintext_candidates(bytes: &[u8]) -> Result<Vec<Candidate>, String> {
 ///
 /// # Errors
 ///
-/// As [`secret_leaves`].
+/// As [`secret_leaves`] — including a document outside the allow-list, which
+/// this function will not turn into a partial leaf set.
 pub fn disclosing_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(secret_leaves(bytes)?
         .into_iter()
         .filter(|leaf| leaf.kind.discloses_a_value())
         .map(|leaf| leaf.key)
         .collect())
+}
+
+/// The masked view of a config document, or `None` when there is nothing to
+/// mask.
+///
+/// One implementation for `config list` (review S18-C3/S18-F6/F7/F8): the
+/// secret-bearing leaves of the shared traversal are replaced by `***`, and an
+/// opaque node — a shape outside the allow-list ([`opaque_nodes`]) — is masked
+/// **as a whole** (`api_keys: !!set {…}` becomes `api_keys: '***'`), because
+/// its member names and values were never classified. The rest of the document
+/// is still masked from the leaves the traversal does know, so one opaque entry
+/// cannot keep an unrelated plaintext secret visible.
+///
+/// The second pass runs on the document with the opaque nodes already replaced:
+/// what is left is inside the allow-list, so [`disclosing_keys`] can name it.
+///
+/// A document whose **root** is opaque cannot be masked in place (the whole
+/// document is the construct); that is a refusal, never a raw print.
+///
+/// # Errors
+///
+/// A document that is not UTF-8, does not parse, whose root is opaque, or whose
+/// named leaves the editor cannot address.
+pub fn masked_document(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use yaml_edit::path::YamlPath;
+
+    let source =
+        std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
+    let opaque = opaque_nodes(bytes)?;
+    if opaque.iter().any(String::is_empty) {
+        return Err(
+            "the document root holds a YAML construct the secret classifier does not understand \
+             (a complex, tagged or non-string mapping key, a merge key or a tag outside the \
+             allow-list), so no masked view of it can be produced"
+                .to_owned(),
+        );
+    }
+    let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(source)
+        .map_err(|error| format!("the document cannot be edited: {error}"))?;
+    let document = file
+        .documents()
+        .next()
+        .ok_or_else(|| "the document holds no YAML document".to_owned())?;
+    for path in &opaque {
+        document
+            .try_set_path(path.as_str(), "***")
+            .map_err(|_| format!("the unclassifiable YAML node {path:?} cannot be masked"))?;
+    }
+    let intermediate = document.to_string().into_bytes();
+    let paths = disclosing_keys(&intermediate)?;
+    if paths.is_empty() {
+        return Ok((!opaque.is_empty()).then_some(intermediate));
+    }
+    let file = <yaml_edit::YamlFile as std::str::FromStr>::from_str(
+        std::str::from_utf8(&intermediate)
+            .map_err(|_| "the document is not valid UTF-8".to_owned())?,
+    )
+    .map_err(|error| format!("the document cannot be edited: {error}"))?;
+    let document = file
+        .documents()
+        .next()
+        .ok_or_else(|| "the document holds no YAML document".to_owned())?;
+    for path in paths {
+        // A path the editor cannot address is a refusal, not a visible value:
+        // the mask is the whole point of the listing.
+        document
+            .try_set_path(path.as_str(), "***")
+            .map_err(|_| format!("the secret-bearing key {path:?} cannot be masked"))?;
+    }
+    Ok(Some(document.to_string().into_bytes()))
 }
 
 /// Whether one requested dotted path reads a secret-bearing value.
@@ -416,9 +829,11 @@ pub fn disclosing_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// `credentials.1.token`, `rotation.secret.0`) discloses a value, and so does a
 /// path that selects a whole secret-bearing subtree (`api_keys`, `mcp`).
 ///
-/// A non-secret plural element (`hosts.0`) and a numeric *mapping* key
-/// (`counters.0: 42`) disclose nothing: only the leaf names the one classifier
-/// marks secret, and a numeric segment is never assumed to be a sequence index.
+/// A non-secret plural element (`hosts.0`) and a *quoted* numeric mapping key
+/// (`counters: {"0": 42}`) disclose nothing: only the leaf names the one
+/// classifier marks secret, and a numeric segment is never assumed to be a
+/// sequence index. A typed key (`counters: {0: 42}`) is outside the allow-list
+/// and therefore opaque ([`opaque_nodes`]), not silently skipped.
 /// A reference is not a value, so a path whose only leaves are references or
 /// blanks is not gated (the caller prints the reference structurally).
 ///
@@ -427,10 +842,25 @@ pub fn disclosing_keys(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// As [`secret_leaves`]: a document that cannot be analysed is a refusal, never
 /// an unclassified value.
 pub fn path_discloses_secret(bytes: &[u8], key: &str) -> Result<bool, String> {
-    Ok(disclosing_paths(bytes)?.iter().any(|leaf| {
+    let inside = |leaf: &str| {
         leaf == key
             || leaf
                 .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with('.'))
+    };
+    if disclosing_paths(bytes)?.iter().any(|leaf| inside(leaf)) {
+        return Ok(true);
+    }
+    // An opaque node is a subtree nobody classified, so its value is secret
+    // whatever the enclosing name is called (review S18-F6/F7/F8): the read is
+    // gated when the requested path is the node, contains it, or sits inside
+    // it. The empty path is a document whose root is opaque, which gates every
+    // readable path.
+    Ok(opaque_nodes(bytes)?.iter().any(|node| {
+        node.is_empty()
+            || inside(node)
+            || key
+                .strip_prefix(node.as_str())
                 .is_some_and(|rest| rest.starts_with('.'))
     }))
 }
@@ -1808,7 +2238,7 @@ mod tests {
     /// leaf — and a subtree whose only leaves are references — stays printable.
     #[test]
     fn path_disclosure_follows_the_leaf_not_the_final_segment() {
-        let document = b"mcp:\n  perplexity:\n    api_keys:\n      - k-one\n      - k-two\n    base_url: https://api.example.invalid\n  credentials:\n    - token: t-one\n  rotation:\n    secret:\n      - s-one\nhosts:\n  - host-one\ncounters:\n  0: 42\n";
+        let document = b"mcp:\n  perplexity:\n    api_keys:\n      - k-one\n      - k-two\n    base_url: https://api.example.invalid\n  credentials:\n    - token: t-one\n  rotation:\n    secret:\n      - s-one\nhosts:\n  - host-one\ncounters:\n  \"0\": 42\n";
         for secret in [
             "mcp.perplexity.api_keys.0",
             "mcp.perplexity.api_keys.1",
@@ -1851,7 +2281,7 @@ mod tests {
     #[test]
     fn the_read_side_traversal_agrees_with_secret_leaves() {
         for document in [
-            b"mcp:\n  perplexity:\n    api_keys:\n      - k-one\n      - k-two\n    base_url: https://api.example.invalid\n  credentials:\n    - token: t-one\n  rotation:\n    secret:\n      - s-one\nhosts:\n  - host-one\ncounters:\n  0: 42\n".as_slice(),
+            b"mcp:\n  perplexity:\n    api_keys:\n      - k-one\n      - k-two\n    base_url: https://api.example.invalid\n  credentials:\n    - token: t-one\n  rotation:\n    secret:\n      - s-one\nhosts:\n  - host-one\ncounters:\n  \"0\": 42\n".as_slice(),
             b"token: t\nsecret: null\nwebhooks:\n  - ''\n  - symvault://_config/x#credential\nproviders:\n  - api_key: k\n    name: n\n  - api_key: symvault://_config/y#credential\n".as_slice(),
             b"a:\n  b:\n    c:\n      password: p\nnumbers:\n  tokens:\n    - 42\n".as_slice(),
             // S18-F5: a tagged flow sequence, and a tagged scalar beside it.
@@ -1878,6 +2308,97 @@ mod tests {
                 expected,
                 "{}",
                 String::from_utf8_lossy(document)
+            );
+        }
+    }
+
+    /// S18-F6/F7/F8: the two traversals must agree about a shape neither can
+    /// read. The read side (`disclosing_paths`, used by `config get`) gates the
+    /// opaque node and every path that would render it, while the whole-file
+    /// side (`secret_leaves`, used by the migration and the Git scans) refuses
+    /// the document. Neither may stay silent, and neither may name a leaf the
+    /// other cannot see.
+    #[test]
+    fn the_two_traversals_agree_that_an_opaque_shape_fails_closed() {
+        let canary = "p-canary";
+        let shapes = [
+            (
+                "complex key",
+                format!("mcp:\n  ? [a, b]\n  : {{token: {canary}}}\n"),
+                "mcp",
+            ),
+            (
+                "tagged key",
+                format!("api_keys:\n  !custom token: {canary}\n"),
+                "api_keys",
+            ),
+            (
+                "typed key",
+                format!("api_keys:\n  7: {canary}\n"),
+                "api_keys",
+            ),
+            (
+                "alias key",
+                format!("anchor: &k shared\napi_keys:\n  ? *k\n  : {canary}\n"),
+                "api_keys",
+            ),
+            ("set", format!("api_keys: !!set\n  {canary}:\n"), "api_keys"),
+            (
+                "pairs",
+                format!("api_keys: !!pairs\n  - {canary}: null\n"),
+                "api_keys",
+            ),
+            (
+                "omap",
+                format!("api_keys: !!omap\n  - {canary}: null\n"),
+                "api_keys",
+            ),
+            (
+                "binary",
+                "api_keys: !!binary cC1jYW5hcnk=\n".to_owned(),
+                "api_keys",
+            ),
+            (
+                "str on a mapping",
+                format!("api_key: !!str {{nested: {canary}}}\n"),
+                "api_key",
+            ),
+            (
+                "seq on a mapping",
+                format!("api_key: !!seq {{nested: {canary}}}\n"),
+                "api_key",
+            ),
+            (
+                "map on a sequence",
+                format!("api_key: !!map [{canary}]\n"),
+                "api_key",
+            ),
+            (
+                "merge key",
+                format!("mcp:\n  <<: {{token: {canary}}}\n"),
+                "mcp",
+            ),
+        ];
+        for (label, document, path) in shapes {
+            let bytes = document.as_bytes();
+            assert_eq!(
+                opaque_nodes(bytes).expect("parses"),
+                vec![path.to_owned()],
+                "{label}"
+            );
+            assert!(
+                secret_leaves(bytes).is_err(),
+                "{label}: the whole-file side refuses"
+            );
+            assert!(
+                path_discloses_secret(bytes, path).expect("classifies"),
+                "{label}: the read side gates {path}"
+            );
+            // A path inside the opaque subtree is gated too: `config get` would
+            // render it from the same unclassified node.
+            assert!(
+                path_discloses_secret(bytes, &format!("{path}.nested")).expect("classifies"),
+                "{label}: a path inside the opaque subtree is gated"
             );
         }
     }
@@ -1955,6 +2476,240 @@ mod tests {
                 .expect("parses")
                 .is_empty()
         );
+    }
+
+    /// S18-F6/F7/F8: the classifier is an **allow-list**. A construct it does
+    /// not positively understand is opaque, and an opaque node is fail-closed on
+    /// every consumer: the read side gates it (whatever the enclosing name is
+    /// called), the masker replaces the whole node, and the migration and Git
+    /// classifiers refuse the document instead of producing a partial leaf set.
+    #[test]
+    fn shapes_outside_the_allow_list_are_opaque_everywhere() {
+        /// What the allow-list must say about one document.
+        #[derive(Clone, Copy)]
+        enum Expect {
+            /// The node at this path is outside the allow-list.
+            Opaque(&'static str),
+            /// The document root itself is outside the allow-list.
+            OpaqueRoot,
+            /// The document is understood, and this leaf is secret-bearing.
+            Secret(&'static str),
+            /// The document is understood and discloses nothing.
+            Plain,
+        }
+
+        let canary = "p-canary";
+        let cases: Vec<(&str, String, Expect)> = vec![
+            (
+                "complex key under a secret name",
+                "mcp:\n  ? [provider, primary]\n  : {token: p-canary}\n".to_owned(),
+                Expect::Opaque("mcp"),
+            ),
+            (
+                "complex key under a non-secret name",
+                "hosts:\n  ? [one, two]\n  : [p-canary]\n".to_owned(),
+                Expect::Opaque("hosts"),
+            ),
+            (
+                "tagged (!!int) key under a secret name",
+                "api_keys:\n  !!int 9: p-canary\n".to_owned(),
+                Expect::Opaque("api_keys"),
+            ),
+            (
+                "tagged (!!int) key under a non-secret name",
+                "hosts:\n  !!int 9: p-canary\n".to_owned(),
+                Expect::Opaque("hosts"),
+            ),
+            (
+                "alias key under a secret name",
+                "anchor: &k shared\napi_keys:\n  ? *k\n  : p-canary\n".to_owned(),
+                Expect::Opaque("api_keys"),
+            ),
+            (
+                "alias key written as `*k: v`",
+                "anchor: &k shared\napi_keys:\n  *k: p-canary\n".to_owned(),
+                Expect::Opaque("api_keys"),
+            ),
+            (
+                "!!set under a secret name",
+                "api_keys: !!set\n  p-canary:\n".to_owned(),
+                Expect::Opaque("api_keys"),
+            ),
+            (
+                "!!set under a non-secret name",
+                "hosts: !!set\n  p-canary:\n".to_owned(),
+                Expect::Opaque("hosts"),
+            ),
+            (
+                "!!pairs under a secret name",
+                "api_keys: !!pairs\n  - p-canary: null\n".to_owned(),
+                Expect::Opaque("api_keys"),
+            ),
+            (
+                "!!omap under a secret name",
+                "api_keys: !!omap\n  - p-canary: null\n".to_owned(),
+                Expect::Opaque("api_keys"),
+            ),
+            (
+                "!!binary under a secret name",
+                "api_keys: !!binary cC1jYW5hcnk=\n".to_owned(),
+                Expect::Opaque("api_keys"),
+            ),
+            (
+                "!!str on a flow mapping",
+                "api_key: !!str {nested: p-canary}\n".to_owned(),
+                Expect::Opaque("api_key"),
+            ),
+            (
+                "!!str on a block mapping",
+                "api_key: !!str\n  nested: p-canary\n".to_owned(),
+                Expect::Opaque("api_key"),
+            ),
+            (
+                "!!seq on a mapping",
+                "api_key: !!seq {nested: p-canary}\n".to_owned(),
+                Expect::Opaque("api_key"),
+            ),
+            (
+                "!!map on a sequence",
+                "api_key: !!map [p-canary]\n".to_owned(),
+                Expect::Opaque("api_key"),
+            ),
+            (
+                "merge key under a secret name",
+                "mcp:\n  <<: {token: p-canary}\n".to_owned(),
+                Expect::Opaque("mcp"),
+            ),
+            (
+                "merge key under a non-secret name",
+                "hosts:\n  <<: {name: p-canary}\n".to_owned(),
+                Expect::Opaque("hosts"),
+            ),
+            (
+                "typed (int) key under a secret name",
+                "api_keys:\n  7: p-canary\n".to_owned(),
+                Expect::Opaque("api_keys"),
+            ),
+            (
+                "typed (int) key under a non-secret name",
+                "hosts:\n  7: p-canary\n".to_owned(),
+                Expect::Opaque("hosts"),
+            ),
+            (
+                "complex key at the document root",
+                "? [one, two]\n: {token: p-canary}\n".to_owned(),
+                Expect::OpaqueRoot,
+            ),
+            // Controls: an application tag stays shape-neutral (S18-F5), a
+            // quoted numeric key is a name, and `!!str` on a scalar is the
+            // scalar it wraps.
+            (
+                "application tag on a scalar under a secret name",
+                "api_key: !customly p-canary\n".to_owned(),
+                Expect::Secret("api_key"),
+            ),
+            (
+                "application tag on a scalar under a non-secret name",
+                "hosts: !customly p-canary\n".to_owned(),
+                Expect::Plain,
+            ),
+            (
+                "quoted numeric key",
+                "counters:\n  \"7\": 42\n".to_owned(),
+                Expect::Plain,
+            ),
+            (
+                "!!str on a scalar",
+                "api_key: !!str p-canary\n".to_owned(),
+                Expect::Secret("api_key"),
+            ),
+            (
+                "!!map on a mapping",
+                "credentials: !!map {token: p-canary}\n".to_owned(),
+                Expect::Secret("credentials.token"),
+            ),
+        ];
+
+        for (label, document, expect) in cases {
+            let bytes = document.as_bytes();
+            let masked = masked_document(bytes);
+            match expect {
+                Expect::Opaque(path) => {
+                    assert_eq!(
+                        opaque_nodes(bytes).expect("parses"),
+                        vec![path.to_owned()],
+                        "{label}: {document}"
+                    );
+                    assert!(
+                        path_discloses_secret(bytes, path).expect("classifies"),
+                        "{label}: {path} must be gated"
+                    );
+                    assert!(
+                        !path_discloses_secret(bytes, "unrelated").expect("classifies"),
+                        "{label}: an unrelated path stays printable"
+                    );
+                    let masked = masked.expect("a nested opaque node is maskable");
+                    let masked =
+                        String::from_utf8(masked.expect("something is masked")).expect("UTF-8");
+                    assert!(masked.contains("***"), "{label}: nothing masked: {masked}");
+                    assert!(!masked.contains(canary), "{label}: leaked: {masked}");
+                    assert!(
+                        secret_leaves(bytes).is_err(),
+                        "{label}: the leaf set refuses an opaque node"
+                    );
+                    assert!(plaintext_candidates(bytes).is_err(), "{label}");
+                    assert!(plaintext_keys(bytes).is_err(), "{label}");
+                }
+                Expect::OpaqueRoot => {
+                    assert_eq!(
+                        opaque_nodes(bytes).expect("parses"),
+                        vec![String::new()],
+                        "{label}: the root is opaque: {document}"
+                    );
+                    assert!(
+                        path_discloses_secret(bytes, "mcp").expect("classifies"),
+                        "{label}: every path is gated"
+                    );
+                    assert!(
+                        masked.is_err(),
+                        "{label}: a root opaque document cannot be masked"
+                    );
+                    assert!(plaintext_candidates(bytes).is_err(), "{label}");
+                    assert!(plaintext_keys(bytes).is_err(), "{label}");
+                }
+                Expect::Secret(leaf) => {
+                    assert!(
+                        opaque_nodes(bytes).expect("parses").is_empty(),
+                        "{label}: stays inside the allow-list: {document}"
+                    );
+                    assert!(
+                        path_discloses_secret(bytes, leaf).expect("classifies"),
+                        "{label}: {leaf} discloses a value"
+                    );
+                    assert!(
+                        plaintext_keys(bytes)
+                            .expect("classifies")
+                            .contains(&leaf.to_owned()),
+                        "{label}: the migration classifies {leaf}"
+                    );
+                    let masked = masked.expect("maskable");
+                    let masked =
+                        String::from_utf8(masked.expect("something is masked")).expect("UTF-8");
+                    assert!(!masked.contains(canary), "{label}: leaked: {masked}");
+                }
+                Expect::Plain => {
+                    assert!(
+                        opaque_nodes(bytes).expect("parses").is_empty(),
+                        "{label}: stays inside the allow-list: {document}"
+                    );
+                    assert!(
+                        !path_discloses_secret(bytes, "hosts").expect("classifies")
+                            && !path_discloses_secret(bytes, "counters").expect("classifies"),
+                        "{label}: nothing is gated"
+                    );
+                }
+            }
+        }
     }
 
     /// S18-F5: a tag the traversal cannot see through is not a value it may

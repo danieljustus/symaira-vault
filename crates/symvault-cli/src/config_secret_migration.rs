@@ -198,7 +198,9 @@ pub(crate) fn run(vault: &Path) -> Result<Report, MigrationError> {
             // journal there is nothing the migration could safely do. With a
             // journal the evidence check is mandatory, so it is a conflict.
             Err(_cause) if journal.is_none() => {
-                report.deferred = Some("config.yaml does not parse (the command reports it)");
+                report.deferred = Some(
+                    "config.yaml cannot be analysed for secret-bearing keys (the command reports it)",
+                );
                 return Ok(report);
             }
             Err(cause) => {
@@ -552,6 +554,28 @@ fn promptless_identity(vault: &Path) -> Option<symvault_crypto::Identity> {
 /// migration must run before any approval exists, and it prints key names and
 /// phases only — never a value.
 pub(crate) fn command(vault: &Path, json: bool, quiet: bool) -> Result<(), (u8, String)> {
+    // The explicit migration is a write path, so a document outside the
+    // classifier's allow-list refuses instead of reporting "nothing to
+    // migrate" (review S18-F6/F7/F8): an opaque node may hold plaintext values
+    // nobody can name, and only a classification may move or skip them.
+    if let Ok(bytes) = fs::read(vault.join(CONFIG_FILE))
+        && let Ok(opaque) = config_secrets::opaque_nodes(&bytes)
+        && let Some(first) = opaque.first()
+    {
+        let where_ = if first.is_empty() {
+            "the document root".to_owned()
+        } else {
+            format!("{first:?}")
+        };
+        return Err((
+            CONFLICT_EXIT,
+            format!(
+                "config secret migration conflict ({}): {CONFIG_FILE} holds a YAML construct the \
+                 secret classifier does not understand at {where_}; nothing was written or deleted",
+                config_secrets::MIGRATION_CONFLICT
+            ),
+        ));
+    }
     let report = run(vault).map_err(|error| (error.code, error.message))?;
     if quiet {
         return Ok(());

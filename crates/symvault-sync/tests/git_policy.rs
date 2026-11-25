@@ -986,3 +986,67 @@ fn a_tagged_collection_is_a_git_exposure() {
         assert!(!message.contains(canary), "{message}");
     }
 }
+
+/// S18-F6/F7/F8 in the Git consumer: a document whose shapes the classifier
+/// does not understand cannot be proven clean. The history scan therefore
+/// reports it as `<unanalysable>` (a deny-list hit, fail closed) instead of
+/// finding no leaves and calling it a clean config — never by value.
+#[test]
+fn an_unclassifiable_config_shape_is_a_git_exposure() {
+    for (label, canary, document) in [
+        (
+            "complex key",
+            "p-f6-git-complex",
+            "mcp:\n  ? [provider, primary]\n  : {token: p-f6-git-complex}\n".to_owned(),
+        ),
+        (
+            "tagged key",
+            "p-f6-git-tagged",
+            "mcp:\n  !custom token: p-f6-git-tagged\n".to_owned(),
+        ),
+        (
+            "set",
+            "p-f7-git-set",
+            "api_keys: !!set\n  p-f7-git-set:\n".to_owned(),
+        ),
+        (
+            "omap",
+            "p-f7-git-omap",
+            "api_keys: !!omap\n  - p-f7-git-omap: null\n".to_owned(),
+        ),
+        (
+            "str on a mapping",
+            "p-f8-git-str",
+            "api_key: !!str {nested: p-f8-git-str}\n".to_owned(),
+        ),
+    ] {
+        let vault = Vault::new(&format!("opaque-{}", label.replace(' ', "-")));
+        vault.write("config.yaml", document.as_bytes());
+        assert_eq!(
+            symvault_sync::gitpolicy::secret_bearing_config_keys(document.as_bytes()),
+            None,
+            "{label}: an opaque shape cannot be proven clean"
+        );
+        // Incoming, outgoing and pre-push all project the same classifier: the
+        // `None` is a refusal, never "no secret arrived".
+        assert!(symvault_sync::gitpolicy::refuses_incoming_change(
+            "config.yaml",
+            symvault_sync::gitpolicy::secret_bearing_config_keys(document.as_bytes())
+                .map(|keys| !keys.is_empty())
+                .unwrap_or(true)
+        ));
+        git(vault.path(), &["add", "-f", "config.yaml"]);
+        git(vault.path(), &["commit", "--quiet", "-m", "opaque config"]);
+
+        let hits = vault.repo.history_denied_paths(50).expect("history scan");
+        assert_eq!(hits.len(), 1, "{label}: {hits:?}");
+        assert_eq!(hits[0].path, "config.yaml", "{label}");
+        assert_eq!(
+            hits[0].keys,
+            vec!["<unanalysable>".to_owned()],
+            "{label}: the scan must not claim a clean config"
+        );
+        let message = hits[0].message();
+        assert!(!message.contains(canary), "{label}: {message}");
+    }
+}

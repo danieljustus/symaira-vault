@@ -400,9 +400,11 @@ pub fn refuses_incoming_change(relative: &str, config_secret_bearing: bool) -> b
 ///
 /// A `symvault://` reference is not a secret (§5.9.2), and an empty scalar is
 /// not a value. Returns dotted key paths only — never a value, never a length —
-/// sorted and deduplicated. A document that cannot be read or parsed returns
-/// `None`, which callers treat as "cannot prove it is clean" and therefore as
-/// secret-bearing (fail closed).
+/// sorted and deduplicated. A document that cannot be read or parsed **or that
+/// holds a construct outside the classifier's allow-list** (a complex, tagged
+/// or typed mapping key, `!!set`/`!!pairs`/`!!omap`, a tag that does not match
+/// its node; review S18-F6/F7/F8) returns `None`, which callers treat as
+/// "cannot prove it is clean" and therefore as secret-bearing (fail closed).
 #[must_use]
 pub fn secret_bearing_config_keys(bytes: &[u8]) -> Option<Vec<String>> {
     let mut keys = symvault_core::config_secrets::plaintext_keys(bytes).ok()?;
@@ -569,6 +571,34 @@ mod tests {
         // An unparsable document cannot be proven clean.
         assert_eq!(secret_bearing_config_keys(b"agents: [\n"), None);
         assert_eq!(secret_bearing_config_keys(&[0xff, 0xfe]), None);
+        // Review S18-F6/F7/F8: a shape outside the classifier's allow-list is
+        // not a leaf set the scan may call clean. A complex, tagged or typed
+        // mapping key, `!!set`/`!!pairs`/`!!omap`, `!!binary` and a standard
+        // tag that does not match its node are all "cannot prove clean".
+        for document in [
+            b"mcp:\n  ? [provider, primary]\n  : {token: p-1}\n".as_slice(),
+            b"mcp: {? [provider, primary]: {token: p-1}}\n".as_slice(),
+            b"mcp:\n  !custom token: p-1\n".as_slice(),
+            b"mcp:\n  !!int 1: p-1\n".as_slice(),
+            b"mcp:\n  7: p-1\n".as_slice(),
+            b"anchor: &k shared\nmcp:\n  ? *k\n  : p-1\n".as_slice(),
+            b"api_keys: !!set\n  p-1:\n".as_slice(),
+            b"api_keys: !!pairs\n  - p-1: null\n".as_slice(),
+            b"api_keys: !!omap\n  - p-1: null\n".as_slice(),
+            b"api_keys: !!binary cC0x\n".as_slice(),
+            b"api_key: !!str {nested: p-1}\n".as_slice(),
+            b"api_key: !!str\n  nested: p-1\n".as_slice(),
+            b"api_key: !!seq {nested: p-1}\n".as_slice(),
+            b"api_key: !!map [p-1]\n".as_slice(),
+            b"mcp:\n  <<: {token: p-1}\n".as_slice(),
+        ] {
+            assert_eq!(
+                secret_bearing_config_keys(document),
+                None,
+                "{}",
+                String::from_utf8_lossy(document)
+            );
+        }
         // Review S18-F1: the projection is the one sequence-aware traversal, so a
         // sequence of provider objects and a secret-valued list are named.
         assert_eq!(

@@ -1043,3 +1043,64 @@ fn the_opt_in_backup_classifies_sequence_and_plural_plaintext() {
         "{members:?}"
     );
 }
+
+/// S18-F6/F7/F8 × S17: a config the classifier cannot understand cannot be
+/// proven free of plaintext secrets, so the opt-in backup refuses it exactly
+/// like a document with named plaintext leaves — `config_has_secrets`, no
+/// archive, no manifest, no value in the refusal.
+#[test]
+fn the_opt_in_backup_refuses_an_unclassifiable_config() {
+    const CANARIES: [&str; 3] = ["p-f6-backup-key", "p-f7-backup-set", "p-f8-backup-str"];
+    // The constructs sit under top-level names the typed config ignores, so the
+    // document still loads (and `value_approval: off` is honoured): the refusal
+    // below is the content classifier, not a config-load failure.
+    let documents = [
+        "extra_map:\n  ? [provider, primary]\n  : {token: p-f6-backup-key}\n",
+        "extra_set: !!set\n  p-f7-backup-set:\n",
+        "extra_key: !!str {nested: p-f8-backup-str}\n",
+    ];
+    for (index, document) in documents.iter().enumerate() {
+        let fixture = Fixture::with_plaintext_secret(&format!("backup-opaque-{index}"));
+        let seeded = format!(
+            "mcp:\n  perplexity:\n    api_key: {API_KEY}\n    base_url: https://api.example.invalid\n"
+        );
+        let base = fixture.config_text();
+        assert!(base.contains(&seeded), "the seeded block is missing");
+        fs::write(fixture.config_path(), base.replace(&seeded, document))
+            .expect("write the opaque config");
+        fixture.gate_off();
+
+        let target = fixture.root.join(format!("opaque-refused-{index}"));
+        let backup = fixture.run(&["backup", target.to_str().expect("utf8"), "--include-config"]);
+        assert_eq!(
+            backup.status.code(),
+            Some(1),
+            "{document}: {}",
+            stderr_of(&backup)
+        );
+        let stderr = stderr_of(&backup);
+        assert!(stderr.contains("config_has_secrets"), "{stderr}");
+        assert!(
+            stderr.contains("cannot be analysed"),
+            "the refusal must say why: {stderr}"
+        );
+        let printed = format!("{}{}", stdout_of(&backup), stderr);
+        for canary in CANARIES {
+            assert!(!printed.contains(canary), "the refusal leaked {canary}");
+        }
+        assert!(
+            !fixture
+                .root
+                .join(format!("opaque-refused-{index}.tar.gz"))
+                .exists(),
+            "a refused backup wrote an archive"
+        );
+        assert!(
+            !fixture
+                .root
+                .join(format!("opaque-refused-{index}.manifest.json"))
+                .exists(),
+            "a refused backup wrote a manifest"
+        );
+    }
+}

@@ -159,41 +159,18 @@ pub fn list(path: &Path, quiet: bool) -> Result<(), ConfigFailure> {
 
 /// Rewrites a config document with every plaintext secret-bearing value masked.
 ///
-/// `Ok(None)` means the document parses and holds no plaintext secret-bearing
-/// leaf, so the caller prints the original bytes unchanged. A `symvault://`
-/// reference is printed as-is: it is not a value (design §5.9.2). `Err` means
-/// the document — or the one leaf the classifier named — cannot be analysed,
-/// which is a refusal rather than a raw print: `config list` never prints a
-/// value.
-///
-/// The leaf set is `symvault_core::config_secrets::disclosing_keys`, the same
-/// sequence-aware traversal the migration rewrites and the backup classifier
-/// reads (review S18-C3). A secret nested in a sequence — a list of provider
-/// objects, or a list of values under a secret-bearing key — can therefore
-/// never be masked by one consumer and printed by another.
+/// One implementation for every masking consumer (review S18-C3/S18-F6/F7/F8):
+/// `symvault_core::config_secrets::masked_document` names the leaves with the
+/// same sequence-aware traversal the migration rewrites and the backup
+/// classifier reads, and masks a YAML construct outside the classifier's
+/// allow-list as a whole. `Ok(None)` means the document parses and holds neither
+/// a plaintext secret-bearing leaf nor an unclassifiable node, so the caller
+/// prints the original bytes unchanged. A `symvault://` reference is printed
+/// as-is: it is not a value (design §5.9.2). `Err` means the document — or one
+/// node of it — cannot be analysed, which is a refusal rather than a raw print:
+/// `config list` never prints a value.
 fn mask_secret_values(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    use yaml_edit::path::YamlPath;
-
-    let source =
-        std::str::from_utf8(bytes).map_err(|_| "the document is not valid UTF-8".to_owned())?;
-    let paths = symvault_core::config_secrets::disclosing_keys(bytes)?;
-    if paths.is_empty() {
-        return Ok(None);
-    }
-    let file = yaml_edit::YamlFile::from_str(source)
-        .map_err(|error| format!("the document cannot be edited: {error}"))?;
-    let document = file
-        .documents()
-        .next()
-        .ok_or_else(|| "the document holds no YAML document".to_owned())?;
-    for path in paths {
-        // A path the editor cannot address is a refusal, not a visible value:
-        // the mask is the whole point of the listing.
-        document
-            .try_set_path(path.as_str(), "***")
-            .map_err(|_| format!("the secret-bearing key {path:?} cannot be masked"))?;
-    }
-    Ok(Some(document.to_string().into_bytes()))
+    symvault_core::config_secrets::masked_document(bytes)
 }
 
 /// `config get`: one scalar, or a refusal.
