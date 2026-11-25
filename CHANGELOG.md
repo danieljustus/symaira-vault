@@ -16,6 +16,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The hidden `symvault access` group gained the copy destination and the write
+  surface. `access copy` releases one field under one approval and writes it to
+  the concealed pasteboard **through this process** — the value never reaches
+  stdout, stderr or the receipt — and `access totp --copy` does the same for one
+  generated code; `access clipboard-clear [--copy-id]` clears only a write this
+  vault recorded, and only while the pasteboard's change count still matches it,
+  so a value the user copied afterwards is never destroyed. Each copy records a
+  value-free ledger entry (`<vault>/.runtime-access.clipboard.json`, 0600) and
+  starts a detached clearer that waits out the recorded `--ttl` (default 30 s,
+  at most five minutes); a killed clearer is re-checked by `clipboard-clear
+  --copy-id` and by the next copy instead of leaving a secret nobody can find.
+  A ledger that cannot be written clears the pasteboard again and fails, and a
+  clearer that cannot start is reported as `clearer: false` rather than claimed.
+- `access set`, `access set --clear` and `access create` are the write side:
+  compare-and-set on the `access fields` version token inside the vault write
+  lock, a re-read verification under the same lock, and the receipt
+  `{schema_version, ok, path, field, version, verified, field_count, req_id}`
+  that tells the caller the write landed instead of asking them to compare a
+  `***`-masked read. `--clear` refuses the type's own primary field
+  (`required_field`), an absent field is `field_not_found`, an empty stdin is
+  never a clear, a create never overwrites (`entry_exists`) and every write
+  refuses the reserved `_config/` prefix. Writes need no approval: they release
+  nothing, so no operation is invented for them. See
+  [docs/adr/0048-slice-s9-s10-access-copy-and-write.md](docs/adr/0048-slice-s9-s10-access-copy-and-write.md).
+- `Store::write_entry_with_recipients_locked` writes an entry for a caller that
+  already holds `Store::with_write_lock` and updates the manifest through the
+  unlocked path. The previous shape could not be used under the lock at all: the
+  nested acquisition waited out the 30-second lock deadline and then dropped the
+  entry's manifest record, which the new `access set`/`create` would have hit on
+  every write.
+
 ### Security
 - `symvault config get` classifies a dotted path by the leaf it **resolves**,
   not by its final segment: a sequence element (`mcp.perplexity.api_keys.0`), a
