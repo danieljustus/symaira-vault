@@ -1264,10 +1264,7 @@ mod tests {
         struct Failing;
         impl std::io::Read for Failing {
             fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "the terminal went away",
-                ))
+                Err(std::io::Error::other("the terminal went away"))
             }
         }
 
