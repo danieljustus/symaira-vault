@@ -27,7 +27,7 @@ use std::{
 use symvault_core::gate::GateOperation;
 use symvault_core::platform::Clipboard;
 use symvault_crypto::Identity;
-use symvault_store::{Entry, EntryMetadata, MetadataView, Store};
+use symvault_store::{Entry, MetadataView, Store};
 
 use crate::value_gate::{ApprovalRequest, ValueApproval};
 use zeroize::{Zeroize, Zeroizing};
@@ -40,7 +40,6 @@ const KEYBINDINGS: &[(&str, &str)] = &[
     ("d", "Delete selected entry (confirm)"),
     ("g", "Generate new password for entry"),
     ("s", "Cycle sort mode (name/updated, asc/desc)"),
-    ("t", "Filter by tag"),
     ("/", "Filter by name"),
     ("Esc", "Clear filter / cancel input"),
     ("?", "Toggle full keybinding help"),
@@ -192,7 +191,7 @@ pub fn run(
                     terminal.clear().map_err(|e| e.to_string())?;
                     match edited {
                         Ok(_) => {
-                            model.cache.remove(&path);
+                            model.updated.remove(&path);
                             model.refresh(Some(&path))?;
                             model.status =
                                 format!("{} {path}", if new_entry { "Added" } else { "Updated" });
@@ -269,7 +268,7 @@ pub(crate) const INTERRUPTED_MESSAGE: &str =
 enum Mode {
     Normal,
     Name,
-    Tag,
+    TagUnavailable,
     Add,
     Generate,
     Delete,
@@ -310,11 +309,10 @@ struct Model<'a> {
     /// dropped (and wiped) when the reveal is toggled off or the selection moves.
     values: Option<SecretEntry>,
     approval: &'a dyn ValueApproval,
-    cache: BTreeMap<String, (EntryMetadata, String)>,
+    updated: BTreeMap<String, Option<time::OffsetDateTime>>,
     mode: Mode,
     input: String,
     name_query: String,
-    tag_query: String,
     sort: usize,
     revealed: bool,
     help: bool,
@@ -340,11 +338,10 @@ impl<'a> Model<'a> {
             detail: None,
             values: None,
             approval,
-            cache: BTreeMap::new(),
+            updated: BTreeMap::new(),
             mode: Mode::Normal,
             input: String::new(),
             name_query: String::new(),
-            tag_query: String::new(),
             sort: 0,
             revealed: false,
             help: false,
@@ -378,75 +375,45 @@ impl<'a> Model<'a> {
         self.load();
         Ok(())
     }
-    fn ensure_metadata(&mut self) -> Result<(), String> {
-        let mut used = self
-            .cache
-            .iter()
-            .map(|(p, (m, t))| p.len() + t.len() + serde_json::to_vec(m).map_or(0, |v| v.len()))
-            .sum::<usize>();
+    fn load_update_times(&mut self) -> Result<(), String> {
         let reader = self.store.read_session(self.identity);
         for path in &self.entries {
-            if self.cache.contains_key(path) {
+            if self.updated.contains_key(path) {
                 continue;
             }
-            let entry = match reader.get(path) {
-                Ok(e) => SecretEntry(e),
+            // Design §5.10 allows timestamps, not tags or the secret's type.
+            // Keep just the parsed timestamp, never a raw Entry or field data.
+            let updated = match reader.metadata(path) {
+                Ok(view) => parsed_time(view.updated()),
                 Err(e) if e.is_resource_failure() => return Err(e.to_string()),
-                Err(_) => continue,
+                Err(_) => None,
             };
-            let meta = entry.0.metadata.clone();
-            let kind = if entry.0.secret_metadata.secret_type.is_empty() {
-                "custom".to_owned()
-            } else {
-                entry.0.secret_metadata.secret_type.clone()
-            };
-            used = used.saturating_add(
-                path.len()
-                    + kind.len()
-                    + serde_json::to_vec(&meta).map_err(|e| e.to_string())?.len(),
-            );
-            if used > 16 * 1024 * 1024 {
-                return Err("vault resource limit exceeded".into());
-            }
-            self.cache.insert(path.clone(), (meta, kind));
+            self.updated.insert(path.clone(), updated);
         }
         Ok(())
     }
     fn apply_filter(&mut self) -> Result<(), String> {
-        if !self.tag_query.is_empty() || self.sort >= 2 {
-            self.ensure_metadata()?;
+        if self.sort >= 2 {
+            self.load_update_times()?;
         }
         self.filtered = self
             .entries
             .iter()
-            .filter(|p| {
-                fuzzy_match(&self.name_query, p)
-                    && (self.tag_query.is_empty()
-                        || self.cache.get(*p).is_some_and(|(m, _)| {
-                            m.tags.iter().any(|t| {
-                                t.to_lowercase().starts_with(&self.tag_query.to_lowercase())
-                            })
-                        }))
-            })
+            .filter(|p| fuzzy_match(&self.name_query, p))
             .cloned()
             .collect();
-        let cache = &self.cache;
+        let updated = &self.updated;
         let sort = self.sort;
         self.filtered.sort_by(|a, b| match sort {
             0 => a.cmp(b),
             1 => b.cmp(a),
-            2 | 3 => {
-                let order = cache
-                    .get(a)
-                    .and_then(|(m, _)| parsed_time(&m.updated))
-                    .cmp(&cache.get(b).and_then(|(m, _)| parsed_time(&m.updated)));
-                if sort == 2 { order } else { order.reverse() }
-            }
             _ => {
-                let order = type_rank(cache.get(a).map(|(_, t)| t.as_str()))
-                    .cmp(&type_rank(cache.get(b).map(|(_, t)| t.as_str())));
-                let order = if sort == 5 { order.reverse() } else { order };
-                order.then_with(|| a.cmp(b))
+                let order = updated
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .cmp(&updated.get(b).copied().flatten());
+                if sort == 2 { order } else { order.reverse() }
             }
         });
         self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
@@ -524,8 +491,6 @@ impl<'a> Model<'a> {
     fn set_filter(&mut self) {
         if self.mode == Mode::Name {
             self.name_query = self.input.clone();
-        } else if self.mode == Mode::Tag {
-            self.tag_query = self.input.trim().to_owned();
         }
         if let Err(error) = self.apply_filter() {
             self.status = terminal_text(&error);
@@ -559,7 +524,7 @@ impl<'a> Model<'a> {
                                 &path,
                                 "Delete",
                             );
-                            self.cache.remove(&path);
+                            self.updated.remove(&path);
                             if let Err(error) = self.refresh(None) {
                                 self.status = terminal_text(&error);
                             } else {
@@ -580,14 +545,17 @@ impl<'a> Model<'a> {
             }
             return Action::None;
         }
+        if self.mode == Mode::TagUnavailable {
+            // Old scripts/habits may type a query after `t`. Discard it rather
+            // than treating its characters as reveal, edit, or copy commands.
+            if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+                self.mode = Mode::Normal;
+            }
+            return Action::None;
+        }
         if self.mode != Mode::Normal {
             match key.code {
                 KeyCode::Esc => {
-                    if self.mode == Mode::Tag {
-                        self.tag_query.clear();
-                        self.input.clear();
-                        self.set_filter();
-                    }
                     self.mode = Mode::Normal;
                     self.load();
                 }
@@ -639,14 +607,14 @@ impl<'a> Model<'a> {
                     let limit = if self.mode == Mode::Generate { 4 } else { 256 };
                     if self.input.chars().count() < limit {
                         self.input.push(c);
-                        if matches!(self.mode, Mode::Name | Mode::Tag) {
+                        if self.mode == Mode::Name {
                             self.set_filter();
                         }
                     }
                 }
                 KeyCode::Backspace => {
                     self.input.pop();
-                    if matches!(self.mode, Mode::Name | Mode::Tag) {
+                    if self.mode == Mode::Name {
                         self.set_filter();
                     }
                 }
@@ -663,11 +631,8 @@ impl<'a> Model<'a> {
                 self.input = self.name_query.clone();
             }
             KeyCode::Char('t') => {
-                self.mode = Mode::Tag;
-                self.input = self.tag_query.clone();
-                if let Err(e) = self.ensure_metadata() {
-                    self.status = terminal_text(&e);
-                }
+                self.mode = Mode::TagUnavailable;
+                self.status = "Tag filtering is unavailable (Enter/Esc to dismiss)".into();
             }
             KeyCode::Char('a') => {
                 self.mode = Mode::Add;
@@ -680,7 +645,7 @@ impl<'a> Model<'a> {
             KeyCode::Char('d') if self.path().is_some() => self.mode = Mode::Delete,
             KeyCode::Char('e') if self.path().is_some() => self.mode = Mode::Edit,
             KeyCode::Char('s') => {
-                self.sort = (self.sort + 1) % 6;
+                self.sort = (self.sort + 1) % 4;
                 if let Err(e) = self.apply_filter() {
                     self.status = terminal_text(&e);
                 }
@@ -772,21 +737,16 @@ impl<'a> Model<'a> {
         .split(frame.area());
         let panes = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
             .split(vertical[0]);
-        let sort = ["name↑", "name↓", "updated↑", "updated↓", "type↑", "type↓"][self.sort];
+        let sort = ["name↑", "name↓", "updated↑", "updated↓"][self.sort];
         let query = match self.mode {
             Mode::Name => format!("/ {}", terminal_text(&self.input)),
-            Mode::Tag => format!("t: {}", terminal_text(&self.input)),
             Mode::Add => format!("a: {}", terminal_text(&self.input)),
             Mode::Generate => format!(
                 "length: {} s: symbols [{}]",
                 terminal_text(&self.input),
                 if self.symbols { "on" } else { "off" }
             ),
-            _ => format!(
-                "Filter: {} Tag: {}",
-                terminal_text(&self.name_query),
-                terminal_text(&self.tag_query)
-            ),
+            _ => format!("Filter: {}", terminal_text(&self.name_query)),
         };
         let list = List::new(
             self.filtered
@@ -870,7 +830,7 @@ impl<'a> Model<'a> {
             )
         } else {
             format!(
-                "↑/↓ select · Enter copy · r reveal · a add · e edit · d delete · g gen · s sort · t tag · / filter · ? help · q quit\n{}",
+                "↑/↓ select · Enter copy · r reveal · a add · e edit · d delete · g gen · s sort · / filter · ? help · q quit\n{}",
                 terminal_text(&self.status)
             )
         };
@@ -911,20 +871,6 @@ fn fuzzy_match(query: &str, value: &str) -> bool {
         }
     }
     wanted.is_none()
-}
-fn type_rank(kind: Option<&str>) -> usize {
-    match kind.unwrap_or("custom") {
-        "api_key" => 0,
-        "bearer_token" => 1,
-        "ssh_key" => 2,
-        "password" => 3,
-        "database_url" => 4,
-        "certificate" => 5,
-        "totp_seed" => 6,
-        "basic_auth" => 7,
-        "custom" => 8,
-        _ => 0,
-    }
 }
 fn parsed_time(value: &str) -> Option<time::OffsetDateTime> {
     time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
@@ -1324,6 +1270,82 @@ mod tests {
         assert!(m.status.contains("needs approval"), "{}", m.status);
         assert!(!screen(&m).contains("canary-"));
     }
+    fn required_navigation_model() -> (tempfile::TempDir, Identity) {
+        let (root, id) = fixture();
+        fs::write(
+            root.path().join("config.yaml"),
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: required\n",
+        )
+        .unwrap();
+        // An entry listed by path but not decryptable with the vault identity.
+        let wrong_recipient = symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(
+            &symvault_crypto::generate_identity(),
+        ))
+        .unwrap();
+        fs::write(
+            root.path().join("entries/beta/api.age"),
+            symvault_crypto::encrypt(b"decrypt-failure-canary", &[wrong_recipient]).unwrap(),
+        )
+        .unwrap();
+        (root, id)
+    }
+
+    fn assert_navigation_does_not_release(m: &Model<'_>, clipboard: &TestClipboard) {
+        let output = screen(m);
+        assert!(!output.contains("canary-alpha/login"));
+        assert!(!output.contains("decrypt-failure-canary"));
+        assert!(!output.contains("public-user"));
+        assert!(!output.contains("work"));
+        assert!(m.values.is_none());
+        assert!(clipboard.values.lock().unwrap().is_empty());
+        // The runtime audit log lives below the test vault, not user state.
+        let audit = m.store.root().join("audit-symvault.log");
+        if let Ok(rows) = fs::read_to_string(audit) {
+            assert!(!rows.contains(".released"));
+        }
+    }
+
+    #[test]
+    fn required_navigation_discards_tag_input_without_reading_tags() {
+        let (root, id) = required_navigation_model();
+        let store = open_store(root.path(), &id);
+        assert!(store.read_session(&id).metadata("beta/api").is_err());
+        let approval = VaultApproval::new(root.path(), &store, &id);
+        let clipboard = Arc::new(TestClipboard::default());
+        let mut m = Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
+        m.key(key('t'));
+        for c in "work".chars() {
+            m.key(key(c));
+        }
+        m.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(m.filtered, ["alpha/login", "beta/api"]);
+        assert!(m.status.contains("Tag filtering is unavailable"));
+        assert_navigation_does_not_release(&m, &clipboard);
+    }
+
+    #[test]
+    fn required_navigation_sort_never_enters_either_type_mode() {
+        let (root, id) = required_navigation_model();
+        let store = open_store(root.path(), &id);
+        assert!(store.read_session(&id).metadata("beta/api").is_err());
+        let approval = VaultApproval::new(root.path(), &store, &id);
+        let clipboard = Arc::new(TestClipboard::default());
+        let mut m = Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
+        for (sort, label) in [
+            (1, "name↓"),
+            (2, "updated↑"),
+            (3, "updated↓"),
+            (0, "name↑"),
+            (1, "name↓"),
+            (2, "updated↑"),
+        ] {
+            m.key(key('s'));
+            assert_eq!(m.sort, sort);
+            assert!(screen(&m).contains(label));
+            assert_navigation_does_not_release(&m, &clipboard);
+        }
+    }
+
     #[test]
     fn updated_sort_compares_instants_and_generator_does_not_write_entry() {
         assert!(parsed_time("2026-10-04T10:00:00+02:00") < parsed_time("2026-10-04T09:00:00Z"));
