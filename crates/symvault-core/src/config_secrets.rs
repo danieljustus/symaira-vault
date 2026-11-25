@@ -564,9 +564,9 @@ fn disclosing_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
                         out.push(dotted);
                     }
                 } else if secret {
-                    // A tag the traversal cannot see through (on an alias, a
-                    // `!!set` with no mapping view, …): fail closed rather than
-                    // print a value nobody classified.
+                    // A tag the traversal cannot see through (a tag on an
+                    // alias, say): fail closed rather than print a value no
+                    // traversal classified.
                     out.push(dotted);
                 }
             }

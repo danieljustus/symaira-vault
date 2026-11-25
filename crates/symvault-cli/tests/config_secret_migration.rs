@@ -2245,7 +2245,10 @@ fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
     assert_eq!(listed.status.code(), Some(0), "{}", stderr_of(&listed));
     let mask = stdout_of(&listed);
     for canary in CANARIES {
-        assert!(!mask.contains(canary), "config list leaked {canary}: {mask}");
+        assert!(
+            !mask.contains(canary),
+            "config list leaked {canary}: {mask}"
+        );
     }
     assert!(mask.contains("***"), "config list masked nothing: {mask}");
 
@@ -2305,7 +2308,12 @@ fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
 
     // Nothing here is secret-bearing by name: a non-secret plural still prints.
     let printable = fixture.run_locked(&["config", "get", "hosts.0"]);
-    assert_eq!(printable.status.code(), Some(0), "{}", stderr_of(&printable));
+    assert_eq!(
+        printable.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&printable)
+    );
     assert_eq!(stdout_of(&printable), format!("{HOST}\n"));
 
     // The approved path: `value_approval: off` is the documented unattended
@@ -2340,12 +2348,7 @@ fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
         assert_eq!(out.status.code(), Some(0), "{label}: {}", stderr_of(&out));
         assert_eq!(stdout_of(&out), format!("{expected}\n"), "{label}");
     }
-    let json = open.run_locked(&[
-        "config",
-        "get",
-        "mcp.perplexity.api_keys.0",
-        "--json",
-    ]);
+    let json = open.run_locked(&["config", "get", "mcp.perplexity.api_keys.0", "--json"]);
     assert_eq!(json.status.code(), Some(0), "{}", stderr_of(&json));
     let parsed: serde_json::Value = serde_json::from_str(&stdout_of(&json)).expect("get json");
     assert_eq!(parsed["mcp.perplexity.api_keys.0"], FLOW_SEQUENCE);
@@ -2367,7 +2370,12 @@ fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
         assert!(!config.contains(canary), "migrated config holds {canary}");
     }
     let reference = open.run_locked(&["config", "get", "mcp.perplexity.api_keys.0"]);
-    assert_eq!(reference.status.code(), Some(0), "{}", stderr_of(&reference));
+    assert_eq!(
+        reference.status.code(),
+        Some(0),
+        "{}",
+        stderr_of(&reference)
+    );
     assert_eq!(
         stdout_of(&reference),
         "symvault://_config/perplexity/api_keys/0#credential\n"
