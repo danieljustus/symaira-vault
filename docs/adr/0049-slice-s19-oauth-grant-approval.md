@@ -65,6 +65,36 @@ fix.
 | **S19-M4** poll did not sweep | every poll sweeps the directory, keeping its own target (row 13) | `a_poll_sweeps_the_other_expired_flows_and_still_answers_its_own` |
 | **S19-M5** failed TTY read → `Pending` | `read_tty_answer`: EOF and I/O errors are `Denied` (row 9) | `a_failed_tty_read_denies_and_a_yes_only_opens_the_page` |
 
+### Fix round 3 — unattended pairing wire and refusal audit
+
+`device approval-pair` still uses the production grant and release checks. The
+CLI unit-test harness injects only the prompt verdict into the real manifest
+gate; the injector is compiled only with `cfg(test)`. The normal CLI always
+constructs the production approver. There is no new Cargo feature or runtime
+switch, and the existing C2 release check still applies to `test-gate-key`.
+
+The two attended-only wire differentials introduced by fix round 2 are replaced
+by the following non-ignored tests in the `symvault` binary's unit-test target.
+Both use the production HTTPS client and the unchanged recorded Go handler
+responses in `testdata/port/approval/device-enroll.json` over loopback TLS.
+
+| Former ignored test (`approval_pair_differential`) | Non-ignored replacement (`approval_commands::wire_tests`) |
+|---|---|
+| `approval_pair_proves_vault_ownership_against_recorded_go_handler` | `approved_pair_exchanges_proof_for_recorded_enroll_code`: one approval per attempt, recorded rejection of the wrong proof, recorded success (decoded code and expiry, live fingerprint, manual and QR output), and a successful quiet exchange with no pairing output. |
+| `approval_pair_refuses_a_server_certificate_that_is_not_the_pinned_one` | `approved_pair_refuses_an_unpinned_server_certificate_before_http`: a valid grant reaches the local TLS listener but the other certificate is refused before HTTP; zero requests and no pairing output. |
+
+The black-box `approval_pair_stops_at_the_grant_before_any_enroll_request` still
+runs the ordinary CLI without approval and now checks that no TCP connection
+was opened, in addition to exit 5, no code and no proof secret. None of these
+tests verifies a real attended system sheet. The existing macOS-only
+loopback-bind transcript covers a separate, pre-approval path.
+
+The parsed audit checks cover requested/granted and requested/denied rows
+(F2-2). `the_denied_oauth_audit_row_keeps_the_grant_fields_without_secrets`
+requires `approval_denied`, the same request ID and exact client, flow, scope
+and verified manifest digest on both rows, no vault path or secret fields, and
+no handoff. Registered redirects remain byte-exact as in row 6.
+
 ### Coverage and its limits
 
 * T-O1–T-O13 are covered as follows. Server side in
