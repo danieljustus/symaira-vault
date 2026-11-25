@@ -1004,3 +1004,41 @@ fn a_pull_holds_the_vault_write_lock_across_the_merge() {
         b"from-remote"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_pull_invokes_the_transport_only_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("temporary root");
+    let remote = bare_remote(root.path(), "remote.git");
+    let vault = Vault::new("one-fetch");
+    vault
+        .repo
+        .add_remote("origin", remote.to_str().expect("path"))
+        .expect("remote");
+    assert!(vault.repo.push("origin").success);
+
+    let script = vault.path().join(".git/count-upload-pack");
+    fs::write(
+        &script,
+        b"#!/bin/sh\nprintf 'fetch\\n' >> .git/transport-calls\nexec git-upload-pack \"$@\"\n",
+    )
+    .expect("wrapper");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("executable");
+    // Git evaluates the configured upload-pack as a shell command in the caller's repo.
+    git(
+        vault.path(),
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            "./.git/count-upload-pack",
+        ],
+    );
+    let result = vault.repo.pull("origin");
+    assert!(result.success, "{result:?}");
+    assert_eq!(
+        fs::read_to_string(vault.path().join(".git/transport-calls")).expect("transport calls"),
+        "fetch\n"
+    );
+}
