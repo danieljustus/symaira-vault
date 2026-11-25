@@ -32,13 +32,13 @@ are needed before Desktop D1–D8 can exist:
 |---|---|---|---|---|---|
 | 1 | `access copy` | no copy verb on the machine surface | `access copy <path> --field <name> --expect-version <tok> [--ttl 30s] [--timeout DUR] [--json]` is the S8 order exactly (§6.2) with `GateOperation::Copy` and `FieldAccess::CopyScalar`, and the released scalar goes to the concealed pasteboard **instead of stdout**: one approval, one write, no value on stdout, stderr or in the receipt | copy is a release, so it must not be cheaper than a reveal: same availability check, same session check, same pre-prompt token comparison, same post-grant re-hash, same `released` audit row, same wipe. The only change is the destination, and the destination is a `ConcealedPasteboard` call made by this process (§6.4), not a shell-out | `access_commands::run_copy`, `copied_scalar`, `copy_to_pasteboard`; unit test `a_copy_appends_the_release_row_before_the_single_pasteboard_write`; e2e `copy_is_refused_without_approval_before_any_pasteboard_write` |
 | 2 | `totp --copy` | `access totp` printed the code | `--copy` generates the code under the same one-approval-per-code rule and sends it through the copy tail; no `code` key and no code on stdout | one approval covers one code, as before; the value simply moves to the pasteboard. The seed still never leaves the store | `access_commands::run_totp`; e2e `copy_is_refused_without_approval_before_any_pasteboard_write` (refusal path), unit test `totp_copy_is_a_flag_and_not_a_second_verb` |
-| 3 | Order of the copy tail | — | `released` audit row → copy id → ledger lock, sweep, **pending record saved** → pasteboard write → record confirmed (change count saved) → lock released → clearer started → receipt | the audit is fail-closed *before* a byte reaches the pasteboard (§6.5); the id is generated before the write, so an RNG failure cannot strand a value; the record exists before the value does, so a ledger that cannot be written refuses with an untouched clipboard (decisions 16–18) | `copy_to_pasteboard`; unit tests `a_copy_appends_…` (order asserted from one event log) and `an_audit_failure_leaves_the_pasteboard_and_the_ledger_untouched` |
-| 4 | The copy ledger | no clipboard state existed | `<vault>/.runtime-access.clipboard.json`: `{schema_version, records[{copy_id, change_count, expires_at, path, field, cleared}]}`, 0600, atomic replace, value-free | it is runtime state next to the approval limiter, and its name is chosen so the existing `.runtime-access.*` deny rule already keeps it out of commits, backups and the pre-push scan — no second rule for the same class of file. A corrupt or foreign document loads as empty: the ledger is a recovery aid, not a lock, and every consequence of a lost record is the safe one | `access_clipboard::{CopyLedger, CopyRecord, LEDGER_FILE, write_private}`; unit tests `a_foreign_or_corrupt_ledger_loads_as_empty…`, `a_record_carries_no_value_only_the_target_and_the_counter`, `a_save_leaves_no_temporary_file_behind` |
+| 3 | Order of the copy tail | — | `released` audit row → copy id and proof key → ledger lock, sweep, **pending record saved** → pasteboard write → record confirmed (change count saved) → lock released → clearer started → receipt | audit and durable recovery state precede publication (decisions 16–18) | `copy_to_pasteboard`; `a_copy_appends_the_release_row_before_the_single_pasteboard_write` |
+| 4 | The copy ledger | no clipboard state existed | `<vault>/.runtime-access.clipboard.json`, 0600, stores the copy id, per-copy verification key, count once known, deadline, target and clear result, never the copied value | `.runtime-access.*` stays out of commits and backups; a missing or corrupt ledger cannot authorize a clear. Save needs an atomic replace and directory fsync (decision 17) | `access_clipboard::{CopyLedger, CopyRecord, LEDGER_FILE, write_private}`; `a_save_whose_directory_fsync_fails_is_an_error` |
 | 5 | The detached clearer | — | the copier re-executes itself as `access clipboard-clear --copy-id <id> --clearer --json` with null stdio | the child inherits the environment (same vault, same keyring decision) and none of the streams, so the copy's one document stays the only thing on stdout. The deadline lives in the record, so the child needs no argument for it | `access_clipboard::ProcessClearerSpawner`, `ClearerSpawner`; unit test `the_clearer_waits_for_the_recorded_deadline_only` |
-| 6 | Guarded clear | the S3 platform seam existed, unused | a clear runs only when the pasteboard's change count still equals the recorded one; otherwise `cleared:false` and nothing is destroyed. A second query for a **finished** copy reports the recorded result instead of clearing again | re-clearing after our own clear would answer `cleared:false` about a pasteboard this vault did clear, because our clear moved the count on. Reporting the recorded result makes the re-query (Desktop D7) idempotent and honest | `access_clipboard::guarded_clear`, `access_commands::clear_record`; unit tests `a_recorded_copy_is_cleared_once_and_a_newer_clipboard_is_left_alone`, `a_guarded_clear_does_nothing_when_a_newer_clipboard_write_happened` |
-| 7 | A killed clearer | nothing re-checked a lost clear | every copy first re-checks the expired, uncleared records it finds, and `access clipboard-clear --copy-id` re-checks one on demand | §6.4 names both paths. Only a record whose change count still matches can clear anything, so at most the newest write is taken back and an unrelated later copy is never destroyed | `access_commands::sweep_expired`; unit test `the_next_copy_rechecks_an_expired_record_before_it_writes` |
+| 6 | Guarded clear | the S3 platform seam existed, unused | require the full item type set, authenticated text and matching count (decision 22); mismatch is `cleared:false`, `clipboard_not_ours`, exit 1 | a settled record reports its recorded result rather than clearing twice; the platform has a residual check/clear race | `access_clipboard::guarded_clear_record`, `access_commands::clear_record`; `unknown_count_does_not_clear_replaced_text_or_added_types` |
+| 7 | A killed clearer | nothing re-checked a lost clear | every copy re-checks expired unsettled records, and `access clipboard-clear --copy-id` re-checks one on demand | rollback, sweep and manual clear use the same proof; an I/O error does not settle the record | `access_commands::sweep_expired`; `the_next_copy_rechecks_an_expired_record_before_it_writes` |
 | 8 | `access clipboard-clear` | — | `access clipboard-clear [--copy-id <id>] [--json]`; no approval, **no unlock**; without an id it acts on the most recent record | a clear releases nothing, and it must be able to finish after the session, the Desktop or the application that copied is gone. "Clear whatever is on the clipboard" is deliberately not offered: without a record the guard rule cannot be evaluated | `access_commands::run_clipboard_clear`, `clear_record`; e2e `clipboard_clear_refuses_an_unknown_or_malformed_copy_id`; unit test `an_unknown_copy_id_is_a_not_found_refusal` |
-| 9 | A ledger that cannot be written | — | **before** the write: `write_failed` and no pasteboard byte. **After** the write: a guarded clear with our own count, then `write_failed` (`… the pasteboard was cleared again`); if that clear cannot run, the new `clipboard_clear_failed` (exit 1) says the value may still be on the clipboard and must be cleared by hand | losing the copy is recoverable; losing track of it is not, and a refusal after a successful write must never claim nothing happened (decision 18) | `copy_to_pasteboard`; unit test `an_unreachable_pasteboard_is_a_refusal_and_leaves_no_record` (the neighbouring case: no record is written when the write itself fails) |
+| 9 | A ledger that cannot be written | — | before publication: `write_failed`, no new value sent. After possible publication: guarded rollback. A mismatch is `clipboard_not_ours`; a failed read or clear is `clipboard_clear_failed`. Both retain the record | a refusal after an uncertain write does not claim that nothing happened (decision 18) | `copy_to_pasteboard`; `a_write_that_may_have_published_keeps_the_record_and_names_the_repair` |
 | 10 | A clearer that cannot start | — | the receipt says `clearer: false` and the record stays | the copy itself succeeded and the record still names it, so `clipboard-clear --copy-id` (Desktop D7) and the next copy clear it. Claiming a running timer would be a lie | `copy_to_pasteboard`, `CopyReceipt::clearer` |
 | 11 | New refusal codes | §6.6 lists no pasteboard or copy code | `pasteboard_unavailable` (exit 1), `copy_not_found` (exit 2) | the group already answers with codes outside §6.6's sampler (`entry_not_found`, `read_failed`, `open_failed`, `unlock_failed`, `write_failed`); both new codes follow the documented numeric classes (1 = state/IO, 2 = not found) | `AccessError::{pasteboard, copy_not_found}`; unit tests `an_unreachable_pasteboard_is_a_refusal_and_leaves_no_record`, `an_unknown_copy_id_is_a_not_found_refusal` |
 
@@ -154,18 +154,19 @@ intercepted before clap (ADR 0045 row 1), and the S8 artifact test still passes.
 17. **The ledger record exists before the value does.** Under the lock the copy
     sweeps expired records, inserts a *pending* record (no change count yet) and
     saves it; only then does it write the pasteboard and confirm the count with a
-    second save. A ledger that cannot be written is therefore a refusal with an
-    untouched clipboard, and a failure of the second save leaves the pending
-    record from the first one on disk. (Review I1.)
-18. **A copy whose record cannot carry its change count is rolled back with the
-    count this process knows.** A verified guarded clear means nothing is
-    stranded and the answer is `write_failed`; the cleanup also removes the
-    pending record. If the rollback cannot run — or the pasteboard changed — the
-    value may still be on the clipboard with no addressable record, and the
-    answer is the new `clipboard_clear_failed` (exit 1) with the sentence "clear
-    the clipboard by hand". A refusal after a successful write is never reported
-    as "nothing happened". (Review I1; new code outside §6.6's sampler, like
-    `pasteboard_unavailable` and `copy_not_found` in row 11.)
+    second save. Both saves require file and parent-directory fsync. If the
+    first save fails, no new value is sent; the expiry sweep may already have
+    cleared a previous copy. A failed confirming save leaves an addressable
+    record from the first save. (Review I1, N2.)
+18. **Possible publication is recovered with the same proof on every path.**
+    If writing the text or reading the final count fails ambiguously, or the
+    confirming save fails, rollback uses the proof in decision 22. A verified
+    clear removes the record (best-effort save) and returns `write_failed`.
+    An I/O failure returns `clipboard_clear_failed`; a proof mismatch returns
+    `clipboard_not_ours`. Both return exit 1 and keep the record. A later clear
+    or sweep can settle it. Unsettled records are not removed by age, settled
+    ones expire an hour after their deadline, and the oldest records are
+    dropped if the ledger exceeds 16 entries. (Review N1, N2, N6.)
 19. **Every entry mutation takes the vault write lock.** `write_entry_at`,
     `write_entry_with_recipients_at`, `write_new_entry` and both delete entry
     points publish **and** record the manifest inside `Store::with_write_lock`;
@@ -177,7 +178,18 @@ intercepted before clap (ADR 0045 row 1), and the S8 artifact test still passes.
     compared token always describes the bytes that are edited. Before this, an
     ordinary `symvault set` could replace the entry between S10's token check and
     its `get`, or between its `get` and its replace, and a concurrent update was
-    lost. (Review I3.)
+    lost. CLI and wizard init and both restore paths also take the stable
+    close-on-exec `.lock` in empty, new and populated roots before writing.
+    Init checks for existing state under the lock; the wizard stops on a lock
+    refusal rather than modifying or rolling back the winning vault. Restore
+    captures creation-artifact presence before archive validation and checks
+    it under the lock before extraction; the lock spans reconciliation and
+    remains as runtime state, never restored from the archive. Pseudonymize
+    and Git's worktree-mutating phases hold the same lock. Pull fetches once
+    outside it, then scans and merges the pinned commit under it. Git hooks
+    can still call a vault writer that waits out the 30 s lock deadline;
+    close-on-exec prevents inheriting the lock, not that wait.
+    (Review I3, N3, N4, N7, N8.)
 20. **The `_config/` reservation is normalised, not spelled.** NFKC folding,
     unified separators, dropped empty and `.` components and Unicode lower case
     before the prefix comparison, so `_CONFIG/`, `_Config/`, `_config\\…`, `./`
@@ -185,23 +197,21 @@ intercepted before clap (ADR 0045 row 1), and the S8 artifact test still passes.
     same entry on the case-insensitive APFS volume the vault lives on. Applied in
     the one helper every writer calls (`set`, `create`, `import`, `access`), and
     it is the check a future rename destination must use. (Review I4.)
-21. **A refused concealed marker fails the write.** The value and the
-    `org.nspasteboard.ConcealedType` marker are two `setString:forType:` sends;
-    the second result used to be discarded, so a copy could succeed without the
-    marker and a clipboard-history tool would keep it as ordinary text. The
-    write now clears the pasteboard again and fails, and the caller records
-    nothing (a `WriteOps` seam makes the branch testable without a real
-    pasteboard). (Review I5.)
-22. **The change-count guard is best effort, and the documentation says so.**
-    `NSPasteboard` offers no atomic compare-and-clear: the count is read and the
-    clear is sent in two calls, so a foreign write that lands **between** them is
-    still destroyed. That window cannot be closed at this seam; the ADR and the
-    changelog state it, the absolute "never destroyed" wording is gone, and
-    `concealed_clipboard::tests` pins the behaviour
-    (`a_foreign_write_between_the_count_check_and_the_clear_is_the_documented_race`).
-    What the guard does guarantee is unchanged: nothing is cleared whose count
-    changed before the check, and a settled record is never cleared twice.
-    (Review I5, design §6.4.)
+21. **The text is sent only after both markers are accepted.** The proof
+    marker and empty `org.nspasteboard.ConcealedType` go on before plaintext.
+    Refusing either marker prevents publication without an unguarded rollback;
+    a text-send or count-read error after that point can be ambiguous and uses
+    decision 18. (Review I5, N1, N6.)
+22. **The clear guard verifies the entire item and rechecks the count.** The
+    proof marker carries the copy id and HMAC-SHA256 over the id and exact UTF-8
+    text, keyed by a random per-copy key in the private ledger. One item with
+    exactly the proof, empty concealed marker and text types is required. Older
+    records without a key cannot authorize a clear. A known count must match;
+    for a pending record the count sampled before reading the proof must remain
+    stable. The count is re-read immediately before clear. `NSPasteboard` has
+    no atomic compare-and-clear, so a foreign write after that final read can
+    still be cleared. `a_foreign_write_between_the_count_check_and_the_clear_is_the_documented_race`
+    characterizes that residual. (Review I5, N6, design §6.4.)
 23. **Stdinput is bounded and the write values are wiped.** `set` reads at most
     the 4096-byte field limit plus one line terminator, `create` at most 64 KiB
     of JSON; the reader refuses `limit + 1` **without draining** the stream, so a
@@ -234,7 +244,7 @@ intercepted before clap (ADR 0045 row 1), and the S8 artifact test still passes.
 | I2 unlocked ledger read-modify-write | ledger lock + reload-under-lock (15) | `a_clearer_never_deletes_a_record_a_newer_copy_added`, `two_clearers_of_one_copy_clear_it_once`, `the_ledger_lock_is_exclusive_across_transactions` |
 | I3 CAS did not exclude other writers | store-wide write lock + `entry_snapshot` (19) | `an_entry_write_blocks_while_the_vault_lock_is_held`, `an_entry_snapshot_token_describes_the_bytes_it_decrypted` |
 | I4 case-sensitive reservation | normalised reservation (20) | `the_reserved_prefix_is_case_insensitive_and_normalisation_safe`, extended reserved-spelling cases in `the_reserved_config_prefix_is_never_written` |
-| I5 marker failure ignored | fail-closed marker (21), documented race (22) | `a_refused_concealed_marker_fails_the_write_and_clears_the_value`, `a_foreign_write_between_the_count_check_and_the_clear_is_the_documented_race` |
+| I5 marker failure ignored | marker-before-text (current decision 21), documented race (22) | `a_refused_concealed_marker_does_not_publish_the_value`, `a_foreign_write_between_the_count_check_and_the_clear_is_the_documented_race` |
 | I6 request id after the mutation | id first (26) | `a_failing_request_id_is_a_refusal_before_the_vault_is_opened` |
 | I7 unbounded stdin, unwiped create values | bounded reader + wiping fields (23) | `an_oversized_stdin_is_refused_before_the_vault_is_opened`; reader ceiling is unit-level in `read_stdin_bytes` |
 | I8 create missed legacy entries | candidate resolution (24) | `create_sees_a_legacy_layout_entry_and_refuses` |
@@ -254,7 +264,7 @@ under `Dev/evidence/symaira/umbau-2026-11/v1/s9-s10/fix-1/`.
   sleeper, 10 unit tests).
 * `crates/symvault-cli/src/access_commands.rs`: the two verbs' parser surface
   (`Flags`, `Invocation::{Copy, ClipboardClear, Set, Create}`), `run_copy`,
-  `copied_scalar`, `copy_to_pasteboard`, `roll_back_after_failed_record`,
+  `copied_scalar`, `copy_to_pasteboard`, `roll_back_copy`,
   `sweep_expired`, `run_clipboard_clear`, `clear_record`, `save_clear`,
   `run_set`/`run_set_with`, `run_create`/`run_create_with`, `apply_set_locked`,
   `apply_create_locked`, `read_stdin_value`, `read_stdin_fields` (`SecretField`,
@@ -269,8 +279,8 @@ under `Dev/evidence/symaira/umbau-2026-11/v1/s9-s10/fix-1/`.
   regression plus `an_entry_write_blocks_while_the_vault_lock_is_held` and
   `an_entry_snapshot_token_describes_the_bytes_it_decrypted`.
 * `crates/symvault-platform/src/concealed_clipboard.rs`: `WriteOps`,
-  `ConcealedWrite` (the marker-failure rollback) and four unit tests, including
-  the characterised check/clear race.
+  `ConcealedWrite` (markers before plaintext, exact item proof), and the
+  characterised check/clear race.
 * `crates/symvault-core/src/config_secrets.rs`: the normalised
   `is_reserved_entry_path` and its table test.
 * `crates/symvault-cli/src/write_commands.rs` and
@@ -279,7 +289,11 @@ under `Dev/evidence/symaira/umbau-2026-11/v1/s9-s10/fix-1/`.
 * `crates/symvault-cli/src/add_commands.rs`: `required_field` (the storage
   invariant) next to `primary_field` (the add form's default).
 * Gate logs and transcripts: `Dev/evidence/symaira/umbau-2026-11/v1/s9-s10/` on
-  the build volume; fix round 1 in `…/s9-s10/fix-1/`.
+  the build volume; fix-round receipts in `…/s9-s10/fix-1/` and
+  `…/s9-s10/fix-3/`. Creation is exercised by `creation_lock_init_vs_restore`,
+  `creation_lock_init_vs_init`, and `a_wizard_that_loses_the_creation_race_stops_without_rollback`;
+  Git by `a_pull_invokes_the_transport_only_once` and
+  `a_pull_holds_the_vault_write_lock_across_the_merge`.
 
 ## What S9/S10 do not close
 

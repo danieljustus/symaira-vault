@@ -21,27 +21,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   surface. `access copy` releases one field under one approval and writes it to
   the concealed pasteboard **through this process** — the value never reaches
   stdout, stderr or the receipt — and `access totp --copy` does the same for one
-  generated code; `access clipboard-clear [--copy-id]` clears only a write this
-  vault recorded, and only while the pasteboard's change count still matches it,
-  so a value the user copied before the guard's check is not destroyed. The
-  check and the clear are two `NSPasteboard` calls and the platform offers no
-  atomic compare-and-clear, so a foreign write landing between them is still
-  lost; the guard is a best-effort protection, and the documentation says so.
-  The concealed marker is part of the write: a marker the pasteboard refuses
-  fails the copy and clears the value again, instead of leaving an ordinary text
-  copy behind. Each copy records a value-free ledger entry
+  generated code. `access clipboard-clear [--copy-id]` verifies the complete
+  concealed item, its keyed text digest, and the change count. A mismatch
+  returns `clipboard_not_ours` without clearing. `NSPasteboard` has no atomic
+  compare-and-clear; a write can still race the final count check and clear.
+  Both markers are accepted before plaintext is sent. Each copy records a
+  value-free ledger entry
   (`<vault>/.runtime-access.clipboard.json`, 0600) **before** the pasteboard
   write, keeps it under its own lock
   (`.runtime-access.clipboard.lock`) so a newer copy's record is never deleted by
   an older clearer, and starts a detached clearer that waits out the recorded
   `--ttl` (default 30 s, at most five minutes, and never longer than the TTL
   however the wall clock moves); a killed clearer is re-checked by
-  `clipboard-clear --copy-id` and by the next copy instead of leaving a secret
-  nobody can find. A ledger that cannot be written refuses before the pasteboard
-  is touched; if the record cannot carry its change count the value is rolled
-  back, and a rollback that fails is the new `clipboard_clear_failed` (exit 1)
-  instead of a false success or a false "nothing happened". A clearer that
-  cannot start is reported as `clearer: false` rather than claimed.
+  `clipboard-clear --copy-id` and by the next copy. A copy refuses to publish
+  unless its pending record is durable. If it may have published and guarded
+  rollback fails, the pending record remains available for recovery. A clearer
+  that cannot start is reported as `clearer: false`.
+- CLI and wizard initialization and backup restore share the vault write lock,
+  including for new directories; a restore refuses if initialization changed
+  the target during archive validation. Git sync pull fetches before it takes
+  the lock and scans and merges the fetched commit locally under it.
 - `access set`, `access set --clear` and `access create` are the write side:
   compare-and-set on the `access fields` version token inside the vault write
   lock, a re-read verification under the same lock, and the receipt
