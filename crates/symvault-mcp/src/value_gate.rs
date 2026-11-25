@@ -579,6 +579,7 @@ mod tests {
             method: None,
             refusal: None,
             targets: &targets,
+            oauth: None,
         });
         assert_eq!(
             result,

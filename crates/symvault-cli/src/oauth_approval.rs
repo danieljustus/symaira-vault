@@ -217,7 +217,11 @@ pub(crate) fn approve_flow(
     // passphrase method cannot approve a grant (S19-C1).
     let manifest = verified.manifest().clone();
     let line = prompt_line(record.request());
-    let spec = crate::value_gate::PromptSpec::new().reason(&line);
+    let spec = crate::value_gate::PromptSpec::new()
+        .reason(&line)
+        // The rows of this operation name the client, the flow and the scopes
+        // (design §5.12.3, review S19-I6).
+        .oauth(flow.as_str(), record.request());
     let mut source = PendingFlowSource {
         root,
         flow_id: flow,

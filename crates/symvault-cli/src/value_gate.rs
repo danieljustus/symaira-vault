@@ -31,8 +31,8 @@ pub use symvault_core::gate::GrantSubject;
 use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalStateStore, ApprovedCall, EffectiveGate,
     GateApprover, GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform, GateRequest,
-    LimiterState, Manifest, ManifestSource, OsPresence, PromptText, RefusalClass, SealCheck,
-    SubjectKind, ValueGate,
+    LimiterState, Manifest, ManifestSource, OAuthRequest, OsPresence, PromptText, RefusalClass,
+    SealCheck, SubjectKind, ValueGate,
 };
 use symvault_crypto::Identity;
 use symvault_store::Store;
@@ -59,6 +59,33 @@ impl AuditSink {
         Self {
             vault: vault.into(),
         }
+    }
+}
+
+/// The OAuth columns of one row (design §5.12.3, review S19-I6).
+///
+/// An `oauth_grant` row names the client, the flow and the scopes, and carries
+/// the manifest digest the sheet showed. Every other operation gets the empty
+/// entry, so its rows keep the shipped shape — and all of these are value-free:
+/// no code, verifier, challenge or token is ever recorded.
+fn oauth_columns(row: GateAuditRow<'_>) -> symvault_store::audit::LogEntry {
+    let Some(oauth) = row.oauth else {
+        return symvault_store::audit::LogEntry::default();
+    };
+    symvault_store::audit::LogEntry {
+        client_id: oauth.client_id.to_owned(),
+        flow_id: oauth.flow_id.to_owned(),
+        // An empty scope list *is* the shipping grant: the sheet says "full tool
+        // access" and the token is minted with `*`. Recording the same words here
+        // keeps the column present instead of silently omitted, and no scope name
+        // in this implementation ever contains a space.
+        scopes: if oauth.scopes.is_empty() {
+            "full tool access".to_owned()
+        } else {
+            oauth.scopes.join(" ")
+        },
+        manifest_sha256: row.manifest.as_hex(),
+        ..symvault_store::audit::LogEntry::default()
     }
 }
 
@@ -99,7 +126,7 @@ impl GateAudit for AuditSink {
                 symvault_core::gate::AuditStage::Granted
                     | symvault_core::gate::AuditStage::Released
             ),
-            ..symvault_store::audit::LogEntry::default()
+            ..oauth_columns(row)
         };
         logger
             .append(entry)
@@ -1128,6 +1155,8 @@ pub struct PromptSpec<'a> {
     path: Option<&'a str>,
     reason: Option<&'a str>,
     notes: Vec<&'a str>,
+    /// The OAuth flow the approval is about, for an `oauth_grant` operation.
+    oauth: Option<(&'a str, &'a OAuthRequest)>,
 }
 
 impl<'a> PromptSpec<'a> {
@@ -1155,6 +1184,14 @@ impl<'a> PromptSpec<'a> {
     #[must_use]
     pub fn note(mut self, note: &'a str) -> Self {
         self.notes.push(note);
+        self
+    }
+
+    /// The OAuth flow this approval is about, so its audit rows carry the
+    /// client, the flow and the scopes (design §5.12.3, review S19-I6).
+    #[must_use]
+    pub fn oauth(mut self, flow_id: &'a str, request: &'a OAuthRequest) -> Self {
+        self.oauth = Some((flow_id, request));
         self
     }
 }
@@ -1326,6 +1363,9 @@ fn require_manifest(
     }
     for note in &prompt.notes {
         request = request.note(note);
+    }
+    if let Some((flow_id, oauth)) = prompt.oauth {
+        request = request.oauth(flow_id, oauth);
     }
     gate.require(request)
 }
@@ -2246,6 +2286,7 @@ mod tests {
             method: None,
             refusal: None,
             targets: &row_targets,
+            oauth: None,
         })
         .expect("append to the in-memory audit log");
 
@@ -2284,6 +2325,7 @@ mod tests {
                 method: None,
                 refusal: None,
                 targets,
+                oauth: None,
             })
             .expect("append to the in-memory audit log");
         }
@@ -2331,6 +2373,7 @@ mod tests {
             method: None,
             refusal: None,
             targets: &row_targets,
+            oauth: None,
         });
         assert_eq!(result, Err(GateError::AuditUnavailable));
     }

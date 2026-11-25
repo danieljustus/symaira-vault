@@ -140,6 +140,7 @@ impl ApprovedCall {
             method: Some(self.method),
             refusal: None,
             targets: &self.targets,
+            oauth: None,
         })
     }
 }

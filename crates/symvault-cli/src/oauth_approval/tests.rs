@@ -777,21 +777,66 @@ fn the_prompt_line_carries_the_redirect_host_not_the_path() {
     assert!(!line.contains('?'), "{line}");
 }
 
-/// The audit trail names the operation and the flow subject, and never a token.
+/// The audit rows of one approval name the client, the flow and the scopes,
+/// share one `req_id`, and carry nothing that could redeem a code
+/// (design §5.12.3, review S19-I6).
 #[test]
-fn the_audit_rows_name_the_oauth_grant_operation() {
+fn the_audit_rows_name_the_oauth_grant_client_flow_scopes_and_digest() {
     assert_required();
     let flow = Flow::new();
     let approver = Arc::new(Scripted::new(ApprovalDecision::Granted(
         ApprovalMethod::TouchId,
     )));
     let poster = Recorder::default();
-    approve(&flow, approver, &poster).expect("approved");
+    let summary = approve(&flow, approver, &poster).expect("approved");
     let log = fs::read_to_string(flow.root().join("audit-symvault.log")).expect("log");
-    assert!(log.contains("approval.oauth_grant.requested"), "{log}");
-    assert!(log.contains("approval.oauth_grant.granted"), "{log}");
-    assert!(!log.contains(CHALLENGE), "no challenge in the audit trail");
-    assert!(!log.contains("access_token"), "{log}");
+
+    // Parse every row: a substring check would pass on a row that names the
+    // operation but carries none of the required fields.
+    let rows: Vec<serde_json::Value> = log
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("each audit line is JSON"))
+        .collect();
+    assert_eq!(rows.len(), 2, "requested and granted, nothing else: {log}");
+    let mut request_ids = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row["action"],
+            [
+                "approval.oauth_grant.requested",
+                "approval.oauth_grant.granted"
+            ][index],
+            "row {index}: {row}"
+        );
+        assert_eq!(row["client_id"], CLIENT_ID, "row {index}: {row}");
+        assert_eq!(row["flow_id"], flow.flow_id.as_str(), "row {index}: {row}");
+        assert_eq!(
+            row["scopes"], "full tool access",
+            "row {index}: the grant's scope wording, never empty-and-omitted"
+        );
+        assert_eq!(
+            row["manifest_sha256"], summary.manifest_sha256,
+            "row {index}: the digest the sheet showed"
+        );
+        assert!(
+            row.get("path").is_none(),
+            "row {index}: an OAuth row names the flow, not a vault path: {row}"
+        );
+        request_ids.push(row["req_id"].as_str().expect("req_id").to_owned());
+    }
+    assert_eq!(
+        request_ids[0], request_ids[1],
+        "every row of one operation shares req_id"
+    );
+    // The digest is contractual; the code, the verifier, the challenge and any
+    // token are not.
+    for forbidden in [CHALLENGE, "access_token", "refresh_token", "code_verifier"] {
+        assert!(
+            !log.contains(forbidden),
+            "{forbidden} is not in the trail: {log}"
+        );
+    }
 }
 
 /// A flow that verifies but whose manifest cannot be built (impossible without
