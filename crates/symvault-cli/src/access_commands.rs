@@ -181,15 +181,9 @@ impl AccessError {
         Self::new("pasteboard_unavailable", 1, message)
     }
 
-    /// The copy reached the pasteboard, its record could not be saved **and**
-    /// the fail-closed rollback could not take it back.
-    ///
-    /// The one outcome no later command of this vault can repair: the value is
-    /// on the pasteboard and no ledger record addresses it. It is reported as
-    /// its own code (exit 1) instead of `write_failed`, because "the copy did
-    /// not happen" would be false and the caller has to clear the clipboard by
-    /// hand (review S9/S10 I1, ADR 0048 decision 21).
-    fn clipboard_orphaned(message: impl Into<String>) -> Self {
+    /// A potentially published copy could not be checked or cleared. Its
+    /// pending record remains available for manual recovery or an expiry sweep.
+    fn clipboard_clear_failed(message: impl Into<String>) -> Self {
         Self::new("clipboard_clear_failed", 1, message)
     }
 
@@ -1375,22 +1369,17 @@ fn copied_scalar(
 ///
 /// 1. the `released` row is appended first and a failure stops the command with
 ///    nothing on the pasteboard;
-/// 2. the `copy_id` is generated **next**, so an OS random failure is a refusal
+/// 2. the `copy_id` and proof key are generated next, so OS random failure is a refusal
 ///    before any byte reaches the pasteboard — a copy without an id could not be
 ///    re-checked, and reporting that after the write would strand the value;
 /// 3. under the ledger lock, the expired records are swept and a **pending**
 ///    record is saved, so a ledger that cannot be written refuses before the
 ///    write instead of after it;
 /// 4. the single pasteboard write happens through this process only, and it
-///    stores the copy id on the pasteboard before the value;
-/// 5. the record's change count is saved; if that save fails the pending record
-///    from step 3 survives (the atomic replace leaves the previous document
-///    intact) and this command takes the value back with the count it knows. A
-///    rollback that also fails is `clipboard_clear_failed`: the value may still
-///    be on the pasteboard, no record addresses its count, and no success is
-///    reported. A write failure whose value may have been published is handled
-///    the same way, and the record is never deleted while the publication state
-///    is unknown (review fix-2 N1);
+///    stores both markers before the value;
+/// 5. the record's change count is saved. A failed confirmation or possibly
+///    published write attempts guarded rollback. A mismatch or I/O failure
+///    returns a refusal and keeps the addressable record for recovery;
 /// 6. the clearer is started after the lock is released, so a ledger that cannot
 ///    be written never leaves a started timer; a clearer that cannot start is
 ///    reported as `clearer: false` because the record still names the write.
@@ -1414,6 +1403,15 @@ fn copy_to_pasteboard(
         .new_id()
         .map_err(|message| AccessError::new("random_unavailable", 1, message))?;
 
+    let mut proof_key = [0; 32];
+    getrandom::fill(&mut proof_key).map_err(|_| {
+        AccessError::new(
+            "random_unavailable",
+            1,
+            "generate clipboard verification key",
+        )
+    })?;
+    let marker = crate::access_clipboard::copy_marker(&proof_key, &copy_id, text.as_str());
     let now = seams.clock.now_unix();
     let expires_at = now.saturating_add(i64::try_from(target.ttl.as_secs()).unwrap_or(i64::MAX));
 
@@ -1423,14 +1421,16 @@ fn copy_to_pasteboard(
     sweep_expired(&mut ledger, seams.pasteboard.as_ref(), now);
 
     // The record exists before the value does: a ledger that cannot be saved is
-    // a refusal with an untouched pasteboard (review S9/S10 I1).
-    ledger.insert(CopyRecord::pending(
+    // a refusal with no new value published (review S9/S10 I1).
+    let mut pending = CopyRecord::pending(
         copy_id.clone(),
         expires_at,
         target.ttl,
         target.path,
         target.field,
-    ));
+    );
+    pending.proof_key = Some(proof_key);
+    ledger.insert(pending);
     ledger.prune(now);
     if let Err(error) = seams.ledger.save(vault, &ledger) {
         return Err(AccessError::new(
@@ -1440,7 +1440,7 @@ fn copy_to_pasteboard(
         ));
     }
 
-    let write = match seams.pasteboard.write(text.as_str(), &copy_id) {
+    let write = match seams.pasteboard.write(text.as_str(), &marker) {
         Ok(write) => write,
         // The platform proved nothing of ours is on the pasteboard, so the
         // pending record must not outlive the attempt. Its own failure is not a
@@ -1459,7 +1459,7 @@ fn copy_to_pasteboard(
         // would leave plaintext that no command of this vault can find.
         Err(failure) => {
             let message = failure.error.message;
-            return Err(keep_record_after_possible_publication(
+            return Err(roll_back_copy(
                 seams,
                 &mut ledger,
                 vault,
@@ -1472,19 +1472,15 @@ fn copy_to_pasteboard(
     ledger.confirm(&copy_id, write.change_count);
     ledger.prune(now);
     if let Err(error) = seams.ledger.save(vault, &ledger) {
-        // The value is on the pasteboard and the saved document does not carry
-        // its count. Take it back with the count this process knows, under the
-        // ledger lock so the cleanup cannot race a clearer.
-        let failure = roll_back_after_failed_record(
+        // The in-memory record has the count even if the confirming save did
+        // not persist it. Rollback still requires the complete ownership proof.
+        return Err(roll_back_copy(
             seams,
             &mut ledger,
             vault,
             &copy_id,
-            write.change_count,
-            &error.to_string(),
-        );
-        drop(lock);
-        return Err(failure);
+            &format!("record the copy: {error}"),
+        ));
     }
     drop(lock);
 
@@ -1505,28 +1501,24 @@ fn copy_to_pasteboard(
     })
 }
 
-/// Keeps the recovery record when the platform cannot prove the pasteboard is
-/// clean (review fix-2 N1).
-///
-/// The pending record saved before the write stays on disk. First an
-/// ownership-verified clear is attempted with the copy id the write stored on
-/// the pasteboard, so a marker failure that left the value behind is usually
-/// repaired right here. When that cannot run, the command answers
-/// `clipboard_clear_failed`: never a success, never a plain "the copy failed",
-/// and never with the record deleted — the record is the only thing that lets a
-/// later `access clipboard-clear --copy-id` find the value.
-fn keep_record_after_possible_publication(
+/// Try the same guarded clear used by manual recovery and expiry. Keep the
+/// addressable record on a mismatch or I/O failure, so a refusal never claims
+/// that a possibly published value was cleared or never reached the pasteboard.
+fn roll_back_copy(
     seams: &CopySeams,
     ledger: &mut CopyLedger,
     vault: &Path,
     copy_id: &str,
     record_error: &str,
 ) -> AccessError {
-    match crate::access_clipboard::guarded_clear_owned(seams.pasteboard.as_ref(), copy_id) {
+    let record = ledger
+        .find(copy_id)
+        .expect("pending copy saved under the ledger lock");
+    match crate::access_clipboard::guarded_clear_record(seams.pasteboard.as_ref(), record) {
         Ok(result) if result.cleared => {
             ledger.remove(copy_id);
-            // The pre-write document survives if this cleanup save fails; the
-            // record is then cleared on its next sweep.
+            // A failed cleanup save leaves an addressable record; the next
+            // recheck settles it without clearing a different payload.
             let _ = seams.ledger.save(vault, ledger);
             AccessError::new(
                 "write_failed",
@@ -1534,11 +1526,15 @@ fn keep_record_after_possible_publication(
                 format!("{record_error} (the pasteboard was cleared again)"),
             )
         }
-        Ok(_) => AccessError::clipboard_orphaned(format!(
-            "{record_error}; the pasteboard no longer carries this copy, so this vault cannot \
-             verify it — clear the clipboard by hand"
-        )),
-        Err(message) => AccessError::clipboard_orphaned(format!(
+        Ok(_) => AccessError::new(
+            "clipboard_not_ours",
+            1,
+            format!(
+                "{record_error}; the pasteboard did not match this copy — the copy record was kept; \
+             inspect the clipboard and clear it by hand if needed"
+            ),
+        ),
+        Err(message) => AccessError::clipboard_clear_failed(format!(
             "{record_error}; the value may still be on the pasteboard and it could not be \
              cleared ({message}) — the copy record was kept: clear the clipboard by hand or run \
              `symvault access clipboard-clear --copy-id {copy_id}`"
@@ -1546,77 +1542,17 @@ fn keep_record_after_possible_publication(
     }
 }
 
-/// The fail-closed rollback of a copy whose record could not be saved.
-///
-/// A verified guarded clear means nothing is stranded: the record is removed
-/// again (the atomic replace left the pre-write document on disk) and the
-/// command answers `write_failed` — the copy did not happen. A rollback that
-/// cannot run leaves a secret on the pasteboard with no record naming its
-/// change count; that is reported as `clipboard_clear_failed` with the sentence
-/// a caller has to act on, never as a success and never as a plain "the copy
-/// failed". The pending record from the pre-write save stays as the recovery
-/// aid in that case.
-fn roll_back_after_failed_record(
-    seams: &CopySeams,
-    ledger: &mut CopyLedger,
-    vault: &Path,
-    copy_id: &str,
-    change_count: i64,
-    record_error: &str,
-) -> AccessError {
-    match crate::access_clipboard::guarded_clear(seams.pasteboard.as_ref(), change_count) {
-        Ok(result) if result.cleared => {
-            ledger.remove(copy_id);
-            // Best effort: a failed cleanup save leaves the pending record,
-            // which is inert (no change count) and bounded by the retention
-            // window.
-            let _ = seams.ledger.save(vault, ledger);
-            AccessError::new(
-                "write_failed",
-                1,
-                format!("record the copy: {record_error} (the pasteboard was cleared again)"),
-            )
-        }
-        Ok(_) => AccessError::clipboard_orphaned(format!(
-            "record the copy: {record_error}; the pasteboard changed before it could be \
-             cleared again — the copy record was kept: clear the clipboard by hand or run \
-             `symvault access clipboard-clear --copy-id {copy_id}`"
-        )),
-        Err(message) => AccessError::clipboard_orphaned(format!(
-            "record the copy: {record_error}; clearing the pasteboard failed ({message}), so \
-             the value may still be on it — the copy record was kept: clear the clipboard by \
-             hand or run `symvault access clipboard-clear --copy-id {copy_id}`"
-        )),
-    }
-}
-
-/// Re-checks every expired record before a new copy takes the pasteboard
-/// (design §6.4: a killed clearer is re-checked by the next copy).
-///
-/// Only a record whose change count still matches clears anything, so at most
-/// the newest write can be taken back and a newer, unrelated clipboard write is
-/// never destroyed. An unreachable pasteboard leaves the records untouched for
-/// the next attempt.
+/// Re-check expired records before a new copy takes the pasteboard. A proof
+/// mismatch settles the record as not ours; an I/O error leaves it for retry.
 fn sweep_expired(ledger: &mut CopyLedger, pasteboard: &dyn ConcealedPasteboard, now: i64) -> usize {
     let mut cleared = 0;
     for record in &mut ledger.records {
         if record.cleared.is_some() || !record.is_expired(now) {
             continue;
         }
-        // A record without a count (a copy that died between the pasteboard
-        // write and the confirming save) is cleared only when the pasteboard
-        // still carries its copy id — the ownership binding every write stores
-        // before the value (review fix-2 N2). A foreign or absent id leaves the
-        // clipboard untouched.
-        let outcome = match record.change_count {
-            Some(change_count) => crate::access_clipboard::guarded_clear(pasteboard, change_count)
-                .map(|result| result.cleared),
-            None => crate::access_clipboard::guarded_clear_owned(pasteboard, &record.copy_id)
-                .map(|result| result.cleared),
-        };
-        if let Ok(cleared_now) = outcome {
-            record.cleared = Some(cleared_now);
-            cleared += usize::from(cleared_now);
+        if let Ok(outcome) = crate::access_clipboard::guarded_clear_record(pasteboard, record) {
+            record.cleared = Some(outcome.cleared);
+            cleared += usize::from(outcome.cleared);
         }
     }
     cleared
@@ -1675,19 +1611,30 @@ fn run_clipboard_clear(
     let vault = resolve(globals)?;
     require_initialized(&vault)?;
     let outcome = clear_record(&vault, copy_id, clearer, &CopySeams::production())?;
+    emit_clear_outcome(globals, &outcome)
+}
+
+fn emit_clear_outcome(globals: &Globals, outcome: &ClearOutcome) -> Result<Done, AccessError> {
+    const NOT_OURS: &str = "clipboard_not_ours";
     if globals.json {
-        let document = json!({
+        let mut document = json!({
             "schema_version": 1,
             "copy_id": outcome.copy_id,
             "cleared": outcome.cleared,
         });
+        if !outcome.cleared {
+            document["code"] = json!(NOT_OURS);
+        }
         print_json(&document.to_string());
-        return Ok(Done::OK);
+    } else {
+        let mut out = io::stdout().lock();
+        writeln!(out, "copy_id\t{}", outcome.copy_id).map_err(write_error)?;
+        writeln!(out, "cleared\t{}", outcome.cleared).map_err(write_error)?;
+        if !outcome.cleared {
+            writeln!(out, "code\t{NOT_OURS}").map_err(write_error)?;
+        }
     }
-    let mut out = io::stdout().lock();
-    writeln!(out, "copy_id\t{}", outcome.copy_id).map_err(write_error)?;
-    writeln!(out, "cleared\t{}", outcome.cleared).map_err(write_error)?;
-    Ok(Done::OK)
+    Ok(Done(u8::from(!outcome.cleared)))
 }
 
 /// The guarded clear body, over injectable seams.
@@ -1747,33 +1694,12 @@ fn clear_record(
             waited = true;
             continue;
         }
-        let cleared = match record.change_count {
-            Some(change_count) => {
-                let result =
-                    crate::access_clipboard::guarded_clear(seams.pasteboard.as_ref(), change_count)
-                        .map_err(|message| {
-                            AccessError::pasteboard(format!("clear the clipboard: {message}"))
-                        })?;
-                result.cleared
-            }
-            // The record never learned its change count: a copy that died
-            // between the pasteboard write and the confirming save. The
-            // pasteboard carries the copy id the write stored before the value,
-            // so ownership — not a counter — decides (review fix-2 N2). The copy
-            // that wrote this record held the ledger lock for its whole
-            // transaction, so by the time another actor can read it, no live copy
-            // is still about to confirm it.
-            None => {
-                let result = crate::access_clipboard::guarded_clear_owned(
-                    seams.pasteboard.as_ref(),
-                    &record.copy_id,
-                )
+        let cleared =
+            crate::access_clipboard::guarded_clear_record(seams.pasteboard.as_ref(), &record)
                 .map_err(|message| {
-                    AccessError::pasteboard(format!("verify the clipboard: {message}"))
-                })?;
-                result.cleared
-            }
-        };
+                    AccessError::pasteboard(format!("clear the clipboard: {message}"))
+                })?
+                .cleared;
         ledger.mark(&id, cleared);
         ledger.prune(seams.clock.now_unix());
         save_clear(vault, seams, &ledger)?;
@@ -2795,6 +2721,7 @@ mod tests {
         /// `0` writes normally, `1` fails as "nothing was stored", `2` fails as
         /// "the value may still be on the pasteboard".
         write_failure: AtomicUsize,
+        custom_type: AtomicBool,
     }
 
     impl FakePasteboard {
@@ -2808,6 +2735,7 @@ mod tests {
                 clear_unavailable: AtomicBool::new(false),
                 owner: Mutex::new(None),
                 write_failure: AtomicUsize::new(0),
+                custom_type: AtomicBool::new(false),
             }))
         }
 
@@ -2824,6 +2752,7 @@ mod tests {
                 clear_unavailable: AtomicBool::new(false),
                 owner: Mutex::new(None),
                 write_failure: AtomicUsize::new(0),
+                custom_type: AtomicBool::new(false),
             }))
         }
 
@@ -2885,6 +2814,16 @@ mod tests {
                     message: "pasteboard backend unavailable".into(),
                 }));
             }
+            // Bare ids are shorthand only for fixtures with TEST_PROOF_KEY.
+            let marker = if copy_id.contains(':') {
+                copy_id.to_owned()
+            } else {
+                crate::access_clipboard::copy_marker(
+                    &crate::access_clipboard::TEST_PROOF_KEY,
+                    copy_id,
+                    text,
+                )
+            };
             match self.0.write_failure.load(Ordering::SeqCst) {
                 // A refusal that provably stored nothing.
                 1 => {
@@ -2897,17 +2836,17 @@ mod tests {
                 // platform cannot take them back: the review fix-2 N1 state.
                 2 => {
                     self.0.writes.lock().expect("writes").push(text.to_owned());
-                    *self.0.owner.lock().expect("owner") = Some(copy_id.to_owned());
+                    *self.0.owner.lock().expect("owner") = Some(marker);
                     self.0.count.fetch_add(1, Ordering::SeqCst);
                     return Err(PasteboardWriteFailure::published(PlatformError {
                         kind: PlatformErrorKind::Unavailable,
-                        message: "the pasteboard refused the concealed marker".into(),
+                        message: "the pasteboard stopped responding after publication".into(),
                     }));
                 }
                 _ => {}
             }
             self.0.writes.lock().expect("writes").push(text.to_owned());
-            *self.0.owner.lock().expect("owner") = Some(copy_id.to_owned());
+            *self.0.owner.lock().expect("owner") = Some(marker);
             Ok(PasteboardWrite {
                 change_count: self.0.count.fetch_add(1, Ordering::SeqCst) + 1,
             })
@@ -2938,26 +2877,28 @@ mod tests {
             })
         }
 
-        fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
+        fn copy_payload(
+            &self,
+        ) -> Result<Option<symvault_platform::concealed_clipboard::CopyPayload>, PlatformError>
+        {
             if self.0.unavailable {
                 return Err(PlatformError {
                     kind: PlatformErrorKind::Unavailable,
                     message: "pasteboard backend unavailable".into(),
                 });
             }
-            Ok(self.0.owner.lock().expect("owner").clone())
-        }
-
-        fn clear_unconditional(&self) -> Result<i64, PlatformError> {
-            if self.0.clear_unavailable.load(Ordering::SeqCst) || self.0.unavailable {
-                return Err(PlatformError {
-                    kind: PlatformErrorKind::Unavailable,
-                    message: "pasteboard backend unavailable".into(),
-                });
+            if self.0.custom_type.load(Ordering::SeqCst) {
+                return Ok(None);
             }
-            self.0.clears.fetch_add(1, Ordering::SeqCst);
-            *self.0.owner.lock().expect("owner") = None;
-            Ok(self.0.count.fetch_add(1, Ordering::SeqCst) + 1)
+            let Some(marker) = self.owner() else {
+                return Ok(None);
+            };
+            Ok(self.0.writes.lock().expect("writes").last().map(|text| {
+                symvault_platform::concealed_clipboard::CopyPayload {
+                    marker,
+                    text: zeroize::Zeroizing::new(text.clone()),
+                }
+            }))
         }
 
         fn change_count(&self) -> Result<i64, PlatformError> {
@@ -3815,7 +3756,10 @@ mod tests {
         assert_eq!(records[0].change_count, None);
         assert_eq!(records[0].cleared, None);
         assert_eq!(
-            pasteboard.owner().as_deref(),
+            pasteboard
+                .owner()
+                .as_deref()
+                .and_then(|marker| marker.split_once(':').map(|(id, _)| id)),
             Some(records[0].copy_id.as_str()),
             "the pasteboard still carries the id that owns the value"
         );
@@ -3889,10 +3833,10 @@ mod tests {
             .write("published", "0011223344556677")
             .expect("write");
         let mut ledger = CopyLedger::default();
-        ledger.insert(CopyRecord::pending(
+        ledger.insert(CopyRecord::new(
             "0011223344556677".to_owned(),
+            None,
             900,
-            Duration::from_secs(30),
             "github/login",
             "password",
         ));
@@ -3908,10 +3852,10 @@ mod tests {
             .write("published-again", "0000000000000005")
             .expect("write");
         let mut ledger = CopyLedger::default();
-        ledger.insert(CopyRecord::pending(
+        ledger.insert(CopyRecord::new(
             "0000000000000005".to_owned(),
+            None,
             900,
-            Duration::from_secs(30),
             "github/login",
             "password",
         ));
@@ -3928,10 +3872,10 @@ mod tests {
             .write("fresh", "0000000000000006")
             .expect("write");
         let mut ledger = CopyLedger::default();
-        ledger.insert(CopyRecord::pending(
+        ledger.insert(CopyRecord::new(
             "0000000000000006".to_owned(),
+            None,
             2_000,
-            Duration::from_secs(30),
             "github/login",
             "password",
         ));
@@ -3957,10 +3901,10 @@ mod tests {
             .write("theirs", "ffeeddccbbaa9988")
             .expect("write");
         let mut ledger = CopyLedger::default();
-        ledger.insert(CopyRecord::pending(
+        ledger.insert(CopyRecord::new(
             "0011223344556677".to_owned(),
+            None,
             900,
-            Duration::from_secs(30),
             "github/login",
             "password",
         ));
@@ -3976,6 +3920,76 @@ mod tests {
             Some(false),
             "the record is settled: the value it named is gone"
         );
+    }
+
+    #[test]
+    fn unknown_count_does_not_clear_replaced_text_or_added_types() {
+        for replace_text in [true, false] {
+            let dir = tempfile::tempdir().expect("isolated vault");
+            let vault = dir.path();
+            let pasteboard = FakePasteboard::new(Arc::default());
+            let borrowed = seams(
+                &pasteboard,
+                &FakeSpawner::default(),
+                &FakeClock::at(1_000),
+                &FakeSleeper::default(),
+            );
+            let mut ledger = CopyLedger::default();
+            let id = "0011223344556677";
+            pasteboard.write("our value", id).expect("write");
+            let original_marker = pasteboard.owner().expect("saved marker");
+            ledger.insert(CopyRecord::new(
+                id.to_owned(),
+                None,
+                900,
+                "test",
+                "password",
+            ));
+            FileLedger.save(vault, &ledger).expect("save");
+            if replace_text {
+                *pasteboard
+                    .0
+                    .writes
+                    .lock()
+                    .expect("writes")
+                    .last_mut()
+                    .expect("text") = "new text".to_owned();
+            } else {
+                pasteboard.0.custom_type.store(true, Ordering::SeqCst);
+            }
+            assert_eq!(
+                pasteboard.owner().as_deref(),
+                Some(original_marker.as_str())
+            );
+            let outcome = clear_record(vault, None, false, &borrowed).expect("clear response");
+            assert!(
+                !outcome.cleared,
+                "must refuse (replaced text: {replace_text})"
+            );
+            assert_eq!(pasteboard.clears(), 0);
+            assert_eq!(
+                pasteboard.owner().as_deref(),
+                Some(original_marker.as_str())
+            );
+            assert_eq!(
+                pasteboard
+                    .0
+                    .writes
+                    .lock()
+                    .expect("writes")
+                    .last()
+                    .map(String::as_str),
+                Some(if replace_text {
+                    "new text"
+                } else {
+                    "our value"
+                })
+            );
+            assert_eq!(
+                pasteboard.0.custom_type.load(Ordering::SeqCst),
+                !replace_text
+            );
+        }
     }
 
     /// A pasteboard whose next call blocks until the test releases it, so two
@@ -4038,12 +4052,11 @@ mod tests {
             self.inner.clear_if_unchanged(write)
         }
 
-        fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
-            self.inner.copy_owner()
-        }
-
-        fn clear_unconditional(&self) -> Result<i64, PlatformError> {
-            self.inner.clear_unconditional()
+        fn copy_payload(
+            &self,
+        ) -> Result<Option<symvault_platform::concealed_clipboard::CopyPayload>, PlatformError>
+        {
+            self.inner.copy_payload()
         }
 
         fn change_count(&self) -> Result<i64, PlatformError> {

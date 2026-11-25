@@ -421,9 +421,6 @@ impl PasteboardBackend for &FakePasteboard {
         *self.owner.lock().unwrap() = None;
         Ok(*count)
     }
-    fn copy_owner(&self) -> Result<Option<String>, symvault_core::platform::PlatformError> {
-        Ok(self.owner.lock().unwrap().clone())
-    }
 }
 
 #[test]
@@ -485,12 +482,6 @@ fn a_backend_failure_is_never_reported_as_a_successful_copy() {
             })
         }
         fn clear(&self) -> Result<i64, symvault_core::platform::PlatformError> {
-            Err(symvault_core::platform::PlatformError {
-                kind: symvault_core::platform::PlatformErrorKind::Unavailable,
-                message: "no pasteboard".to_owned(),
-            })
-        }
-        fn copy_owner(&self) -> Result<Option<String>, symvault_core::platform::PlatformError> {
             Err(symvault_core::platform::PlatformError {
                 kind: symvault_core::platform::PlatformErrorKind::Unavailable,
                 message: "no pasteboard".to_owned(),

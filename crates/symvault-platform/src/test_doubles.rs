@@ -278,7 +278,18 @@ impl PasteboardBackend for &MemoryPasteboard {
         Ok(state.change_count)
     }
 
-    fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
-        Ok(self.state.lock().expect("state lock").owner.clone())
+    fn copy_payload(
+        &self,
+    ) -> Result<Option<crate::concealed_clipboard::CopyPayload>, PlatformError> {
+        let state = self.state.lock().expect("state lock");
+        Ok(state
+            .owner
+            .as_ref()
+            .zip(state.contents.as_ref())
+            .filter(|_| state.concealed)
+            .map(|(marker, text)| crate::concealed_clipboard::CopyPayload {
+                marker: marker.clone(),
+                text: zeroize::Zeroizing::new(text.clone()),
+            }))
     }
 }

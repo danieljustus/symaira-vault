@@ -7,26 +7,11 @@
 //! guarantee: any process that can read the pasteboard can still read the value
 //! (design §3.4).
 //!
-//! The clear is guarded by the pasteboard's change count: a clearer only clears
-//! when nobody else has taken ownership since our write, and reports
-//! `cleared: false` otherwise, so it cannot destroy what the user copied next.
-//! The check and the clear are two separate calls and the platform offers no
-//! atomic compare-and-clear, so a foreign write that lands **between** them is
-//! still lost. That window is the documented limit of the change-count guard
-//! (design §6.4, ADR 0048 decision 22); the guard is a best-effort protection,
-//! not a guarantee, and the documentation says so.
-//!
-//! The concealed marker is written by [`ConcealedWrite`], which fails the whole
-//! write and takes the value back when the marker cannot be stored — an
-//! unconcealed copy would look like ordinary text to every clipboard-history
-//! tool that honours the convention.
-//!
-//! Every write also stores an **ownership id** (the copy id) under
-//! [`COPY_OWNER_TYPE`]. It is the recovery binding the two-phase ledger needs:
-//! a crash between the pasteboard write and the ledger confirmation leaves a
-//! record without a change count, and the clearer can only act on it safely if
-//! the pasteboard itself says which copy it carries (review fix-2 N2). The id is
-//! not secret; it is an address, like the change count.
+//! [`ConcealedWrite`] stores the concealed and proof markers before plaintext
+//! and exposes the singleton item for verification. The caller authenticates
+//! the text before requesting a count-guarded clear. AppKit has no atomic
+//! compare-and-clear: another write between the last count read and
+//! `clearContents` can still be lost (ADR 0048 decision 22).
 
 use symvault_core::platform::{PlatformError, PlatformErrorKind};
 
@@ -41,11 +26,9 @@ pub struct PasteboardWrite {
 ///
 /// `may_have_published` is the distinction a caller must act on: an error from
 /// a pasteboard message send is **not** the same as "nothing reached the
-/// pasteboard". A marker that was refused and a value the rollback could not
-/// take back, an error from the value write itself, or a failing change-count
-/// read after both writes all leave plaintext that a clipboard-history tool
-/// would keep — so the caller keeps its ledger record instead of reporting a
-/// copy that never happened (review fix-2 N1).
+/// pasteboard". An error sending the text or reading the final count can
+/// leave plaintext on the pasteboard, so the caller keeps its recovery record
+/// unless a guarded rollback succeeds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PasteboardWriteFailure {
     /// The platform error the caller reports.
@@ -77,15 +60,19 @@ impl PasteboardWriteFailure {
 /// The result of one guarded clear.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PasteboardClear {
-    /// `true` only when this call cleared its own write.
+    /// `true` if the guard matched and the clear ran.
     pub cleared: bool,
     /// The change count the call observed (after clearing when `cleared`).
     pub change_count: i64,
 }
 
-/// Writes a value the clipboard should treat as concealed and clears only its
-/// own write. The value never leaves `text`; nothing is returned to the caller
-/// but counters and the id it already knows.
+/// Data used only to verify a recorded copy, never for display or a receipt.
+pub struct CopyPayload {
+    pub marker: String,
+    pub text: zeroize::Zeroizing<String>,
+}
+
+/// Writes concealed values and supports guarded ownership checks.
 pub trait ConcealedPasteboard: Send + Sync {
     /// Writes `text` with the concealed marker and `copy_id` as the ownership
     /// binding.
@@ -103,25 +90,9 @@ pub trait ConcealedPasteboard: Send + Sync {
     /// Returns [`PlatformErrorKind::Unavailable`] when the pasteboard cannot be
     /// reached.
     fn clear_if_unchanged(&self, write: PasteboardWrite) -> Result<PasteboardClear, PlatformError>;
-    /// The copy id this pasteboard carries, when it carries one this vault
-    /// wrote.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PlatformErrorKind::Unavailable`] when the pasteboard cannot be
-    /// read; a caller must then not clear anything.
-    fn copy_owner(&self) -> Result<Option<String>, PlatformError>;
-    /// Clears the pasteboard without a change-count guard.
-    ///
-    /// Only for a caller that verified the pasteboard's ownership with
-    /// [`Self::copy_owner`] — the record has no change count to compare, so the
-    /// id is the only evidence that the value is ours.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PlatformErrorKind::Unavailable`] when the pasteboard cannot be
-    /// reached.
-    fn clear_unconditional(&self) -> Result<i64, PlatformError>;
+    /// Reads the proof marker and wiping text only for the exact concealed
+    /// one-item type set. A shape mismatch is `None`, a read failure is `Err`.
+    fn copy_payload(&self) -> Result<Option<CopyPayload>, PlatformError>;
     /// The pasteboard's current change count.
     ///
     /// # Errors
@@ -149,8 +120,14 @@ pub trait PasteboardBackend: Send + Sync {
     fn change_count(&self) -> Result<i64, PlatformError>;
     /// Clears the pasteboard and returns the new change count.
     fn clear(&self) -> Result<i64, PlatformError>;
-    /// The copy id stored under [`COPY_OWNER_TYPE`], if any.
-    fn copy_owner(&self) -> Result<Option<String>, PlatformError>;
+    /// Check the count immediately before clearing.
+    fn clear_at_count(&self, expected: i64) -> Result<PasteboardClear, PlatformError> {
+        clear_at_count(expected, self.change_count()?, || self.clear())
+    }
+    /// Optional proof read; a count-only backend cannot attest ownership.
+    fn copy_payload(&self) -> Result<Option<CopyPayload>, PlatformError> {
+        Ok(None)
+    }
 }
 
 /// The guard rule of design §6.4 with the OS behind [`PasteboardBackend`].
@@ -179,31 +156,33 @@ impl<B: PasteboardBackend> ConcealedPasteboard for SystemPasteboard<B> {
     }
 
     fn clear_if_unchanged(&self, write: PasteboardWrite) -> Result<PasteboardClear, PlatformError> {
-        let current = self.backend.change_count()?;
-        if current != write.change_count {
-            return Ok(PasteboardClear {
-                cleared: false,
-                change_count: current,
-            });
-        }
-        let after = self.backend.clear()?;
-        Ok(PasteboardClear {
-            cleared: true,
-            change_count: after,
-        })
+        self.backend.clear_at_count(write.change_count)
     }
 
-    fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
-        self.backend.copy_owner()
-    }
-
-    fn clear_unconditional(&self) -> Result<i64, PlatformError> {
-        self.backend.clear()
+    fn copy_payload(&self) -> Result<Option<CopyPayload>, PlatformError> {
+        self.backend.copy_payload()
     }
 
     fn change_count(&self) -> Result<i64, PlatformError> {
         self.backend.change_count()
     }
+}
+
+fn clear_at_count(
+    expected: i64,
+    current: i64,
+    clear: impl FnOnce() -> Result<i64, PlatformError>,
+) -> Result<PasteboardClear, PlatformError> {
+    if current != expected {
+        return Ok(PasteboardClear {
+            cleared: false,
+            change_count: current,
+        });
+    }
+    Ok(PasteboardClear {
+        cleared: true,
+        change_count: clear()?,
+    })
 }
 
 /// A backend that fails closed, used off macOS and in tests that must not touch
@@ -224,9 +203,6 @@ impl PasteboardBackend for UnavailablePasteboard {
     fn clear(&self) -> Result<i64, PlatformError> {
         Err(unavailable_error())
     }
-    fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
-        Err(unavailable_error())
-    }
 }
 
 /// The error every unavailable backend operation reports.
@@ -245,20 +221,29 @@ fn failure(message: &'static str) -> PlatformError {
 /// The `NSPasteboard` message sends one concealed write needs, one level below
 /// [`PasteboardBackend`].
 ///
-/// It exists so the **write sequence itself** — clear, store the value, mark it
-/// concealed, fail closed when the marker cannot be stored — is testable with a
+/// It exists so the **write sequence itself** — clear, store the markers, then
+/// publish the text only if both were accepted — is testable with a
 /// double. The alternative would be a unit test against the real pasteboard of
 /// the machine running it, which no automated test may touch (design §6.4).
 pub trait WriteOps: Send + Sync {
     /// Clears the pasteboard and returns the new change count.
     fn clear_contents(&self) -> Result<i64, PlatformError>;
+    /// Check the count immediately before clearing.
+    fn clear_at_count(&self, expected: i64) -> Result<PasteboardClear, PlatformError> {
+        clear_at_count(expected, self.change_count()?, || self.clear_contents())
+    }
     /// Stores `text` under the pasteboard type `kind`; `false` when the
     /// pasteboard refused it.
     fn set_string(&self, text: &str, kind: &str) -> Result<bool, PlatformError>;
     /// The pasteboard's current change count.
     fn change_count(&self) -> Result<i64, PlatformError>;
-    /// The string stored under the pasteboard type `kind`, if any.
-    fn string_for_type(&self, kind: &str) -> Result<Option<String>, PlatformError>;
+    /// The complete type list, only if there is exactly one pasteboard item.
+    fn single_item_types(&self) -> Result<Option<Vec<String>>, PlatformError>;
+    /// The exact UTF-8 string stored under `kind`, if any.
+    fn string_for_type(
+        &self,
+        kind: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, PlatformError>;
 }
 
 /// `NSPasteboardTypeString`.
@@ -267,7 +252,7 @@ pub const PLAIN_TEXT_TYPE: &str = "public.utf8-plain-text";
 /// The community convention that marks a clipboard entry as sensitive.
 #[doc(hidden)]
 pub const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
-/// The vault's own pasteboard type: the copy id that owns the current value.
+/// The vault's own pasteboard type: the proof marker of the copy.
 ///
 /// It lets a clearer verify ownership when the ledger record has no change
 /// count (a crash between the write and the confirming save, review fix-2 N2),
@@ -311,46 +296,36 @@ impl<O: WriteOps> PasteboardBackend for ConcealedWrite<O> {
         self.ops
             .clear_contents()
             .map_err(PasteboardWriteFailure::not_published)?;
-        // The ownership id goes on before the value: a value that reaches the
-        // pasteboard must always be attributable, even if this process dies
-        // before the ledger records the change count.
-        match self.ops.set_string(copy_id, COPY_OWNER_TYPE) {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = self.ops.clear_contents();
-                return Err(PasteboardWriteFailure::not_published(failure(
-                    "the pasteboard refused the copy id",
-                )));
-            }
-            Err(error) => {
-                // No value was stored, so nothing of ours can be on the
-                // pasteboard even if the cleanup fails.
-                let _ = self.ops.clear_contents();
-                return Err(PasteboardWriteFailure::not_published(error));
+        // Publish the plaintext last: a refused marker must never leave an
+        // unconcealed value or require an unguarded rollback.
+        for (value, kind, refused) in [
+            (
+                copy_id,
+                COPY_OWNER_TYPE,
+                "the pasteboard refused the copy marker",
+            ),
+            (
+                "",
+                CONCEALED_TYPE,
+                "the pasteboard refused the concealed marker",
+            ),
+        ] {
+            match self.ops.set_string(value, kind) {
+                Ok(true) => {}
+                Ok(false) => return Err(PasteboardWriteFailure::not_published(failure(refused))),
+                Err(error) => return Err(PasteboardWriteFailure::not_published(error)),
             }
         }
         match self.ops.set_string(text, PLAIN_TEXT_TYPE) {
             Ok(true) => {}
             Ok(false) => {
-                // A refusal stores nothing; the id is all that is left behind.
-                let _ = self.ops.clear_contents();
                 return Err(PasteboardWriteFailure::not_published(failure(
                     "the pasteboard refused the value",
                 )));
             }
-            // An error is not a refusal: the value may have been stored, so the
-            // caller must treat it as possibly published.
-            Err(error) => {
-                return Err(PasteboardWriteFailure::published(error));
-            }
+            // An error is not a refusal: the value may have been stored.
+            Err(error) => return Err(PasteboardWriteFailure::published(error)),
         }
-        match self.ops.set_string("", CONCEALED_TYPE) {
-            Ok(true) => {}
-            Ok(false) => return Err(self.roll_back("the pasteboard refused the concealed marker")),
-            Err(error) => return Err(self.roll_back_with(error)),
-        }
-        // Both writes succeeded; a failing count still leaves the value on the
-        // pasteboard, so it is a published failure, never "no copy".
         self.ops
             .change_count()
             .map_err(PasteboardWriteFailure::published)
@@ -364,26 +339,38 @@ impl<O: WriteOps> PasteboardBackend for ConcealedWrite<O> {
         self.ops.clear_contents()
     }
 
-    fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
-        self.ops.string_for_type(COPY_OWNER_TYPE)
-    }
-}
-
-impl<O: WriteOps> ConcealedWrite<O> {
-    /// Takes the value back after a refused marker and reports whether the
-    /// rollback proved the pasteboard clean.
-    fn roll_back(&self, message: &'static str) -> PasteboardWriteFailure {
-        self.roll_back_with(failure(message))
+    fn clear_at_count(&self, expected: i64) -> Result<PasteboardClear, PlatformError> {
+        self.ops.clear_at_count(expected)
     }
 
-    /// [`Self::roll_back`] for a platform error the marker write produced.
-    fn roll_back_with(&self, error: PlatformError) -> PasteboardWriteFailure {
-        match self.ops.clear_contents() {
-            // The rollback ran: nothing of ours is left on the pasteboard.
-            Ok(_) => PasteboardWriteFailure::not_published(error),
-            // The value may still be there and nobody can prove otherwise.
-            Err(_) => PasteboardWriteFailure::published(error),
+    fn copy_payload(&self) -> Result<Option<CopyPayload>, PlatformError> {
+        let Some(types) = self.ops.single_item_types()? else {
+            return Ok(None);
+        };
+        if types.len() != 3
+            || ![COPY_OWNER_TYPE, CONCEALED_TYPE, PLAIN_TEXT_TYPE]
+                .iter()
+                .all(|kind| types.iter().any(|actual| actual == kind))
+        {
+            return Ok(None);
         }
+        if !self
+            .ops
+            .string_for_type(CONCEALED_TYPE)?
+            .is_some_and(|marker| marker.is_empty())
+        {
+            return Ok(None);
+        }
+        let Some(marker) = self.ops.string_for_type(COPY_OWNER_TYPE)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .ops
+            .string_for_type(PLAIN_TEXT_TYPE)?
+            .map(|text| CopyPayload {
+                marker: marker.to_string(),
+                text,
+            }))
     }
 }
 
@@ -416,25 +403,33 @@ impl WriteOps for MacOsWriteOps {
     fn clear_contents(&self) -> Result<i64, PlatformError> {
         appkit::clear()
     }
+    fn clear_at_count(&self, expected: i64) -> Result<PasteboardClear, PlatformError> {
+        appkit::clear_at_count(expected)
+    }
     fn set_string(&self, text: &str, kind: &str) -> Result<bool, PlatformError> {
         appkit::set_string(text, kind)
     }
     fn change_count(&self) -> Result<i64, PlatformError> {
         appkit::change_count()
     }
-    fn string_for_type(&self, kind: &str) -> Result<Option<String>, PlatformError> {
+    fn single_item_types(&self) -> Result<Option<Vec<String>>, PlatformError> {
+        appkit::single_item_types()
+    }
+    fn string_for_type(
+        &self,
+        kind: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, PlatformError> {
         appkit::string_for_type(kind)
     }
 }
 
-/// The three documented `NSPasteboard` message sends.
+/// The documented `NSPasteboard` message sends.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod appkit {
-    use std::ffi::CString;
-
-    use objc2::ffi::NSInteger;
-    use objc2::rc::{Retained, autoreleasepool};
+    use super::PasteboardClear;
+    use objc2::ffi::{NSInteger, NSUInteger};
+    use objc2::rc::{Allocated, Retained, autoreleasepool};
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
 
@@ -452,11 +447,33 @@ mod appkit {
         }
     }
 
+    const UTF8_ENCODING: NSUInteger = 4; // NSUTF8StringEncoding
+
     fn ns_string(value: &str) -> Option<Retained<AnyObject>> {
-        let value = CString::new(value.replace('\0', "")).ok()?;
-        // SAFETY: `stringWithUTF8String:` copies the NUL-terminated UTF-8 bytes;
-        // the returned autoreleased string is retained by objc2.
-        Some(unsafe { msg_send![class!(NSString), stringWithUTF8String: value.as_ptr()] })
+        // SAFETY: alloc/initializer follow NSString's ownership rules. The
+        // initializer copies precisely the UTF-8 buffer, including any NUL.
+        let allocated: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
+        unsafe {
+            msg_send![allocated, initWithBytes: value.as_ptr().cast::<std::ffi::c_void>(),
+                length: value.len(), encoding: UTF8_ENCODING]
+        }
+    }
+
+    fn utf8_string(value: &AnyObject) -> Option<zeroize::Zeroizing<String>> {
+        // SAFETY: `dataUsingEncoding:` returns NSData or nil. Its bytes and
+        // length describe the same retained buffer, including embedded NULs.
+        let data: Option<Retained<AnyObject>> =
+            unsafe { msg_send![value, dataUsingEncoding: UTF8_ENCODING] };
+        let data = data?;
+        let len: NSUInteger = unsafe { msg_send![&*data, length] };
+        if len == 0 {
+            return Some(zeroize::Zeroizing::new(String::new()));
+        }
+        let utf8: *const u8 = unsafe { msg_send![&*data, bytes] };
+        let bytes = unsafe { std::slice::from_raw_parts(utf8, len) };
+        std::str::from_utf8(bytes)
+            .ok()
+            .map(|text| zeroize::Zeroizing::new(text.to_owned()))
     }
 
     fn general() -> Retained<AnyObject> {
@@ -489,8 +506,38 @@ mod appkit {
         autoreleasepool(|_| Ok(count(&general())))
     }
 
+    pub(super) fn single_item_types() -> Result<Option<Vec<String>>, PlatformError> {
+        autoreleasepool(|_| {
+            let pasteboard = general();
+            // SAFETY: AppKit returns an NSArray of NSPasteboardItems or nil.
+            let items: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*pasteboard, pasteboardItems] };
+            let Some(items) = items else { return Ok(None) };
+            let count: NSUInteger = unsafe { msg_send![&*items, count] };
+            if count != 1 {
+                return Ok(None);
+            }
+            let item: Retained<AnyObject> = unsafe { msg_send![&*items, objectAtIndex: 0_usize] };
+            // SAFETY: `types` on NSPasteboardItem returns an array of NSStrings.
+            let types: Retained<AnyObject> = unsafe { msg_send![&*item, types] };
+            let len: NSUInteger = unsafe { msg_send![&*types, count] };
+            if len != 3 {
+                return Ok(None);
+            }
+            let decoded = (0..len)
+                .map(|i| {
+                    let kind: Retained<AnyObject> = unsafe { msg_send![&*types, objectAtIndex: i] };
+                    utf8_string(&kind).map(|kind| kind.to_string())
+                })
+                .collect();
+            Ok(decoded)
+        })
+    }
+
     /// `stringForType:` — `nil` when the pasteboard does not carry the type.
-    pub(super) fn string_for_type(kind: &str) -> Result<Option<String>, PlatformError> {
+    pub(super) fn string_for_type(
+        kind: &str,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, PlatformError> {
         autoreleasepool(|_| {
             let pasteboard = general();
             let Some(kind) = ns_string(kind) else {
@@ -500,28 +547,26 @@ mod appkit {
             // autoreleased NSString or nil; objc2 retains a non-nil result.
             let value: Option<Retained<AnyObject>> =
                 unsafe { msg_send![&*pasteboard, stringForType: &*kind] };
-            let Some(value) = value else {
-                return Ok(None);
-            };
-            // SAFETY: `UTF8String` returns a NUL-terminated buffer valid for the
-            // lifetime of the autoreleased string.
-            let utf8: *const std::ffi::c_char = unsafe { msg_send![&*value, UTF8String] };
-            if utf8.is_null() {
-                return Ok(None);
-            }
-            // SAFETY: the pointer is non-null and NUL-terminated (checked
-            // above and by the platform contract).
-            let text = unsafe { std::ffi::CStr::from_ptr(utf8) };
-            Ok(Some(text.to_string_lossy().into_owned()))
+            Ok(value.as_deref().and_then(utf8_string))
         })
     }
 
     pub(super) fn clear() -> Result<i64, PlatformError> {
+        autoreleasepool(|_| Ok(clear_contents(&general())))
+    }
+
+    fn clear_contents(pasteboard: &AnyObject) -> i64 {
+        // SAFETY: `clearContents` returns the new change count.
+        let after: NSInteger = unsafe { msg_send![pasteboard, clearContents] };
+        i64::try_from(after).unwrap_or(0)
+    }
+
+    pub(super) fn clear_at_count(expected: i64) -> Result<PasteboardClear, PlatformError> {
         autoreleasepool(|_| {
             let pasteboard = general();
-            // SAFETY: `clearContents` returns the new change count.
-            let _: NSInteger = unsafe { msg_send![&*pasteboard, clearContents] };
-            Ok(count(&pasteboard))
+            super::clear_at_count(expected, count(&pasteboard), || {
+                Ok(clear_contents(&pasteboard))
+            })
         })
     }
 }
@@ -620,21 +665,35 @@ mod tests {
             Ok(self.count.load(Ordering::SeqCst))
         }
 
-        fn string_for_type(&self, kind: &str) -> Result<Option<String>, PlatformError> {
+        fn single_item_types(&self) -> Result<Option<Vec<String>>, PlatformError> {
+            Ok(Some(
+                self.stored
+                    .lock()
+                    .expect("stored")
+                    .iter()
+                    .map(|(kind, _)| kind.clone())
+                    .collect(),
+            ))
+        }
+
+        fn string_for_type(
+            &self,
+            kind: &str,
+        ) -> Result<Option<zeroize::Zeroizing<String>>, PlatformError> {
             Ok(self
                 .stored
                 .lock()
                 .expect("stored")
                 .iter()
                 .find(|(stored_kind, _)| stored_kind == kind)
-                .map(|(_, text)| text.clone()))
+                .map(|(_, text)| zeroize::Zeroizing::new(text.clone())))
         }
     }
 
     const COPY_ID: &str = "0011223344556677";
 
     #[test]
-    fn a_write_stores_the_ownership_id_before_the_value_and_the_concealed_marker() {
+    fn a_write_stores_both_markers_before_the_value() {
         let writer = ConcealedWrite::new(FakeOps::accepting());
         let count = writer.write_concealed("canary", COPY_ID).expect("write");
         assert_eq!(count, 1);
@@ -643,24 +702,43 @@ mod tests {
             stored,
             [
                 (COPY_OWNER_TYPE.to_owned(), COPY_ID.to_owned()),
-                (PLAIN_TEXT_TYPE.to_owned(), "canary".to_owned()),
                 (CONCEALED_TYPE.to_owned(), String::new()),
+                (PLAIN_TEXT_TYPE.to_owned(), "canary".to_owned()),
             ],
             "the owner id precedes the value, so a crash still attributes it"
         );
-        // The ownership read returns what the write stored.
+        let proof = writer
+            .copy_payload()
+            .expect("read")
+            .expect("complete payload");
+        assert_eq!(proof.marker, COPY_ID);
+        assert_eq!(proof.text.as_str(), "canary");
+    }
+
+    #[test]
+    fn a_custom_type_makes_an_otherwise_identical_item_ineligible() {
+        let writer = ConcealedWrite::new(FakeOps::accepting());
+        writer.write_concealed("canary", COPY_ID).expect("write");
+        let kind = "org.example.custom";
+        assert!(writer.ops.set_string("extra", kind).expect("custom type"));
+        assert!(writer.copy_payload().expect("read").is_none());
+        assert_eq!(writer.ops.clears.load(Ordering::SeqCst), 1);
         assert_eq!(
-            writer.copy_owner().expect("owner"),
-            Some(COPY_ID.to_owned())
+            writer
+                .ops
+                .string_for_type(kind)
+                .expect("read")
+                .as_deref()
+                .map(String::as_str),
+            Some("extra")
         );
     }
 
     /// Review S9/S10 I5: a marker the pasteboard refuses used to be ignored, so
     /// the copy succeeded while clipboard-history tools would have kept the
-    /// value as ordinary text. The write must fail **and** take the value back;
-    /// a rollback that ran proves nothing was published.
+    /// value as ordinary text. Never publish if a marker is refused.
     #[test]
-    fn a_refused_concealed_marker_fails_the_write_and_clears_the_value() {
+    fn a_refused_concealed_marker_does_not_publish_the_value() {
         let ops = FakeOps::accepting();
         ops.marker_accepted.store(false, Ordering::SeqCst);
         let writer = ConcealedWrite::new(ops);
@@ -674,47 +752,15 @@ mod tests {
             error.error.message
         );
         assert_eq!(error.error.kind, PlatformErrorKind::Unavailable);
-        assert!(
-            !error.may_have_published,
-            "the rollback cleared the value again"
-        );
+        assert!(!error.may_have_published, "the value was never sent");
         assert_eq!(
             writer.ops.clears.load(Ordering::SeqCst),
-            2,
-            "the initial clear and the fail-closed rollback"
+            1,
+            "only the initial clear is allowed"
         );
         assert!(
-            writer.ops.stored.lock().expect("stored").is_empty(),
-            "the rollback took the value back"
-        );
-    }
-
-    /// Review fix-2 N1: a marker failure whose rollback also fails leaves
-    /// plaintext on the pasteboard. The failure must say so, so the copy tail
-    /// keeps its record instead of reporting "nothing happened".
-    #[test]
-    fn a_refused_marker_whose_rollback_fails_reports_the_value_may_remain() {
-        let ops = FakeOps::accepting();
-        ops.marker_accepted.store(false, Ordering::SeqCst);
-        // The initial clear succeeds; the rollback is the second one.
-        ops.clear_budget.store(1, Ordering::SeqCst);
-        let writer = ConcealedWrite::new(ops);
-
-        let error = writer
-            .write_concealed("canary", COPY_ID)
-            .expect_err("an unconcealed write is not a successful copy");
-        assert!(
-            error.may_have_published,
-            "the value was stored and the rollback could not clear it"
-        );
-        let stored = writer.ops.stored.lock().expect("stored").clone();
-        assert_eq!(
-            stored,
-            [
-                (COPY_OWNER_TYPE.to_owned(), COPY_ID.to_owned()),
-                (PLAIN_TEXT_TYPE.to_owned(), "canary".to_owned()),
-            ],
-            "the value is still on the pasteboard, with the id that owns it"
+            writer.copy_payload().expect("read").is_none(),
+            "the incomplete item cannot authorize a clear"
         );
     }
 
@@ -749,15 +795,16 @@ mod tests {
             .write_concealed("canary", COPY_ID)
             .expect_err("no count, no receipt");
         assert!(error.may_have_published);
-        // The ownership id is readable, so a clearer can still act on it.
-        assert_eq!(
-            writer.copy_owner().expect("owner"),
-            Some(COPY_ID.to_owned())
-        );
+        let proof = writer
+            .copy_payload()
+            .expect("read")
+            .expect("complete payload");
+        assert_eq!(proof.marker, COPY_ID);
+        assert_eq!(proof.text.as_str(), "canary");
     }
 
     #[test]
-    fn a_refused_value_fails_the_write_before_the_marker() {
+    fn a_refused_value_does_not_trigger_an_unguarded_clear() {
         let ops = FakeOps::accepting();
         ops.value_accepted.store(false, Ordering::SeqCst);
         let writer = ConcealedWrite::new(ops);
@@ -772,8 +819,8 @@ mod tests {
         assert!(!error.may_have_published);
         assert_eq!(
             writer.ops.clears.load(Ordering::SeqCst),
-            2,
-            "the initial clear and the cleanup that removes the ownership id"
+            1,
+            "only the initial clear is allowed"
         );
     }
 
@@ -799,10 +846,6 @@ mod tests {
             self.count.fetch_add(1, Ordering::SeqCst);
             self.clears.fetch_add(1, Ordering::SeqCst);
             Ok(self.count.load(Ordering::SeqCst))
-        }
-
-        fn copy_owner(&self) -> Result<Option<String>, PlatformError> {
-            Ok(None)
         }
     }
 
