@@ -2211,6 +2211,174 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
 }
 
 // ---------------------------------------------------------------------------
+// Review S18-F5: a tagged collection is not a way past the reveal gate.
+// ---------------------------------------------------------------------------
+
+/// S18-F5: `api_keys: !!seq [p-canary]` used to print in text and JSON without
+/// `config_reveal`, because the read-side classifier handled a tag only when it
+/// wrapped a scalar while `lookup_scalar` renders the tagged collection. A tag
+/// is not a shape: `!!seq`, `!!map` and an application tag are now classified as
+/// the collection they wrap, the same leaf set masks, migrates and appears in the
+/// Git scans, and the indexed lookup reads through the tag. The gate holds for
+/// the collection, its parent and its elements; with the approval off the paths
+/// print; the migration turns each leaf into a reference; `config list` masks.
+#[test]
+fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
+    const FLOW_SEQUENCE: &str = "p-f5-tagged-seq-4001";
+    const FLOW_MAPPING: &str = "p-f5-tagged-map-4002";
+    const CUSTOM_SEQUENCE: &str = "p-f5-custom-seq-4003";
+    const TAGGED_SCALAR: &str = "p-f5-tagged-scalar-4004";
+    const HOST: &str = "host-f5.example.invalid";
+    const CANARIES: [&str; 4] = [FLOW_SEQUENCE, FLOW_MAPPING, CUSTOM_SEQUENCE, TAGGED_SCALAR];
+
+    let document = format!(
+        "mcp:\n  perplexity:\n    api_keys: !!seq [{FLOW_SEQUENCE}]\n  credentials: !!map {{token: {FLOW_MAPPING}}}\n  tagged:\n    secrets: !custom [{CUSTOM_SEQUENCE}]\n  providers:\n    - api_key: !!str {TAGGED_SCALAR}\nhosts:\n  - {HOST}\n"
+    );
+
+    // A locked vault defers the migration, so `config get` sees the plaintext
+    // document — exactly the state in which the gate has to hold.
+    let fixture = Fixture::new("f5-tagged");
+    fixture.append_config(&document);
+
+    // The mask: `config list` never prints a value, whatever tag it sits under.
+    let listed = fixture.run_locked(&["config", "list"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr_of(&listed));
+    let mask = stdout_of(&listed);
+    for canary in CANARIES {
+        assert!(!mask.contains(canary), "config list leaked {canary}: {mask}");
+    }
+    assert!(mask.contains("***"), "config list masked nothing: {mask}");
+
+    let gated: [(&str, &[&str]); 10] = [
+        (
+            "tagged flow sequence",
+            &["config", "get", "mcp.perplexity.api_keys"],
+        ),
+        (
+            "tagged flow sequence (json)",
+            &["config", "get", "mcp.perplexity.api_keys", "--json"],
+        ),
+        (
+            "tagged sequence element",
+            &["config", "get", "mcp.perplexity.api_keys.0"],
+        ),
+        ("tagged flow mapping", &["config", "get", "mcp.credentials"]),
+        (
+            "tagged mapping leaf",
+            &["config", "get", "mcp.credentials.token"],
+        ),
+        (
+            "custom-tagged sequence",
+            &["config", "get", "mcp.tagged.secrets"],
+        ),
+        (
+            "custom-tagged element",
+            &["config", "get", "mcp.tagged.secrets.0"],
+        ),
+        (
+            "tagged scalar",
+            &["config", "get", "mcp.providers.0.api_key"],
+        ),
+        ("whole mcp subtree", &["config", "get", "mcp"]),
+        (
+            "whole mcp subtree (json)",
+            &["config", "get", "mcp", "--json"],
+        ),
+    ];
+    for (label, args) in gated {
+        let out = fixture.run_locked(args);
+        assert_eq!(out.status.code(), Some(5), "{label}: {}", stderr_of(&out));
+        assert!(out.stdout.is_empty(), "{label}: {}", stdout_of(&out));
+        assert!(
+            stderr_of(&out).contains("needs approval at this Mac"),
+            "{label}: {}",
+            stderr_of(&out)
+        );
+        let everything = format!("{}{}", stdout_of(&out), stderr_of(&out));
+        for canary in CANARIES {
+            assert!(
+                !everything.contains(canary),
+                "{label} leaked {canary}: {everything}"
+            );
+        }
+    }
+
+    // Nothing here is secret-bearing by name: a non-secret plural still prints.
+    let printable = fixture.run_locked(&["config", "get", "hosts.0"]);
+    assert_eq!(printable.status.code(), Some(0), "{}", stderr_of(&printable));
+    assert_eq!(stdout_of(&printable), format!("{HOST}\n"));
+
+    // The approved path: `value_approval: off` is the documented unattended
+    // fixture, and every tagged path then prints its value.
+    let open = Fixture::new("f5-tagged-off");
+    open.append_config(&document);
+    open.gate_off();
+    let approved: [(&str, &[&str], &str); 4] = [
+        (
+            "approved tagged element",
+            &["config", "get", "mcp.perplexity.api_keys.0"],
+            FLOW_SEQUENCE,
+        ),
+        (
+            "approved tagged mapping leaf",
+            &["config", "get", "mcp.credentials.token"],
+            FLOW_MAPPING,
+        ),
+        (
+            "approved custom-tagged element",
+            &["config", "get", "mcp.tagged.secrets.0"],
+            CUSTOM_SEQUENCE,
+        ),
+        (
+            "approved tagged scalar",
+            &["config", "get", "mcp.providers.0.api_key"],
+            TAGGED_SCALAR,
+        ),
+    ];
+    for (label, args, expected) in approved {
+        let out = open.run_locked(args);
+        assert_eq!(out.status.code(), Some(0), "{label}: {}", stderr_of(&out));
+        assert_eq!(stdout_of(&out), format!("{expected}\n"), "{label}");
+    }
+    let json = open.run_locked(&[
+        "config",
+        "get",
+        "mcp.perplexity.api_keys.0",
+        "--json",
+    ]);
+    assert_eq!(json.status.code(), Some(0), "{}", stderr_of(&json));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout_of(&json)).expect("get json");
+    assert_eq!(parsed["mcp.perplexity.api_keys.0"], FLOW_SEQUENCE);
+
+    // The migration rewrites the tagged leaves like the untagged ones: each
+    // becomes a reference, the tag stays, and no canary survives.
+    let migrated = open.run(&["list"]);
+    assert_eq!(migrated.status.code(), Some(0), "{}", stderr_of(&migrated));
+    let config = open.config_text();
+    for reference in [
+        "symvault://_config/perplexity/api_keys/0#credential",
+        "symvault://_config/credentials/token#credential",
+        "symvault://_config/tagged/secrets/0#credential",
+        "symvault://_config/providers/0/api_key#credential",
+    ] {
+        assert!(config.contains(reference), "missing {reference}: {config}");
+    }
+    for canary in CANARIES {
+        assert!(!config.contains(canary), "migrated config holds {canary}");
+    }
+    let reference = open.run_locked(&["config", "get", "mcp.perplexity.api_keys.0"]);
+    assert_eq!(reference.status.code(), Some(0), "{}", stderr_of(&reference));
+    assert_eq!(
+        stdout_of(&reference),
+        "symvault://_config/perplexity/api_keys/0#credential\n"
+    );
+    // The mask still holds on the migrated document (references are structure).
+    let listed = open.run_locked(&["config", "list"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr_of(&listed));
+    assert!(!stdout_of(&listed).contains(FLOW_SEQUENCE));
+}
+
+// ---------------------------------------------------------------------------
 // Review S18-F3: G4 compares against the plaintext source the journal names.
 // ---------------------------------------------------------------------------
 

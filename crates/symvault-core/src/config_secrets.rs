@@ -1752,15 +1752,34 @@ mod tests {
         assert!(path_discloses_secret(mixed, "mcp.perplexity.api_keys").expect("parses"));
     }
 
-    /// S18-F4: the read-side traversal and the mask/migration traversal are two
-    /// implementations of one rule; on every document both can read they must
-    /// name the same disclosing leaves.
+    /// S18-F4/S18-F5: the read-side traversal and the mask/migration traversal
+    /// are two implementations of one rule; on every document both can read they
+    /// must name the same disclosing leaves — including the node kinds the
+    /// renderer can print but a naive walker skips: tagged scalars, tagged
+    /// sequences and mappings (flow and block, `!!` and application tags), flow
+    /// style, quoted keys, keys containing dots, anchors and aliases, and a
+    /// sequence of mappings.
     #[test]
     fn the_read_side_traversal_agrees_with_secret_leaves() {
         for document in [
             b"mcp:\n  perplexity:\n    api_keys:\n      - k-one\n      - k-two\n    base_url: https://api.example.invalid\n  credentials:\n    - token: t-one\n  rotation:\n    secret:\n      - s-one\nhosts:\n  - host-one\ncounters:\n  0: 42\n".as_slice(),
             b"token: t\nsecret: null\nwebhooks:\n  - ''\n  - symvault://_config/x#credential\nproviders:\n  - api_key: k\n    name: n\n  - api_key: symvault://_config/y#credential\n".as_slice(),
             b"a:\n  b:\n    c:\n      password: p\nnumbers:\n  tokens:\n    - 42\n".as_slice(),
+            // S18-F5: a tagged flow sequence, and a tagged scalar beside it.
+            b"mcp:\n  perplexity:\n    api_keys: !!seq [k-one]\n    api_key: !!str k-two\n".as_slice(),
+            // S18-F5: a tagged block sequence, and a tagged block mapping.
+            b"api_keys: !!seq\n  - k-one\ncredentials: !!map\n  token: t-one\nmcp:\n  tokens: !!map\n    primary: t-two\n".as_slice(),
+            // S18-F5: the same shapes under an application tag.
+            b"api_keys: !custom [k-one]\ncredentials: !custom\n  token: t-one\ntoken: !custom p-canary\n".as_slice(),
+            // Flow style, quoted keys and a key containing dots.
+            b"mcp: {perplexity: {api_key: k, base_url: https://api.example.invalid}}\n\"token\": \"t\"\n'mcp.retry.token': t-two\nhosts: [h]\n".as_slice(),
+            // Anchors and aliases: the alias is the anchored value on both
+            // sides, so its path is classified, never printed.
+            b"token: &t p-canary\nrefresh_token: *t\nbase_url: &u https://api.example.invalid\nmirror: *u\nmcp: &m\n  api_key: k\ncopy: *m\n".as_slice(),
+            // A nested sequence of mappings inside a secret-bearing subtree.
+            b"providers:\n  - name: n\n    credentials:\n      - token: t\n    hosts:\n      - h\n".as_slice(),
+            // Tagged structure around references and blanks stays structure.
+            b"api_keys: !!seq\n  - symvault://_config/a#credential\n  - ''\ntoken: !!str symvault://_config/b#credential\nsecret: null\n".as_slice(),
         ] {
             let mut expected = disclosing_keys(document).expect("parses");
             expected.sort();
@@ -1772,6 +1791,135 @@ mod tests {
                 String::from_utf8_lossy(document)
             );
         }
+    }
+
+    /// S18-F5: a tagged collection discloses exactly the leaves the untagged
+    /// collection does, so the reveal gate and the mask cannot be bypassed by
+    /// writing `!!seq`/`!!map` (or an application tag) in front of the value.
+    #[test]
+    fn tagged_collections_are_classified_like_untagged_ones() {
+        let cases: [(&[u8], &[&str], &[&str]); 4] = [
+            (
+                b"mcp:\n  perplexity:\n    api_keys: !!seq [p-canary]\n",
+                &[
+                    "mcp",
+                    "mcp.perplexity",
+                    "mcp.perplexity.api_keys",
+                    "mcp.perplexity.api_keys.0",
+                ],
+                &[],
+            ),
+            (
+                b"credentials: !!map {token: p-canary}\n",
+                &["credentials", "credentials.token"],
+                &[],
+            ),
+            (
+                b"api_keys: !!seq\n  - p-canary\n",
+                &["api_keys", "api_keys.0"],
+                &[],
+            ),
+            (
+                b"credentials: !custom\n  token: p-canary\n",
+                &["credentials", "credentials.token"],
+                &[],
+            ),
+        ];
+        for (document, secret, plain) in cases {
+            for key in secret {
+                assert!(
+                    path_discloses_secret(document, key).expect("parses"),
+                    "{}: {key} discloses a value",
+                    String::from_utf8_lossy(document)
+                );
+            }
+            for key in plain {
+                assert!(
+                    !path_discloses_secret(document, key).expect("parses"),
+                    "{}: {key} stays printable",
+                    String::from_utf8_lossy(document)
+                );
+            }
+        }
+
+        // The mask/migration side names the same leaves as the untagged form.
+        assert_eq!(
+            disclosing_keys(b"api_keys: !!seq [k-one, k-two]\n").expect("parses"),
+            vec!["api_keys.0".to_owned(), "api_keys.1".to_owned()]
+        );
+        assert_eq!(
+            disclosing_keys(b"credentials: !custom {token: p-canary}\n").expect("parses"),
+            vec!["credentials.token".to_owned()]
+        );
+        // A tagged scalar is the scalar it holds: plaintext, and migratable.
+        assert_eq!(
+            plaintext_keys(b"token: !custom p-canary\n").expect("parses"),
+            vec!["token".to_owned()]
+        );
+        assert_eq!(
+            plaintext_keys(b"api_keys: !!seq [p-canary]\n").expect("parses"),
+            vec!["api_keys.0".to_owned()]
+        );
+        // A tagged reference is still structure.
+        assert!(
+            plaintext_keys(b"token: !!str symvault://_config/x#credential\n")
+                .expect("parses")
+                .is_empty()
+        );
+    }
+
+    /// S18-F5: a tag the traversal cannot see through is not a value it may
+    /// print. `yaml_edit` parses a tag on an alias while `serde_yaml_ng` refuses
+    /// the document, so the whole-file traversal has no answer — and the read
+    /// side fails closed on the secret-bearing name instead of staying silent.
+    #[test]
+    fn a_tag_the_traversal_cannot_see_through_fails_closed() {
+        let tagged_alias = b"shared: &s p-canary\napi_keys: !custom *s\n";
+        assert!(
+            secret_leaves(tagged_alias).is_err(),
+            "serde refuses a tagged alias"
+        );
+        assert!(
+            path_discloses_secret(tagged_alias, "api_keys").expect("classifies"),
+            "an unclassifiable node under a secret name is treated as secret"
+        );
+        assert!(
+            path_discloses_secret(tagged_alias, "shared").is_ok(),
+            "the anchored scalar itself is still classified"
+        );
+    }
+
+    /// S18-F5: a self-referential anchor cannot loop the read-side traversal.
+    /// The branch stops at the anchor it already expanded; a secret name fails
+    /// closed, and `secret_leaves` refuses the document serde cannot expand.
+    #[test]
+    fn a_cyclic_alias_terminates_and_fails_closed() {
+        let cyclic = b"api_keys: &x [*x]\nhosts: &y [*y]\n";
+        assert!(path_discloses_secret(cyclic, "api_keys").expect("terminates"));
+        assert!(!path_discloses_secret(cyclic, "hosts").expect("terminates"));
+        assert!(secret_leaves(cyclic).is_err(), "serde refuses a cycle");
+    }
+
+    /// S18-F5: a document with several documents is refused whole-file (serde
+    /// reads one) and classified by its first document on the read side, which
+    /// is the document `config get` addresses (`get_multidoc_first`).
+    #[test]
+    fn a_multi_document_file_is_classified_by_its_first_document() {
+        let multi = b"mcp:\n  perplexity:\n    api_keys: !!seq [p-one]\n---\nmcp:\n  perplexity:\n    api_key: p-two\n";
+        assert!(secret_leaves(multi).is_err(), "serde reads one document");
+        let first = b"mcp:\n  perplexity:\n    api_keys: !!seq [p-one]\n";
+        assert_eq!(
+            disclosing_paths(multi).expect("parses"),
+            disclosing_paths(first).expect("parses")
+        );
+        assert_eq!(
+            disclosing_paths(first).expect("parses"),
+            vec!["mcp.perplexity.api_keys.0".to_owned()]
+        );
+        assert!(
+            !path_discloses_secret(multi, "mcp.perplexity.api_key").expect("parses"),
+            "a later document is not readable, so it is not gated"
+        );
     }
 
     /// S18-F4: `config get` reads a document nested up to yaml_edit's parser

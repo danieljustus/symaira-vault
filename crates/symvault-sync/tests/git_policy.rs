@@ -939,3 +939,50 @@ fn plural_secret_values_are_a_git_exposure() {
     assert!(!message.contains(KEY), "{message}");
     assert!(!message.contains(CREDENTIAL), "{message}");
 }
+
+/// S18-F5: a tagged collection is not a way around the exposure scan. The Git
+/// history, outgoing and pre-push scans read the same leaves `config list` masks
+/// and the migration moves (`secret_bearing_config_keys` is a projection of
+/// `config_secrets::plaintext_keys`), so `!!seq`, `!!map` and an application tag
+/// are named exactly like the untagged collection — by key, never by value.
+#[test]
+fn a_tagged_collection_is_a_git_exposure() {
+    const SEQUENCE: &str = "p-tagged-git-0005";
+    const MAPPING: &str = "p-tagged-git-0006";
+    const CUSTOM: &str = "p-tagged-git-0007";
+
+    let vault = Vault::new("tagged-config");
+    vault.write(
+        "config.yaml",
+        b"mcp:\n  perplexity:\n    api_keys: !!seq [p-tagged-git-0005]\n  credentials: !!map {token: p-tagged-git-0006}\n  secrets: !custom [p-tagged-git-0007]\nhosts:\n  - one.example.invalid\n",
+    );
+    git(vault.path(), &["add", "-f", "config.yaml"]);
+    git(vault.path(), &["commit", "--quiet", "-m", "tagged config"]);
+
+    let keys = symvault_sync::gitpolicy::secret_bearing_config_keys(
+        &fs::read(vault.path().join("config.yaml")).expect("config"),
+    )
+    .expect("analysable config");
+    assert_eq!(
+        keys,
+        vec![
+            "mcp.credentials.token".to_owned(),
+            "mcp.perplexity.api_keys.0".to_owned(),
+            "mcp.secrets.0".to_owned(),
+        ],
+        "a tagged collection names its leaves"
+    );
+    assert!(symvault_sync::gitpolicy::refuses_incoming_change(
+        "config.yaml",
+        !keys.is_empty()
+    ));
+
+    let hits = vault.repo.history_denied_paths(50).expect("history scan");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].path, "config.yaml");
+    assert_eq!(hits[0].keys, keys, "the history scan names the same leaves");
+    let message = hits[0].message();
+    for canary in [SEQUENCE, MAPPING, CUSTOM] {
+        assert!(!message.contains(canary), "{message}");
+    }
+}
