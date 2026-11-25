@@ -81,9 +81,11 @@ mcp:
 ## Config secrets live in the vault, not in config.yaml
 
 A secret-bearing `config.yaml` value — any leaf whose name matches
-`api_key|apikey|token|password|passphrase|secret|credential|webhook|private_key`
-(`base_url`, `rate_limit_per_min` and `allow_private` are configuration, not
-secrets) — belongs in the vault. The **first command of any kind** moves it
+`api_key|api_keys|apikey|apikeys|token|tokens|password|passwords|passphrase|
+passphrases|secret|secrets|credential|credentials|webhook|webhooks|private_key|
+private_keys` (`base_url`, `rate_limit_per_min` and `allow_private` are
+configuration, not secrets, and so is a plural of a non-secret name such as
+`hosts`) — belongs in the vault. The **first command of any kind** moves it
 there: `symvault list`, a `get`, an MCP server start, an agent's first call.
 
 After the migration `config.yaml` holds a reference instead of the value:
@@ -132,14 +134,14 @@ symvault config list                                  # references as-is, `***` 
 `config list` never resolves a reference and has no reveal mode. It masks every
 plaintext secret-bearing leaf of the document — including values nested in
 sequences (`providers[0].api_key`, or a list of values under a secret-bearing
-key) — with the same traversal the migration uses, so a value cannot be masked
-for one consumer and printed for another. An unresolvable
-reference is `config_reference_unresolved` (exit `1`) — never an empty value. A
-reference is resolved only behind that one `config_reveal` approval, whatever the
-key is called: a hand-written `symvault://` value under a non-secret key name is
-not a way around the gate. The same resolver runs in every consumer (the MCP
-`perplexity_*` tools release the entry under the `third_party_send` approval
-they already ask for).
+key or its plural, `api_keys: [k1, k2]`) — with the same traversal the migration
+uses, so a value cannot be masked for one consumer and printed for another. An
+unresolvable reference is `config_reference_unresolved` (exit `1`) — never an
+empty value. A reference is resolved only behind that one `config_reveal`
+approval, whatever the key is called: a hand-written `symvault://` value under a
+non-secret key name is not a way around the gate. The same resolver runs in every
+consumer (the MCP `perplexity_*` tools release the entry under the
+`third_party_send` approval they already ask for).
 
 `config get`, `config set`, `config list` and `config validate` follow the
 normal vault selection: `--vault`, then `SYMVAULT_VAULT`, then the profile, and
