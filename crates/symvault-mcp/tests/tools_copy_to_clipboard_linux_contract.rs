@@ -19,6 +19,10 @@
 //! `@TOTP_CODE@` in the fixture; the replay injects a clock and requires the
 //! tool to have received exactly the code of that clock.
 
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
+
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -351,7 +355,8 @@ fn copy_to_clipboard_matches_go_linux_command_clipboard() {
                 )
                 .expect("seed large password entry");
         }
-        let runtime = StoreReadOnlyRuntime::from_store(
+        let audit = gate::audit_log(store.root(), "fixture");
+        let runtime = StoreReadOnlyRuntime::from_store_with_audit(
             store,
             identity,
             ReadOnlyRuntimeConfig {
@@ -370,7 +375,7 @@ fn copy_to_clipboard_matches_go_linux_command_clipboard() {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(audit),
         )
         .expect("construct synthetic runtime")
         .with_clipboard(clipboard)

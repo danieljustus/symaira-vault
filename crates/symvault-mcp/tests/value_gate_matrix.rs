@@ -2208,3 +2208,772 @@ fn perplexity_credential_drift_between_approval_and_send_is_refused() {
     assert!(!response.to_string().contains("perplexity-api-token"));
     assert_eq!(approver.calls(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Review S7-int4: the gate-off release row (I1), the Perplexity config
+// credential (I2) and the run sheet (I3)
+// ---------------------------------------------------------------------------
+
+/// An approver that records the prompt body it was shown, so a test can assert
+/// what the person was actually asked to approve.
+struct CapturingApprover {
+    prompted: Mutex<Vec<String>>,
+}
+
+impl CapturingApprover {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            prompted: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.prompted.lock().expect("prompt log").clone()
+    }
+}
+
+impl GateApprover for CapturingApprover {
+    fn availability(&self) -> ApprovalAvailability {
+        ApprovalAvailability::TouchId
+    }
+
+    fn approve(&self, prompt: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
+        self.prompted
+            .lock()
+            .expect("prompt log")
+            .push(prompt.body());
+        ApprovalDecision::Granted(ApprovalMethod::TouchId)
+    }
+}
+
+/// The gate of an explicitly `off` vault over an injected sink (design §8.1).
+fn gate_off(audit: Arc<dyn GateAudit>) -> Arc<ValueGate> {
+    Arc::new(ValueGate::new(
+        EffectiveGate::resolve(
+            Some(symvault_core::config::ValueApproval::Off),
+            None,
+            GatePlatform::MacOs,
+            SealCheck::Unavailable,
+        ),
+        ScriptedApprover::granting(),
+        audit,
+        Arc::new(MemoryApprovalState::new()),
+    ))
+}
+
+/// Repoints the matrix vault's own config (the harness owns it) at a config
+/// credential and removes the `perplexity` entry, so only the config bytes can
+/// answer (review S7-int4 I2).
+fn config_only_perplexity_credential(
+    matrix: &Matrix,
+    identity: &symvault_crypto::Identity,
+    key: &str,
+) {
+    let store = Store::open(
+        symvault_store::data_safety::test_support_pre_marked(matrix.root.path()),
+        identity,
+    )
+    .expect("reopen matrix vault");
+    if store
+        .ciphertext("perplexity", identity)
+        .expect("read entry")
+        .is_some()
+    {
+        store
+            .delete_entry_with_identity("perplexity", identity)
+            .expect("remove the perplexity entry");
+    }
+    drop(store);
+    std::fs::write(
+        matrix.root.path().join("config.yaml"),
+        format!(
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: required\nmcp:\n  perplexity:\n    api_key: {key}\n"
+        ),
+    )
+    .expect("vault config");
+}
+
+/// I1: a gate-off value release appends the mandatory `released` row
+/// (design §6.5, ADR 0042 row 19).
+#[test]
+fn i1_a_gate_off_release_records_the_released_row() {
+    let (matrix, identity) = vault();
+    let audit = RecordingAudit::new();
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        gate_off(Arc::clone(&audit) as Arc<dyn GateAudit>),
+        "none",
+    );
+    let runtime = Arc::new(runtime);
+    let response = call(
+        &runtime,
+        "get_entry_value",
+        json!({"path": "github", "field": "password"}),
+    );
+    assert!(!is_error(&response), "{response}");
+    assert!(
+        text_of(&response).contains(SECRET),
+        "the gate-off reveal still releases: {response}"
+    );
+    assert_eq!(
+        audit.count(AuditStage::Released),
+        1,
+        "a gate-off release is audited"
+    );
+}
+
+/// I1: the same gate-off release fails closed when its `released` row cannot be
+/// appended — no row, no plaintext.
+#[test]
+fn i1_a_failing_release_sink_blocks_a_gate_off_release() {
+    let (matrix, identity) = vault();
+    let audit = RecordingAudit::failing_from(AuditStage::Released);
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        gate_off(audit as Arc<dyn GateAudit>),
+        "none",
+    );
+    let runtime = Arc::new(runtime);
+    let response = call(
+        &runtime,
+        "get_entry_value",
+        json!({"path": "github", "field": "password"}),
+    );
+    // The adapter releases through its own handler, so the refusal is the
+    // JSON-RPC internal error of the value read (`get entry: audit unavailable`)
+    // rather than a tool result. What matters is that there is no plaintext.
+    let rendered = response.to_string();
+    assert!(
+        rendered.contains("audit unavailable"),
+        "the release is refused with the audit error: {response}"
+    );
+    assert!(
+        !rendered.contains(SECRET),
+        "no plaintext without the row: {response}"
+    );
+}
+
+/// I2: a config-only credential is read from the approved `config.yaml` bytes
+/// and its send records the fail-closed release.
+#[test]
+fn i2_a_config_only_perplexity_key_is_approved_and_released() {
+    let (matrix, identity) = vault();
+    config_only_perplexity_credential(&matrix, &identity, "config-only-token");
+    let approver = ScriptedApprover::granting();
+    let audit = RecordingAudit::new();
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            Arc::clone(&audit) as Arc<dyn GateAudit>,
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime.with_perplexity_config(Some(
+        symvault_mcp::perplexity::PerplexityRuntimeConfig {
+            base_url: "http://127.0.0.1:9".into(),
+            allow_private: true,
+            ..symvault_mcp::perplexity::PerplexityRuntimeConfig::default()
+        },
+    )));
+    let response = call(&runtime, "perplexity_search", json!({"query": "matrix"}));
+    assert!(is_error(&response), "{response}");
+    assert!(
+        !text_of(&response).contains("API key not found"),
+        "the config credential answered: {}",
+        text_of(&response)
+    );
+    assert_eq!(approver.calls(), 1);
+    assert_eq!(
+        audit.count(AuditStage::Released),
+        1,
+        "the config-backed send records its own release"
+    );
+    assert!(
+        !response.to_string().contains("config-only-token"),
+        "the credential never reaches the response"
+    );
+}
+
+/// I2: the config-backed send is fail-closed at `released` too.
+#[test]
+fn i2_a_config_key_send_is_blocked_when_its_released_row_fails() {
+    let (matrix, identity) = vault();
+    config_only_perplexity_credential(&matrix, &identity, "config-only-token");
+    let approver = ScriptedApprover::granting();
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            RecordingAudit::failing_from(AuditStage::Released) as Arc<dyn GateAudit>,
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime.with_perplexity_config(Some(
+        symvault_mcp::perplexity::PerplexityRuntimeConfig {
+            base_url: "http://127.0.0.1:9".into(),
+            allow_private: true,
+            ..symvault_mcp::perplexity::PerplexityRuntimeConfig::default()
+        },
+    )));
+    let response = call(&runtime, "perplexity_search", json!({"query": "matrix"}));
+    assert!(is_error(&response), "{response}");
+    assert!(
+        text_of(&response).contains("audit unavailable"),
+        "no send without the release row: {}",
+        text_of(&response)
+    );
+    assert!(
+        !response.to_string().contains("config-only-token"),
+        "the credential never leaves without the row"
+    );
+    assert_eq!(approver.calls(), 1);
+}
+
+/// I3: the `run_command` sheet shows the sanitised argv and every resolved
+/// reference (design §5.6).
+#[test]
+fn i3_run_command_sheet_shows_the_sanitised_argv_and_resolved_refs() {
+    let (matrix, identity) = vault();
+    let approver = CapturingApprover::new();
+    let (runtime, executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            RecordingAudit::new(),
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime);
+    let response = call(
+        &runtime,
+        "run_command",
+        json!({"command": ["printf", "hello world"], "env": {"TOKEN": "github.password"}}),
+    );
+    assert!(!is_error(&response), "{response}");
+    assert_eq!(executor.environments().len(), 1);
+    let prompts = approver.prompts();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    let body = &prompts[0];
+    assert!(
+        body.contains("Command: printf hello world"),
+        "the sheet shows the argv: {body}"
+    );
+    assert!(
+        body.contains("Reads: github"),
+        "the sheet names the resolved reference: {body}"
+    );
+    assert!(
+        !body.contains(SECRET),
+        "the sheet never shows a value: {body}"
+    );
+}
+
+/// I3: the `execute_with_secret` sheet does the same.
+#[test]
+fn i3_execute_with_secret_sheet_shows_the_sanitised_argv_and_resolved_refs() {
+    let (matrix, identity) = vault();
+    let approver = CapturingApprover::new();
+    let (runtime, executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            RecordingAudit::new(),
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime);
+    let response = call(
+        &runtime,
+        "execute_with_secret",
+        json!({"command": ["/bin/echo", "hi"], "secret_refs": ["op://vault/github/password"]}),
+    );
+    assert!(!is_error(&response), "{response}");
+    assert_eq!(executor.environments().len(), 1);
+    let prompts = approver.prompts();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    let body = &prompts[0];
+    assert!(
+        body.contains("Command: /bin/echo hi"),
+        "the sheet shows the argv: {body}"
+    );
+    assert!(
+        body.contains("Reads: github"),
+        "the sheet names the resolved reference: {body}"
+    );
+    assert!(
+        !body.contains(SECRET),
+        "the sheet never shows a value: {body}"
+    );
+}
+
+/// M1 (review S7-fix): every argument-shape refusal the handler can make
+/// before it releases a value is decided by the planner's shared preflight, so
+/// none of them costs a prompt, a grant or a released row — while Go's text and
+/// audit row stay byte-identical.
+#[test]
+fn m1_malformed_run_arguments_never_prompt_or_release() {
+    struct Case {
+        tool: &'static str,
+        arguments: Value,
+        /// Go's tool-result text, byte for byte.
+        text: &'static str,
+        /// Go's audit row (`action`, `path`); `None` where Go writes none.
+        audit: Option<(&'static str, &'static str)>,
+    }
+    let cases = [
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "working_dir": 5}),
+            text: "argument \"working_dir\" must be a string",
+            audit: Some(("run_command", "<invalid:working_dir>")),
+        },
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "timeout": 0}),
+            text: "argument \"timeout\" must be between 1 and 300 seconds",
+            audit: Some(("run_command", "<invalid:timeout>")),
+        },
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "timeout": "soon"}),
+            text: "argument \"timeout\" must be numeric",
+            audit: Some(("run_command", "<invalid:timeout>")),
+        },
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "env": "TOKEN=literal"}),
+            text: "argument \"env\" must be an object",
+            audit: Some(("run_command", "<invalid>")),
+        },
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "env": {"TOKEN": 7}}),
+            text: "env.TOKEN value must be a string secret reference",
+            audit: None,
+        },
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "files": "payload"}),
+            text: "argument \"files\" must be an object",
+            audit: Some(("run_command", "<invalid>")),
+        },
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "files": {"payload": {"ref": 7}}}),
+            text: "files.payload: missing required \"ref\" string",
+            audit: Some(("run_command", "<invalid>")),
+        },
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "files": {"payload": {"ref": "github.password", "encoding": "hex"}}}),
+            text: "files.payload: unsupported encoding \"hex\" (supported: base64)",
+            audit: Some(("run_command", "<invalid>")),
+        },
+        Case {
+            tool: "run_command",
+            arguments: json!({"command": ["echo"], "env": {"PATH": "op://vault/PATH/path"}}),
+            text: "env contains denied keys: PATH",
+            audit: Some(("run_command", "<validation-denied-env>")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"secret_refs": []}),
+            text: "missing required argument \"command\"",
+            audit: Some(("execute_with_secret", "<invalid:missing-command>")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"]}),
+            text: "missing required argument \"secret_refs\"",
+            audit: Some(("execute_with_secret", "<invalid:missing-secret_refs>")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"], "secret_refs": "op://vault/github/password"}),
+            text: "argument \"secret_refs\" must be an array",
+            audit: Some(("execute_with_secret", "<invalid:secret_refs-not-array>")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"], "secret_refs": [7]}),
+            text: "secret_refs[0] must be a string",
+            audit: Some(("execute_with_secret", "<invalid:secret_ref-type>")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"], "secret_refs": ["vault/github/password"]}),
+            text: "invalid secret ref \"vault/github/password\": expected op:// prefix",
+            audit: Some(("execute_with_secret", "vault/github/password")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"], "secret_refs": ["op://vault/github/password", "op://vault/github/password"]}),
+            text: "duplicate environment variable name \"GITHUB_PASSWORD\" from secret ref \"op://vault/github/password\"",
+            audit: Some(("execute_with_secret", "op://vault/github/password")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"], "secret_refs": [], "env_vars": "A=1"}),
+            text: "argument \"env_vars\" must be an object",
+            audit: Some(("execute_with_secret", "<invalid:env_vars-not-object>")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"], "secret_refs": [], "env_vars": {"A": 1}}),
+            text: "env_vars.A value must be a string",
+            audit: Some(("execute_with_secret", "<invalid:env_vars-value-type>")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"], "secret_refs": [], "env_vars": {"PATH": "/bin"}}),
+            text: "env_vars contains denied keys: PATH",
+            audit: Some(("execute_with_secret", "<validation-denied-env>")),
+        },
+        Case {
+            tool: "execute_with_secret",
+            arguments: json!({"command": ["echo"], "secret_refs": [], "timeout": 900}),
+            text: "argument \"timeout\" must be between 1 and 300 seconds",
+            audit: Some(("execute_with_secret", "<invalid:timeout>")),
+        },
+    ];
+
+    for case in cases {
+        let (matrix, identity) = vault();
+        let approver = CapturingApprover::new();
+        let gate_audit = RecordingAudit::new();
+        let (runtime, executor, _autotype) = matrix_runtime(
+            &matrix,
+            identity,
+            matrix_gate(
+                Arc::clone(&approver) as Arc<dyn GateApprover>,
+                Arc::clone(&gate_audit) as Arc<dyn GateAudit>,
+            ),
+            "none",
+        );
+        let runtime = Arc::new(runtime);
+        let label = format!("{} {:?}", case.tool, case.arguments);
+        let response = call(&runtime, case.tool, case.arguments.clone());
+        assert!(is_error(&response), "{label}: {response}");
+        assert_eq!(text_of(&response), case.text, "Go's text for {label}");
+        assert!(
+            approver.prompts().is_empty(),
+            "{label}: a malformed call must not prompt"
+        );
+        assert_eq!(
+            gate_audit.count(AuditStage::Granted),
+            0,
+            "{label}: nothing was granted"
+        );
+        assert_eq!(
+            gate_audit.count(AuditStage::Released),
+            0,
+            "{label}: nothing was released"
+        );
+        assert!(
+            executor.environments().is_empty(),
+            "{label}: no child process ran"
+        );
+        // The handler's own row, from the same preflight that refused the plan.
+        let rows = std::fs::read_to_string(&matrix.audit_path)
+            .expect("audit log")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|row| {
+                (
+                    row["action"].as_str().unwrap_or_default().to_owned(),
+                    row["path"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .filter(|(action, _)| action == case.tool)
+            .collect::<Vec<_>>();
+        match case.audit {
+            Some((action, path)) => {
+                assert_eq!(rows.len(), 1, "{label}: one Go audit row: {rows:?}");
+                assert_eq!(rows[0].0, action, "{label}: audit action");
+                assert_eq!(rows[0].1, path, "{label}: audit path");
+            }
+            None => assert!(
+                rows.is_empty(),
+                "{label}: Go writes no audit row for this refusal: {rows:?}"
+            ),
+        }
+    }
+
+    // The negative control: a well-formed call still prompts once and reaches
+    // the handler, so the preflight is not simply refusing everything.
+    let (matrix, identity) = vault();
+    let approver = CapturingApprover::new();
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            RecordingAudit::new(),
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime);
+    let _ = call(
+        &runtime,
+        "run_command",
+        json!({"command": ["echo", "matrix"], "timeout": 5}),
+    );
+    assert_eq!(
+        approver.prompts().len(),
+        1,
+        "a well-formed call is still gated by a prompt"
+    );
+}
+
+/// A loopback TLS target that records connection attempts: the only observable
+/// of "a request left this process" when the probe never completes a handshake.
+struct RequestProbe {
+    port: u16,
+    attempts: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RequestProbe {
+    fn bind() -> Self {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("perplexity probe listener");
+        listener.set_nonblocking(true).expect("probe nonblocking");
+        let port = listener.local_addr().expect("probe address").port();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, flag) = (Arc::clone(&attempts), Arc::clone(&stop));
+        let worker = std::thread::spawn(move || {
+            while !flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        // Dropping the socket fails the TLS handshake at once,
+                        // so the client returns instead of waiting for a reply.
+                        drop(socket);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+        Self {
+            port,
+            attempts,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for RequestProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The matrix vault's config with a Perplexity block at a chosen key and host.
+fn write_perplexity_config(root: &std::path::Path, key: &str, base_url: &str) {
+    std::fs::write(
+        root.join("config.yaml"),
+        format!(
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: required\n\
+             mcp:\n  perplexity:\n    api_key: {key}\n    base_url: {base_url}\n"
+        ),
+    )
+    .expect("perplexity config");
+}
+
+/// A-I2 (review S7-fix): a config edit that lands after the gate's own
+/// post-grant re-hash but before the credential is resolved is refused. The
+/// send never happens and no key is released, so the edited version cannot
+/// choose the credential or the endpoint of an approved call.
+#[test]
+fn a_config_edit_after_the_gate_verification_is_config_changed_without_a_send() {
+    let (matrix, identity) = vault();
+    let approved = RequestProbe::bind();
+    write_perplexity_config(
+        matrix.root.path(),
+        "approved-key",
+        &format!("https://127.0.0.1:{}", approved.port),
+    );
+    let approver = ScriptedApprover::granting();
+    let gate_audit = RecordingAudit::new();
+    let rewriter = {
+        let root = matrix.root.path().to_path_buf();
+        Arc::new(move || {
+            write_perplexity_config(&root, "swapped-key", "https://elsewhere.example.test");
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            Arc::clone(&gate_audit) as Arc<dyn GateAudit>,
+        ),
+        "none",
+    );
+    let runtime = Arc::new(
+        runtime
+            .with_perplexity_config(Some(symvault_mcp::perplexity::PerplexityRuntimeConfig {
+                allow_private: true,
+                ..symvault_mcp::perplexity::PerplexityRuntimeConfig::default()
+            }))
+            .with_post_grant_hook(rewriter),
+    );
+
+    let response = call(&runtime, "perplexity_search", json!({"query": "matrix"}));
+    assert!(is_error(&response), "{response}");
+    assert!(
+        text_of(&response).contains("configuration changed while approval was pending"),
+        "the post-grant read must be a subject refusal: {}",
+        text_of(&response)
+    );
+    assert_eq!(
+        approver.calls(),
+        1,
+        "the person did approve the first version"
+    );
+    assert_eq!(
+        gate_audit.count(AuditStage::Granted),
+        1,
+        "the grant happened before the edit"
+    );
+    assert_eq!(
+        gate_audit.count(AuditStage::Released),
+        0,
+        "no credential of either version left this process"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        approved.attempts(),
+        0,
+        "no request reached the host the person approved"
+    );
+}
+
+/// A-I2 (review S7-fix): key and host cannot come from two versions of
+/// `config.yaml`. After the gate's re-hash the file is swapped for one whose
+/// key *and* host differ; a send built from a mix of the two versions would
+/// have to reach one of the two probes, and neither is contacted.
+#[test]
+fn a_config_swap_after_the_gate_cannot_mix_two_versions_into_one_send() {
+    let (matrix, identity) = vault();
+    let approved = RequestProbe::bind();
+    let swapped = RequestProbe::bind();
+    write_perplexity_config(
+        matrix.root.path(),
+        "approved-key",
+        &format!("https://127.0.0.1:{}", approved.port),
+    );
+    let approver = ScriptedApprover::granting();
+    let gate_audit = RecordingAudit::new();
+    let rewriter = {
+        let root = matrix.root.path().to_path_buf();
+        let swapped_url = format!("https://127.0.0.1:{}", swapped.port);
+        Arc::new(move || {
+            write_perplexity_config(&root, "swapped-key", &swapped_url);
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            Arc::clone(&gate_audit) as Arc<dyn GateAudit>,
+        ),
+        "none",
+    );
+    let runtime = Arc::new(
+        runtime
+            .with_perplexity_config(Some(symvault_mcp::perplexity::PerplexityRuntimeConfig {
+                allow_private: true,
+                ..symvault_mcp::perplexity::PerplexityRuntimeConfig::default()
+            }))
+            .with_post_grant_hook(rewriter),
+    );
+
+    let response = call(&runtime, "perplexity_ask", json!({"question": "matrix"}));
+    assert!(is_error(&response), "{response}");
+    assert!(
+        text_of(&response).contains("configuration changed while approval was pending"),
+        "a swapped file must be refused, never mixed: {}",
+        text_of(&response)
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        approved.attempts(),
+        0,
+        "the approved host was not contacted"
+    );
+    assert_eq!(swapped.attempts(), 0, "the swapped host was not contacted");
+    assert_eq!(
+        gate_audit.count(AuditStage::Released),
+        0,
+        "neither version's key was released"
+    );
+}
+
+/// The positive control for A-I2: an unchanged file means the verified snapshot
+/// reaches the transport exactly once, against the approved host, and records
+/// its fail-closed release row.
+#[test]
+fn the_verified_snapshot_is_the_only_source_of_a_perplexity_send() {
+    symvault_mcp::perplexity::reset_rate_limiter_for_tests();
+    let (matrix, identity) = vault();
+    let approved = RequestProbe::bind();
+    write_perplexity_config(
+        matrix.root.path(),
+        "approved-key",
+        &format!("https://127.0.0.1:{}", approved.port),
+    );
+    let approver = ScriptedApprover::granting();
+    let gate_audit = RecordingAudit::new();
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            Arc::clone(&gate_audit) as Arc<dyn GateAudit>,
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime.with_perplexity_config(Some(
+        symvault_mcp::perplexity::PerplexityRuntimeConfig {
+            allow_private: true,
+            ..symvault_mcp::perplexity::PerplexityRuntimeConfig::default()
+        },
+    )));
+
+    let response = call(&runtime, "perplexity_search", json!({"query": "matrix"}));
+    assert!(is_error(&response), "{response}");
+    assert!(
+        text_of(&response).contains("Perplexity search failed"),
+        "the verified snapshot must reach the transport: {}",
+        text_of(&response)
+    );
+    assert_eq!(
+        approved.attempts(),
+        1,
+        "the approved host was contacted exactly once"
+    );
+    assert_eq!(
+        gate_audit.count(AuditStage::Released),
+        1,
+        "the config-backed key records its fail-closed release row"
+    );
+}

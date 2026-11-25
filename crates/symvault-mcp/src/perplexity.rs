@@ -8,6 +8,12 @@
 //! private targets. Tests inject a fixture trust root and `allow_private`
 //! through [`PerplexityRuntimeConfig`] and [`crate::broker::ApiTransportOptions`],
 //! mirroring Go tests that assign `srv.vault.Config` and swap the HTTP client.
+//!
+//! [`PerplexityRuntimeConfig`] is a **transport** configuration only: it never
+//! carries the API key. The key is read from the exact `config.yaml` bytes the
+//! value gate bound and re-read after the approval (design §5.6, §6.5; review
+//! S7-int4 I2), so a config edit after server startup cannot make the approval
+//! bind one version while the send uses a startup snapshot.
 
 use crate::{
     RequestContext,
@@ -36,10 +42,11 @@ pub const SEARCH_SYSTEM_PROMPT: &str = "You are a search assistant. Synthesize s
 pub const ASK_SYSTEM_PROMPT: &str = "You are a helpful AI assistant. Answer the user's question clearly and accurately. Provide citations for your answers where applicable.";
 pub const ASK_CONTEXT_SYSTEM_PROMPT: &str = "You are a helpful AI assistant with access to the user's vault entries as context. Use the provided vault context to answer the user's question. If the vault context is insufficient, supplement with your own knowledge and cite sources. Provide citations for your answers where applicable.";
 
-/// Go's `config.PerplexityConfig` as the runtime consumes it.
+/// Go's `config.PerplexityConfig` as the runtime consumes it — the transport
+/// knobs only. The API key is never a startup snapshot: it is parsed from the
+/// approved `config.yaml` bytes on every call (see [`api_key_from_config_bytes`]).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct PerplexityRuntimeConfig {
-    pub api_key: String,
     pub base_url: String,
     pub rate_limit_per_min: i64,
     pub allow_private: bool,
@@ -48,14 +55,6 @@ pub struct PerplexityRuntimeConfig {
 impl std::fmt::Debug for PerplexityRuntimeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PerplexityRuntimeConfig")
-            .field(
-                "api_key",
-                &if self.api_key.is_empty() {
-                    ""
-                } else {
-                    "[redacted]"
-                },
-            )
             .field("base_url", &self.base_url)
             .field("rate_limit_per_min", &self.rate_limit_per_min)
             .field("allow_private", &self.allow_private)
@@ -87,14 +86,21 @@ struct RawConfig {
 
 /// Loads `mcp.perplexity` from the vault config with Go's merge rules: empty
 /// strings and non-positive limits keep the defaults and `allow_private` is
-/// never read (`mergeMCPConfig` ignores it).
+/// never read (`mergeMCPConfig` ignores it). The API key is not part of this
+/// struct; [`api_key_from_config_bytes`] reads it from the approved bytes.
 #[must_use]
 pub fn load_perplexity_config(config_path: &Path) -> Option<PerplexityRuntimeConfig> {
-    let bytes = std::fs::read(config_path).ok()?;
-    let raw: RawConfig = serde_yaml_ng::from_slice(&bytes).ok()?;
+    load_perplexity_config_bytes(&std::fs::read(config_path).ok()?)
+}
+
+/// [`load_perplexity_config`] over bytes already read: the value gate binds
+/// these exact `config.yaml` bytes as its subject, so the effective transport
+/// is resolved from the bytes the person approved (design §5.6).
+#[must_use]
+pub fn load_perplexity_config_bytes(bytes: &[u8]) -> Option<PerplexityRuntimeConfig> {
+    let raw: RawConfig = serde_yaml_ng::from_slice(bytes).ok()?;
     let perplexity = raw.mcp?.perplexity?;
     Some(PerplexityRuntimeConfig {
-        api_key: perplexity.api_key.unwrap_or_default(),
         base_url: perplexity.base_url.unwrap_or_default(),
         rate_limit_per_min: perplexity
             .rate_limit_per_min
@@ -102,6 +108,19 @@ pub fn load_perplexity_config(config_path: &Path) -> Option<PerplexityRuntimeCon
             .unwrap_or(0),
         allow_private: false,
     })
+}
+
+/// The `mcp.perplexity.api_key` carried by these exact config bytes, when the
+/// file names a non-empty one (review S7-int4 I2).
+///
+/// This is the only source of a config credential: it is read after the grant
+/// from the bytes the value gate bound, never from a startup snapshot, and the
+/// send records its own fail-closed `released` row because no entry read does.
+#[must_use]
+pub fn api_key_from_config_bytes(bytes: &[u8]) -> Option<String> {
+    let raw: RawConfig = serde_yaml_ng::from_slice(bytes).ok()?;
+    let key = raw.mcp?.perplexity?.api_key?;
+    (!key.is_empty()).then_some(key)
 }
 
 // ---------------------------------------------------------------------------

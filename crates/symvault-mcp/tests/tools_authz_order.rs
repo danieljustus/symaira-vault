@@ -3,6 +3,10 @@
 //! matrix against Go lives in `symvault-cli/tests/mcp_authz_matrix.rs`; these
 //! cases pin the individual rules with zero-side-effect checks.
 
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -69,8 +73,14 @@ fn fixture(config: ReadOnlyRuntimeConfig, with_autotype: bool) -> Fixture {
     config.available_tools = read_only_tool_names();
     config.available_tools.push("execute_api_request".into());
     let typed = Arc::new(RecordingAutotype::default());
-    let mut runtime = StoreReadOnlyRuntime::open(root.path(), identity, config, None, None)
-        .expect("open synthetic runtime");
+    let mut runtime = StoreReadOnlyRuntime::open_with_audit(
+        root.path(),
+        identity,
+        config,
+        None,
+        Some(gate::audit_log(root.path(), "fixture")),
+    )
+    .expect("open synthetic runtime");
     if with_autotype {
         runtime = runtime.with_autotype(typed.clone());
     }

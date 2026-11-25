@@ -1,3 +1,7 @@
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
+
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -174,7 +178,8 @@ fn copy_to_clipboard_replays_source_bound_go_dispatcher() {
             remembered: case.name == "approval_remembered_cache",
             requests: Mutex::new(Vec::new()),
         });
-        let runtime = StoreReadOnlyRuntime::from_store(
+        let audit = gate::audit_log(store.root(), "fixture");
+        let runtime = StoreReadOnlyRuntime::from_store_with_audit(
             store,
             identity,
             ReadOnlyRuntimeConfig {
@@ -192,7 +197,7 @@ fn copy_to_clipboard_replays_source_bound_go_dispatcher() {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(audit),
         )
         .expect("construct synthetic runtime")
         .with_clipboard(clipboard.clone())
@@ -400,7 +405,8 @@ fn copy_to_clipboard_signal_clears_active_timer_and_continues() {
         let clipboard = Arc::new(FakeClipboard::default());
         symvault_platform::approval::install_stdio_clipboard_signal_router(clipboard.clone())
             .expect("install process-owned child signal router");
-        let runtime = StoreReadOnlyRuntime::from_store(
+        let audit = gate::audit_log(store.root(), "fixture");
+        let runtime = StoreReadOnlyRuntime::from_store_with_audit(
             store,
             identity,
             ReadOnlyRuntimeConfig {
@@ -418,7 +424,7 @@ fn copy_to_clipboard_signal_clears_active_timer_and_continues() {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(audit),
         )
         .expect("construct synthetic runtime")
         .with_clipboard(clipboard.clone())

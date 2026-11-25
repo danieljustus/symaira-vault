@@ -387,6 +387,24 @@ impl Manifest {
                 (TargetExpectation::Absent, None) => {}
             }
         }
+        self.verify_subjects(source)
+    }
+
+    /// Re-hashes only the live subjects: the files a call takes a value from at
+    /// use time (design §5.6).
+    ///
+    /// A caller that is about to read a credential or a host out of a subject
+    /// re-reads it once and compares it with the approved digest, so a file
+    /// edited after the gate's own verification is refused rather than used
+    /// (review S7-fix High). The bytes read here are the caller's only source
+    /// of those values; the entry targets are the release path's business.
+    ///
+    /// # Errors
+    ///
+    /// The subject's refusal ([`GateError::ConfigChanged`],
+    /// [`GateError::OAuthFlowChanged`] or [`GateError::EntryChanged`]) for a
+    /// changed or missing live subject.
+    pub fn verify_subjects(&self, source: &mut dyn ManifestSource) -> Result<(), GateError> {
         for subject in &self.subjects {
             let Some(bytes) = source.subject(&subject.label) else {
                 return Err(subject.kind.refusal());

@@ -227,8 +227,25 @@ fn audit_actions(root: &Path) -> Vec<(String, String, bool)> {
     for name in names {
         for line in fs::read_to_string(name).unwrap().lines() {
             let value: Value = serde_json::from_str(line).unwrap();
+            let action = value["action"].as_str().unwrap_or_default();
+            if action.ends_with(".released") {
+                // The Rust-only fail-closed `<op>.released` rows (design §6.5,
+                // ADR 0042 row 19) are not in the Go recording. Every dropped
+                // row must be one and must be a sealed success, so a renamed or
+                // malformed row still fails the differential.
+                assert_eq!(
+                    value["ok"].as_bool(),
+                    Some(true),
+                    "the released row records ok: true: {line}"
+                );
+                assert!(
+                    value.get("hmac").is_some() && value.get("kid").is_some(),
+                    "the released row is sealed: {line}"
+                );
+                continue;
+            }
             events.push((
-                value["action"].as_str().unwrap_or_default().to_owned(),
+                action.to_owned(),
                 value["path"].as_str().unwrap_or_default().to_owned(),
                 value["ok"].as_bool().unwrap_or(false),
             ));

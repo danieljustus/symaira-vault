@@ -5,6 +5,10 @@
 //! against a fake executor that returns the child outcome the Go generator
 //! asserted its real subprocess produced.
 
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
+
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc, sync::Mutex, time::Duration};
 
 use serde::Deserialize;
@@ -222,8 +226,14 @@ fn run_case(fixture: &Fixture, case: &Case) {
         error: case.type_error.clone(),
         ..Typer::default()
     });
-    let mut runtime = StoreReadOnlyRuntime::open(directory.path(), identity, config, None, None)
-        .expect("open runtime");
+    let mut runtime = StoreReadOnlyRuntime::open_with_audit(
+        directory.path(),
+        identity,
+        config,
+        None,
+        Some(gate::audit_log(directory.path(), "fixture")),
+    )
+    .expect("open runtime");
     if case.tool == "autotype" {
         runtime = runtime.with_autotype(typer.clone());
     } else {

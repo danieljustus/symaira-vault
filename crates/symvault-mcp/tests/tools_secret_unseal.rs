@@ -1,3 +1,7 @@
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
+
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -111,7 +115,7 @@ fn runtime(
     max_secrets: i64,
     policy: Option<Engine>,
 ) -> StoreReadOnlyRuntime {
-    StoreReadOnlyRuntime::open(
+    StoreReadOnlyRuntime::open_with_audit(
         root.path(),
         identity,
         ReadOnlyRuntimeConfig {
@@ -123,7 +127,7 @@ fn runtime(
             ..ReadOnlyRuntimeConfig::default()
         },
         policy,
-        None,
+        Some(gate::audit_log(root.path(), "fixture")),
     )
     .expect("open secret_unseal runtime")
 }

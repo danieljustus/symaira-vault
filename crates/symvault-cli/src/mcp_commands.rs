@@ -986,6 +986,9 @@ fn build_handler(
             .with_command_executor(command_executor)
             .with_clipboard_auto_clear_seconds(clipboard_auto_clear_seconds);
     let config_path = root.join("config.yaml");
+    // Transport only (base URL, rate limit): the Perplexity API key is parsed
+    // from the approved `config.yaml` bytes on every call, never cached here
+    // (review S7-int4 I2).
     let mut runtime = runtime
         .with_clipboard(clipboard)
         .with_can_manage_config(profile.can_manage_config)

@@ -352,7 +352,31 @@ fn prepare_payment_replays_go_fixture() {
         let actual_audit: Vec<AuditEvent> = audit_text
             .lines()
             .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_str(line).expect("audit line is JSON"))
+            .filter_map(|line| {
+                let event: serde_json::Value =
+                    serde_json::from_str(line).expect("audit line is JSON");
+                // The Rust-only fail-closed `<op>.released` rows (design §6.5,
+                // ADR 0042 row 19) are not in the Go recording. Every dropped
+                // row must be one, and it must be a sealed success.
+                let action = event["action"].as_str().unwrap_or_default();
+                if action.ends_with(".released") {
+                    assert_eq!(
+                        event["ok"].as_bool(),
+                        Some(true),
+                        "the released row records ok: true: {line}"
+                    );
+                    assert!(
+                        event.get("hmac").is_some() && event.get("kid").is_some(),
+                        "the released row is sealed: {line}"
+                    );
+                    return None;
+                }
+                Some(AuditEvent {
+                    action: action.to_owned(),
+                    path: event["path"].as_str().unwrap_or_default().to_owned(),
+                    ok: event["ok"].as_bool().unwrap_or(false),
+                })
+            })
             .collect();
         assert_eq!(
             actual_audit, case.observed.audit,

@@ -1,3 +1,7 @@
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
+
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
 
 use serde::Deserialize;
@@ -214,11 +218,17 @@ fn source_bound_go_execute_with_secret_contract() {
                 )
                 .expect("write source-bound synthetic entry");
         }
-        let runtime = StoreReadOnlyRuntime::open(directory.path(), identity, config, None, None)
-            .expect("open case runtime")
-            .with_command_executor(Arc::new(FixtureExecutor {
-                timeout: case.name == "timeout_protocol_error",
-            }));
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
+            directory.path(),
+            identity,
+            config,
+            None,
+            Some(gate::audit_log(directory.path(), "fixture")),
+        )
+        .expect("open case runtime")
+        .with_command_executor(Arc::new(FixtureExecutor {
+            timeout: case.name == "timeout_protocol_error",
+        }));
         let expected_text = normalize_result_text(&case.output.text);
         if case.phase == "authorize" {
             let error = runtime
@@ -478,6 +488,26 @@ fn source_bound_go_execute_with_secret_approval_contract() {
             .expect("read audit log")
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).expect("audit event"))
+            .filter(|event| {
+                // The Rust-only fail-closed `<op>.released` rows (design §6.5,
+                // ADR 0042 row 19) are not in the Go recording. Every dropped
+                // row must be one, and it must be a sealed success, so a
+                // renamed or malformed row still fails the replay.
+                let action = event["action"].as_str().unwrap_or_default();
+                if !action.ends_with(".released") {
+                    return true;
+                }
+                assert_eq!(
+                    event["ok"].as_bool(),
+                    Some(true),
+                    "the released row records ok: true: {event}"
+                );
+                assert!(
+                    event.get("hmac").is_some() && event.get("kid").is_some(),
+                    "the released row is sealed: {event}"
+                );
+                false
+            })
             .map(|event| {
                 (
                     event["action"].as_str().unwrap_or_default().to_owned(),

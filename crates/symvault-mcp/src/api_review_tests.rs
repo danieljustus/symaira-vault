@@ -496,7 +496,7 @@ fn review_assert_substitution_echo_with_bytes(
             &identity,
         )
         .unwrap();
-    let runtime = StoreReadOnlyRuntime::from_store(
+    let runtime = StoreReadOnlyRuntime::from_store_with_audit(
         store,
         identity,
         ReadOnlyRuntimeConfig {
@@ -508,7 +508,7 @@ fn review_assert_substitution_echo_with_bytes(
             ..ReadOnlyRuntimeConfig::default()
         },
         None,
-        None,
+        Some(crate::store_adapter::test_audit(root.path())),
     )
     .unwrap();
     let server = review_echo_server_with_bytes(listener, echo);
@@ -618,7 +618,7 @@ fn api_review_entry_policy_matches_corrected_go_observations() {
             &identity,
         ).unwrap();
         drop(store);
-        let mut runtime = StoreReadOnlyRuntime::open(
+        let mut runtime = StoreReadOnlyRuntime::open_with_audit(
             root.path(),
             identity,
             ReadOnlyRuntimeConfig {
@@ -630,7 +630,7 @@ fn api_review_entry_policy_matches_corrected_go_observations() {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(crate::store_adapter::test_audit(root.path())),
         ).unwrap();
         fs::write(
             root.path().join("templates/fixture.yaml"),

@@ -4,7 +4,12 @@
 //! (`symvault-cli` `mcp_shutdown::install_http`) calls
 //! `approval::clear_armed_process_clipboards`; this test drives a real
 //! `copy_to_clipboard` through the runtime and proves the registration is found.
+
 #![cfg(unix)]
+
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
 
 use std::{
     fs,
@@ -63,7 +68,8 @@ fn copy_over_protocol(auto_clear_seconds: i64) -> Arc<FakeClipboard> {
         )
         .unwrap();
     let clipboard = Arc::new(FakeClipboard::default());
-    let runtime = StoreReadOnlyRuntime::from_store(
+    let audit = gate::audit_log(store.root(), "fixture");
+    let runtime = StoreReadOnlyRuntime::from_store_with_audit(
         store,
         identity,
         ReadOnlyRuntimeConfig {
@@ -81,7 +87,7 @@ fn copy_over_protocol(auto_clear_seconds: i64) -> Arc<FakeClipboard> {
             ..ReadOnlyRuntimeConfig::default()
         },
         None,
-        None,
+        Some(audit),
     )
     .expect("construct synthetic runtime")
     .with_clipboard(clipboard.clone())

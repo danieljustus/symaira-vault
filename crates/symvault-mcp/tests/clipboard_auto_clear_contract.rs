@@ -7,6 +7,10 @@
 //! unchanged as `clipboard_clears_in` (negative included). The Rust runtime must
 //! not clamp it to 0.
 
+#[path = "support/gate.rs"]
+#[allow(unused_imports)]
+mod gate;
+
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -129,7 +133,8 @@ fn non_positive_auto_clear_is_used_verbatim_like_go() {
             )
             .unwrap();
         let clipboard = Arc::new(FakeClipboard::default());
-        let runtime = StoreReadOnlyRuntime::from_store(
+        let audit = gate::audit_log(store.root(), "fixture");
+        let runtime = StoreReadOnlyRuntime::from_store_with_audit(
             store,
             identity,
             ReadOnlyRuntimeConfig {
@@ -147,7 +152,7 @@ fn non_positive_auto_clear_is_used_verbatim_like_go() {
                 ..ReadOnlyRuntimeConfig::default()
             },
             None,
-            None,
+            Some(audit),
         )
         .expect("construct synthetic runtime")
         .with_clipboard(clipboard.clone())
