@@ -313,49 +313,21 @@ pub fn refuses_incoming_change(relative: &str, config_secret_bearing: bool) -> b
 
 /// The secret-bearing leaf keys of a `config.yaml` that hold a plaintext value.
 ///
+/// A thin projection of the one whole-document traversal every other consumer
+/// uses (`symvault_core::config_secrets::plaintext_keys`; review S18-C3/S18-F1):
+/// the same leaves `config list` masks and the migration moves — sequences of
+/// provider objects and secret-valued lists included. The Git history,
+/// outgoing, pre-push and incoming scans therefore cannot call a document clean
+/// that the other surfaces call secret-bearing.
+///
 /// A `symvault://` reference is not a secret (§5.9.2), and an empty scalar is
-/// not a value. Returns dotted key paths only — never a value, never a length.
-/// A document that cannot be parsed returns `None`, which callers treat as
-/// "cannot prove it is clean" and therefore as secret-bearing (fail closed).
+/// not a value. Returns dotted key paths only — never a value, never a length —
+/// sorted and deduplicated. A document that cannot be read or parsed returns
+/// `None`, which callers treat as "cannot prove it is clean" and therefore as
+/// secret-bearing (fail closed).
 #[must_use]
 pub fn secret_bearing_config_keys(bytes: &[u8]) -> Option<Vec<String>> {
-    use serde_yaml_ng::Value;
-
-    fn walk(value: &Value, prefix: &str, out: &mut Vec<String>) {
-        let Value::Mapping(mapping) = value else {
-            return;
-        };
-        for (key, child) in mapping {
-            let Some(key) = key.as_str() else {
-                continue;
-            };
-            let path = if prefix.is_empty() {
-                key.to_owned()
-            } else {
-                format!("{prefix}.{key}")
-            };
-            if symvault_core::config::leaf_is_secret_bearing(key) && holds_plaintext(child) {
-                out.push(path.clone());
-            }
-            walk(child, &path, out);
-        }
-    }
-
-    fn holds_plaintext(value: &Value) -> bool {
-        match value {
-            Value::String(text) => {
-                let text = text.trim();
-                !text.is_empty() && !text.starts_with("symvault://")
-            }
-            Value::Number(_) | Value::Bool(_) => false,
-            _ => false,
-        }
-    }
-
-    let source = std::str::from_utf8(bytes).ok()?;
-    let document: Value = serde_yaml_ng::from_str(source).ok()?;
-    let mut keys = Vec::new();
-    walk(&document, "", &mut keys);
+    let mut keys = symvault_core::config_secrets::plaintext_keys(bytes).ok()?;
     keys.sort();
     keys.dedup();
     Some(keys)
@@ -478,6 +450,24 @@ mod tests {
         // An unparsable document cannot be proven clean.
         assert_eq!(secret_bearing_config_keys(b"agents: [\n"), None);
         assert_eq!(secret_bearing_config_keys(&[0xff, 0xfe]), None);
+        // Review S18-F1: the projection is the one sequence-aware traversal, so a
+        // sequence of provider objects and a secret-valued list are named.
+        assert_eq!(
+            secret_bearing_config_keys(
+                b"mcp:\n  providers:\n    - api_key: p-one\n  rotation:\n    secret:\n      - p-two\n"
+            ),
+            Some(vec![
+                "mcp.providers.0.api_key".to_owned(),
+                "mcp.rotation.secret.0".to_owned(),
+            ])
+        );
+        // A list of references stays clean: structure is not a value.
+        assert_eq!(
+            secret_bearing_config_keys(
+                b"mcp:\n  rotation:\n    secret:\n      - symvault://x/y#z\n"
+            ),
+            Some(Vec::new())
+        );
     }
 
     #[test]

@@ -1824,3 +1824,71 @@ fn s18_i4_resume_without_the_rollback_copy_completes_or_reports_unavailable() {
         "the journal stays for the operator"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review S18-F1: the Git history (and therefore `doctor`) uses the one
+// sequence-aware classifier, not a second mapping-only walker.
+// ---------------------------------------------------------------------------
+
+/// S18-F1: a committed `config.yaml` whose only plaintext values sit in a
+/// provider-object sequence and a secret-valued list is the same exposure the
+/// migration and `config list` see. `doctor` must name it after the migration,
+/// exactly as it does for a single scalar.
+#[test]
+fn s18_f1_a_sequence_only_git_exposure_is_reported_by_doctor() {
+    const PROVIDER: &str = "p-seq-provider-1001";
+    const LISTED: &str = "p-seq-list-1002";
+
+    let fixture = Fixture::new("sequence-history");
+    fixture.append_config(&format!(
+        "mcp:\n  providers:\n    - name: first\n      api_key: {PROVIDER}\n  rotation:\n    secret:\n      - {LISTED}\n"
+    ));
+    // A legacy vault that published the plaintext document.
+    assert!(
+        fixture.git(&["add", "-f", "config.yaml"]).status.success(),
+        "stage config.yaml"
+    );
+    assert!(
+        fixture
+            .git(&["commit", "--quiet", "-m", "sequence config"])
+            .status
+            .success(),
+        "commit config.yaml"
+    );
+
+    let migrated = fixture.run(&["list"]);
+    assert_eq!(migrated.status.code(), Some(0), "{}", stderr_of(&migrated));
+    assert_eq!(fixture.journal_phase().as_deref(), Some("complete"));
+    let config = fixture.config_text();
+    assert!(
+        !config.contains(PROVIDER) && !config.contains(LISTED),
+        "{config}"
+    );
+
+    let doctor = fixture.run(&[
+        "doctor",
+        "--no-network",
+        "--only",
+        "config.secrets",
+        "--json",
+    ]);
+    assert_eq!(doctor.status.code(), Some(0), "{}", stderr_of(&doctor));
+    let stdout = stdout_of(&doctor);
+    assert!(
+        !stdout.contains(PROVIDER) && !stdout.contains(LISTED),
+        "doctor leaked a value: {stdout}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("doctor json");
+    let rows = report["results"].as_array().expect("doctor rows");
+    assert!(
+        !rows.is_empty(),
+        "doctor reported nothing for a sequence-only history exposure: {report}"
+    );
+    assert_ne!(rows[0]["status"], "fail", "{report}");
+    assert!(
+        rows[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("history")),
+        "doctor must report the sequence-only history exposure: {report}"
+    );
+}
