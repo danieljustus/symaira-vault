@@ -696,6 +696,15 @@ impl ReadSession<'_> {
         self.store.list_with_budget(self.identity, &self.batch)
     }
 
+    /// Charges materialized output bytes to the shared decoded allowance when
+    /// aliases can reuse one approved snapshot without another decryption.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::ResourceLimit`] once the batch is exhausted.
+    pub fn charge_projected_bytes(&self, bytes: usize) -> Result<(), StoreError> {
+        self.batch.consume_decoded(bytes)
+    }
+
     /// Re-enumerates a bulk release's scope before returning its paths. Every
     /// subsequent value read must still compare its own token via `release`.
     ///

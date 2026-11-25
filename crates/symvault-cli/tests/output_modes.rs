@@ -1969,6 +1969,69 @@ fn volatile_strip(bytes: &[u8]) -> Vec<u8> {
     bytes.to_vec()
 }
 
+struct HarnessDivergence {
+    base: &'static str,
+    go_diagnostic: fn(&Case) -> String,
+    rust_diagnostic: &'static str,
+    reason: &'static str,
+}
+
+// ADR 0056: compare exit, stdout, surrounding stderr, and the file tree as
+// usual. Only these exact legacy diagnostic lines are allowed to differ.
+const HARNESS_DIVERGENCES: &[HarnessDivergence] = &[
+    HarnessDivergence {
+        base: "device-accept-missing",
+        go_diagnostic: |case| {
+            let token = &case.argv[2];
+            format!(
+                "Error: no join request found for token {token}. Ensure the joining device has completed 'symvault device join' and the response artifact ({token}-joined.json or {token}-response.json) is present in the vault\n"
+            )
+        },
+        rust_diagnostic: "Error: no join request found for the supplied token; deliver the joining device's response artifact\n",
+        reason: "Go includes the credential and names clear-token response files",
+    },
+    HarnessDivergence {
+        base: "device-join-missing-file",
+        go_diagnostic: |case| {
+            let path = &case.argv[3];
+            format!("Error: read pairing file: open {path}: no such file or directory\n")
+        },
+        rust_diagnostic: "Error: could not read pairing file\n",
+        reason: "A caller-provided invitation filename can contain the token",
+    },
+];
+
+fn expected_harness_stderr(case: &Case) -> Vec<u8> {
+    let recorded = expected_bytes(&case.stderr, &case.stderr_b64);
+    let base = case.id.split('.').next().unwrap_or_default();
+    let Some(divergence) = HARNESS_DIVERGENCES.iter().find(|row| row.base == base) else {
+        return recorded;
+    };
+    let original = (divergence.go_diagnostic)(case);
+    let recorded = String::from_utf8(recorded).expect("device diagnostic recording is UTF-8");
+    assert_eq!(
+        recorded
+            .split_inclusive('\n')
+            .filter(|line| *line == original)
+            .count(),
+        2,
+        "{}: frozen diagnostic differs from the declaration ({})",
+        case.id,
+        divergence.reason,
+    );
+    recorded
+        .split_inclusive('\n')
+        .map(|line| {
+            if line == original {
+                divergence.rust_diagnostic
+            } else {
+                line
+            }
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
 fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<String> {
     let mut problems = Vec::new();
     let sandbox = Sandbox::new(binary).for_case(case);
@@ -2022,7 +2085,7 @@ fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<St
         );
         compare(
             "stderr",
-            &expected_bytes(&case.stderr, &case.stderr_b64),
+            &expected_harness_stderr(case),
             &stderr,
             &mut problems,
         );

@@ -114,9 +114,13 @@ pub fn generate_bytes(
                     uncached.insert(entry)
                 }
             };
-            resolve(entry, &field, reference).map_err(|error| {
+            let value = resolve(entry, &field, reference).map_err(|error| {
                 format!("render template: resolve ref {}: {error}", go_quote(alias))
-            })?
+            })?;
+            reader
+                .charge_projected_bytes(value.len())
+                .map_err(|error| format!("render template: {error}"))?;
+            value
         } else {
             "***".to_owned()
         };
@@ -257,19 +261,37 @@ mod tests {
                 serde_json::Value::String("public-fixture".repeat((1024 * 1024) / 14)),
             )
         });
-        store
-            .write_new_entry(
-                "control",
-                &symvault_store::Entry {
-                    data: EntryData::from(data),
-                    ..Default::default()
-                },
-                &identity,
-            )
-            .unwrap();
-        let args: Vec<_> = (0..14).map(|i| format!("KEY_{i:02}=control.one")).collect();
-        let error =
-            generate_bytes(temp.path(), &identity, "env", "fixture", "", &args, false).unwrap_err();
+        let entry = symvault_store::Entry {
+            data: EntryData::from(data),
+            ..Default::default()
+        };
+        store.write_new_entry("control", &entry, &identity).unwrap();
+        // Aliases reuse the same decrypted entry, rather than consuming a
+        // full entry's read/normalization budget once per alias.
+        let aliases: Vec<_> = (0..14).map(|i| format!("KEY_{i:02}=control.one")).collect();
+        generate_bytes(
+            temp.path(),
+            &identity,
+            "env",
+            "fixture",
+            "",
+            &aliases,
+            false,
+        )
+        .unwrap();
+
+        // Distinct entries must still share one allowance, not get one each.
+        let args: Vec<_> = (0..14)
+            .map(|i| {
+                let path = format!("control-{i:02}");
+                store.write_new_entry(&path, &entry, &identity).unwrap();
+                format!("KEY_{i:02}={path}.one")
+            })
+            .collect();
+        let Err(error) = generate_bytes(temp.path(), &identity, "env", "fixture", "", &args, false)
+        else {
+            panic!("distinct entries must exhaust the shared read allowance");
+        };
         assert!(error.contains("vault resource limit exceeded"), "{error}");
         generate_bytes(temp.path(), &identity, "env", "fixture", "", &args, true).unwrap();
     }

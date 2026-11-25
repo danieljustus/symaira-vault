@@ -2152,7 +2152,12 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
                         .map(|mapping| mapping.reference.clone())
                         .collect();
                     let environment = run_commands::resolve_environment(mappings, |reference| {
-                        run_commands::resolve_secret_ref_from_entries(&entries, reference)
+                        let value =
+                            run_commands::resolve_secret_ref_from_entries(&entries, reference)?;
+                        reader
+                            .charge_projected_bytes(value.len())
+                            .map_err(|error| error.to_string())?;
+                        Ok(value)
                     })?;
                     value_gate::record_release(&root, &approval, &call)?;
                     for reference in references {
