@@ -643,12 +643,25 @@ pub fn opaque_nodes(bytes: &[u8]) -> Result<Vec<String>, String> {
 /// rather than acting on a document it cannot read completely. A silently
 /// skipped entry — the S18-F6/F7/F8 bypasses — would be a leaf set that omits a
 /// value this traversal was asked to protect, so the refusal is the contract.
+/// The same applies to an entry whose key the value tree types as something
+/// other than a string while `yaml_edit` read it as a name: that is a parser
+/// divergence, and the walk reports it instead of skipping the entry.
 pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
     use serde_yaml_ng::Value;
 
-    fn walk_mapping(mapping: &serde_yaml_ng::Mapping, prefix: &str, out: &mut Vec<SecretLeaf>) {
+    fn walk_mapping(
+        mapping: &serde_yaml_ng::Mapping,
+        prefix: &str,
+        out: &mut Vec<SecretLeaf>,
+        unreadable: &mut bool,
+    ) {
         for (key, child) in mapping {
             let Some(name) = key.as_str() else {
+                // `opaque_nodes` refuses every key the allow-list does not read
+                // as a name, so reaching this branch means the two parsers
+                // disagree about the entry. Refuse the document instead of
+                // skipping the entry — a silent skip is exactly S18-F6.
+                *unreadable = true;
                 continue;
             };
             let dotted = if prefix.is_empty() {
@@ -658,8 +671,10 @@ pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
             };
             let secret = crate::config::leaf_is_secret_bearing(name);
             match untag(child) {
-                Value::Mapping(mapping) => walk_mapping(mapping, &dotted, out),
-                Value::Sequence(sequence) => walk_sequence(sequence, &dotted, secret, out),
+                Value::Mapping(mapping) => walk_mapping(mapping, &dotted, out, unreadable),
+                Value::Sequence(sequence) => {
+                    walk_sequence(sequence, &dotted, secret, out, unreadable);
+                }
                 scalar => {
                     if secret {
                         out.push(scalar_leaf(&dotted, scalar));
@@ -669,12 +684,18 @@ pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
         }
     }
 
-    fn walk_sequence(sequence: &[Value], prefix: &str, secret: bool, out: &mut Vec<SecretLeaf>) {
+    fn walk_sequence(
+        sequence: &[Value],
+        prefix: &str,
+        secret: bool,
+        out: &mut Vec<SecretLeaf>,
+        unreadable: &mut bool,
+    ) {
         for (index, item) in sequence.iter().enumerate() {
             let dotted = format!("{prefix}.{index}");
             match untag(item) {
-                Value::Mapping(mapping) => walk_mapping(mapping, &dotted, out),
-                Value::Sequence(nested) => walk_sequence(nested, &dotted, secret, out),
+                Value::Mapping(mapping) => walk_mapping(mapping, &dotted, out, unreadable),
+                Value::Sequence(nested) => walk_sequence(nested, &dotted, secret, out, unreadable),
                 scalar => {
                     // Only a sequence the *key* made secret is a list of
                     // values; a list of base URLs stays printable.
@@ -707,8 +728,16 @@ pub fn secret_leaves(bytes: &[u8]) -> Result<Vec<SecretLeaf>, String> {
     let document: Value = serde_yaml_ng::from_str(source)
         .map_err(|error| format!("the document does not parse: {error}"))?;
     let mut out = Vec::new();
+    let mut unreadable = false;
     if let Value::Mapping(mapping) = &document {
-        walk_mapping(mapping, "", &mut out);
+        walk_mapping(mapping, "", &mut out, &mut unreadable);
+    }
+    if unreadable {
+        return Err(
+            "the document holds a mapping entry the two parsers read differently (a key that is \
+             not a string in the value tree), so it cannot be classified"
+                .to_owned(),
+        );
     }
     Ok(out)
 }
