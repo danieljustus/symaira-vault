@@ -3134,3 +3134,49 @@ fn nofollow_open_needs_only_search_access_on_ancestors() {
     assert!(open_directory_nofollow(Path::new("/")).is_err());
     assert!(open_directory_nofollow(&temp.path().join("a/../b")).is_err());
 }
+
+/// Review S17-F2: the entry classifier is the enumerator's own rule, so the
+/// backup/restore allow-list cannot drift from what a vault reads.
+#[test]
+fn the_entry_classifier_matches_the_store_enumeration() {
+    let (_, value) = fixture();
+    let identity = parse_identity(IDENTITY).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    materialize(temp.path(), &value.vaults[0]);
+    // Both legacy shapes: an entry at the vault root and one below a directory,
+    // next to a plaintext sibling that is not content.
+    fs::write(temp.path().join("legacy.age"), b"ciphertext").unwrap();
+    fs::create_dir_all(temp.path().join("nested")).unwrap();
+    fs::write(temp.path().join("nested/notes.age"), b"ciphertext").unwrap();
+    fs::write(temp.path().join("nested/notes.txt"), b"plaintext").unwrap();
+
+    let store = Store::open(temp.path(), &identity).unwrap();
+    let enumerated: std::collections::BTreeSet<String> = store
+        .entry_candidates()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate.relative.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(enumerated.contains("legacy.age"), "{enumerated:?}");
+    assert!(enumerated.contains("nested/notes.age"), "{enumerated:?}");
+    assert!(!enumerated.contains("nested/notes.txt"), "{enumerated:?}");
+    for relative in &enumerated {
+        assert!(is_entry_path(Path::new(relative)), "{relative}");
+    }
+    // And the classifier adds nothing for the `*.age` files of the tree: the
+    // root vault files are deliberately not entries.
+    for file in [
+        "legacy.age",
+        "nested/notes.age",
+        "identity.age",
+        "manifest.age",
+    ] {
+        assert_eq!(
+            is_entry_path(Path::new(file)),
+            enumerated.contains(file),
+            "{file}"
+        );
+    }
+    assert!(is_recipients_path(Path::new("recipients.txt")));
+    assert!(!is_recipients_path(Path::new("entries/recipients.txt")));
+}

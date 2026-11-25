@@ -392,7 +392,7 @@ symvault restore ~/backups/symvault-20260427_120000.tar.gz
 ```
 
 **Security notes**:
-- A default backup archive contains the vault's encrypted files (`identity.age`, `entries/**`, `manifest.age`, `versions/**`, `templates/**`). `config.yaml` and the `mcp-token*` stores are added only with `--include-config` / `--include-secrets`, and a restore writes them only with `--with-config` / `--with-secrets` (`docs/troubleshooting.md`). Treat any archive with the same care as the vault itself.
+- A default backup archive contains the vault's content: the encrypted files (`identity.age`, `entries/**`, `manifest.age`, `versions/**`, `templates/**`), legacy `*.age` entries at any depth and `recipients.txt` (the device recipients; public keys, not secrets). `config.yaml` and the `mcp-token*` stores are added only with `--include-config` / `--include-secrets`, and a restore writes them only with `--with-config` / `--with-secrets` (`docs/troubleshooting.md`). Treat any archive with the same care as the vault itself.
 - Always test restore procedures on a separate system or directory before relying on backups for critical recovery.
 - Store backups in a location separate from the vault (3-2-1 rule: 3 copies, 2 media types, 1 offsite).
 

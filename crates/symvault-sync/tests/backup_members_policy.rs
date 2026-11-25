@@ -14,7 +14,9 @@ use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 
-use symvault_sync::backup_writer::{BackupMembers, backup_with, is_default_backup_member};
+use symvault_sync::backup_writer::{
+    BackupMembers, MemberSnapshot, MemberStat, backup_with_snapshot, is_default_backup_member,
+};
 
 const CONFIG_CANARY: &str = "api_key: nested-plaintext-canary-0042";
 const NESTED_TOKEN_CANARY: &str = "tok-nested-only-canary-0042";
@@ -107,8 +109,40 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
         .any(|window| window == needle.as_bytes())
 }
 
+/// The captured bytes of every opt-in member the rule admits — what `plan` and
+/// `snapshot` hand the writer after the approval (review S17-F1). Without them a
+/// switched archive is refused, which is the point of the closed member set.
+fn snapshot_of(root: &Path, rule: BackupMembers) -> Vec<MemberSnapshot> {
+    let mut captured = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).expect("read dir").flatten() {
+            let path = entry.path();
+            let relative = path.strip_prefix(root).expect("relative").to_path_buf();
+            let meta = fs::symlink_metadata(&path).expect("lstat");
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if rule.opt_in_class(&relative).is_some() {
+                captured.push(MemberSnapshot {
+                    relative: relative.to_string_lossy().replace('\\', "/"),
+                    bytes: fs::read(&path).expect("read opt-in member"),
+                    stat: MemberStat::of(&meta),
+                });
+            }
+        }
+    }
+    captured
+}
+
 fn backup(root: &Path, destination: &Path, members_rule: BackupMembers) -> Vec<String> {
-    let archive = backup_with(root, destination, true, members_rule).expect("backup");
+    let snapshot = snapshot_of(root, members_rule);
+    let archive =
+        backup_with_snapshot(root, destination, true, members_rule, &snapshot).expect("backup");
     members(&archive.path)
 }
 
