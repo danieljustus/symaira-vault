@@ -24,4 +24,8 @@ sha1 = "=0.11.0"
 sha2 = "=0.11.1"
 regex = "=1.13.1"
 unicode_categories = "=0.1.1"
+# NFKC folding for the reserved `_config/` comparison (review S9/S10 I4): a
+# compatibility spelling of the prefix must not reach the reserved namespace on
+# a case-insensitive filesystem. Already in the lock via `url`/`idna`.
+unicode-normalization = "=0.1.22"
 zeroize = { version = "=1.9.1", features = ["alloc"] }

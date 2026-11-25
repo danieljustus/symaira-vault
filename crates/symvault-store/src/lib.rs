@@ -1287,8 +1287,21 @@ impl Store {
     /// Go-compatible metadata and best-effort manifest bookkeeping.
     ///
     /// This first-write slice refuses replacement; atomic-update semantics
-    /// remain separate STORE-003 work.
+    /// remain separate STORE-003 work. The create runs inside
+    /// [`Store::with_write_lock`], so its existence check and its publication
+    /// cannot be interleaved with `access create` (design §6.7, review I3).
     pub fn write_new_entry(
+        &self,
+        path: &str,
+        entry: &Entry,
+        identity: &Identity,
+    ) -> Result<(), StoreError> {
+        self.with_write_lock(|store| store.write_new_entry_locked(path, entry, identity))
+    }
+
+    /// [`Self::write_new_entry`] for a caller that already holds
+    /// [`Store::with_write_lock`].
+    pub fn write_new_entry_locked(
         &self,
         path: &str,
         entry: &Entry,
@@ -1375,8 +1388,30 @@ impl Store {
             ));
         }
         atomic_create(&target, &ciphertext, &parent_cap)?;
-        let _ = self.update_manifest_entry(path, &ciphertext, identity);
+        let _ = self.update_manifest_entry_unlocked(path, &ciphertext, identity);
         Ok(())
+    }
+
+    /// The version token **and** the entry, both taken from one ciphertext read
+    /// (design §6.7).
+    ///
+    /// A compare-and-set writer must not hash one read and edit another: a
+    /// writer between a `ciphertext` call and a `get` would make the compared
+    /// token describe bytes that were never decrypted, so the edit would land on
+    /// a snapshot nobody approved. This returns the token of exactly the bytes
+    /// the returned entry was decrypted from, and it is the read side of the
+    /// `with_write_lock` transaction `access set` performs.
+    ///
+    /// # Errors
+    /// [`StoreError::EntryNotFound`] when no candidate exists, plus the
+    /// read/decrypt/limit errors of [`Self::get`].
+    pub fn entry_snapshot(
+        &self,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<(VersionToken, Entry), StoreError> {
+        let batch = read_admission::Batch::default();
+        self.read_entry_snapshot(path, identity, &batch, None)
     }
 
     /// Returns only the metadata portion of an entry after decryption.
@@ -2903,7 +2938,30 @@ impl Store {
     }
 
     /// Writes an entry after applying metadata with an explicit clock seam.
+    ///
+    /// The publication runs inside [`Store::with_write_lock`], so it is
+    /// serialized with every other entry writer, including the compare-and-set
+    /// writer of `access set`/`create` (design §6.7). A caller that already
+    /// holds the lock takes [`Self::write_entry_at_locked`] instead: an `flock`
+    /// belongs to the open file description, so a nested acquisition would block
+    /// on our own lock.
     pub fn write_entry_at(
+        &self,
+        path: &str,
+        entry: &Entry,
+        identity: &Identity,
+        now: &str,
+        pseudonymize: bool,
+        pending: Option<&WriteRecord>,
+    ) -> Result<(), StoreError> {
+        self.with_write_lock(|store| {
+            store.write_entry_at_locked(path, entry, identity, now, pseudonymize, pending)
+        })
+    }
+
+    /// [`Self::write_entry_at`] for a caller that already holds
+    /// [`Store::with_write_lock`].
+    pub fn write_entry_at_locked(
         &self,
         path: &str,
         entry: &Entry,
@@ -2930,12 +2988,17 @@ impl Store {
         // WriteEntryWithRecipients. Manifests use all configured recipients.
         let recipient = parse_recipient(&recipient_string(identity))
             .map_err(|error| StoreError::Decryption(error.to_string()))?;
-        self.publish_prepared_entry(path, &stored, identity, &[recipient], true)
+        self.publish_prepared_entry(path, &stored, identity, &[recipient], false)
     }
 
     /// Applies Go metadata preparation and encrypts for every configured
     /// recipient, corresponding to `WriteEntryWithRecipients` with a clock seam.
-    /// Entry publication and manifest update remain separate operations.
+    ///
+    /// The publication and the manifest record run inside
+    /// [`Store::with_write_lock`]: every entry mutation of this store is
+    /// serialized on the vault lock, so a writer that reads, edits and publishes
+    /// cannot be interleaved with the compare-and-set of `access set`/`create`
+    /// (design §6.7, review I3).
     pub fn write_entry_with_recipients_at(
         &self,
         path: &str,
@@ -2944,7 +3007,9 @@ impl Store {
         now: &str,
         pending: Option<&WriteRecord>,
     ) -> Result<(), StoreError> {
-        self.write_entry_with_recipients_inner(path, entry, identity, now, pending, true)
+        self.with_write_lock(|store| {
+            store.write_entry_with_recipients_inner(path, entry, identity, now, pending, false)
+        })
     }
 
     /// [`Self::write_entry_with_recipients_at`] for a caller that already holds
@@ -3027,19 +3092,22 @@ impl Store {
 
     /// Deletes a fresh entry. Missing entries are reported as `EntryNotFound`;
     /// symlinks and non-regular targets are never followed.
+    ///
+    /// The unlink and the manifest record run inside
+    /// [`Store::with_write_lock`], like every other entry mutation.
     pub fn delete_entry(&self, path: &str) -> Result<(), StoreError> {
-        self.delete_entry_at(path, None)
+        self.with_write_lock(|store| store.delete_entry_at(path, None))
     }
 
     /// Deletes the configured entry path, including pseudonymized layouts.
     /// Manifest bookkeeping is best-effort after the primary unlink, matching
-    /// the high-level Go mutation contract.
+    /// the high-level Go mutation contract. Runs under [`Store::with_write_lock`].
     pub fn delete_entry_with_identity(
         &self,
         path: &str,
         identity: &Identity,
     ) -> Result<(), StoreError> {
-        self.delete_entry_at(path, Some(identity))
+        self.with_write_lock(|store| store.delete_entry_at(path, Some(identity)))
     }
 
     /// Rewrites every entry under `entries/` to its HMAC-derived path.
@@ -3163,7 +3231,7 @@ impl Store {
                 .map_err(|_| StoreError::UnsafePath(fresh_path.display().to_string()))?;
             if rooted::remove(&self.root_cap, fresh, &self.root.join(fresh))? {
                 if let Some(identity) = identity {
-                    let _ = self.remove_manifest_entry(path, identity);
+                    let _ = self.remove_manifest_entry_unlocked(path, identity);
                 }
                 return Ok(());
             }
@@ -3171,7 +3239,7 @@ impl Store {
                 let legacy = PathBuf::from(format!("{path}{ENTRY_EXTENSION}"));
                 if rooted::remove(&self.root_cap, &legacy, &self.root.join(&legacy))? {
                     if let Some(identity) = identity {
-                        let _ = self.remove_manifest_entry(path, identity);
+                        let _ = self.remove_manifest_entry_unlocked(path, identity);
                     }
                     return Ok(());
                 }
@@ -3201,7 +3269,7 @@ impl Store {
                 source,
             })?;
             if let Some(identity) = identity {
-                let _ = self.remove_manifest_entry(path, identity);
+                let _ = self.remove_manifest_entry_unlocked(path, identity);
             }
             Ok(())
         }

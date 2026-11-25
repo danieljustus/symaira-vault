@@ -51,8 +51,9 @@ use symvault_sync::GoTime;
 use zeroize::Zeroizing;
 
 use crate::access_clipboard::{
-    ClearerSpawner, CopyClock, CopyLedger, CopyRecord, CopySleeper, DEFAULT_TTL, MAX_TTL,
-    ProcessClearerSpawner, SystemCopyClock, SystemSleeper, new_copy_id,
+    ClearerSpawner, CopyClock, CopyIdSource, CopyLedger, CopyRecord, CopySleeper, DEFAULT_TTL,
+    FileLedger, LedgerLock, LedgerStore, MAX_TTL, OsCopyIds, ProcessClearerSpawner,
+    SystemCopyClock, SystemSleeper,
 };
 use crate::value_gate;
 use crate::value_gate::ValueApproval as _;
@@ -69,6 +70,19 @@ const TOTP_FIELD: &str = "totp";
 /// The longest value `set` accepts for one field: the same 4096-byte limit the
 /// ordinary writer enforces (`write_commands::validate_field_lengths`).
 const MAX_FIELD_BYTES: usize = 4096;
+
+/// The bytes read from stdin for `set`: the field limit plus one line
+/// terminator. Anything longer is refused without draining the stream, so a
+/// caller cannot make this process buffer an unbounded document (review S9/S10
+/// I7).
+const MAX_SET_STDIN_BYTES: usize = MAX_FIELD_BYTES + 2;
+
+/// The total stdin document `create` accepts: 64 KiB of JSON.
+///
+/// The per-field limit stays [`MAX_FIELD_BYTES`]; this is the bound on the whole
+/// document, so a `create` cannot turn the reader into an unbounded allocation
+/// before the vault is opened (review S9/S10 I7).
+const MAX_CREATE_STDIN_BYTES: usize = 64 * 1024;
 
 /// The stored type names `create --type` accepts, in the listing order of
 /// `SecretType::as_str` (the enum's own vocabulary, repeated because it has no
@@ -165,6 +179,18 @@ impl AccessError {
     /// A pasteboard the platform refused to reach (§6.4).
     fn pasteboard(message: impl Into<String>) -> Self {
         Self::new("pasteboard_unavailable", 1, message)
+    }
+
+    /// The copy reached the pasteboard, its record could not be saved **and**
+    /// the fail-closed rollback could not take it back.
+    ///
+    /// The one outcome no later command of this vault can repair: the value is
+    /// on the pasteboard and no ledger record addresses it. It is reported as
+    /// its own code (exit 1) instead of `write_failed`, because "the copy did
+    /// not happen" would be false and the caller has to clear the clipboard by
+    /// hand (review S9/S10 I1, ADR 0048 decision 21).
+    fn clipboard_orphaned(message: impl Into<String>) -> Self {
+        Self::new("clipboard_clear_failed", 1, message)
     }
 
     /// A gate refusal, with the §5.3 sentence for `approval_unavailable`.
@@ -1212,28 +1238,36 @@ fn run_totp(
     Ok(Done::OK)
 }
 
-/// The seams one copy uses: the pasteboard, the clearer launcher and the clock.
+/// The seams one copy uses: the pasteboard, the clearer launcher, the clock, the
+/// id source and the ledger.
 ///
 /// They are fields rather than global calls so an automated test can drive the
-/// whole copy tail — the audit gate, the write, the ledger, the clearer — with a
-/// scripted pasteboard and without a real clipboard (design §6.4; the real
-/// pasteboard stays with the `#[ignore]`d attended test).
+/// whole copy tail — the audit gate, the id, the write, the ledger, the clearer
+/// — with a scripted pasteboard and without a real clipboard (design §6.4; the
+/// real pasteboard stays with the `#[ignore]`d attended test). The id source and
+/// the ledger are seams for the two failure branches that must not leave a
+/// secret behind: RNG failure and a ledger that cannot be saved (review S9/S10
+/// I1).
 struct CopySeams {
     pasteboard: Arc<dyn ConcealedPasteboard>,
     spawner: Arc<dyn ClearerSpawner>,
     clock: Arc<dyn CopyClock>,
     sleeper: Arc<dyn CopySleeper>,
+    ids: Arc<dyn CopyIdSource>,
+    ledger: Arc<dyn LedgerStore>,
 }
 
 impl CopySeams {
-    /// The native concealed pasteboard, the detached clearer and the system
-    /// clock.
+    /// The native concealed pasteboard, the detached clearer, the system
+    /// clock, the OS random source and the ledger file.
     fn production() -> Self {
         Self {
             pasteboard: symvault_platform::native_concealed_pasteboard(),
             spawner: Arc::new(ProcessClearerSpawner),
             clock: Arc::new(SystemCopyClock),
             sleeper: Arc::new(SystemSleeper),
+            ids: Arc::new(OsCopyIds),
+            ledger: Arc::new(FileLedger),
         }
     }
 }
@@ -1337,14 +1371,25 @@ fn copied_scalar(
 
 /// The audit-before-write tail every copy shares (`copy` and `totp --copy`).
 ///
-/// Order, and why (design §6.5, §6.4): the `released` row is appended first and
-/// a failure stops the command with nothing on the pasteboard; the ledger is
-/// swept so an expired record of a killed clearer is re-checked before this copy
-/// takes the pasteboard; the write happens through this process only; the record
-/// is persisted before the clearer is started, so the value is always
-/// addressable; a ledger that cannot be written clears the pasteboard again and
-/// fails, because an unaddressable secret is the one outcome nothing later can
-/// repair.
+/// Order, and why (design §6.5, §6.4; review S9/S10 I1, I2):
+///
+/// 1. the `released` row is appended first and a failure stops the command with
+///    nothing on the pasteboard;
+/// 2. the `copy_id` is generated **next**, so an OS random failure is a refusal
+///    before any byte reaches the pasteboard — a copy without an id could not be
+///    re-checked, and reporting that after the write would strand the value;
+/// 3. under the ledger lock, the expired records are swept and a **pending**
+///    record is saved, so a ledger that cannot be written refuses before the
+///    write instead of after it;
+/// 4. the single pasteboard write happens through this process only;
+/// 5. the record's change count is saved; if that save fails the pending record
+///    from step 3 survives (the atomic replace leaves the previous document
+///    intact) and this command takes the value back with the count it knows. A
+///    rollback that also fails is `clipboard_clear_failed`: the value may still
+///    be on the pasteboard, no record addresses it, and no success is reported;
+/// 6. the clearer is started after the lock is released, so a ledger that cannot
+///    be written never leaves a started timer; a clearer that cannot start is
+///    reported as `clearer: false` because the record still names the write.
 #[allow(clippy::too_many_arguments)]
 fn copy_to_pasteboard(
     approval: &dyn value_gate::ValueApproval,
@@ -1358,36 +1403,73 @@ fn copy_to_pasteboard(
         .released(call)
         .map_err(|error| AccessError::from_gate(vault, error))?;
 
+    // Before the ledger, before the sweep and before the pasteboard: an id that
+    // cannot be generated is a refusal with nothing written.
+    let copy_id = seams
+        .ids
+        .new_id()
+        .map_err(|message| AccessError::new("random_unavailable", 1, message))?;
+
     let now = seams.clock.now_unix();
-    let mut ledger = CopyLedger::load(vault);
+    let expires_at = now.saturating_add(i64::try_from(target.ttl.as_secs()).unwrap_or(i64::MAX));
+
+    let lock = LedgerLock::acquire(vault)
+        .map_err(|message| AccessError::new("write_failed", 1, message))?;
+    let mut ledger = seams.ledger.load(vault);
     sweep_expired(&mut ledger, seams.pasteboard.as_ref(), now);
 
-    let write = seams.pasteboard.write(text.as_str()).map_err(|error| {
-        AccessError::pasteboard(format!("write the concealed pasteboard: {}", error.message))
-    })?;
-    let copy_id =
-        new_copy_id().map_err(|message| AccessError::new("random_unavailable", 1, message))?;
-    let expires_at = now.saturating_add(i64::try_from(target.ttl.as_secs()).unwrap_or(i64::MAX));
-    ledger.insert(CopyRecord::new(
+    // The record exists before the value does: a ledger that cannot be saved is
+    // a refusal with an untouched pasteboard (review S9/S10 I1).
+    ledger.insert(CopyRecord::pending(
         copy_id.clone(),
-        write.change_count,
         expires_at,
+        target.ttl,
         target.path,
         target.field,
     ));
     ledger.prune(now);
-    if let Err(error) = ledger.save(vault) {
-        // The value is on the pasteboard and no record names it: take it back
-        // immediately instead of leaving a secret that no later command can
-        // find.
-        let _ =
-            crate::access_clipboard::guarded_clear(seams.pasteboard.as_ref(), write.change_count);
+    if let Err(error) = seams.ledger.save(vault, &ledger) {
         return Err(AccessError::new(
             "write_failed",
             1,
             format!("record the copy: {error}"),
         ));
     }
+
+    let write = match seams.pasteboard.write(text.as_str()) {
+        Ok(write) => write,
+        Err(error) => {
+            // Nothing reached the pasteboard, so the pending record must not
+            // outlive the attempt. Its own failure is not a second secret: the
+            // record names a copy that never happened, and the next sweep drops
+            // it once the retention window is over.
+            ledger.remove(&copy_id);
+            let _ = seams.ledger.save(vault, &ledger);
+            return Err(AccessError::pasteboard(format!(
+                "write the concealed pasteboard: {}",
+                error.message
+            )));
+        }
+    };
+
+    ledger.confirm(&copy_id, write.change_count);
+    ledger.prune(now);
+    if let Err(error) = seams.ledger.save(vault, &ledger) {
+        // The value is on the pasteboard and the saved document does not carry
+        // its count. Take it back with the count this process knows, under the
+        // ledger lock so the cleanup cannot race a clearer.
+        let failure = roll_back_after_failed_record(
+            seams,
+            &mut ledger,
+            vault,
+            &copy_id,
+            write.change_count,
+            &error.to_string(),
+        );
+        drop(lock);
+        return Err(failure);
+    }
+    drop(lock);
 
     let clearer = match seams.spawner.spawn(vault, &copy_id) {
         Ok(()) => true,
@@ -1406,6 +1488,49 @@ fn copy_to_pasteboard(
     })
 }
 
+/// The fail-closed rollback of a copy whose record could not be saved.
+///
+/// A verified guarded clear means nothing is stranded: the record is removed
+/// again (the atomic replace left the pre-write document on disk) and the
+/// command answers `write_failed` — the copy did not happen. A rollback that
+/// cannot run leaves a secret on the pasteboard with no record naming its
+/// change count; that is reported as `clipboard_clear_failed` with the sentence
+/// a caller has to act on, never as a success and never as a plain "the copy
+/// failed". The pending record from the pre-write save stays as the recovery
+/// aid in that case.
+fn roll_back_after_failed_record(
+    seams: &CopySeams,
+    ledger: &mut CopyLedger,
+    vault: &Path,
+    copy_id: &str,
+    change_count: i64,
+    record_error: &str,
+) -> AccessError {
+    match crate::access_clipboard::guarded_clear(seams.pasteboard.as_ref(), change_count) {
+        Ok(result) if result.cleared => {
+            ledger.remove(copy_id);
+            // Best effort: a failed cleanup save leaves the pending record,
+            // which is inert (no change count) and bounded by the retention
+            // window.
+            let _ = seams.ledger.save(vault, ledger);
+            AccessError::new(
+                "write_failed",
+                1,
+                format!("record the copy: {record_error} (the pasteboard was cleared again)"),
+            )
+        }
+        Ok(_) => AccessError::clipboard_orphaned(format!(
+            "record the copy: {record_error}; the pasteboard changed before it could be \
+             cleared again, so this vault cannot take the value back — clear the clipboard \
+             by hand"
+        )),
+        Err(message) => AccessError::clipboard_orphaned(format!(
+            "record the copy: {record_error}; clearing the pasteboard failed ({message}), so \
+             the value may still be on it — clear the clipboard by hand"
+        )),
+    }
+}
+
 /// Re-checks every expired record before a new copy takes the pasteboard
 /// (design §6.4: a killed clearer is re-checked by the next copy).
 ///
@@ -1419,8 +1544,12 @@ fn sweep_expired(ledger: &mut CopyLedger, pasteboard: &dyn ConcealedPasteboard, 
         if record.cleared.is_some() || !record.is_expired(now) {
             continue;
         }
-        if let Ok(result) = crate::access_clipboard::guarded_clear(pasteboard, record.change_count)
-        {
+        // A record whose write never produced a change count cannot be cleared
+        // by the guard rule; it is evidence, not an action.
+        let Some(change_count) = record.change_count else {
+            continue;
+        };
+        if let Ok(result) = crate::access_clipboard::guarded_clear(pasteboard, change_count) {
             record.cleared = Some(result.cleared);
             cleared += usize::from(result.cleared);
         }
@@ -1497,61 +1626,93 @@ fn run_clipboard_clear(
 }
 
 /// The guarded clear body, over injectable seams.
+///
+/// The ledger is a shared document with independent read-modify-write actors, so
+/// every phase runs under [`LedgerLock`] (review S9/S10 I2):
+///
+/// * a settled record is answered from a locked read, which is what makes a
+///   re-query idempotent;
+/// * the detached clearer sleeps **without** the lock and then re-acquires it,
+///   reloads the record, re-checks `cleared` and only then clears — so a copy or
+///   another clearer that finished during the wait is never overwritten with a
+///   stale record list, and a newer copy's record is never deleted by this one;
+/// * two clearers of the same id clear once: the second sees `cleared` set.
 fn clear_record(
     vault: &Path,
     copy_id: Option<&str>,
     clearer: bool,
     seams: &CopySeams,
 ) -> Result<ClearOutcome, AccessError> {
-    let mut ledger = CopyLedger::load(vault);
-    let id = match copy_id {
-        Some(id) => id.to_owned(),
-        None => ledger
-            .newest()
-            .map(|record| record.copy_id.clone())
-            .ok_or_else(|| AccessError::copy_not_found("latest"))?,
-    };
-    let Some(record) = ledger.find(&id).cloned() else {
-        return Err(AccessError::copy_not_found(&id));
-    };
-    let cleared = match record.cleared {
-        // A second query reports what the first one recorded. Clearing again
-        // would answer `cleared:false` about a pasteboard this vault did clear,
-        // because our own clear moved the change count on.
-        Some(previous) => previous,
-        None => {
-            if clearer {
-                // The parent records the deadline; the child sleeps until it and
-                // not a second longer (design §6.4 "clears after the TTL").
-                let wait = record.expires_at.saturating_sub(seams.clock.now_unix());
-                if wait > 0 {
-                    seams
-                        .sleeper
-                        .sleep(Duration::from_secs(u64::try_from(wait).unwrap_or(u64::MAX)));
-                }
-            }
-            let result = crate::access_clipboard::guarded_clear(
-                seams.pasteboard.as_ref(),
-                record.change_count,
-            )
-            .map_err(|message| {
-                AccessError::pasteboard(format!("clear the clipboard: {message}"))
-            })?;
-            ledger.mark(&id, result.cleared);
-            result.cleared
+    let mut waited = false;
+    loop {
+        let lock = LedgerLock::acquire(vault)
+            .map_err(|message| AccessError::new("write_failed", 1, message))?;
+        let mut ledger = seams.ledger.load(vault);
+        let id = match copy_id {
+            Some(id) => id.to_owned(),
+            None => ledger
+                .newest()
+                .map(|record| record.copy_id.clone())
+                .ok_or_else(|| AccessError::copy_not_found("latest"))?,
+        };
+        let Some(record) = ledger.find(&id).cloned() else {
+            return Err(AccessError::copy_not_found(&id));
+        };
+        if let Some(previous) = record.cleared {
+            // A second query reports what the first one recorded. Clearing again
+            // would answer `cleared:false` about a pasteboard this vault did
+            // clear, because our own clear moved the change count on.
+            ledger.prune(seams.clock.now_unix());
+            save_clear(vault, seams, &ledger)?;
+            return Ok(ClearOutcome {
+                copy_id: id,
+                cleared: previous,
+            });
         }
-    };
-    ledger.prune(seams.clock.now_unix());
-    ledger.save(vault).map_err(|error| {
+        if clearer && !waited {
+            // The parent records the deadline; the child sleeps until it and not
+            // a second longer (design §6.4 "clears after the TTL"). The wait is
+            // bounded by the requested TTL, so a backward clock change cannot
+            // stretch it (review S9/S10 M2). The lock is released for the sleep.
+            let wait = record.remaining_wait(seams.clock.now_unix());
+            drop(lock);
+            if !wait.is_zero() {
+                seams.sleeper.sleep(wait);
+            }
+            waited = true;
+            continue;
+        }
+        let cleared = match record.change_count {
+            Some(change_count) => {
+                let result =
+                    crate::access_clipboard::guarded_clear(seams.pasteboard.as_ref(), change_count)
+                        .map_err(|message| {
+                            AccessError::pasteboard(format!("clear the clipboard: {message}"))
+                        })?;
+                result.cleared
+            }
+            // The record never learned its change count: nothing can be guarded,
+            // so nothing is cleared and the honest answer is `cleared: false`.
+            None => false,
+        };
+        ledger.mark(&id, cleared);
+        ledger.prune(seams.clock.now_unix());
+        save_clear(vault, seams, &ledger)?;
+        return Ok(ClearOutcome {
+            copy_id: id,
+            cleared,
+        });
+    }
+}
+
+/// Persists the ledger at the end of one clear transaction.
+fn save_clear(vault: &Path, seams: &CopySeams, ledger: &CopyLedger) -> Result<(), AccessError> {
+    seams.ledger.save(vault, ledger).map_err(|error| {
         AccessError::new(
             "write_failed",
             1,
             format!("record the clipboard clear: {error}"),
         )
-    })?;
-    Ok(ClearOutcome {
-        copy_id: id,
-        cleared,
     })
 }
 
@@ -1577,6 +1738,34 @@ fn run_set(
     clear: bool,
     expect_version: VersionToken,
 ) -> Result<Done, AccessError> {
+    run_set_with(
+        globals,
+        path,
+        field_name,
+        clear,
+        expect_version,
+        &OsRequestIds,
+    )
+}
+
+/// [`run_set`] over an injectable entropy seam.
+///
+/// The request id is the **first** fallible step. Generating it after the store
+/// mutation made an RNG failure a refusal after a write that had happened (and,
+/// with an auto-commit warning on stderr, a refusal with a non-empty stderr after
+/// a successful write) — review S9/S10 I6. Nothing has been read, unlocked or
+/// written when it fails.
+fn run_set_with(
+    globals: &Globals,
+    path: &str,
+    field_name: &str,
+    clear: bool,
+    expect_version: VersionToken,
+    ids: &dyn RequestIdSource,
+) -> Result<Done, AccessError> {
+    let req_id = ids
+        .request_id()
+        .map_err(|message| AccessError::new("random_unavailable", 1, message))?;
     if symvault_core::config_secrets::is_reserved_entry_path(path) {
         return Err(AccessError::reserved(path));
     }
@@ -1613,7 +1802,7 @@ fn run_set(
             version: outcome.version,
             verified: outcome.verified,
             field_count: outcome.field_count,
-            req_id: write_request_id()?,
+            req_id,
         },
     )
 }
@@ -1626,17 +1815,59 @@ fn run_create(
     tags: &[String],
     expires_at: Option<&str>,
 ) -> Result<Done, AccessError> {
+    run_create_with(globals, path, secret_type, tags, expires_at, &OsRequestIds)
+}
+
+/// [`run_create`] over an injectable entropy seam and the bounded field reader
+/// (review S9/S10 I6, I7).
+fn run_create_with(
+    globals: &Globals,
+    path: &str,
+    secret_type: Option<&str>,
+    tags: &[String],
+    expires_at: Option<&str>,
+    ids: &dyn RequestIdSource,
+) -> Result<Done, AccessError> {
+    // First fallible step, before any read, unlock or write (review I6).
+    let req_id = ids
+        .request_id()
+        .map_err(|message| AccessError::new("random_unavailable", 1, message))?;
     if symvault_core::config_secrets::is_reserved_entry_path(path) {
         return Err(AccessError::reserved(path));
+    }
+    // An untyped `create` is `custom`: the seven typed entries name their type,
+    // and guessing one from the value would store a claim nobody made.
+    let secret_type = secret_type.unwrap_or(SecretType::Custom.as_str());
+    // The type is a closed set and a typed entry must carry its own primary
+    // field, so a malformed request never asks for a passphrase and never stores
+    // an entry its own `--clear`/`totp` contracts call invalid (review M3).
+    let kind = SecretType::from_name(secret_type).ok_or_else(|| {
+        AccessError::invalid(format!(
+            "unknown --type {secret_type:?}: expected one of {}",
+            SECRET_TYPES.join(", ")
+        ))
+    })?;
+    if kind == SecretType::TotpSeed {
+        return Err(AccessError::invalid(
+            "'access create' writes scalars; a TOTP seed is enrolled by \
+             'symvault add --totp-secret', which stores the structured seed object \
+             'access totp' needs",
+        ));
     }
     let vault = resolve(globals)?;
     require_initialized(&vault)?;
     let data = read_stdin_fields()?;
+    if let Some(required) = crate::add_commands::required_field(kind)
+        && !data.contains_key(required)
+    {
+        return Err(AccessError::new(
+            "required_field",
+            9,
+            format!("a {secret_type:?} entry needs the field {required:?}"),
+        ));
+    }
     let identity = unlock(&vault)?;
     let store = open_store(&vault, &identity)?;
-    // An untyped `create` is `custom`: the seven typed entries name their type,
-    // and guessing one from the value would store a claim nobody made.
-    let secret_type = secret_type.unwrap_or(SecretType::Custom.as_str());
     let outcome = store
         .with_write_lock(|store| {
             apply_create_locked(store, &identity, path, &data, secret_type, tags, expires_at)
@@ -1652,7 +1883,7 @@ fn run_create(
             version: outcome.version,
             verified: outcome.verified,
             field_count: outcome.field_count,
-            req_id: write_request_id()?,
+            req_id,
         },
     )
 }
@@ -1689,10 +1920,25 @@ fn emit_write_receipt(globals: &Globals, receipt: WriteReceiptJson) -> Result<Do
     Ok(Done(exit))
 }
 
-/// One request id per write, so the receipt correlates with anything the store
-/// records (`meta.write_history`) for the same operation.
-fn write_request_id() -> Result<RequestId, AccessError> {
-    RequestId::generate().map_err(AccessError::gate)
+/// Where a write's request id comes from.
+///
+/// A seam, so the failure branch of the *first* fallible step is testable
+/// without an OS that refuses random bytes (review S9/S10 I6).
+trait RequestIdSource: Send + Sync {
+    /// A fresh 32-hex-character request id.
+    ///
+    /// # Errors
+    /// A sentence when the OS refuses random bytes.
+    fn request_id(&self) -> Result<RequestId, String>;
+}
+
+/// The OS random source.
+struct OsRequestIds;
+
+impl RequestIdSource for OsRequestIds {
+    fn request_id(&self) -> Result<RequestId, String> {
+        RequestId::generate().map_err(|error| error.to_string())
+    }
 }
 
 /// The compare-and-set body of `set` / `set --clear`, run under the vault write
@@ -1708,17 +1954,25 @@ fn apply_set_locked(
     value: Option<&Zeroizing<String>>,
     expect_version: VersionToken,
 ) -> Result<Result<WriteOutcome, AccessError>, StoreError> {
-    let Some(bytes) = store.ciphertext(path, identity)? else {
-        return Ok(Err(AccessError::new(
-            "entry_not_found",
-            2,
-            format!("entry not found: {path}"),
-        )));
+    // One read gives the token and the entry: the snapshot that is compared is
+    // the snapshot that is edited. Hashing one read and editing another let a
+    // writer between them move the token out from under the compare (review
+    // S9/S10 I3); the vault write lock then keeps every other writer out until
+    // the publication below.
+    let (token, mut entry) = match store.entry_snapshot(path, identity) {
+        Ok(snapshot) => snapshot,
+        Err(StoreError::EntryNotFound(_)) => {
+            return Ok(Err(AccessError::new(
+                "entry_not_found",
+                2,
+                format!("entry not found: {path}"),
+            )));
+        }
+        Err(error) => return Err(error),
     };
-    if VersionToken::from_ciphertext(&bytes) != expect_version {
+    if token != expect_version {
         return Ok(Err(AccessError::gate(GateError::EntryChanged)));
     }
-    let mut entry = store.get(path, identity)?;
     match value {
         Some(value) => {
             if field_name == "password" {
@@ -1735,10 +1989,22 @@ fn apply_set_locked(
             );
         }
         None => {
-            // The type's own primary field is not removable: an entry of type
-            // `password` without a password is not a smaller entry, it is a
-            // broken one (design §6.7 `required_field`, exit 9).
-            if primary_field(&entry).as_deref() == Some(field_name) {
+            // Existence first (ADR 0048 decision 11): an absent field is
+            // `field_not_found` whether or not the type would have required it,
+            // so a caller learns that the entry they named is not the entry they
+            // think it is (review M1).
+            if !entry.data.contains_key(field_name) {
+                return Ok(Err(AccessError::new(
+                    "field_not_found",
+                    2,
+                    format!("entry {path} has no field {field_name:?}"),
+                )));
+            }
+            // Then the type's own primary field, which is not removable: an
+            // entry of type `password` without a password is not a smaller
+            // entry, it is a broken one (design §6.7 `required_field`, exit 9).
+            // `custom` declares none (review M1).
+            if primary_field(&entry) == Some(field_name) {
                 return Ok(Err(AccessError::new(
                     "required_field",
                     9,
@@ -1748,13 +2014,7 @@ fn apply_set_locked(
                     ),
                 )));
             }
-            if entry.data.remove(field_name).is_none() {
-                return Ok(Err(AccessError::new(
-                    "field_not_found",
-                    2,
-                    format!("entry {path} has no field {field_name:?}"),
-                )));
-            }
+            entry.data.remove(field_name);
             if field_name == "password" {
                 entry.metadata.tags.retain(|tag| tag != "weak-password");
             }
@@ -1797,12 +2057,17 @@ fn apply_create_locked(
     store: &Store,
     identity: &symvault_crypto::Identity,
     path: &str,
-    data: &BTreeMap<String, String>,
+    data: &BTreeMap<String, Zeroizing<String>>,
     secret_type: &str,
     tags: &[String],
     expires_at: Option<&str>,
 ) -> Result<Result<WriteOutcome, AccessError>, StoreError> {
-    if store.entry_exists(path, identity)? {
+    // The same candidate resolution the reads use, so a **legacy-layout** entry
+    // (`<path>.age` at the vault root, before the `entries/` layout) also counts
+    // as existing: `entry_exists` only looks at the configured fresh path, and
+    // creating over a legacy-only path would shadow the old entry instead of
+    // answering `entry_exists` (review S9/S10 I8).
+    if store.ciphertext(path, identity)?.is_some() {
         return Ok(Err(AccessError::new(
             "entry_exists",
             9,
@@ -1811,9 +2076,10 @@ fn apply_create_locked(
     }
     let mut entry = Entry::default();
     for (field, value) in data {
-        entry
-            .data
-            .insert(field.clone(), serde_json::Value::String(value.clone()));
+        entry.data.insert(
+            field.clone(),
+            serde_json::Value::String(value.as_str().to_owned()),
+        );
     }
     entry.metadata.tags = tags.to_vec();
     entry.secret_metadata = SecretMetadata {
@@ -1841,7 +2107,7 @@ fn apply_create_locked(
     let verified = data.iter().all(|(field, value)| {
         matches!(
             stored.data.get(field).map(|field| field.expose_secret()),
-            Some(serde_json::Value::String(stored)) if stored == value
+            Some(serde_json::Value::String(stored)) if stored == value.as_str()
         )
     });
     let field_count = stored.data.len();
@@ -1858,15 +2124,15 @@ fn apply_create_locked(
 }
 
 /// The primary field the entry's stored type declares, if the type is one of the
-/// ten this build knows (`write_commands::primary_field`).
-fn primary_field(entry: &Entry) -> Option<String> {
+/// ten this build knows (`add_commands::required_field`). `custom` declares none.
+fn primary_field(entry: &Entry) -> Option<&'static str> {
     SecretType::from_name(&entry.secret_metadata.secret_type)
-        .map(crate::add_commands::primary_field)
+        .and_then(crate::add_commands::required_field)
 }
 
 /// Reads one value from stdin (design §6.7 "value on stdin").
 fn read_stdin_value() -> Result<Zeroizing<String>, AccessError> {
-    let bytes = read_stdin_bytes()?;
+    let bytes = read_stdin_bytes(MAX_SET_STDIN_BYTES)?;
     if bytes.is_empty() {
         return Err(AccessError::invalid(
             "empty stdin: a value is required, and an empty stdin is never a clear (use --clear)",
@@ -1887,61 +2153,149 @@ fn read_stdin_value() -> Result<Zeroizing<String>, AccessError> {
         .map_err(|_| AccessError::invalid("the value on stdin is not UTF-8"))
 }
 
+/// A field value that wipes its own bytes when it is dropped.
+///
+/// `create` reads secret values and hands them to the store; every copy on the
+/// input side is a `Zeroizing` buffer, so a refusal, a failed write or a
+/// successful one all wipe the plaintext this process allocated (design §6.7
+/// "wipes", review S9/S10 I7). The JSON parser intermediates are the parser's
+/// own `String`s, moved into this type rather than copied, and the store's
+/// encrypted write wipes its plaintext buffer.
+#[derive(Debug, Eq, PartialEq)]
+struct SecretField(Zeroizing<String>);
+
+impl SecretField {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SecretField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // `String::deserialize` allocates once; the `Zeroizing` wrapper takes
+        // ownership of that same allocation, so there is no un-wiped copy.
+        String::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+    }
+}
+
+/// The field document of `create`: a JSON object of field name → scalar string,
+/// parsed straight into wiping values (no `serde_json::Value` tree, so no second
+/// unwiped copy of each secret).
+#[derive(Debug, Eq, PartialEq)]
+struct SecretFields(BTreeMap<String, SecretField>);
+
+impl<'de> serde::Deserialize<'de> for SecretFields {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{Error as _, MapAccess, Unexpected, Visitor};
+
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = SecretFields;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object of field names to string values")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut fields = BTreeMap::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    let value: SecretField = map.next_value().map_err(|_| {
+                        // Named, value-free: the message must not echo the value.
+                        A::Error::custom(format!(
+                            "field {name:?} must be a string: 'access create' writes scalars"
+                        ))
+                    })?;
+                    fields.insert(name, value);
+                }
+                Ok(SecretFields(fields))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let _ = seq.next_element::<serde::de::IgnoredAny>()?;
+                Err(A::Error::invalid_type(
+                    Unexpected::Seq,
+                    &"a JSON object of field names to string values",
+                ))
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
 /// Reads a JSON object of field names to string values from stdin (`create`).
-fn read_stdin_fields() -> Result<BTreeMap<String, String>, AccessError> {
-    let bytes = read_stdin_bytes()?;
+///
+/// The read is bounded by [`MAX_CREATE_STDIN_BYTES`] **before** parsing, and the
+/// values are [`SecretField`]s, wiped on drop (review S9/S10 I7).
+fn read_stdin_fields() -> Result<BTreeMap<String, Zeroizing<String>>, AccessError> {
+    let bytes = read_stdin_bytes(MAX_CREATE_STDIN_BYTES)?;
     if bytes.is_empty() {
         return Err(AccessError::invalid(
             "empty stdin: a JSON object of field names to string values is required",
         ));
     }
-    let document: serde_json::Value = serde_json::from_slice(&bytes)
+    let SecretFields(fields): SecretFields = serde_json::from_slice(&bytes)
         .map_err(|error| AccessError::invalid(format!("stdin is not JSON: {error}")))?;
-    let serde_json::Value::Object(map) = document else {
-        return Err(AccessError::invalid(
-            "stdin must be a JSON object of field names to string values",
-        ));
-    };
-    if map.is_empty() {
+    if fields.is_empty() {
         return Err(AccessError::invalid("the JSON object names no field"));
     }
     let mut data = BTreeMap::new();
-    for (field, value) in map {
+    for (field, value) in fields {
         if field.is_empty() || field.contains('\0') {
             return Err(AccessError::invalid(format!(
                 "invalid field name {field:?}"
             )));
         }
-        let serde_json::Value::String(text) = value else {
-            return Err(AccessError::invalid(format!(
-                "field {field:?} must be a string: 'access create' writes scalars"
-            )));
-        };
-        if text.contains('\0') {
+        if value.as_str().contains('\0') {
             return Err(AccessError::invalid(format!(
                 "field {field:?} must not contain a NUL byte"
             )));
         }
-        if text.len() > MAX_FIELD_BYTES {
+        if value.as_str().len() > MAX_FIELD_BYTES {
             return Err(AccessError::invalid(format!(
                 "field {field:?} exceeds the {MAX_FIELD_BYTES}-byte field limit"
             )));
         }
-        data.insert(field, text);
+        data.insert(field, value.0);
     }
     Ok(data)
 }
 
-/// All of stdin, minus one trailing line terminator.
+/// All of stdin, minus one trailing line terminator, read through a ceiling.
 ///
 /// The terminator is the caller's shell, not the value: `printf secret |`,
 /// `echo secret |` and a here-document must all store the same bytes.
-fn read_stdin_bytes() -> Result<Zeroizing<Vec<u8>>, AccessError> {
+///
+/// The reader takes at most `limit + 1` bytes and refuses `limit + 1` without
+/// draining the stream, so an unbounded document cannot exhaust this process's
+/// memory before the vault is opened (review S9/S10 I7). `set` passes the field
+/// limit plus one terminator, `create` its whole-document ceiling.
+fn read_stdin_bytes(limit: usize) -> Result<Zeroizing<Vec<u8>>, AccessError> {
     let mut bytes = Zeroizing::new(Vec::new());
+    let ceiling = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
     io::stdin()
         .lock()
+        .take(ceiling)
         .read_to_end(&mut bytes)
         .map_err(|error| AccessError::new("read_failed", 1, format!("read stdin: {error}")))?;
+    if bytes.len() > limit {
+        return Err(AccessError::invalid(format!(
+            "stdin exceeds the {limit}-byte input limit"
+        )));
+    }
     let len = bytes.len();
     if bytes.ends_with(b"\r\n") {
         bytes.truncate(len - 2);
@@ -2016,11 +2370,14 @@ mod tests {
         AccessError, CopySeams, CopyTarget, Done, Globals, Invocation, TOTP_FIELD, USAGE,
         clear_record, command_index, copy_to_pasteboard, emit_write_receipt, parse_access,
     };
-    use crate::access_clipboard::{ClearerSpawner, CopyClock, CopyLedger, CopyRecord, CopySleeper};
+    use crate::access_clipboard::{
+        ClearerSpawner, CopyClock, CopyIdSource, CopyLedger, CopyRecord, CopySleeper, FileLedger,
+        LedgerStore, OsCopyIds,
+    };
     use crate::value_gate::ValueApproval as _;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use symvault_core::gate::{
@@ -2349,6 +2706,9 @@ mod tests {
         clears: AtomicUsize,
         events: Arc<Mutex<Vec<String>>>,
         unavailable: bool,
+        /// Makes the guarded clear fail after a successful write: the one state
+        /// in which a copy can be left on the pasteboard with no record.
+        clear_unavailable: AtomicBool,
     }
 
     impl FakePasteboard {
@@ -2359,6 +2719,7 @@ mod tests {
                 clears: AtomicUsize::new(0),
                 events,
                 unavailable: false,
+                clear_unavailable: AtomicBool::new(false),
             }))
         }
 
@@ -2372,6 +2733,7 @@ mod tests {
                 clears: AtomicUsize::new(0),
                 events: Arc::clone(&pasteboard.0.events),
                 unavailable: true,
+                clear_unavailable: AtomicBool::new(false),
             }))
         }
 
@@ -2386,6 +2748,12 @@ mod tests {
         /// Simulates another application taking the pasteboard.
         fn foreign_copy(&self) {
             self.0.count.fetch_add(1, Ordering::SeqCst);
+        }
+
+        /// Makes every later guarded clear fail, as an unreachable pasteboard
+        /// would after a successful write.
+        fn refuse_clears(&self) {
+            self.0.clear_unavailable.store(true, Ordering::SeqCst);
         }
     }
 
@@ -2412,6 +2780,12 @@ mod tests {
             &self,
             write: PasteboardWrite,
         ) -> Result<PasteboardClear, PlatformError> {
+            if self.0.clear_unavailable.load(Ordering::SeqCst) {
+                return Err(PlatformError {
+                    kind: PlatformErrorKind::Unavailable,
+                    message: "pasteboard backend unavailable".into(),
+                });
+            }
             let current = self.0.count.load(Ordering::SeqCst);
             if current != write.change_count {
                 return Ok(PasteboardClear {
@@ -2549,11 +2923,88 @@ mod tests {
         clock: &FakeClock,
         sleeper: &FakeSleeper,
     ) -> CopySeams {
+        seams_with(
+            pasteboard,
+            spawner,
+            clock,
+            sleeper,
+            Arc::new(OsCopyIds),
+            Arc::new(FileLedger),
+        )
+    }
+
+    /// [`seams`] with an injected id source and ledger, for the two failure
+    /// branches that must not leave a secret behind.
+    fn seams_with(
+        pasteboard: &FakePasteboard,
+        spawner: &FakeSpawner,
+        clock: &FakeClock,
+        sleeper: &FakeSleeper,
+        ids: Arc<dyn CopyIdSource>,
+        ledger: Arc<dyn LedgerStore>,
+    ) -> CopySeams {
         CopySeams {
             pasteboard: Arc::new(pasteboard.clone()),
             spawner: Arc::new(spawner.clone()),
             clock: Arc::new(clock.clone()),
             sleeper: Arc::new(sleeper.clone()),
+            ids,
+            ledger,
+        }
+    }
+
+    /// An id source the OS never refuses: the tests that are not about RNG
+    /// failure still get a well-formed, distinct id.
+    struct FixedIds;
+
+    impl CopyIdSource for FixedIds {
+        fn new_id(&self) -> Result<String, String> {
+            Ok("0011223344556677".to_owned())
+        }
+    }
+
+    /// An id source that fails, as a broken OS random source would.
+    struct BrokenIds;
+
+    impl CopyIdSource for BrokenIds {
+        fn new_id(&self) -> Result<String, String> {
+            Err("generate a copy id: the OS refused random bytes".to_owned())
+        }
+    }
+
+    /// A ledger whose save fails at the chosen call numbers (1-based).
+    #[derive(Default)]
+    struct FlakyLedger {
+        inner: FileLedger,
+        fail_on: Vec<usize>,
+        saves: AtomicUsize,
+    }
+
+    impl FlakyLedger {
+        fn failing_on(calls: &[usize]) -> Self {
+            Self {
+                inner: FileLedger,
+                fail_on: calls.to_vec(),
+                saves: AtomicUsize::new(0),
+            }
+        }
+
+        fn saves(&self) -> usize {
+            self.saves.load(Ordering::SeqCst)
+        }
+    }
+
+    impl LedgerStore for FlakyLedger {
+        fn load(&self, vault: &Path) -> CopyLedger {
+            self.inner.load(vault)
+        }
+
+        fn save(&self, vault: &Path, ledger: &CopyLedger) -> Result<(), String> {
+            let call = self.saves.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_on.contains(&call) {
+                return Err("injected ledger failure".to_owned());
+            }
+            self.inner.save(vault, ledger)
         }
     }
 
@@ -2622,10 +3073,10 @@ mod tests {
             [receipt.copy_id.as_str()]
         );
         // The ledger names the write and holds no value.
-        let ledger = CopyLedger::load(vault);
+        let ledger = FileLedger.load(vault);
         assert_eq!(ledger.records.len(), 1);
         assert_eq!(ledger.records[0].copy_id, receipt.copy_id);
-        assert_eq!(ledger.records[0].change_count, 1);
+        assert_eq!(ledger.records[0].change_count, Some(1));
         assert_eq!(ledger.records[0].cleared, None);
         let raw = std::fs::read_to_string(vault.join(crate::access_clipboard::LEDGER_FILE))
             .expect("ledger file");
@@ -2718,7 +3169,7 @@ mod tests {
         // to write and nothing to record.
         let pasteboard = FakePasteboard::new(events);
         assert!(pasteboard.values().is_empty());
-        assert!(CopyLedger::load(vault).records.is_empty());
+        assert!(FileLedger.load(vault).records.is_empty());
     }
 
     #[test]
@@ -2760,7 +3211,7 @@ mod tests {
         .expect_err("no pasteboard");
         assert_eq!(error.code, "pasteboard_unavailable");
         assert_eq!(error.exit, 1);
-        assert!(CopyLedger::load(vault).records.is_empty());
+        assert!(FileLedger.load(vault).records.is_empty());
         assert!(spawner.0.lock().expect("spawned").is_empty());
     }
 
@@ -2780,12 +3231,12 @@ mod tests {
         let mut ledger = CopyLedger::default();
         ledger.insert(CopyRecord::new(
             "0011223344556677".to_owned(),
-            write.change_count,
+            Some(write.change_count),
             999,
             "github/login",
             "password",
         ));
-        ledger.save(vault).expect("save");
+        FileLedger.save(vault, &ledger).expect("save");
 
         let outcome = clear_record(vault, None, false, &borrowed).expect("cleared");
         assert!(outcome.cleared);
@@ -2803,12 +3254,12 @@ mod tests {
         let write = pasteboard.write("ours-again").expect("write");
         ledger.insert(CopyRecord::new(
             "0011223344556688".to_owned(),
-            write.change_count,
+            Some(write.change_count),
             999,
             "github/login",
             "password",
         ));
-        ledger.save(vault).expect("save");
+        FileLedger.save(vault, &ledger).expect("save");
         pasteboard.foreign_copy();
         let outcome =
             clear_record(vault, Some("0011223344556688"), false, &borrowed).expect("guarded clear");
@@ -2851,12 +3302,12 @@ mod tests {
         let mut ledger = CopyLedger::default();
         ledger.insert(CopyRecord::new(
             "0011223344556677".to_owned(),
-            write.change_count,
+            Some(write.change_count),
             1_030,
             "github/login",
             "password",
         ));
-        ledger.save(vault).expect("save");
+        FileLedger.save(vault, &ledger).expect("save");
 
         let outcome = clear_record(vault, None, true, &borrowed).expect("cleared");
         assert!(outcome.cleared);
@@ -2870,12 +3321,12 @@ mod tests {
         let mut ledger = CopyLedger::default();
         ledger.insert(CopyRecord::new(
             "0011223344556688".to_owned(),
-            pasteboard.write("second").expect("write").change_count,
+            Some(pasteboard.write("second").expect("write").change_count),
             900,
             "github/login",
             "password",
         ));
-        ledger.save(vault).expect("save");
+        FileLedger.save(vault, &ledger).expect("save");
         let _ = clear_record(vault, Some("0011223344556688"), true, &borrowed).expect("cleared");
         assert_eq!(
             sleeper.0.lock().expect("slept").len(),
@@ -2900,17 +3351,529 @@ mod tests {
         let mut ledger = CopyLedger::default();
         ledger.insert(CopyRecord::new(
             "0011223344556677".to_owned(),
-            write.change_count,
+            Some(write.change_count),
             1_000,
             "github/login",
             "password",
         ));
-        ledger.save(vault).expect("save");
+        FileLedger.save(vault, &ledger).expect("save");
 
         let cleared = super::sweep_expired(&mut ledger, &*borrowed.pasteboard, 5_000);
         assert_eq!(cleared, 1);
         assert_eq!(pasteboard.clears(), 1, "the abandoned value was taken back");
         assert_eq!(ledger.records[0].cleared, Some(true));
+    }
+
+    /// The approval and the call one copy test needs, over a grant.
+    fn approved_copy<'a>(
+        vault: &Path,
+        store: &'a Store,
+        identity: &'a symvault_crypto::Identity,
+        events: Arc<Mutex<Vec<String>>>,
+    ) -> (
+        crate::value_gate::VaultApproval<'a>,
+        symvault_core::gate::ApprovedCall,
+    ) {
+        let approval = crate::value_gate::VaultApproval::with_gate(
+            vault,
+            store,
+            identity,
+            gate(Arc::new(GrantingApprover), events, false),
+        );
+        let request =
+            crate::value_gate::ApprovalRequest::single(GateOperation::Copy, "github/login")
+                .path("github/login")
+                .field("password");
+        let call = approval.authorize(&request).expect("approved");
+        (approval, call)
+    }
+
+    /// Review S9/S10 I1: the id used to be generated **after** the pasteboard
+    /// write, so an OS random failure answered "no copy" while the secret sat on
+    /// the clipboard with no record addressing it. Now the id is the first step.
+    #[test]
+    fn an_id_generation_failure_never_reaches_the_pasteboard_or_the_ledger() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (approval, call) = approved_copy(vault, &store, &identity, Arc::clone(&events));
+        let pasteboard = FakePasteboard::new(Arc::clone(&events));
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_700_000_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = seams_with(
+            &pasteboard,
+            &spawner,
+            &clock,
+            &sleeper,
+            Arc::new(BrokenIds),
+            Arc::new(FileLedger),
+        );
+
+        let error = copy_to_pasteboard(
+            &approval,
+            &call,
+            &borrowed,
+            vault,
+            CopyTarget {
+                path: "github/login",
+                field: "password",
+                version: call.version_of("github/login").expect("token"),
+                ttl: Duration::from_secs(30),
+            },
+            &zeroize::Zeroizing::new("copy-canary".to_owned()),
+        )
+        .expect_err("no id, no copy");
+
+        assert_eq!(error.code, "random_unavailable");
+        assert_eq!(error.exit, 1);
+        assert!(
+            pasteboard.values().is_empty(),
+            "no byte reached the pasteboard"
+        );
+        assert!(pasteboard.clears() == 0, "nothing was cleared");
+        assert!(
+            spawner.0.lock().expect("spawned").is_empty(),
+            "no clearer was started"
+        );
+        assert!(
+            !vault.join(crate::access_clipboard::LEDGER_FILE).exists(),
+            "no record of a copy that never happened"
+        );
+    }
+
+    /// Review S9/S10 I1: the record is saved **before** the pasteboard write, so
+    /// a ledger that cannot be written refuses with an untouched clipboard.
+    #[test]
+    fn a_ledger_that_cannot_be_saved_refuses_before_the_pasteboard_write() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (approval, call) = approved_copy(vault, &store, &identity, Arc::clone(&events));
+        let pasteboard = FakePasteboard::new(Arc::clone(&events));
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_700_000_000);
+        let sleeper = FakeSleeper::default();
+        let ledger = Arc::new(FlakyLedger::failing_on(&[1]));
+        let borrowed = seams_with(
+            &pasteboard,
+            &spawner,
+            &clock,
+            &sleeper,
+            Arc::new(FixedIds),
+            ledger.clone(),
+        );
+
+        let error = copy_to_pasteboard(
+            &approval,
+            &call,
+            &borrowed,
+            vault,
+            CopyTarget {
+                path: "github/login",
+                field: "password",
+                version: call.version_of("github/login").expect("token"),
+                ttl: Duration::from_secs(30),
+            },
+            &zeroize::Zeroizing::new("copy-canary".to_owned()),
+        )
+        .expect_err("an unaddressable copy is refused");
+
+        assert_eq!(error.code, "write_failed");
+        assert_eq!(ledger.saves(), 1, "the pre-write save is the only one");
+        assert!(
+            pasteboard.values().is_empty(),
+            "the refusal happened before the write"
+        );
+        assert!(spawner.0.lock().expect("spawned").is_empty());
+    }
+
+    /// Review S9/S10 I1: when the record cannot carry the change count, the
+    /// value is taken back with the count this process knows, and the refusal
+    /// says so. Nothing is stranded.
+    #[test]
+    fn a_ledger_that_cannot_record_the_count_takes_the_value_back() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (approval, call) = approved_copy(vault, &store, &identity, Arc::clone(&events));
+        let pasteboard = FakePasteboard::new(Arc::clone(&events));
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_700_000_000);
+        let sleeper = FakeSleeper::default();
+        // Save 1 (pending) succeeds, save 2 (the count) fails, save 3 (the
+        // cleanup after the rollback) succeeds.
+        let ledger = Arc::new(FlakyLedger::failing_on(&[2]));
+        let borrowed = seams_with(
+            &pasteboard,
+            &spawner,
+            &clock,
+            &sleeper,
+            Arc::new(FixedIds),
+            ledger.clone(),
+        );
+
+        let error = copy_to_pasteboard(
+            &approval,
+            &call,
+            &borrowed,
+            vault,
+            CopyTarget {
+                path: "github/login",
+                field: "password",
+                version: call.version_of("github/login").expect("token"),
+                ttl: Duration::from_secs(30),
+            },
+            &zeroize::Zeroizing::new("copy-canary".to_owned()),
+        )
+        .expect_err("the record could not carry the count");
+
+        assert_eq!(error.code, "write_failed");
+        assert!(
+            error.message.contains("cleared again"),
+            "the refusal is honest about the rollback: {}",
+            error.message
+        );
+        assert_eq!(pasteboard.clears(), 1, "the guarded rollback ran");
+        assert!(
+            FileLedger.load(vault).records.is_empty(),
+            "the rolled-back record was removed"
+        );
+        assert!(spawner.0.lock().expect("spawned").is_empty());
+    }
+
+    /// Review S9/S10 I1: the rollback can fail too. Then the value may still be
+    /// on the pasteboard, so the refusal is `clipboard_clear_failed` — never a
+    /// success and never a plain "the copy failed".
+    #[test]
+    fn a_ledger_that_cannot_record_the_count_and_a_clear_that_fails_is_reported() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (approval, call) = approved_copy(vault, &store, &identity, Arc::clone(&events));
+        let pasteboard = FakePasteboard::new(Arc::clone(&events));
+        // The write succeeds and the clear afterwards cannot reach the
+        // pasteboard: the one state in which a secret is orphaned.
+        pasteboard.refuse_clears();
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_700_000_000);
+        let sleeper = FakeSleeper::default();
+        let ledger = Arc::new(FlakyLedger::failing_on(&[2, 3]));
+        let borrowed = seams_with(
+            &pasteboard,
+            &spawner,
+            &clock,
+            &sleeper,
+            Arc::new(FixedIds),
+            ledger.clone(),
+        );
+
+        let error = copy_to_pasteboard(
+            &approval,
+            &call,
+            &borrowed,
+            vault,
+            CopyTarget {
+                path: "github/login",
+                field: "password",
+                version: call.version_of("github/login").expect("token"),
+                ttl: Duration::from_secs(30),
+            },
+            &zeroize::Zeroizing::new("copy-canary".to_owned()),
+        )
+        .expect_err("an unaddressable secret is not a success");
+
+        assert_eq!(error.code, "clipboard_clear_failed");
+        assert_eq!(error.exit, 1);
+        assert!(
+            error.message.contains("clear the clipboard by hand"),
+            "{}",
+            error.message
+        );
+        let records = FileLedger.load(vault).records;
+        assert_eq!(records.len(), 1, "the pending record is the recovery aid");
+        assert_eq!(records[0].change_count, None);
+        assert!(spawner.0.lock().expect("spawned").is_empty());
+    }
+
+    /// A pasteboard whose next call blocks until the test releases it, so two
+    /// ledger actors can be interleaved deterministically. The gate fires once.
+    #[derive(Clone)]
+    struct GatedPasteboard {
+        inner: FakePasteboard,
+        entered: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+        release: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    impl GatedPasteboard {
+        fn new(
+            inner: FakePasteboard,
+        ) -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            (
+                Self {
+                    inner,
+                    entered: Arc::new(Mutex::new(Some(entered_tx))),
+                    release: Arc::new(Mutex::new(Some(release_rx))),
+                },
+                entered_rx,
+                release_tx,
+            )
+        }
+
+        fn wait_at_gate(&self) {
+            let sender = self.entered.lock().expect("entered").take();
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+                let receiver = self.release.lock().expect("release").take();
+                if let Some(receiver) = receiver {
+                    let _ = receiver.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }
+    }
+
+    impl ConcealedPasteboard for GatedPasteboard {
+        fn write(&self, text: &str) -> Result<PasteboardWrite, PlatformError> {
+            self.wait_at_gate();
+            self.inner.write(text)
+        }
+
+        fn clear_if_unchanged(
+            &self,
+            write: PasteboardWrite,
+        ) -> Result<PasteboardClear, PlatformError> {
+            self.wait_at_gate();
+            self.inner.clear_if_unchanged(write)
+        }
+    }
+
+    /// Review S9/S10 I2: the interleaving that used to delete a newer copy's
+    /// record. A clearer holds the ledger transaction open; a copy that starts
+    /// meanwhile must wait for it, load the ledger the clearer wrote, and only
+    /// then add its own record — so both survive.
+    #[test]
+    fn a_clearer_never_deletes_a_record_a_newer_copy_added() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (approval, call) = approved_copy(vault, &store, &identity, Arc::clone(&events));
+        let inner = FakePasteboard::new(Arc::clone(&events));
+        let write = inner.write("older-copy").expect("write");
+        let (pasteboard, entered, release) = GatedPasteboard::new(inner.clone());
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_700_000_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = CopySeams {
+            pasteboard: Arc::new(pasteboard),
+            spawner: Arc::new(spawner.clone()),
+            clock: Arc::new(clock.clone()),
+            sleeper: Arc::new(sleeper.clone()),
+            ids: Arc::new(FixedIds),
+            ledger: Arc::new(FileLedger),
+        };
+
+        let mut ledger = CopyLedger::default();
+        ledger.insert(CopyRecord::new(
+            "0000000000000001".to_owned(),
+            Some(write.change_count),
+            // Not expired: the copy's sweep leaves it alone, so the clearer is
+            // the only actor that touches it.
+            1_700_000_100,
+            "github/login",
+            "password",
+        ));
+        FileLedger.save(vault, &ledger).expect("save");
+
+        std::thread::scope(|scope| {
+            let clearer = scope.spawn(|| clear_record(vault, None, false, &borrowed));
+            entered
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the clearer entered its transaction");
+
+            let copy = scope.spawn(|| {
+                copy_to_pasteboard(
+                    &approval,
+                    &call,
+                    &borrowed,
+                    vault,
+                    CopyTarget {
+                        path: "github/login",
+                        field: "password",
+                        version: call.version_of("github/login").expect("token"),
+                        ttl: Duration::from_secs(30),
+                    },
+                    &zeroize::Zeroizing::new("copy-canary".to_owned()),
+                )
+            });
+
+            // The copy cannot write while the clearer holds the ledger lock.
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(
+                inner.values(),
+                ["older-copy".to_owned()],
+                "the copy must wait for the ledger transaction"
+            );
+
+            release.send(()).expect("release the clearer");
+            let cleared = clearer.join().expect("clearer").expect("cleared");
+            assert!(cleared.cleared);
+            let receipt = copy.join().expect("copy").expect("copied");
+            assert_eq!(receipt.copy_id, "0011223344556677");
+        });
+
+        // Both records survive: the clearer's save did not drop the newer copy.
+        let ledger = FileLedger.load(vault);
+        assert_eq!(ledger.records.len(), 2, "{ledger:?}");
+        assert_eq!(
+            ledger.find("0000000000000001").map(|record| record.cleared),
+            Some(Some(true))
+        );
+        let newer = ledger
+            .find("0011223344556677")
+            .expect("the newer copy is still addressable");
+        assert_eq!(newer.cleared, None);
+        assert_eq!(
+            newer.change_count,
+            Some(3),
+            "the newer record names the count its own write produced \
+             (1 = older copy, 2 = the clearer's clear, 3 = this copy)"
+        );
+    }
+
+    /// Review S9/S10 I2: two clearers of one copy clear it once. The second one
+    /// reloads under the lock, sees the recorded result and answers it.
+    #[test]
+    fn two_clearers_of_one_copy_clear_it_once() {
+        let (dir, _store, _identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let inner = FakePasteboard::new(events);
+        let write = inner.write("ours").expect("write");
+        let (pasteboard, entered, release) = GatedPasteboard::new(inner.clone());
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = CopySeams {
+            pasteboard: Arc::new(pasteboard),
+            spawner: Arc::new(spawner),
+            clock: Arc::new(clock),
+            sleeper: Arc::new(sleeper),
+            ids: Arc::new(FixedIds),
+            ledger: Arc::new(FileLedger),
+        };
+        let mut ledger = CopyLedger::default();
+        ledger.insert(CopyRecord::new(
+            "0011223344556677".to_owned(),
+            Some(write.change_count),
+            999,
+            "github/login",
+            "password",
+        ));
+        FileLedger.save(vault, &ledger).expect("save");
+
+        std::thread::scope(|scope| {
+            let first =
+                scope.spawn(|| clear_record(vault, Some("0011223344556677"), false, &borrowed));
+            entered
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the first clearer entered the pasteboard call");
+            let second =
+                scope.spawn(|| clear_record(vault, Some("0011223344556677"), false, &borrowed));
+            std::thread::sleep(Duration::from_millis(150));
+            release.send(()).expect("release");
+            let first = first.join().expect("first").expect("cleared");
+            let second = second.join().expect("second").expect("cleared");
+            assert!(first.cleared);
+            assert!(second.cleared, "the second reports the recorded result");
+        });
+        assert_eq!(inner.clears(), 1, "the pasteboard was cleared once");
+        assert_eq!(
+            FileLedger.load(vault).records.len(),
+            1,
+            "both actors kept the one record"
+        );
+    }
+
+    /// Review S9/S10 M2: the wait is bounded by the requested TTL, so a
+    /// backward wall-clock change cannot keep the secret longer.
+    #[test]
+    fn a_backward_clock_never_stretches_the_clearer_wait() {
+        let (dir, _store, _identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pasteboard = FakePasteboard::new(events);
+        let spawner = FakeSpawner::default();
+        // The copy happened at wall-clock 1_000 with a 30 s TTL; the clearer
+        // starts after the clock moved back to 0.
+        let clock = FakeClock::at(0);
+        let sleeper = FakeSleeper::default();
+        let borrowed = CopySeams {
+            pasteboard: Arc::new(pasteboard.clone()),
+            spawner: Arc::new(spawner),
+            clock: Arc::new(clock),
+            sleeper: Arc::new(sleeper.clone()),
+            ids: Arc::new(FixedIds),
+            ledger: Arc::new(FileLedger),
+        };
+        let write = pasteboard.write("ours").expect("write");
+        let mut ledger = CopyLedger::default();
+        ledger.insert(CopyRecord::new(
+            "0011223344556677".to_owned(),
+            Some(write.change_count),
+            1_030,
+            "github/login",
+            "password",
+        ));
+        // The record knows the TTL it was started for.
+        ledger.records[0].ttl_seconds = 30;
+        FileLedger.save(vault, &ledger).expect("save");
+
+        let outcome = clear_record(vault, None, true, &borrowed).expect("cleared");
+        assert!(outcome.cleared);
+        assert_eq!(
+            sleeper.0.lock().expect("slept").clone(),
+            [Duration::from_secs(30)],
+            "the wait is the requested ttl, not expires_at - now"
+        );
+    }
+
+    /// A request-id source that fails, as a broken OS random source would.
+    struct BrokenRequestIds;
+
+    impl super::RequestIdSource for BrokenRequestIds {
+        fn request_id(&self) -> Result<symvault_core::gate::RequestId, String> {
+            Err("generate a request id: the OS refused random bytes".to_owned())
+        }
+    }
+
+    /// Review S9/S10 I6: the request id is generated **before** the vault is
+    /// opened, read, unlocked or written, so an RNG failure can never be a
+    /// refusal after a mutation. The path does not exist, so a later position
+    /// would answer an uninitialised-vault refusal instead.
+    #[test]
+    fn a_failing_request_id_is_a_refusal_before_the_vault_is_opened() {
+        let directory = tempfile::tempdir().expect("temporary root");
+        let globals = Globals {
+            vault: Some(directory.path().join("no-such-vault")),
+            profile: None,
+            json: true,
+        };
+        let token = VersionToken::from_ciphertext(b"unused");
+        let set = super::run_set_with(&globals, "a/b", "password", false, token, &BrokenRequestIds)
+            .expect_err("no id, no write");
+        assert_eq!(set.code, "random_unavailable");
+        assert_eq!(set.exit, 1);
+
+        let create = super::run_create_with(&globals, "a/b", None, &[], None, &BrokenRequestIds)
+            .expect_err("no id, no create");
+        assert_eq!(create.code, "random_unavailable");
+        assert_eq!(create.exit, 1);
     }
 
     #[test]
