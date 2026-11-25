@@ -16,6 +16,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use symvault_core::gate::VersionToken;
 use symvault_core::secret::Secret;
 use symvault_crypto::{Identity, encrypt, parse_recipient, recipient_string};
 use thiserror::Error;
@@ -1181,13 +1182,32 @@ impl Store {
         let approved = call
             .version_of(path)
             .ok_or_else(|| StoreError::ApprovedEntryChanged(path.to_owned()))?;
+        self.read_entry_snapshot(path, identity, batch, Some(approved))
+            .map(|(_token, entry)| entry)
+    }
+
+    /// One entry read: the version token of the ciphertext snapshot and the
+    /// entry decrypted from exactly those bytes, optionally compared against an
+    /// expected token **before** the decrypt.
+    ///
+    /// This is the single read path behind [`Self::release_with_batch`] and
+    /// [`Self::metadata_snapshot`], so the value-bearing and the value-free
+    /// reader cannot drift into two different decryption or limit behaviours.
+    fn read_entry_snapshot(
+        &self,
+        path: &str,
+        identity: &Identity,
+        batch: &read_admission::Batch,
+        expected: Option<VersionToken>,
+    ) -> Result<(VersionToken, Entry), StoreError> {
         validate_entry_path(path)?;
         for candidate in self.candidates_for(path, identity)? {
             if self.regular_exists_path(&candidate.path)? {
                 let _lease = read_admission::acquire()?;
                 batch.consume(0)?;
                 let mut raw = self.read_candidate_bytes(&candidate, Some(batch))?;
-                if symvault_core::gate::VersionToken::from_ciphertext(&raw) != approved {
+                let token = VersionToken::from_ciphertext(&raw);
+                if expected.is_some_and(|expected| expected != token) {
                     raw.zeroize();
                     return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
                 }
@@ -1208,7 +1228,7 @@ impl Store {
                     entry_budget::validate_with_batch(&plaintext, &candidate.logical, Some(batch))
                         .and_then(|()| decode_entry_plaintext(&plaintext, &candidate.logical));
                 plaintext.zeroize();
-                return result;
+                return result.map(|entry| (token, entry));
             }
         }
         Err(StoreError::EntryNotFound(path.to_owned()))
@@ -1324,6 +1344,30 @@ impl Store {
     /// classified and dropped (wiped by [`Secret`]) and never returned.
     pub fn metadata(&self, path: &str, identity: &Identity) -> Result<MetadataView, StoreError> {
         Ok(metadata_view_of(self.get(path, identity)?, path))
+    }
+
+    /// The value-free metadata **and** the ciphertext version token of one
+    /// entry, both taken from a single read (design §6.8: `access fields` reads
+    /// one ciphertext snapshot, so the names and the token cannot describe two
+    /// different versions — T-A5, T-A14, T-A20).
+    ///
+    /// The bytes that are hashed are the bytes that are decrypted; a caller
+    /// that read the ciphertext for the token and asked [`Self::metadata`] for
+    /// the names would have two reads with a writer between them. The values
+    /// are classified and dropped by [`MetadataView`], never returned.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::EntryNotFound`] when no candidate exists, plus the
+    /// read/decrypt/size errors of [`Self::get`].
+    pub fn metadata_snapshot(
+        &self,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<(VersionToken, MetadataView), StoreError> {
+        let batch = read_admission::Batch::default();
+        self.read_entry_snapshot(path, identity, &batch, None)
+            .map(|(token, entry)| (token, metadata_view_of(entry, path)))
     }
 
     /// Returns a sorted recursive manifest of the vault tree.
