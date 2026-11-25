@@ -341,6 +341,16 @@ pub fn run(
             token_ttls,
             ..symvault_mcp::http::HttpServerOptions::default()
         };
+        // `K_gate` for the persisted OAuth flow record (design §5.12.3). The
+        // item is created on first use, so the approval command in a second
+        // process reads the same key. The path is canonicalised so both spell
+        // the item identically.
+        let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let gate_item = symvault_core::session::gate_key_item(&resolved.to_string_lossy());
+        http_options.gate_key = Some(std::sync::Arc::new(
+            symvault_core::session::load_or_create_gate_key(keyring, &gate_item)
+                .map_err(|error| format!("MCP HTTP: prepare the OAuth approval key: {error}"))?,
+        ));
         if let Some(mcp) = config.mcp.as_ref() {
             http_options.read_header_timeout = mcp.read_header_timeout;
             http_options.read_timeout = mcp.read_timeout;
@@ -909,13 +919,8 @@ fn read_tty_approval(timeout: Duration) -> symvault_mcp::http::OAuthConsentDecis
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     match wait_for_fd_readable(&reader, timeout) {
-        Some(true) => {
-            let mut answer = String::new();
-            // Every answer, `y` included, only moves the request to the
-            // browser page: the TTY cannot approve a grant (design §5.12.4).
-            let _ = reader.read_line(&mut answer);
-            symvault_mcp::http::OAuthConsentDecision::Pending
-        }
+        // Readable: the answer decides, and a failed read is not an answer.
+        Some(true) => read_tty_answer(&mut reader),
         // A failed poll ends the flow.
         Some(false) => {
             let _ = rustix::termios::tcflush(&reader, rustix::termios::QueueSelector::IFlush);
@@ -923,6 +928,24 @@ fn read_tty_approval(timeout: Duration) -> symvault_mcp::http::OAuthConsentDecis
         }
         // A timed-out read maps to Deny (design §5.12.4).
         None => symvault_mcp::http::OAuthConsentDecision::Denied,
+    }
+}
+
+/// One answer from the terminal (design §5.12.4; review S19-M5).
+///
+/// Split from the polling so the three outcomes are testable without a TTY:
+///
+/// * a successful read is `Pending` whatever it said — `y` included, because the
+///   TTY cannot approve a grant;
+/// * end of file is a *failed* read: the terminal went away mid-question, so the
+///   flow is `Denied` rather than left waiting;
+/// * an I/O error is `Denied` for the same reason.
+#[cfg(unix)]
+fn read_tty_answer(reader: &mut impl BufRead) -> symvault_mcp::http::OAuthConsentDecision {
+    let mut answer = String::new();
+    match reader.read_line(&mut answer) {
+        Ok(0) | Err(_) => symvault_mcp::http::OAuthConsentDecision::Denied,
+        Ok(_) => symvault_mcp::http::OAuthConsentDecision::Pending,
     }
 }
 
@@ -1229,6 +1252,52 @@ fn load_policy_engine(root: &Path) -> Result<Option<Engine>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review S19-M5: the TTY answer maps a failed read to `Denied`, so a
+    /// vanished terminal cannot leave a flow waiting for an answer that will
+    /// never come; `y` still only opens the consent page.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_tty_read_denies_and_a_yes_only_opens_the_page() {
+        use symvault_mcp::http::OAuthConsentDecision;
+
+        struct Failing;
+        impl std::io::Read for Failing {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("the terminal went away"))
+            }
+        }
+
+        let cases: [(&str, Box<dyn BufRead>, OAuthConsentDecision); 4] = [
+            (
+                "y",
+                Box::new(std::io::Cursor::new(b"y\n".to_vec())),
+                OAuthConsentDecision::Pending,
+            ),
+            (
+                "newline only",
+                Box::new(std::io::Cursor::new(b"\n".to_vec())),
+                OAuthConsentDecision::Pending,
+            ),
+            (
+                "end of file",
+                Box::new(std::io::Cursor::new(Vec::new())),
+                OAuthConsentDecision::Denied,
+            ),
+            (
+                "read error",
+                Box::new(std::io::BufReader::new(Failing)),
+                OAuthConsentDecision::Denied,
+            ),
+        ];
+        for (label, mut reader, expected) in cases {
+            assert_eq!(
+                read_tty_answer(&mut reader),
+                expected,
+                "{label}: a failed read is Denied, an answer is only Pending"
+            );
+        }
+    }
 
     #[test]
     fn configured_tls_and_cli_overrides_keep_mtls_requirement() {

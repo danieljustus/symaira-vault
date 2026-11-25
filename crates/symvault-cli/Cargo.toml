@@ -16,6 +16,12 @@ path = "src/main.rs"
 # release build that enables this feature must fail to compile; the guard lives
 # in `symvault-platform` and in this crate's `main.rs`/`lib.rs`.
 approver-test-double = ["symvault-platform/approver-test-double"]
+# Integration-test seam for S19: the serving process and `mcp oauth approve`
+# share one synthetic `K_gate` (ADR 0049 row 21). Forwarded from
+# `symvault-core/test-gate-key`; a release build that enables it must fail to
+# compile, and a default release build does not contain the environment read at
+# all (review S19-C2).
+test-gate-key = ["symvault-core/test-gate-key"]
 
 [dependencies]
 base64 = "=0.23.1"

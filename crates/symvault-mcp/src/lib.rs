@@ -35,6 +35,7 @@ mod envelope;
 mod go_params;
 pub mod http;
 mod oauth;
+pub mod oauth_pending;
 pub mod payment;
 pub mod perplexity;
 pub mod policy_context;

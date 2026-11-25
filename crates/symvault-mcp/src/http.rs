@@ -418,19 +418,14 @@ pub fn load_tls_server_config(
 /// What a consent hook may answer (design §5.12.2, §5.12.4).
 ///
 /// There is deliberately no `Approved` variant: only the OS approval of
-/// `ValueGate::require(oauth_grant, …)` may issue a grant, and it lands with
-/// slice S19. A hook can deny, or ask for the browser flow, and nothing more —
-/// so a caller, a TTY answer or a script cannot authorize an authorization
-/// code.
+/// `ValueGate::require(oauth_grant, …)` may issue a grant, and it reaches the
+/// server as a `K_gate`-MAC'd handoff that the poll redeems. A hook can deny,
+/// or ask for the browser flow, and nothing more — so a caller, a TTY answer or
+/// a script cannot authorize an authorization code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OAuthConsentDecision {
     Denied,
     Pending,
-    /// Test-only stand-in for the S19 approval route: it lets the token,
-    /// refresh and PKCE tests keep a code to redeem. It does not exist in a
-    /// release build, so no consent hook can authorize a grant there.
-    #[cfg(test)]
-    Approved,
 }
 
 #[derive(Clone)]
@@ -720,6 +715,10 @@ pub struct HttpServerOptions {
     /// `mcp.trusted_proxy_ips`: peers whose `X-Forwarded-For` / `X-Real-IP`
     /// name the rate-limit client.
     pub trusted_proxy_ips: Vec<String>,
+    /// `K_gate` for the persisted OAuth flow record (design §5.12.3). Without
+    /// it `GET /authorize` cannot persist a request and answers `server_error`;
+    /// the CLI supplies it from the vault's Data-Protection item.
+    pub gate_key: Option<std::sync::Arc<symvault_core::gate::GateMacKey>>,
 }
 
 impl Default for HttpServerOptions {
@@ -732,6 +731,7 @@ impl Default for HttpServerOptions {
             write_timeout: timeouts.write,
             rate_limit: crate::ratelimit::DEFAULT_LIMIT,
             trusted_proxy_ips: Vec::new(),
+            gate_key: None,
         }
     }
 }
@@ -823,6 +823,7 @@ where
         handler_for_agent,
         Some(
             crate::oauth::OAuthState::new(root, oauth_agent_name.into(), Box::new(consent))
+                .with_gate_key(options.gate_key.clone())
                 .with_token_ttls(options.token_ttls)?,
         ),
         tls,
@@ -1207,6 +1208,8 @@ where
                     | "/oauth/register"
                     | "/mcp/oauth/authorize"
                     | "/mcp/oauth/authorize/confirm"
+                    | "/mcp/oauth/authorize/poll"
+                    | "/mcp/oauth/approval"
                     | "/mcp/oauth/token"
             )
         }) {
@@ -3176,6 +3179,13 @@ mod tests {
         })
     }
 
+    /// The `K_gate` a test vault's flow records are sealed with (design §5.12.3).
+    fn test_gate_key() -> std::sync::Arc<symvault_core::gate::GateMacKey> {
+        std::sync::Arc::new(
+            symvault_core::gate::GateMacKey::new(b"http-test-gate-key".to_vec()).expect("gate key"),
+        )
+    }
+
     /// A HEAD request to an unrouted path gets the status and headers of the GET
     /// 404 (`404 page not found`, same Content-Length) with the body suppressed.
     #[test]
@@ -4375,6 +4385,7 @@ mod tests {
                     agent_name: "default",
                     ttl,
                     tool_registry_hash: "r16",
+                    approved_manifest_hash: None,
                 },
                 time::OffsetDateTime::now_utc(),
             )
@@ -4433,7 +4444,7 @@ mod tests {
         let oauth_state = crate::oauth::OAuthState::new(
             dir.path().to_path_buf(),
             "default".into(),
-            Box::new(|_, _| OAuthConsentDecision::Approved),
+            Box::new(|_, _| OAuthConsentDecision::Pending),
         );
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept");
@@ -4817,7 +4828,8 @@ mod tests {
             dir.path().to_path_buf(),
             "default".into(),
             Box::new(|_, _| OAuthConsentDecision::Pending),
-        );
+        )
+        .with_gate_key(Some(test_gate_key()));
         let server_registry = registry_path.clone();
         let server = thread::spawn(move || {
             for _ in 0..2 {
@@ -4901,26 +4913,26 @@ mod tests {
         }));
         let release = Arc::clone(&release);
         let consent_calls = Arc::clone(&consent_calls);
-        let oauth_state = Arc::new(crate::oauth::OAuthState::new(
-            dir.path().to_path_buf(),
-            "default".into(),
-            Box::new(move |_, _| {
-                if consent_calls.fetch_add(1, Ordering::AcqRel) != 0 {
-                    return OAuthConsentDecision::Denied;
-                }
-                let _ = consent_started.send(());
-                if release
-                    .lock()
-                    .expect("release mutex")
-                    .recv_timeout(Duration::from_secs(10))
-                    .is_ok()
-                {
-                    OAuthConsentDecision::Approved
-                } else {
-                    OAuthConsentDecision::Denied
-                }
-            }),
-        ));
+        let oauth_state = Arc::new(
+            crate::oauth::OAuthState::new(
+                dir.path().to_path_buf(),
+                "default".into(),
+                Box::new(move |_, _| {
+                    if consent_calls.fetch_add(1, Ordering::AcqRel) != 0 {
+                        return OAuthConsentDecision::Denied;
+                    }
+                    let _ = consent_started.send(());
+                    // The hook can only hand the request to the browser page; the
+                    // grant itself needs the approval prompt (design §5.12.2).
+                    let _ = release
+                        .lock()
+                        .expect("release mutex")
+                        .recv_timeout(Duration::from_secs(10));
+                    OAuthConsentDecision::Pending
+                }),
+            )
+            .with_gate_key(Some(test_gate_key())),
+        );
         let shared_state = Arc::clone(&state);
         let server = thread::spawn(move || {
             let mut connections = Vec::new();
@@ -5021,7 +5033,11 @@ mod tests {
         let response = read_http_response(&mut BufReader::new(
             stream.try_clone().expect("clone stream"),
         ));
-        assert!(response.starts_with("HTTP/1.1 302 Found\r\n"), "{response}");
+        assert_eq!(raw_status(&response), 200, "{response}");
+        assert!(
+            raw_body(&response).contains("Authorize MCP client"),
+            "{response}"
+        );
         drop(stream);
         server.join().expect("server thread");
     }

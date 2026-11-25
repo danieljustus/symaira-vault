@@ -2,6 +2,16 @@
 
 //! Language-neutral domain contracts for the staged Symaira Vault Rust port.
 
+// Review S19-C2: `SYMVAULT_TEST_GATE_KEY` is an integration-test seam that lets
+// two processes agree on one synthetic `K_gate`. It must not exist in a release
+// artifact, so the read is behind the `test-gate-key` feature and a release
+// build that asks for it fails here instead of shipping a chosen-key approval
+// path (the same guard `approver-test-double` uses).
+#[cfg(all(feature = "test-gate-key", not(debug_assertions)))]
+compile_error!(
+    "feature `test-gate-key` is a test harness seam and must never be enabled in a release build (design §5.12.3; ADR 0049 row 21)"
+);
+
 use symaira_core_version::new as new_version;
 
 pub mod config;

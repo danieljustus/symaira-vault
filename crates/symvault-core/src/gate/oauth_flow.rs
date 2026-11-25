@@ -503,6 +503,34 @@ impl OAuthPendingRecord {
         })
     }
 
+    /// Verifies the record's schema, flow id and MAC **without** the expiry
+    /// check.
+    ///
+    /// The denial and poll routes need the persisted redirect and `state` to
+    /// answer an expired flow with `access_denied` (design §5.12.3); they must
+    /// still authenticate the bytes before they trust either field, so this
+    /// check is the MAC half of [`Self::verify`] alone.
+    ///
+    /// # Errors
+    ///
+    /// [`GateError::OAuthFlowInvalid`] for a wrong schema, a flow id or MAC that
+    /// is not 64 hex characters, or a MAC that does not verify.
+    pub fn verify_mac(&self, key: &GateMacKey) -> Result<(), GateError> {
+        if self.schema != OAUTH_PENDING_SCHEMA || self.expires_at <= self.created_at {
+            return Err(GateError::OAuthFlowInvalid);
+        }
+        let envelope = self
+            .request
+            .envelope_bytes(&self.flow_id, self.created_at, self.expires_at);
+        let expected_tag = mac(key, &[OAUTH_PENDING_DOMAIN, envelope.as_slice()])
+            .ok_or(GateError::OAuthFlowInvalid)?;
+        let stored = unhex(&self.request_mac, HEX_SHA256_LEN).ok_or(GateError::OAuthFlowInvalid)?;
+        if !constant_time_eq(&stored, &expected_tag) {
+            return Err(GateError::OAuthFlowInvalid);
+        }
+        Ok(())
+    }
+
     /// The manifest the approval sheet must show and the handoff must bind.
     ///
     /// # Errors
@@ -576,6 +604,7 @@ impl VerifiedFlow {
         key: &GateMacKey,
         flow_id: &str,
         manifest_sha256: &str,
+        presence: OsPresence,
         mac_hex: &str,
     ) -> Result<VerifiedGrantHandoff, GateError> {
         if flow_id != self.flow_id.as_str() {
@@ -585,7 +614,7 @@ impl VerifiedFlow {
         if manifest_sha256.to_ascii_lowercase() != digest {
             return Err(GateError::OAuthFlowChanged);
         }
-        let expected = handoff_mac(key, flow_id, &digest)?;
+        let expected = handoff_mac(key, flow_id, &digest, presence)?;
         let stored = unhex(mac_hex, HEX_SHA256_LEN).ok_or(GateError::OAuthFlowInvalid)?;
         let expected = unhex(&expected, HEX_SHA256_LEN).ok_or(GateError::OAuthFlowInvalid)?;
         if !constant_time_eq(&stored, &expected) {
@@ -594,12 +623,74 @@ impl VerifiedFlow {
         Ok(VerifiedGrantHandoff::new(
             self.flow_id.clone(),
             self.manifest.digest(),
+            presence,
         ))
     }
 }
 
+/// The only approval methods an OAuth grant accepts (design §5.12.2, D13).
+///
+/// A grant is an OS presence dialog and nothing else. `ApprovalMethod::None`
+/// (what a gate-off vault yields) and `ApprovalMethod::PassphraseTty` (the
+/// Linux direct-CLI method) have no variant here, so neither can be carried
+/// into the handoff MAC, the server's approval entry or `GrantApproved`: the
+/// type is the closure, not a check somebody has to remember.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OsPresence {
+    /// Touch ID (`userPresence`): the primary method.
+    TouchId,
+    /// The account password (`deviceOwnerAuthentication`): the documented
+    /// fallback, always labelled as the weaker one.
+    DevicePassword,
+}
+
+impl OsPresence {
+    /// Stable name, as it travels in the handoff and in the audit trail.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TouchId => "touch_id",
+            Self::DevicePassword => "device_password",
+        }
+    }
+
+    /// Whether this is the weaker of the two (design D2/D9: labelled).
+    #[must_use]
+    pub const fn is_weaker(self) -> bool {
+        matches!(self, Self::DevicePassword)
+    }
+
+    /// Maps an approval method to an OS dialog; `None` and `passphrase_tty`
+    /// map to nothing, which is how a capability from the generic gate is
+    /// refused instead of trusted.
+    #[must_use]
+    pub fn from_method(method: super::operation::ApprovalMethod) -> Option<Self> {
+        match method {
+            super::operation::ApprovalMethod::TouchId => Some(Self::TouchId),
+            super::operation::ApprovalMethod::DevicePassword => Some(Self::DevicePassword),
+            super::operation::ApprovalMethod::PassphraseTty
+            | super::operation::ApprovalMethod::None => None,
+        }
+    }
+
+    /// Parses the wire spelling. Exact match only: an unknown or differently
+    /// spelled method is not an approval.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "touch_id" => Some(Self::TouchId),
+            "device_password" => Some(Self::DevicePassword),
+            _ => None,
+        }
+    }
+}
+
 /// Computes the approval-handoff MAC: `HMAC-SHA-256(K_gate, "oauth-approval-v1"
-/// || flow_id || manifest_sha256)` (design §5.12.3 step 5).
+/// || flow_id || manifest_sha256 || method)` (design §5.12.3 step 5).
+///
+/// The method is inside the MAC so the serving process cannot be told a
+/// stronger dialog than the one that happened: the CLI computes this with the
+/// [`OsPresence`] it obtained from the sheet.
 ///
 /// # Errors
 ///
@@ -609,6 +700,7 @@ pub fn handoff_mac(
     key: &GateMacKey,
     flow_id: &str,
     manifest_sha256: &str,
+    presence: OsPresence,
 ) -> Result<String, GateError> {
     if unhex(flow_id, FLOW_ID_HEX_LEN).is_none() || unhex(manifest_sha256, HEX_SHA256_LEN).is_none()
     {
@@ -620,6 +712,7 @@ pub fn handoff_mac(
             OAUTH_APPROVAL_DOMAIN,
             flow_id.to_ascii_lowercase().as_bytes(),
             manifest_sha256.to_ascii_lowercase().as_bytes(),
+            presence.as_str().as_bytes(),
         ],
     )
     .ok_or(GateError::OAuthFlowInvalid)?;
@@ -651,12 +744,21 @@ pub fn handoff_mac(
 pub struct VerifiedGrantHandoff {
     flow_id: FlowId,
     manifest: ManifestDigest,
+    presence: OsPresence,
 }
 
 impl VerifiedGrantHandoff {
     /// Visible only inside `gate`; see the type documentation.
-    pub(in crate::gate) fn new(flow_id: FlowId, manifest: ManifestDigest) -> Self {
-        Self { flow_id, manifest }
+    pub(in crate::gate) fn new(
+        flow_id: FlowId,
+        manifest: ManifestDigest,
+        presence: OsPresence,
+    ) -> Self {
+        Self {
+            flow_id,
+            manifest,
+            presence,
+        }
     }
 
     /// The flow the server may now issue a code for.
@@ -670,13 +772,19 @@ impl VerifiedGrantHandoff {
     pub const fn manifest(&self) -> ManifestDigest {
         self.manifest
     }
+
+    /// The OS dialog that approved it — never a passphrase and never `None`.
+    #[must_use]
+    pub const fn presence(&self) -> OsPresence {
+        self.presence
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         FLOW_ID_HEX_LEN, FlowId, GateMacKey, OAUTH_PENDING_SCHEMA, OAuthPendingRecord,
-        OAuthRequest, VerifiedGrantHandoff, handoff_mac,
+        OAuthRequest, OsPresence, VerifiedGrantHandoff, handoff_mac,
     };
     use crate::gate::GateError;
 
@@ -851,41 +959,107 @@ mod tests {
         let verified = record.verify(&key(), NOW, None).expect("verified");
         let digest = verified.manifest_digest().as_hex();
         let flow = record.flow_id().as_str().to_owned();
-        let mac = handoff_mac(&key(), &flow, &digest).expect("mac");
+        let mac = handoff_mac(&key(), &flow, &digest, OsPresence::TouchId).expect("mac");
 
         let handoff = verified
-            .accept_handoff(&key(), &flow, &digest, &mac)
+            .accept_handoff(&key(), &flow, &digest, OsPresence::TouchId, &mac)
             .expect("handoff");
         assert_eq!(handoff.flow_id().as_str(), flow);
         assert_eq!(handoff.manifest().as_hex(), digest);
+        assert_eq!(handoff.presence(), OsPresence::TouchId);
+        assert!(!handoff.presence().is_weaker());
 
         // Another flow id, another digest, another key, a mangled MAC.
         assert_eq!(
             verified
-                .accept_handoff(&key(), &"cd".repeat(32), &digest, &mac)
+                .accept_handoff(&key(), &"cd".repeat(32), &digest, OsPresence::TouchId, &mac)
                 .err(),
             Some(GateError::OAuthFlowInvalid)
         );
         assert_eq!(
             verified
-                .accept_handoff(&key(), &flow, &"00".repeat(32), &mac)
+                .accept_handoff(&key(), &flow, &"00".repeat(32), OsPresence::TouchId, &mac)
                 .err(),
             Some(GateError::OAuthFlowChanged)
         );
         assert_eq!(
             verified
-                .accept_handoff(&other_key(), &flow, &digest, &mac)
+                .accept_handoff(&other_key(), &flow, &digest, OsPresence::TouchId, &mac)
                 .err(),
             Some(GateError::OAuthFlowInvalid)
         );
         assert_eq!(
-            verified.accept_handoff(&key(), &flow, &digest, "zz").err(),
+            verified
+                .accept_handoff(&key(), &flow, &digest, OsPresence::TouchId, "zz")
+                .err(),
             Some(GateError::OAuthFlowInvalid)
         );
         assert_eq!(
-            handoff_mac(&key(), "short", &digest).err(),
+            handoff_mac(&key(), "short", &digest, OsPresence::TouchId).err(),
             Some(GateError::OAuthFlowInvalid)
         );
+    }
+
+    /// S19-C1: the handoff MAC covers the method, so an approval computed for
+    /// one dialog cannot be replayed as another. A `device_password` MAC is a
+    /// valid MAC (that method is allowed), a `touch_id` one is not the same
+    /// tag, and the weaker method stays labelled as weaker.
+    #[test]
+    fn the_handoff_binds_the_os_dialog_it_was_issued_for() {
+        let record = record();
+        let verified = record.verify(&key(), NOW, None).expect("verified");
+        let digest = verified.manifest_digest().as_hex();
+        let flow = record.flow_id().as_str().to_owned();
+        let touch = handoff_mac(&key(), &flow, &digest, OsPresence::TouchId).expect("mac");
+        let password =
+            handoff_mac(&key(), &flow, &digest, OsPresence::DevicePassword).expect("mac");
+        assert_ne!(touch, password, "the method is inside the MAC");
+
+        assert_eq!(
+            verified
+                .accept_handoff(&key(), &flow, &digest, OsPresence::DevicePassword, &touch)
+                .err(),
+            Some(GateError::OAuthFlowInvalid),
+            "a Touch ID MAC does not approve the weaker method"
+        );
+        let weaker = verified
+            .accept_handoff(
+                &key(),
+                &flow,
+                &digest,
+                OsPresence::DevicePassword,
+                &password,
+            )
+            .expect("the documented fallback is an OS dialog too");
+        assert!(weaker.presence().is_weaker());
+    }
+
+    /// The type closure behind S19-C1: only the two OS dialogs have a name
+    /// that can travel in the handoff.
+    #[test]
+    fn only_an_os_dialog_maps_to_an_approval_method() {
+        use crate::gate::ApprovalMethod;
+        assert_eq!(
+            OsPresence::from_method(ApprovalMethod::TouchId),
+            Some(OsPresence::TouchId)
+        );
+        assert_eq!(
+            OsPresence::from_method(ApprovalMethod::DevicePassword),
+            Some(OsPresence::DevicePassword)
+        );
+        assert_eq!(OsPresence::from_method(ApprovalMethod::PassphraseTty), None);
+        assert_eq!(OsPresence::from_method(ApprovalMethod::None), None);
+
+        for (name, expected) in [
+            ("touch_id", Some(OsPresence::TouchId)),
+            ("device_password", Some(OsPresence::DevicePassword)),
+            ("passphrase_tty", None),
+            ("none", None),
+            ("TouchId", None),
+            ("", None),
+        ] {
+            assert_eq!(OsPresence::parse(name), expected, "{name:?}");
+        }
     }
 
     #[test]

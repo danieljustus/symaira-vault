@@ -74,6 +74,31 @@ pub struct LogEntry {
         default
     )]
     pub argv_hash: String,
+    /// The OAuth client an `oauth_grant` row is about (design §5.12.3).
+    ///
+    /// Absent on every other row, so unrelated rows are byte-identical to the
+    /// Go schema. None of these is a secret: the client id is public by
+    /// construction, the scopes are names, the flow id names a pending file and
+    /// the digest is the manifest hash the sheet showed.
+    #[serde(
+        rename = "client_id",
+        skip_serializing_if = "String::is_empty",
+        default
+    )]
+    pub client_id: String,
+    /// The pending OAuth flow the row is about.
+    #[serde(rename = "flow_id", skip_serializing_if = "String::is_empty", default)]
+    pub flow_id: String,
+    /// The requested scope names, space-separated (empty for full access).
+    #[serde(rename = "scopes", skip_serializing_if = "String::is_empty", default)]
+    pub scopes: String,
+    /// The manifest digest the sheet described, hex.
+    #[serde(
+        rename = "manifest_sha256",
+        skip_serializing_if = "String::is_empty",
+        default
+    )]
+    pub manifest_sha256: String,
     pub ok: bool,
 }
 

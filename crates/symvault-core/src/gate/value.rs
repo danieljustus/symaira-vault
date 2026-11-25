@@ -32,6 +32,7 @@ use super::error::GateError;
 use super::json::ApprovalAvailability;
 use super::limiter::LimiterState;
 use super::manifest::{Manifest, ManifestDigest, ManifestSource, ManifestTarget};
+use super::oauth_flow::OAuthRequest;
 use super::operation::{ApprovalMethod, ApprovalOutcome, AuditStage, GateOperation, RequestId};
 use super::policy::EffectiveGate;
 use super::prompt::{PromptRequest, PromptText, Requester};
@@ -134,6 +135,27 @@ pub struct GateAuditRow<'a> {
     pub refusal: Option<&'static str>,
     /// The target paths, in manifest order.
     pub targets: &'a [ManifestTarget],
+    /// The OAuth request this row is about, for an `oauth_grant` operation only
+    /// (design §5.12.3: the rows carry `client_id`, `scopes` and `req_id`;
+    /// review S19-I6). `None` for every other operation, so their rows are
+    /// unchanged.
+    pub oauth: Option<GateAuditOAuth<'a>>,
+}
+
+/// The value-free OAuth facts an `oauth_grant` audit row carries.
+///
+/// Nothing here is a secret or a credential: the client id is public by
+/// construction, the scopes are the request's names, and the flow id names the
+/// pending file. The authorization code, its verifier and the S256 challenge
+/// are never in a row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GateAuditOAuth<'a> {
+    /// The registered client the grant is for.
+    pub client_id: &'a str,
+    /// The pending flow, i.e. the file the approval reads.
+    pub flow_id: &'a str,
+    /// The requested scope names, empty for the shipping full-tool-access grant.
+    pub scopes: &'a [String],
 }
 
 /// The audit sink. An append failure is fail-closed (design §6.5): the
@@ -240,6 +262,7 @@ pub struct GateRequest<'a> {
     field: Option<&'a str>,
     reason: Option<&'a str>,
     notes: Vec<&'a str>,
+    oauth: Option<(&'a str, &'a OAuthRequest)>,
 }
 
 impl<'a> GateRequest<'a> {
@@ -259,6 +282,7 @@ impl<'a> GateRequest<'a> {
             field: None,
             reason: None,
             notes: Vec::new(),
+            oauth: None,
         }
     }
 
@@ -288,6 +312,17 @@ impl<'a> GateRequest<'a> {
     #[must_use]
     pub fn note(mut self, note: &'a str) -> Self {
         self.notes.push(note);
+        self
+    }
+
+    /// The OAuth flow this approval is about, so its audit rows name the client,
+    /// the flow and the scopes (design §5.12.3, review S19-I6).
+    ///
+    /// Only an `oauth_grant` operation has one; every other operation leaves it
+    /// unset and its rows are byte-identical to before.
+    #[must_use]
+    pub fn oauth(mut self, flow_id: &'a str, request: &'a OAuthRequest) -> Self {
+        self.oauth = Some((flow_id, request));
         self
     }
 }
@@ -369,6 +404,12 @@ impl ValueGate {
         let granted_at = self.clock.now();
         let targets = request.manifest.targets().to_vec();
         let digest = request.manifest.digest();
+        // Every row of one operation carries the same OAuth facts, or none.
+        let oauth = request.oauth.map(|(flow_id, request)| GateAuditOAuth {
+            client_id: request.client_id(),
+            flow_id,
+            scopes: request.scopes(),
+        });
 
         // (1) Policy and (2) availability, before any entry read. An off gate
         // issues a capability with no probe, prompt or approval audit row.
@@ -438,6 +479,7 @@ impl ValueGate {
                 method: None,
                 refusal: None,
                 targets: &targets,
+                oauth,
             })?;
 
             // (6) The prompt.
@@ -458,6 +500,7 @@ impl ValueGate {
                         method: None,
                         refusal: Some(class.gate_error().reason()),
                         targets: &targets,
+                        oauth,
                     });
                     Err(class.gate_error())
                 }
@@ -481,6 +524,7 @@ impl ValueGate {
                         method: Some(method),
                         refusal: None,
                         targets: &targets,
+                        oauth,
                     })?;
 
                     approved = Some(ApprovedCall::new(

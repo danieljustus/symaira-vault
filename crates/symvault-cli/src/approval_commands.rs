@@ -66,6 +66,22 @@ struct PairingPayload<'a> {
 }
 
 pub(crate) fn pair(vault: &Path, host: Option<&str>, quiet: bool) -> Result<(), String> {
+    pair_with(
+        vault,
+        host,
+        quiet,
+        crate::value_gate::ManifestApproval::new,
+        |output| print!("{output}"),
+    )
+}
+
+fn pair_with(
+    vault: &Path,
+    host: Option<&str>,
+    quiet: bool,
+    make_approval: impl FnOnce(&Path) -> crate::value_gate::ManifestApproval,
+    write_output: impl FnOnce(&str),
+) -> Result<(), String> {
     let (port, bind) = runtime_server(vault)?;
     if !bind.is_empty() && is_loopback_bind(&bind) {
         return Err(format!(
@@ -73,6 +89,20 @@ pub(crate) fn pair(vault: &Path, host: Option<&str>, quiet: bool) -> Result<(), 
         ));
     }
     let host = select_host(host, detect_lan_ipv4)?;
+    // Review S19-I3: the enrollment code enrols a device session, so minting it
+    // is a grant. One `access_grant` approval comes first — binding the host,
+    // the port and the pinned server certificate — and only then does this
+    // process ask the server for a code. A refusal or an unavailable dialog
+    // stops here: no request, no code, no session.
+    let certificate = runtime_tls_certificate(vault)?;
+    let (approval, call) = crate::grant_commands::approval_pair_grant(
+        vault,
+        &host,
+        port,
+        &certificate,
+        make_approval,
+    )?;
+    crate::value_gate::record_manifest_release(vault, &approval, &call)?;
     let minted =
         mint_enroll_code(vault, port).map_err(|error| format!("mint pairing code: {error}"))?;
     if minted.code.is_empty() || minted.fingerprint.is_empty() {
@@ -86,10 +116,13 @@ pub(crate) fn pair(vault: &Path, host: Option<&str>, quiet: bool) -> Result<(), 
     };
     let output = render_pair_output(&payload, &minted.expires_at, terminal_width())?;
     if !quiet {
-        print!("{output}");
+        write_output(&output);
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod wire_tests;
 
 fn is_loopback_bind(bind: &str) -> bool {
     let bind = bind.trim();
@@ -358,8 +391,9 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::{
-        PairingPayload, enroll_proof, is_lan_ipv4, is_loopback_bind, render_pair_output,
-        render_qr_for_width, select_host, select_pair_host,
+        ENROLL_SECRET, PairingPayload, RUNTIME_PORT, RUNTIME_TLS, enroll_proof, is_lan_ipv4,
+        is_loopback_bind, pair, render_pair_output, render_qr_for_width, select_host,
+        select_pair_host,
     };
     use getifaddrs::InterfaceFlags;
 
@@ -438,6 +472,52 @@ mod tests {
         ));
         assert!(!is_lan_ipv4(up, Ipv4Addr::LOCALHOST));
         assert!(!is_lan_ipv4(up, Ipv4Addr::new(169, 254, 10, 2)));
+    }
+
+    /// Review S19-I3: the enrollment code is a grant. In a test/CI process no OS
+    /// dialog can be presented, so `pair` must stop at the approval — before any
+    /// enroll-code request — instead of reaching the network as it used to.
+    #[test]
+    fn a_pairing_code_needs_the_access_grant_before_any_enroll_request() {
+        assert!(
+            crate::is_test_or_ci(),
+            "run with CI=1 SYMVAULT_TEST_KEYRING=memory"
+        );
+        let directory = tempfile::tempdir().expect("tempdir");
+        let vault = directory.path();
+        std::fs::write(vault.join(RUNTIME_PORT), r#"{"port":9}"#).expect("runtime port");
+        // A stand-in for the pinned server certificate: the grant binds its bytes.
+        let certificate = vault.join("mcp-server.crt");
+        std::fs::write(
+            &certificate,
+            b"-----BEGIN CERTIFICATE-----\nsynthetic\n-----END CERTIFICATE-----\n",
+        )
+        .expect("certificate");
+        // The running server's own TLS metadata: the grant binds this exact file.
+        std::fs::write(
+            vault.join(RUNTIME_TLS),
+            serde_json::json!({ "certificate": certificate }).to_string(),
+        )
+        .expect("runtime tls");
+
+        let error = pair(vault, Some("192.0.2.10"), true)
+            .expect_err("the approval is unavailable in a test process");
+        // §6.6 exit class 5 (`approval_unavailable`): the grant ran and refused.
+        // Before the fix this command had no approval at all and fell through to
+        // the enroll-code request, i.e. exit 1 with the transport message.
+        assert_eq!(
+            error.trim_start_matches('\u{1}'),
+            "reported:5",
+            "the approval refuses before the mint"
+        );
+        assert!(
+            !error.contains("is 'symvault serve' running"),
+            "no enroll-code request was made: {error}"
+        );
+        assert!(
+            !vault.join(ENROLL_SECRET).exists(),
+            "no ownership proof was minted either"
+        );
     }
 
     #[test]

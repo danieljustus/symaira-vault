@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use sha2::Digest;
 use symvault_core::gate::ApprovedCall;
 use symvault_crypto::Identity;
 use symvault_store::token_registry;
@@ -79,6 +80,65 @@ pub fn device_pair_grant(
     // Pairing re-encrypts nothing yet, so its bulk scope is empty.
     value_gate::authorize_access_grant(vault, &store, identity, request)
         .map_err(|error| value_gate::gate_failure(vault, error))
+}
+
+/// The `access_grant` an approval-device pairing code needs (design §5.6,
+/// path 8 of §5.12; review S19-I3).
+///
+/// The enrollment code is a credential: the phone that redeems it can enrol a
+/// device session. Minting it is therefore a grant like any other — one
+/// approval before any enroll-code request, binding the host and port the code
+/// is published for and the server certificate the client will pin, whose
+/// *bytes* are the live subject (a swapped certificate is `entry_changed`, not
+/// a grant to a certificate nobody saw).
+///
+/// # Errors
+///
+/// The already-reported refusal string with its §6.6 exit class, or the
+/// certificate's read error.
+pub fn approval_pair_grant(
+    vault: &Path,
+    host: &str,
+    port: u16,
+    certificate: &Path,
+    make_approval: impl FnOnce(&Path) -> ManifestApproval,
+) -> Result<(ManifestApproval, ApprovedCall), String> {
+    let certificate_bytes = symvault_sync::safeio::read_bounded(certificate, 1024 * 1024)
+        .map_err(|error| format!("read server TLS certificate: {error}"))?
+        .ok_or_else(|| "read server TLS certificate: not found".to_owned())?;
+    let certificate_sha256 = sha2::Sha256::digest(&certificate_bytes);
+    let certificate_sha256 = certificate_sha256
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let port_text = port.to_string();
+    let device = format!("approval-device:{host}:{port}");
+    let statements: [(&str, &[u8]); 3] = [
+        ("host", host.as_bytes()),
+        ("port", port_text.as_bytes()),
+        ("tls_certificate_sha256", certificate_sha256.as_bytes()),
+    ];
+    let manifest = symvault_core::gate::access_grant(&symvault_core::gate::AccessGrant {
+        subject: GrantSubject::DeviceId(&device),
+        registry: Some(("server-tls.pem", certificate_bytes.as_slice())),
+        reencrypted: &[],
+        statements: &statements,
+    })
+    .map_err(|error| value_gate::gate_failure(vault, error))?;
+    // Pairing re-encrypts nothing; the pinned certificate is the live subject.
+    let mut snapshot = FileSnapshot::new().subject("server-tls.pem", certificate);
+    let host_note = format!("Host: {host}");
+    let port_note = format!("Port: {port}");
+    let prompt = PromptSpec::new()
+        .path("server-tls.pem")
+        .reason("pair an approval device with this vault")
+        .note(host_note.as_str())
+        .note(port_note.as_str());
+    let approval = make_approval(vault);
+    let call = approval
+        .authorize(&manifest, &mut snapshot, &prompt)
+        .map_err(|error| value_gate::gate_failure(vault, error))?;
+    Ok((approval, call))
 }
 
 /// The `access_grant` a device acceptance needs: the joining key, the recipient
@@ -177,7 +237,14 @@ pub fn token_grant(
     }
     let agent_note = format!("Agent: {agent}");
     let tools_note = format!("Tools: {tools_text}");
-    let ttl_note = format!("TTL: {ttl_text}s");
+    // `0` is the never-expiring token (`agent token new --ttl 0`), and the
+    // install/upgrade mints carry no TTL either: the sheet says so in words
+    // instead of "0s".
+    let ttl_note = if ttl_seconds > 0 {
+        format!("TTL: {ttl_seconds}s")
+    } else {
+        "TTL: never".to_owned()
+    };
     let prompt = PromptSpec::new()
         .path("mcp-tokens.json")
         .reason(reason)

@@ -7,6 +7,17 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Integration-test seam: two processes (the serving CLI and
+# `mcp oauth approve`) sharing one synthetic `K_gate` through
+# `SYMVAULT_TEST_GATE_KEY` (design §5.12.3; ADR 0049 row 21).
+#
+# Never enabled in a release build: `src/lib.rs` carries the `compile_error!`
+# for `not(debug_assertions)`, and no default build of this crate, the CLI, the
+# MCP server or the FFI library compiles the environment read at all, so a
+# release artifact cannot honour the override (review S19-C2).
+test-gate-key = []
+
 [dependencies]
 base32 = "=0.5.1"
 base64 = "=0.23.1"

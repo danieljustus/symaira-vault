@@ -52,20 +52,41 @@ struct Roots {
     vault: PathBuf,
 }
 
-fn disposable_roots() -> Roots {
+/// A pair of empty roots and no vault config: the state the oracle captures
+/// started from (an absent `config.yaml` means `required` on macOS).
+fn bare_roots() -> Roots {
     let guard = TempDir::new().expect("temp dir");
     let home = guard.path().join("home");
     let vault = guard.path().join("vault");
     for directory in [&home, &vault] {
         std::fs::create_dir_all(directory).expect("create root");
     }
-    // No vault seed: like the oracle captures, every install starts from a
-    // missing config.yaml so `Default()` supplies the built-in profiles.
     Roots {
         _guard: guard,
         home,
         vault,
     }
+}
+
+/// [`bare_roots`] plus the documented agent vault: `security.value_approval:
+/// off` (design §8.1).
+///
+/// Minting the install token (and the HTTP bearer) is an `access_grant`
+/// (S19-I1), and no automated run can answer the system sheet, so every
+/// installing fixture declares the gate off. `vaultDir` is what the
+/// missing-config path fills in, written here so the loaded and the absent
+/// config agree.
+fn disposable_roots() -> Roots {
+    let roots = bare_roots();
+    std::fs::write(
+        roots.vault.join("config.yaml"),
+        format!(
+            "vaultDir: {}\nsecurity:\n  value_approval: off\n",
+            roots.vault.display()
+        ),
+    )
+    .expect("gate-off config");
+    roots
 }
 
 fn run(args: &[&str], roots: &Roots) -> Output {
@@ -422,9 +443,17 @@ fn install_hermes_stdio_matches_oracle() {
     assert_eq!(backup, "{}\n");
 
     let config_yaml = String::from_utf8(read_tree(&roots, "vault/config.yaml")).expect("utf8");
+    // The fixture vault declares `security.value_approval: off`, because
+    // minting the install token is an `access_grant` (S19-I1, ADR 0049 row 18)
+    // and no automated run can answer the sheet; loading that document also
+    // writes the explicit `useTouchID: false` the writer emits for a loaded
+    // config. Every other byte is the oracle's file.
+    let oracle_config = with_live_root("vault.config.yaml", &root)
+        .replace("vaultDir:", "security:\n    value_approval: off\nvaultDir:")
+        + "useTouchID: false\n";
     assert_eq!(
         normalize(&config_yaml, &root),
-        normalize(&with_live_root("vault.config.yaml", &root), &root)
+        normalize(&oracle_config, &root)
     );
 
     let registry = registry_tokens(&roots);
@@ -558,6 +587,52 @@ fn install_codex_existing_toml_matches_oracle() {
         backup.replace("\r\n", "\n"),
         fixture("codex.existing.input.toml")
     );
+}
+
+/// S19-I1: `agent install` mints the agent's display token, so it asks for the
+/// `access_grant` like `agent token new`. A vault whose gate cannot be answered
+/// writes no token and no registry entry — Go's output must not appear either.
+#[test]
+fn install_without_the_grant_writes_no_token() {
+    for extra in [&["--force"][..], &["--force", "--http"][..]] {
+        let roots = bare_roots();
+        seed_agent_config(&roots, "home/.config/hermes/mcp.yaml", "{}\n");
+        let vault = roots.vault.to_string_lossy().into_owned();
+        let mut args: Vec<&str> = vec!["--vault", &vault, "agent", "install", "hermes"];
+        args.extend_from_slice(extra);
+        let output = run(&args, &roots);
+        assert_eq!(
+            output.status.code(),
+            Some(5),
+            "{extra:?}: stderr: {}",
+            stderr_of(&output)
+        );
+        // The §5.3 sentence for an unavailable prompt, printed once with the
+        // gate's own exit class.
+        assert!(
+            stderr_of(&output).contains("needs approval at this Mac"),
+            "{extra:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            !roots.vault.join("mcp-tokens/hermes.token").exists(),
+            "{extra:?}: no raw token file"
+        );
+        assert!(
+            !roots.vault.join("mcp-tokens.json").exists(),
+            "{extra:?}: no registry entry"
+        );
+        assert!(
+            !roots.vault.join("mcp-tokens").exists(),
+            "{extra:?}: no token directory"
+        );
+        // Nothing of the agent's config was written either: the mint is the
+        // first mutation and it refused.
+        assert!(
+            !roots.home.join(".config/hermes/mcp.yaml.backup").exists(),
+            "{extra:?}: no MCP config was replaced"
+        );
+    }
 }
 
 #[test]
@@ -700,8 +775,11 @@ fn install_dry_run_writes_nothing() {
     assert!(!roots.home.join(".config/hermes/mcp.yaml.backup").exists());
     assert!(!roots.vault.join("mcp-tokens.json").exists());
     assert!(!roots.home.join(".hermes/skills/symvault/SKILL.md").exists());
-    // Dry-run changes nothing: the vault config is never even created.
-    assert!(!roots.vault.join("config.yaml").exists());
+    // Dry-run changes nothing: the fixture's gate-off config is byte-identical
+    // afterwards (no profile, no security rewrite).
+    let config = std::fs::read_to_string(roots.vault.join("config.yaml")).expect("config");
+    assert!(config.contains("value_approval: off"), "{config}");
+    assert!(!config.contains("hermes:"), "no profile written: {config}");
 }
 
 #[test]

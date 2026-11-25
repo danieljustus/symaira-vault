@@ -284,6 +284,11 @@ const REGISTRY_ENTRY_FIELDS: &[&str] = &[
     "revoked_at",
     "refresh_token_hash",
     "refresh_expires_at",
+    // Not a Go field: the Rust OAuth issuance records which approved grant a
+    // token descends from (review S19-I2). Go ignores it, as it ignores every
+    // field it does not know, so the fold still has to carry it through for the
+    // registry this build writes.
+    "approved_manifest_hash",
 ];
 /// Fields Go decodes into non-pointer scalars: a JSON `null` leaves them as is.
 const NULL_IS_NOOP_FIELDS: &[&str] = &[
@@ -339,8 +344,14 @@ fn entry_field_is_valid(key: &str, field: &serde_json::Value) -> bool {
                 .is_some_and(|text| parse_go_rfc3339(text).is_some())
     }
     match key {
-        "id" | "label" | "hash" | "prefix" | "tool_registry_hash" | "agent_name"
-        | "refresh_token_hash" => field.is_null() || field.is_string(),
+        "id"
+        | "label"
+        | "hash"
+        | "prefix"
+        | "tool_registry_hash"
+        | "agent_name"
+        | "refresh_token_hash"
+        | "approved_manifest_hash" => field.is_null() || field.is_string(),
         "allowed_tools" => {
             field.is_null()
                 || field.as_array().is_some_and(|tools| {

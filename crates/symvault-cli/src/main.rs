@@ -9,6 +9,15 @@ compile_error!(
     "feature `approver-test-double` is a test double and must never be enabled in a release build (design §8.2 item 1)"
 );
 
+// Review S19-C2: the same guard for the S19 test seam. `test-gate-key` forwards
+// to `symvault-core`, which refuses to compile in release; this copy keeps the
+// refusal even if a future dependency graph stops rebuilding core for a release
+// CLI, so no shipped `symvault` can carry `SYMVAULT_TEST_GATE_KEY`.
+#[cfg(all(feature = "test-gate-key", not(debug_assertions)))]
+compile_error!(
+    "feature `test-gate-key` is a test harness seam and must never be enabled in a release build (design §5.12.3; ADR 0049 row 21)"
+);
+
 mod access_commands;
 mod add_commands;
 mod agent_audit_commands;
@@ -56,6 +65,7 @@ mod manpage_commands;
 mod masking;
 mod mcp_commands;
 mod migrate_kdf_commands;
+mod oauth_approval;
 mod path_migration_commands;
 mod policy_commands;
 mod process_signals;
@@ -763,6 +773,29 @@ enum McpAction {
     Token {
         #[arg(value_name = "ARGS", num_args = 0..)]
         args: Vec<String>,
+    },
+    /// Approve one pending OAuth grant (design §5.12.3).
+    ///
+    /// This is the only route that can authorize an MCP client: it runs the
+    /// Symaira Vault approval prompt in this process and hands the approved
+    /// request to the running server.
+    Oauth {
+        #[command(subcommand)]
+        action: Option<OauthAction>,
+    },
+}
+
+/// `symvault mcp oauth <action>` (design §5.12.3).
+#[derive(Debug, Subcommand)]
+enum OauthAction {
+    /// Approve the flow id the consent page named.
+    Approve {
+        /// The 64-hex flow id shown on the consent page.
+        #[arg(long = "flow", value_name = "FLOW_ID")]
+        flow: String,
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true,
+            default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool)]
+        json: bool,
     },
 }
 
@@ -3173,6 +3206,15 @@ fn run_cli() -> ExitCode {
                 Err(error) if error.starts_with(CONFIG_INVALID_PREFIX) => {
                     report_failed_passphrase_read(&error, false).unwrap_or(ExitCode::from(6))
                 }
+                // A gate refusal already wrote its sentence and carries its own
+                // exit class (§6.6); the Go-doubled printing below must not
+                // swallow the class or print the marker a second time.
+                Err(error) if error.starts_with(REPORTED_PREFIX) => ExitCode::from(
+                    error
+                        .strip_prefix(REPORTED_PREFIX)
+                        .and_then(|code| code.parse().ok())
+                        .unwrap_or(5),
+                ),
                 Err(error) if doubled_errors => {
                     print_error_like_go(&error);
                     ExitCode::from(1)
@@ -5957,6 +5999,24 @@ fn run_mcp_action(
             return run_mcp_service(explicit_vault, profile, quiet, McpService::Uninstall);
         }
         Some(McpAction::Token { args }) => return deprecated_stubs::serve_token(&args),
+        Some(McpAction::Oauth { action }) => {
+            return match action {
+                Some(OauthAction::Approve { flow, json }) => {
+                    let vault = match resolve_vault(explicit_vault, profile) {
+                        Ok(vault) => vault,
+                        Err(message) => {
+                            eprintln!("Error: {message}");
+                            return std::process::ExitCode::from(9);
+                        }
+                    };
+                    crate::oauth_approval::run(&vault, &flow, json)
+                }
+                None => {
+                    eprintln!("Error: `symvault mcp oauth` needs an action: approve --flow <id>");
+                    std::process::ExitCode::from(9)
+                }
+            };
+        }
         Some(McpAction::Serve { flags }) => flags,
         None => flags,
     };

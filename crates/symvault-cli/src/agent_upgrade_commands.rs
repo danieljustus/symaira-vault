@@ -346,19 +346,34 @@ pub(crate) fn run_with_challenger(
     );
 
     if flags.rotate_token {
+        // A rotation revokes the old bearer and mints a new one, so it is one
+        // `access_grant` — the same one `agent token rotate` asks for (S19-I1,
+        // design §5.6, ADR 0042 row 8). It is asked before the registry changes.
+        let registry_hash = super::agent_install_commands::tool_registry_hash()?;
+        let label = format!("upgrade-{agent_name}-{target_tier}");
+        token_registry::precheck(vault).map_err(|error| error.to_string())?;
+        let (approval, call) = crate::grant_commands::token_grant(
+            vault,
+            agent_name,
+            &["*".to_owned()],
+            0,
+            &label,
+            &registry_hash,
+            "rotate this agent's MCP token for the upgraded tier",
+        )?;
         let outcome =
             token_registry::revoke_all_for_agent(vault, agent_name, OffsetDateTime::now_utc())
                 .map_err(|error| map_scoped_token_error(&error, "create token: "))?;
         if let Some(error) = outcome.save_error {
             return Err(format!("save token registry: {error}"));
         }
-        let registry_hash = super::agent_install_commands::tool_registry_hash()?;
         let request = NewToken {
-            label: &format!("upgrade-{agent_name}-{target_tier}"),
+            label: &label,
             allowed_tools: vec!["*".to_owned()],
             agent_name,
             ttl: None,
             tool_registry_hash: &registry_hash,
+            approved_manifest_hash: None,
         };
         let (record, raw_token) =
             token_registry::create(vault, &request, OffsetDateTime::now_utc()).map_err(
@@ -375,6 +390,7 @@ pub(crate) fn run_with_challenger(
                     }
                 },
             )?;
+        crate::value_gate::record_manifest_release(vault, &approval, &call)?;
         let token_path = write_agent_token_file(vault, agent_name, &raw_token)
             .map_err(|error| format!("write token file: {error}"))?;
         let _ = writeln!(stderr, "✓ Token rotated: {token_path} (id={})", record.id);

@@ -158,6 +158,7 @@ pub(crate) fn new(
         agent_name: agent,
         ttl: Some(ttl),
         tool_registry_hash: &registry_hash,
+        approved_manifest_hash: None,
     };
     let (record, raw_token) = token_registry::create(root, &request, OffsetDateTime::now_utc())
         .map_err(|error| error.to_string())?;
@@ -232,6 +233,7 @@ pub(crate) fn rotate(
         agent_name: agent,
         ttl: Some(ttl),
         tool_registry_hash: &registry_hash,
+        approved_manifest_hash: None,
     };
     let (record, raw_token) = token_registry::rotate(root, &request, OffsetDateTime::now_utc())
         .map_err(|error| error.to_string())?;

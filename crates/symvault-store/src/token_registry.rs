@@ -89,6 +89,18 @@ pub struct TokenRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub refresh_expires_at: Option<String>,
+    /// The digest of the OAuth grant this token descends from (§5.12.1 row 6).
+    ///
+    /// Only a token an OAuth grant mints carries it; `symvault agent token`
+    /// records leave it absent, so a Go-written registry stays byte-identical.
+    /// A rotation copies it unchanged, and the OAuth `/token` refresh refuses a
+    /// pair that has none (review S19-I2).
+    #[serde(
+        rename = "approved_manifest_hash",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub approved_manifest_hash: Option<String>,
 }
 
 /// Returns whether a token can authenticate at `now`.
@@ -150,6 +162,9 @@ pub struct NewToken<'a> {
     /// matching Go's `if ttl > 0` guard on `ExpiresAt`.
     pub ttl: Option<time::Duration>,
     pub tool_registry_hash: &'a str,
+    /// The approved OAuth grant's manifest digest, for a token an OAuth grant
+    /// mints. `None` for every token a local command creates.
+    pub approved_manifest_hash: Option<&'a str>,
 }
 
 /// Public OAuth client metadata persisted by Go's serverbootstrap store.
@@ -358,6 +373,8 @@ pub fn import_legacy(
         hash: sha256_hex(raw_token.as_bytes()),
         prefix: prefix.into(),
         allowed_tools: Some(vec!["*".into()]),
+        // A legacy MCP token never came from an OAuth grant.
+        approved_manifest_hash: None,
         tool_registry_hash: String::new(),
         agent_name: "legacy".into(),
         created_at: go_rfc3339(now),
@@ -426,7 +443,14 @@ pub fn rotate_via_refresh_token(
     tool_registry_hash: &str,
     now: OffsetDateTime,
 ) -> Result<(TokenRecord, String, String), StoreError> {
-    rotate_via_refresh_token_inner(root, raw_refresh_token, None, tool_registry_hash, now)
+    rotate_via_refresh_token_inner(
+        root,
+        raw_refresh_token,
+        None,
+        tool_registry_hash,
+        now,
+        false,
+    )
 }
 
 /// Rotates a refresh token and supplies a bounded access-token TTL when the
@@ -449,6 +473,41 @@ pub fn rotate_via_refresh_token_with_access_ttl(
         Some(access_ttl_if_expired),
         tool_registry_hash,
         now,
+        false,
+    )
+}
+
+/// Rotates an OAuth grant's refresh token (design §5.12.1 row 6, T-O8).
+///
+/// The same single-use rotation as [`rotate_via_refresh_token_with_access_ttl`],
+/// with the lineage rule the OAuth endpoint owes (review S19-I2): the presented
+/// pair must descend from an approved grant, and the replacement keeps that
+/// digest unchanged. So a refresh can neither leave the lineage of an approved
+/// grant nor enter one — a local `agent token` record, or a registry written
+/// before lineage existed, cannot refresh over `/token`.
+///
+/// # Errors
+///
+/// [`StoreError::Config`] for an unknown, revoked, expired or un-lineaged pair.
+pub fn rotate_oauth_refresh_token_with_access_ttl(
+    root: &Path,
+    raw_refresh_token: &str,
+    access_ttl_if_expired: time::Duration,
+    tool_registry_hash: &str,
+    now: OffsetDateTime,
+) -> Result<(TokenRecord, String, String), StoreError> {
+    if access_ttl_if_expired <= time::Duration::ZERO {
+        return Err(StoreError::Config(
+            "expired access-token replacement TTL must be positive".into(),
+        ));
+    }
+    rotate_via_refresh_token_inner(
+        root,
+        raw_refresh_token,
+        Some(access_ttl_if_expired),
+        tool_registry_hash,
+        now,
+        true,
     )
 }
 
@@ -458,6 +517,7 @@ fn rotate_via_refresh_token_inner(
     access_ttl_if_expired: Option<time::Duration>,
     tool_registry_hash: &str,
     now: OffsetDateTime,
+    require_oauth_lineage: bool,
 ) -> Result<(TokenRecord, String, String), StoreError> {
     let root_cap = open_root(root)?;
     let _lock = crate::open_root_write_lock(&root_cap, root)?;
@@ -471,6 +531,19 @@ fn rotate_via_refresh_token_inner(
     else {
         return Err(StoreError::Config("invalid refresh token".into()));
     };
+    // The OAuth endpoint only rotates pairs that descend from an approved
+    // grant; the caller's own `agent token refresh` keeps the Go behaviour of
+    // rotating any active pair (review S19-I2).
+    if require_oauth_lineage
+        && old
+            .approved_manifest_hash
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        return Err(StoreError::Config(
+            "invalid refresh token: not an approved OAuth grant".into(),
+        ));
+    }
     let access_expiry = old
         .expires_at
         .as_deref()
@@ -502,6 +575,8 @@ fn rotate_via_refresh_token_inner(
         agent_name: &old.agent_name,
         ttl: access_ttl,
         tool_registry_hash,
+        // The lineage never widens, narrows or resets across a rotation.
+        approved_manifest_hash: old.approved_manifest_hash.as_deref(),
     };
     let (mut rotated, raw_access) = new_record(&new, now)?;
     let mut refresh_bytes = [0_u8; 32];
@@ -692,6 +767,7 @@ fn new_record(
         created_at: go_rfc3339(now),
         expires_at,
         last_used_at: None,
+        approved_manifest_hash: new.approved_manifest_hash.map(str::to_owned),
         revoked: false,
         revoked_at: None,
         refresh_token_hash: String::new(),
@@ -861,6 +937,7 @@ mod tests {
             agent_name: agent,
             ttl: Some(time::Duration::hours(24)),
             tool_registry_hash: "",
+            approved_manifest_hash: None,
         }
     }
 
@@ -1264,6 +1341,7 @@ mod tests {
             created_at: "2026-09-23T00:00:00Z".into(),
             expires_at: Some("2026-09-23T12:00:00Z".into()),
             last_used_at: None,
+            approved_manifest_hash: None,
             revoked: false,
             revoked_at: None,
             refresh_token_hash: String::new(),
@@ -1293,6 +1371,7 @@ mod tests {
             created_at: "2026-09-23T00:00:00Z".into(),
             expires_at: None,
             last_used_at: None,
+            approved_manifest_hash: None,
             revoked: false,
             revoked_at: None,
             refresh_token_hash: String::new(),
@@ -1319,6 +1398,7 @@ mod tests {
             created_at: String::new(),
             expires_at: None,
             last_used_at: None,
+            approved_manifest_hash: None,
             revoked: false,
             revoked_at: None,
             refresh_token_hash: String::new(),
@@ -1385,5 +1465,113 @@ mod tests {
                 case.token_id
             );
         }
+    }
+    /// Review S19-I2: the OAuth rotation requires the approved grant and keeps
+    /// it unchanged, while the generic rotation (the CLI's own
+    /// `agent token refresh`) keeps Go's behaviour of rotating any active pair.
+    #[test]
+    fn the_oauth_rotation_requires_and_preserves_the_approved_grant() {
+        let digest = "7a".repeat(32);
+
+        // (1) a lineage pair rotates and keeps its lineage and its scope set.
+        let (_root, path) = vault_dir();
+        let new = NewToken {
+            label: "oauth-01234567",
+            allowed_tools: vec!["*".into()],
+            agent_name: "oauth",
+            ttl: Some(time::Duration::hours(1)),
+            tool_registry_hash: "r1",
+            approved_manifest_hash: Some(&digest),
+        };
+        let (first, _, raw) = create_with_refresh(
+            &path,
+            &new,
+            Some(time::Duration::hours(1)),
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        )
+        .expect("create");
+        assert_eq!(
+            first.approved_manifest_hash.as_deref(),
+            Some(digest.as_str())
+        );
+        let (rotated, _, raw2) = rotate_oauth_refresh_token_with_access_ttl(
+            &path,
+            &raw,
+            time::Duration::hours(1),
+            "r2",
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        )
+        .expect("oauth rotation");
+        assert_eq!(
+            rotated.approved_manifest_hash.as_deref(),
+            Some(digest.as_str()),
+            "the approved grant is carried unchanged"
+        );
+        assert_eq!(rotated.allowed_tools, Some(vec!["*".to_owned()]));
+        assert_eq!(rotated.label, first.label, "no label smuggling");
+        let again = rotate_oauth_refresh_token_with_access_ttl(
+            &path,
+            &raw2,
+            time::Duration::hours(1),
+            "r3",
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        )
+        .expect("second oauth rotation");
+        assert_eq!(
+            again.0.approved_manifest_hash.as_deref(),
+            Some(digest.as_str())
+        );
+
+        // (2) a pair with no lineage still rotates from the CLI entry point ...
+        let (_root, path) = vault_dir();
+        let new = NewToken {
+            label: "work",
+            allowed_tools: vec!["list_entries".into()],
+            agent_name: "default",
+            ttl: Some(time::Duration::hours(1)),
+            tool_registry_hash: "r1",
+            approved_manifest_hash: None,
+        };
+        let (_, _, raw) = create_with_refresh(
+            &path,
+            &new,
+            Some(time::Duration::hours(1)),
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        )
+        .expect("create");
+        let (rotated, _, _) = rotate_via_refresh_token_with_access_ttl(
+            &path,
+            &raw,
+            time::Duration::hours(1),
+            "r2",
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        )
+        .expect("the local rotation keeps Go's behaviour");
+        assert_eq!(rotated.approved_manifest_hash, None);
+
+        // (3) ... but /token refuses it, and leaves the registry untouched.
+        let (_root, path) = vault_dir();
+        let (old, _, raw) = create_with_refresh(
+            &path,
+            &new,
+            Some(time::Duration::hours(1)),
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        )
+        .expect("create");
+        let error = rotate_oauth_refresh_token_with_access_ttl(
+            &path,
+            &raw,
+            time::Duration::hours(1),
+            "r2",
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        )
+        .expect_err("a pair without an approved grant cannot refresh over /token");
+        assert!(
+            format!("{error}").contains("approved OAuth grant"),
+            "{error}"
+        );
+        let entries = read(&path.join(TOKEN_REGISTRY_FILE)).expect("registry");
+        assert_eq!(entries.len(), 1, "no replacement is minted");
+        assert!(!entries[&old.id].revoked, "the pair is left intact");
     }
 }
