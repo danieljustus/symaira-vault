@@ -623,8 +623,12 @@ fn parser_refusals_are_json_on_stdout_with_exit_nine() {
         let usage = fixture.run(&args);
         assert_eq!(usage.status.code(), Some(0), "{}", stderr_of(&usage));
         assert!(stdout_of(&usage).contains("symvault access status"));
-        assert!(!stdout_of(&usage).contains(" access copy"), "{args:?}");
-        assert!(!stdout_of(&usage).contains(" access set"), "{args:?}");
+        // S9 and S10 extend the same block: the four S8 verbs are still named,
+        // and the hidden group is still absent from the frozen artifacts
+        // (asserted by `the_group_stays_hidden_from_help_and_completion`).
+        assert!(stdout_of(&usage).contains("symvault access reveal"));
+        assert!(stdout_of(&usage).contains("symvault access copy"));
+        assert!(stdout_of(&usage).contains("symvault access set"));
     }
 }
 

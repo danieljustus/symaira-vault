@@ -341,7 +341,10 @@ fn nonempty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
-fn primary_field(secret_type: SecretType) -> String {
+/// The one field a stored type is built around: the field `access set --clear`
+/// refuses to remove, because an entry of a known type without it is broken
+/// rather than smaller (design §6.7 `required_field`).
+pub(crate) fn primary_field(secret_type: SecretType) -> String {
     match secret_type {
         SecretType::ApiKey => "api_key",
         SecretType::BearerToken => "token",

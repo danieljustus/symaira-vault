@@ -2930,7 +2930,7 @@ impl Store {
         // WriteEntryWithRecipients. Manifests use all configured recipients.
         let recipient = parse_recipient(&recipient_string(identity))
             .map_err(|error| StoreError::Decryption(error.to_string()))?;
-        self.publish_prepared_entry(path, &stored, identity, &[recipient])
+        self.publish_prepared_entry(path, &stored, identity, &[recipient], true)
     }
 
     /// Applies Go metadata preparation and encrypts for every configured
@@ -2944,6 +2944,39 @@ impl Store {
         now: &str,
         pending: Option<&WriteRecord>,
     ) -> Result<(), StoreError> {
+        self.write_entry_with_recipients_inner(path, entry, identity, now, pending, true)
+    }
+
+    /// [`Self::write_entry_with_recipients_at`] for a caller that already holds
+    /// [`Store::with_write_lock`].
+    ///
+    /// The manifest record is updated through the **unlocked** path. Taking the
+    /// vault write lock a second time from inside the same process cannot
+    /// succeed — an `flock` belongs to the open file description, so the second
+    /// open blocks on our own lock — and the previous shape therefore waited out
+    /// the 30-second lock deadline, discarded the manifest error and left the
+    /// entry's manifest record stale. `access set`/`access create` write inside
+    /// `with_write_lock` (design §6.7), so this entry point exists.
+    pub fn write_entry_with_recipients_locked(
+        &self,
+        path: &str,
+        entry: &Entry,
+        identity: &Identity,
+        now: &str,
+        pending: Option<&WriteRecord>,
+    ) -> Result<(), StoreError> {
+        self.write_entry_with_recipients_inner(path, entry, identity, now, pending, false)
+    }
+
+    fn write_entry_with_recipients_inner(
+        &self,
+        path: &str,
+        entry: &Entry,
+        identity: &Identity,
+        now: &str,
+        pending: Option<&WriteRecord>,
+        lock_manifest: bool,
+    ) -> Result<(), StoreError> {
         validate_entry_path(path)?;
         let recipients = self.encryption_recipients(identity)?;
         let stored =
@@ -2952,7 +2985,7 @@ impl Store {
                     path: path.to_owned(),
                     detail,
                 })?;
-        self.publish_prepared_entry(path, &stored, identity, &recipients)
+        self.publish_prepared_entry(path, &stored, identity, &recipients, lock_manifest)
     }
 
     fn publish_prepared_entry(
@@ -2961,6 +2994,7 @@ impl Store {
         entry: &Entry,
         identity: &Identity,
         recipients: &[symvault_crypto::Recipient],
+        lock_manifest: bool,
     ) -> Result<(), StoreError> {
         validate_entry_values(entry)?;
         let plaintext =
@@ -2981,8 +3015,13 @@ impl Store {
         let parent_cap = self.entry_parent_cap(&target)?;
         publication::replace_entry(&target, &encrypted, &parent_cap)?;
         // Go publishes the primary entry first and intentionally discards
-        // queued manifest failures from this high-level mutation.
-        let _ = self.update_manifest_entry(path, &encrypted, identity);
+        // queued manifest failures from this high-level mutation. A caller that
+        // already holds the write lock must not take it again.
+        let _ = if lock_manifest {
+            self.update_manifest_entry(path, &encrypted, identity)
+        } else {
+            self.update_manifest_entry_unlocked(path, &encrypted, identity)
+        };
         Ok(())
     }
 

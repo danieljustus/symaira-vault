@@ -457,6 +457,64 @@ fn write_lock_preserves_existing_contents() {
     }
 }
 
+/// Design §6.7: `access set`/`create` write inside `Store::with_write_lock`. A
+/// write that takes the lock a second time cannot succeed in the same process
+/// (an `flock` belongs to the open file description), so the nested shape used
+/// to wait out the 30-second lock deadline and drop the manifest update. The
+/// unlocked entry point keeps the manifest record and returns at once.
+#[test]
+fn a_write_under_a_held_lock_updates_the_manifest_without_taking_the_lock_again() {
+    let (_, value) = fixture();
+    let identity = parse_identity(IDENTITY).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    materialize(temp.path(), &value.vaults[0]);
+    let store = Store::open(temp.path(), &identity).unwrap();
+
+    let mut entry = Entry {
+        path: "locked/entry".to_owned(),
+        ..Entry::default()
+    };
+    entry.data.insert(
+        "password".to_owned(),
+        serde_json::Value::String("locked-canary".to_owned()),
+    );
+
+    let started = std::time::Instant::now();
+    store
+        .with_write_lock(|store| {
+            store.write_entry_with_recipients_locked(
+                "locked/entry",
+                &entry,
+                &identity,
+                "2026-01-02T03:04:05Z",
+                None,
+            )
+        })
+        .expect("write under a held lock");
+    // The nested-lock shape waited the full 30-second deadline; a generous
+    // ceiling still separates the two behaviours without a tight timing gate.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the write re-took the vault lock: {:?}",
+        started.elapsed()
+    );
+
+    let written = store.get("locked/entry", &identity).expect("read back");
+    assert_eq!(
+        written
+            .data
+            .get("password")
+            .map(|value| value.expose_secret()),
+        Some(&serde_json::Value::String("locked-canary".to_owned()))
+    );
+    let manifest = store.load_manifest(&identity).expect("manifest");
+    assert!(
+        manifest.entries.contains_key("locked/entry"),
+        "the manifest record was dropped: {:?}",
+        manifest.entries.keys().collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn encrypted_search_index_matches_case_insensitive_nested_values_and_invalidates() {
     let (_, value) = fixture();

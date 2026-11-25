@@ -9,6 +9,7 @@ compile_error!(
     "feature `approver-test-double` is a test double and must never be enabled in a release build (design §8.2 item 1)"
 );
 
+mod access_clipboard;
 mod access_commands;
 mod add_commands;
 mod agent_audit_commands;

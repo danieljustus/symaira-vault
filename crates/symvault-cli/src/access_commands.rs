@@ -1,9 +1,9 @@
-//! The hidden `access` command group (design §6, §10.1 row S8).
+//! The hidden `access` command group (design §6, §10.1 rows S8, S9 and S10).
 //!
-//! `symvault access status|fields|reveal|totp` is the machine-facing value
-//! surface: one process per operation, one approval per released value, a
-//! compare-and-set version token and a JSON document (`schema_version: 1`) for
-//! every answer, including the refusals.
+//! `symvault access status|fields|reveal|totp|copy|set|create|clipboard-clear`
+//! is the machine-facing value surface: one process per operation, one approval
+//! per released value, a compare-and-set version token and a JSON document
+//! (`schema_version: 1`) for every answer, including the refusals.
 //!
 //! The group is **not** part of the clap tree and has no page in the frozen Go
 //! artifacts: `run_cli` hands an `access` argv here before cobra emulation or
@@ -17,26 +17,43 @@
 //! (§5.3), session (`locked`, exit 4), version token compared before any prompt
 //! (`entry_changed`), rate limit and lock, audit `requested`, prompt, re-hash,
 //! decrypt **from the approved bytes** ([`Store::release`]), field checks, audit
-//! `released`, stdout, wipe. Metadata (`status`, `fields`) never prompts:
-//! names, kinds and `field_count` are structural (D10), while every value —
-//! `username` and `url` included — needs the approval a `reveal` asks for.
+//! `released`, stdout or pasteboard, wipe. Metadata (`status`, `fields`) never
+//! prompts: names, kinds and `field_count` are structural (D10), while every
+//! value — `username` and `url` included — needs the approval a `reveal` asks
+//! for.
+//!
+//! S9 adds the two destinations that are not stdout: `copy` (one approval, the
+//! value written by this process to the concealed pasteboard and never printed),
+//! `totp --copy` (one approval per code, the code never printed) and the guarded
+//! clear with its detached clearer ([`crate::access_clipboard`], §6.4). S10 adds
+//! the write side — `set`, `set --clear`, `create` — with compare-and-set on the
+//! ciphertext token, verification by re-read and the §6.7 receipt that replaces
+//! the Desktop's `***` comparison (§7.2).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use symvault_core::gate::{
     ApprovalAvailability, ApprovedCall, ErrorJson, FieldAccess, FieldProjectionJson, FieldsJson,
-    GateError, GateOperation, HardeningStatus, KeychainStatusJson, PassphrasePresence,
-    RotationState, VersionToken, field,
+    GateError, GateOperation, HardeningStatus, KeychainStatusJson, PassphrasePresence, RequestId,
+    RotationState, VersionToken, WriteReceiptJson, field,
 };
 use symvault_core::metadata::TotpStructure;
-use symvault_store::{Store, StoreError};
+use symvault_platform::ConcealedPasteboard;
+use symvault_store::{Entry, SecretMetadata, SecretType, Store, StoreError, WriteRecord};
+use symvault_sync::GoTime;
 use zeroize::Zeroizing;
 
+use crate::access_clipboard::{
+    ClearerSpawner, CopyClock, CopyLedger, CopyRecord, CopySleeper, DEFAULT_TTL, MAX_TTL,
+    ProcessClearerSpawner, SystemCopyClock, SystemSleeper, new_copy_id,
+};
 use crate::value_gate;
 use crate::value_gate::ValueApproval as _;
 
@@ -48,6 +65,26 @@ use crate::value_gate::ValueApproval as _;
 /// be searched for one after the approval (§6.2 fixes the target before the
 /// prompt).
 const TOTP_FIELD: &str = "totp";
+
+/// The longest value `set` accepts for one field: the same 4096-byte limit the
+/// ordinary writer enforces (`write_commands::validate_field_lengths`).
+const MAX_FIELD_BYTES: usize = 4096;
+
+/// The stored type names `create --type` accepts, in the listing order of
+/// `SecretType::as_str` (the enum's own vocabulary, repeated because it has no
+/// iteration order of its own).
+const SECRET_TYPES: [&str; 10] = [
+    "api_key",
+    "bearer_token",
+    "basic_auth",
+    "ssh_key",
+    "password",
+    "certificate",
+    "database_url",
+    "totp_seed",
+    "payment",
+    "custom",
+];
 
 /// Root flags that take a value. Used to find the command word without
 /// consuming a flag value as if it were the command.
@@ -64,15 +101,23 @@ Usage:
   symvault access status [--json]
   symvault access fields <path> [--json]
   symvault access reveal <path> --field <name> --expect-version <tok> [--timeout DUR] [--json]
-  symvault access totp   <path> --expect-version <tok> [--timeout DUR] [--json]
+  symvault access copy   <path> --field <name> --expect-version <tok> [--ttl 30s] [--timeout DUR] [--json]
+  symvault access totp   <path> --expect-version <tok> [--copy] [--ttl 30s] [--timeout DUR] [--json]
+  symvault access clipboard-clear [--copy-id <id>] [--json]
+  symvault access set    <path> --field <name> --expect-version <tok> [--json]
+  symvault access set    <path> --field <name> --clear --expect-version <tok> [--json]
+  symvault access create <path> [--type <name>] [--tags <a,b>] [--expires-at <ts>] [--json]
 
 Every released value needs one approval at this Mac and one process per
 operation. --expect-version is the `version` token `access fields` prints.
+`set` and `create` read the value from stdin and need no approval; `copy` and
+`totp --copy` write to the clipboard through this process and never print it.
 
 A refusal is one JSON document on stdout (schema_version 1) with an empty
 stderr; with --json a success is a document too. Exit codes: 0 ok,
-1 drift or audit, 2 no such entry or field, 3 uninitialized vault, 4 locked,
-5 approval, 6 configuration, 9 invalid input.
+1 drift, audit or an unverified write, 2 no such entry, field, copy id or
+configuration, 3 uninitialized vault, 4 locked, 5 approval, 6 configuration,
+9 invalid input.
 ";
 
 /// A refusal of the `access` group, carrying the §6.6 exit class.
@@ -95,6 +140,31 @@ impl AccessError {
     /// An argument or shape problem: exit 9, `invalid_value` (§6.6).
     fn invalid(message: impl Into<String>) -> Self {
         Self::new("invalid_value", 9, message)
+    }
+
+    /// The reserved `_config/` prefix (design §6.7, S18 migration entries).
+    fn reserved(path: &str) -> Self {
+        Self::new(
+            "invalid_value",
+            9,
+            format!(
+                "cannot write entry {path:?}: the \"_config/\" prefix is reserved for config secrets"
+            ),
+        )
+    }
+
+    /// A copy id the ledger does not know.
+    fn copy_not_found(id: &str) -> Self {
+        Self::new(
+            "copy_not_found",
+            2,
+            format!("no copy {id:?} of this vault is waiting to be cleared"),
+        )
+    }
+
+    /// A pasteboard the platform refused to reach (§6.4).
+    fn pasteboard(message: impl Into<String>) -> Self {
+        Self::new("pasteboard_unavailable", 1, message)
     }
 
     /// A gate refusal, with the §5.3 sentence for `approval_unavailable`.
@@ -177,7 +247,49 @@ enum Invocation {
         path: String,
         expect_version: VersionToken,
         timeout: Option<Duration>,
+        /// `--copy`: the code goes to the pasteboard instead of stdout.
+        copy: bool,
+        ttl: Duration,
     },
+    Copy {
+        path: String,
+        field: String,
+        expect_version: VersionToken,
+        ttl: Duration,
+        timeout: Option<Duration>,
+    },
+    ClipboardClear {
+        copy_id: Option<String>,
+        /// `--clearer`: this process *is* the detached clearer and waits for the
+        /// recorded deadline before it clears.
+        clearer: bool,
+    },
+    Set {
+        path: String,
+        field: String,
+        /// `--clear`: remove the field instead of writing a value from stdin.
+        clear: bool,
+        expect_version: VersionToken,
+    },
+    Create {
+        path: String,
+        secret_type: Option<String>,
+        tags: Vec<String>,
+        expires_at: Option<String>,
+    },
+}
+
+/// What a verb reports once it has written its answer.
+///
+/// Most verbs answer with `0`. A write whose re-read does not match the input
+/// prints its receipt (`verified: false`) and exits `1` (design §6.7): the
+/// receipt is the answer, so no second document may follow it on stdout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Done(u8);
+
+impl Done {
+    /// The documented success status.
+    const OK: Self = Self(0);
 }
 
 /// Intercepts an `access` argv before cobra emulation and clap parse.
@@ -217,7 +329,7 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     let result = match invocation {
         Invocation::Help => {
             print_usage();
-            Ok(())
+            Ok(Done::OK)
         }
         Invocation::Status => run_status(&globals),
         Invocation::Fields { path } => run_fields(&globals, &path),
@@ -231,10 +343,40 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
             path,
             expect_version,
             timeout,
-        } => run_totp(&globals, &path, expect_version, timeout),
+            copy,
+            ttl,
+        } => run_totp(&globals, &path, expect_version, timeout, copy, ttl),
+        Invocation::Copy {
+            path,
+            field,
+            expect_version,
+            ttl,
+            timeout,
+        } => run_copy(&globals, &path, &field, expect_version, ttl, timeout),
+        Invocation::ClipboardClear { copy_id, clearer } => {
+            run_clipboard_clear(&globals, copy_id.as_deref(), clearer)
+        }
+        Invocation::Set {
+            path,
+            field,
+            clear,
+            expect_version,
+        } => run_set(&globals, &path, &field, clear, expect_version),
+        Invocation::Create {
+            path,
+            secret_type,
+            tags,
+            expires_at,
+        } => run_create(
+            &globals,
+            &path,
+            secret_type.as_deref(),
+            &tags,
+            expires_at.as_deref(),
+        ),
     };
     Some(match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(done) => ExitCode::from(done.0),
         Err(error) => {
             error.emit();
             ExitCode::from(error.exit)
@@ -302,13 +444,47 @@ fn split_flag(body: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// The flags one `access` argv carries, before a verb decides which of them it
+/// accepts.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Flags {
+    field: Option<String>,
+    expect_version: Option<String>,
+    timeout: Option<String>,
+    ttl: Option<String>,
+    copy: bool,
+    clear: bool,
+    copy_id: Option<String>,
+    clearer: bool,
+    secret_type: Option<String>,
+    tags: Option<String>,
+    expires_at: Option<String>,
+    /// Canonical names of the flags that appeared, so a verb can refuse the ones
+    /// it does not take and name the first offender (`--field`, …).
+    given: Vec<&'static str>,
+}
+
+impl Flags {
+    fn note(&mut self, name: &'static str) {
+        self.given.push(name);
+    }
+
+    /// Refuses the first given flag that `allowed` does not name.
+    fn only(&self, verb: &str, allowed: &[&str]) -> Result<(), AccessError> {
+        match self.given.iter().find(|flag| !allowed.contains(*flag)) {
+            Some(flag) => Err(AccessError::invalid(format!(
+                "unknown flag for 'access {verb}': {flag}"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
     let mut globals = Globals::default();
+    let mut flags = Flags::default();
     let mut verb: Option<&str> = None;
     let mut positionals: Vec<&str> = Vec::new();
-    let mut field: Option<&str> = None;
-    let mut expect_version: Option<&str> = None;
-    let mut timeout: Option<&str> = None;
     let mut help = false;
 
     let mut index = 0;
@@ -344,11 +520,52 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
                 "color" | "theme" => {
                     let _ = take_value(tail, &mut index, inline, name)?;
                 }
-                "field" => field = Some(take_value(tail, &mut index, inline, name)?),
-                "expect-version" => {
-                    expect_version = Some(take_value(tail, &mut index, inline, name)?);
+                "field" => {
+                    flags.note("--field");
+                    flags.field = Some(take_value(tail, &mut index, inline, name)?.to_owned());
                 }
-                "timeout" => timeout = Some(take_value(tail, &mut index, inline, name)?),
+                "expect-version" => {
+                    flags.note("--expect-version");
+                    flags.expect_version =
+                        Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "timeout" => {
+                    flags.note("--timeout");
+                    flags.timeout = Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "ttl" => {
+                    flags.note("--ttl");
+                    flags.ttl = Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "copy" => {
+                    flags.note("--copy");
+                    flags.copy = bool_value(inline, "--copy")?;
+                }
+                "clear" => {
+                    flags.note("--clear");
+                    flags.clear = bool_value(inline, "--clear")?;
+                }
+                "copy-id" => {
+                    flags.note("--copy-id");
+                    flags.copy_id = Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "clearer" => {
+                    flags.note("--clearer");
+                    flags.clearer = bool_value(inline, "--clearer")?;
+                }
+                "type" => {
+                    flags.note("--type");
+                    flags.secret_type =
+                        Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "tags" => {
+                    flags.note("--tags");
+                    flags.tags = Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "expires-at" => {
+                    flags.note("--expires-at");
+                    flags.expires_at = Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
                 other => {
                     return Err(AccessError::invalid(format!("unknown flag: --{other}")));
                 }
@@ -379,12 +596,12 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
     match verb {
         "status" => {
             reject_unexpected(positionals.len(), 0, "status")?;
-            reject_flags(field, expect_version, timeout, "status")?;
+            flags.only("status", &[])?;
             Ok((globals, Invocation::Status))
         }
         "fields" => {
             reject_unexpected(positionals.len(), 1, "fields")?;
-            reject_flags(field, expect_version, timeout, "fields")?;
+            flags.only("fields", &[])?;
             Ok((
                 globals,
                 Invocation::Fields {
@@ -394,35 +611,94 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
         }
         "reveal" => {
             reject_unexpected(positionals.len(), 1, "reveal")?;
-            let field = required(field, "--field")?;
-            if field.is_empty() {
-                return Err(AccessError::invalid("--field must not be empty"));
-            }
-            let expect_version = version_token(required(expect_version, "--expect-version")?)?;
+            flags.only("reveal", &["--field", "--expect-version", "--timeout"])?;
             Ok((
                 globals,
                 Invocation::Reveal {
                     path: checked_path(positionals[0])?,
-                    field: field.to_owned(),
-                    expect_version,
-                    timeout: timeout_value(timeout)?,
+                    field: required_field(flags.field.as_deref())?,
+                    expect_version: required_version(flags.expect_version.as_deref())?,
+                    timeout: timeout_value(flags.timeout.as_deref())?,
                 },
             ))
         }
         "totp" => {
             reject_unexpected(positionals.len(), 1, "totp")?;
-            if field.is_some() {
-                return Err(AccessError::invalid(
-                    "unknown flag for 'access totp': --field (the code comes from the entry's 'totp' field)",
-                ));
-            }
-            let expect_version = version_token(required(expect_version, "--expect-version")?)?;
+            flags.only(
+                "totp",
+                &["--expect-version", "--timeout", "--copy", "--ttl"],
+            )?;
             Ok((
                 globals,
                 Invocation::Totp {
                     path: checked_path(positionals[0])?,
-                    expect_version,
-                    timeout: timeout_value(timeout)?,
+                    expect_version: required_version(flags.expect_version.as_deref())?,
+                    timeout: timeout_value(flags.timeout.as_deref())?,
+                    copy: flags.copy,
+                    ttl: ttl_value(flags.ttl.as_deref())?,
+                },
+            ))
+        }
+        "copy" => {
+            reject_unexpected(positionals.len(), 1, "copy")?;
+            flags.only(
+                "copy",
+                &["--field", "--expect-version", "--timeout", "--ttl"],
+            )?;
+            Ok((
+                globals,
+                Invocation::Copy {
+                    path: checked_path(positionals[0])?,
+                    field: required_field(flags.field.as_deref())?,
+                    expect_version: required_version(flags.expect_version.as_deref())?,
+                    ttl: ttl_value(flags.ttl.as_deref())?,
+                    timeout: timeout_value(flags.timeout.as_deref())?,
+                },
+            ))
+        }
+        "clipboard-clear" => {
+            reject_unexpected(positionals.len(), 0, "clipboard-clear")?;
+            flags.only("clipboard-clear", &["--copy-id", "--clearer"])?;
+            let copy_id = flags.copy_id.as_deref().map(checked_copy_id).transpose()?;
+            Ok((
+                globals,
+                Invocation::ClipboardClear {
+                    copy_id,
+                    clearer: flags.clearer,
+                },
+            ))
+        }
+        "set" => {
+            reject_unexpected(positionals.len(), 1, "set")?;
+            flags.only("set", &["--field", "--expect-version", "--clear"])?;
+            Ok((
+                globals,
+                Invocation::Set {
+                    path: checked_path(positionals[0])?,
+                    field: required_field(flags.field.as_deref())?,
+                    clear: flags.clear,
+                    expect_version: required_version(flags.expect_version.as_deref())?,
+                },
+            ))
+        }
+        "create" => {
+            reject_unexpected(positionals.len(), 1, "create")?;
+            flags.only("create", &["--type", "--tags", "--expires-at"])?;
+            let secret_type = match flags.secret_type.as_deref() {
+                Some(name) => Some(checked_secret_type(name)?),
+                None => None,
+            };
+            Ok((
+                globals,
+                Invocation::Create {
+                    path: checked_path(positionals[0])?,
+                    secret_type,
+                    tags: checked_tags(flags.tags.as_deref())?,
+                    expires_at: flags
+                        .expires_at
+                        .as_deref()
+                        .map(checked_expiry)
+                        .transpose()?,
                 },
             ))
         }
@@ -430,6 +706,88 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
             "unknown command \"{other}\" for \"symvault access\""
         ))),
     }
+}
+
+fn required_field(value: Option<&str>) -> Result<String, AccessError> {
+    let field = required(value, "--field")?;
+    if field.is_empty() {
+        return Err(AccessError::invalid("--field must not be empty"));
+    }
+    if field.contains('\0') {
+        return Err(AccessError::invalid("--field must not contain a NUL byte"));
+    }
+    Ok(field.to_owned())
+}
+
+fn required_version(value: Option<&str>) -> Result<VersionToken, AccessError> {
+    version_token(required(value, "--expect-version")?)
+}
+
+fn checked_copy_id(value: &str) -> Result<String, AccessError> {
+    if value.len() != crate::access_clipboard::COPY_ID_HEX_LEN
+        || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(AccessError::invalid(format!(
+            "invalid --copy-id {value:?}: expected {} hex characters",
+            crate::access_clipboard::COPY_ID_HEX_LEN
+        )));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn checked_secret_type(value: &str) -> Result<String, AccessError> {
+    match SecretType::from_name(value) {
+        Some(secret_type) => Ok(secret_type.as_str().to_owned()),
+        None => Err(AccessError::invalid(format!(
+            "unknown --type {value:?}: expected one of {}",
+            SECRET_TYPES.join(", ")
+        ))),
+    }
+}
+
+fn checked_tags(value: Option<&str>) -> Result<Vec<String>, AccessError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let tags: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for tag in &tags {
+        if tag.contains('\0') {
+            return Err(AccessError::invalid("--tags must not contain a NUL byte"));
+        }
+    }
+    Ok(tags)
+}
+
+fn checked_expiry(value: &str) -> Result<String, AccessError> {
+    if value.is_empty() {
+        return Err(AccessError::invalid("--expires-at must not be empty"));
+    }
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).map_err(
+        |_| AccessError::invalid(format!("invalid --expires-at {value:?}: expected RFC 3339")),
+    )?;
+    Ok(value.to_owned())
+}
+
+/// The copy lifetime: [`DEFAULT_TTL`] unless `--ttl` names one, and never
+/// longer than [`MAX_TTL`] (design §6.1).
+fn ttl_value(value: Option<&str>) -> Result<Duration, AccessError> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_TTL);
+    };
+    let ttl = crate::session_commands::parse_duration(value)
+        .map_err(|_| AccessError::invalid(format!("invalid --ttl {value:?}")))?;
+    if ttl > MAX_TTL {
+        return Err(AccessError::invalid(format!(
+            "the clipboard lifetime must not exceed {} seconds",
+            MAX_TTL.as_secs()
+        )));
+    }
+    Ok(ttl)
 }
 
 fn bool_value(inline: Option<&str>, name: &str) -> Result<bool, AccessError> {
@@ -467,26 +825,6 @@ fn reject_unexpected(received: usize, expected: usize, verb: &str) -> Result<(),
     Err(AccessError::invalid(format!(
         "accepts {expected} argument(s) (the entry path), received {received} for 'access {verb}'"
     )))
-}
-
-fn reject_flags(
-    field: Option<&str>,
-    expect_version: Option<&str>,
-    timeout: Option<&str>,
-    verb: &str,
-) -> Result<(), AccessError> {
-    for (flag, given) in [
-        ("--field", field.is_some()),
-        ("--expect-version", expect_version.is_some()),
-        ("--timeout", timeout.is_some()),
-    ] {
-        if given {
-            return Err(AccessError::invalid(format!(
-                "unknown flag for 'access {verb}': {flag}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn version_token(value: &str) -> Result<VersionToken, AccessError> {
@@ -566,7 +904,7 @@ fn unlock(vault: &Path) -> Result<symvault_crypto::Identity, AccessError> {
 }
 
 /// The value-free `access status` document (§6.6).
-fn run_status(globals: &Globals) -> Result<(), AccessError> {
+fn run_status(globals: &Globals) -> Result<Done, AccessError> {
     let vault = resolve(globals)?;
     let gate = value_gate::effective_gate(&vault);
     let (availability, _reason) = value_gate::availability();
@@ -586,7 +924,7 @@ fn run_status(globals: &Globals) -> Result<(), AccessError> {
         symvault_core::gate::status::status_document(gate, availability, "unavailable", keychain);
     if globals.json {
         print_json(&document.to_json());
-        return Ok(());
+        return Ok(Done::OK);
     }
     let mut out = io::stdout().lock();
     let lines = [
@@ -627,13 +965,13 @@ fn run_status(globals: &Globals) -> Result<(), AccessError> {
     for (key, value) in lines {
         writeln!(out, "{key}\t{value}").map_err(write_error)?;
     }
-    Ok(())
+    Ok(Done::OK)
 }
 
 /// `access fields`: names, kinds, revealability, version and `field_count`
 /// from one ciphertext snapshot; no value, no length, no digest, no prompt
 /// (D10, §5.10, §6.8).
-fn run_fields(globals: &Globals, path: &str) -> Result<(), AccessError> {
+fn run_fields(globals: &Globals, path: &str) -> Result<Done, AccessError> {
     let vault = resolve(globals)?;
     require_initialized(&vault)?;
     let identity = unlock(&vault)?;
@@ -649,7 +987,7 @@ fn run_fields(globals: &Globals, path: &str) -> Result<(), AccessError> {
     let document = FieldsJson::new(path, version, fields);
     if globals.json {
         print_json(&document.to_json());
-        return Ok(());
+        return Ok(Done::OK);
     }
     let mut out = io::stdout().lock();
     writeln!(out, "path\t{}", document.path).map_err(write_error)?;
@@ -665,7 +1003,7 @@ fn run_fields(globals: &Globals, path: &str) -> Result<(), AccessError> {
         )
         .map_err(write_error)?;
     }
-    Ok(())
+    Ok(Done::OK)
 }
 
 /// `access reveal`: one field, one approval, one process (§6.2).
@@ -675,7 +1013,7 @@ fn run_reveal(
     field_name: &str,
     expect_version: VersionToken,
     timeout: Option<Duration>,
-) -> Result<(), AccessError> {
+) -> Result<Done, AccessError> {
     let vault = resolve(globals)?;
     require_initialized(&vault)?;
     check_availability(&vault)?;
@@ -746,7 +1084,7 @@ fn run_reveal(
         let mut out = io::stdout().lock();
         writeln!(out, "{}", text.as_str()).map_err(write_error)?;
     }
-    Ok(())
+    Ok(Done::OK)
 }
 
 /// `access totp`: one approval per generated code (§6.1).
@@ -755,7 +1093,9 @@ fn run_totp(
     path: &str,
     expect_version: VersionToken,
     timeout: Option<Duration>,
-) -> Result<(), AccessError> {
+    copy: bool,
+    ttl: Duration,
+) -> Result<Done, AccessError> {
     let vault = resolve(globals)?;
     require_initialized(&vault)?;
     check_availability(&vault)?;
@@ -825,14 +1165,35 @@ fn run_totp(
         .code,
     );
 
+    let period = structure.period.max(1);
+    let remaining = period - now.rem_euclid(period);
+    let version = call.version_of(path).unwrap_or(expect_version).as_hex();
+
+    // `--copy`: the code takes the same route as `access copy` — one approval
+    // per code, the value written by this process, never printed (design §6.1,
+    // §6.4, D3).
+    if copy {
+        let receipt = copy_to_pasteboard(
+            &approval,
+            &call,
+            &CopySeams::production(),
+            &vault,
+            CopyTarget {
+                path,
+                field: TOTP_FIELD,
+                version: expect_version,
+                ttl,
+            },
+            &code,
+        )?;
+        return emit_copy_receipt(globals, &receipt);
+    }
+
     approval
         .released(&call)
         .map_err(|error| AccessError::from_gate(&vault, error))?;
 
-    let version = call.version_of(path).unwrap_or(expect_version).as_hex();
     if globals.json {
-        let period = structure.period.max(1);
-        let remaining = period - now.rem_euclid(period);
         let document = json!({
             "schema_version": 1,
             "path": path,
@@ -848,7 +1209,746 @@ fn run_totp(
         let mut out = io::stdout().lock();
         writeln!(out, "{}", code.as_str()).map_err(write_error)?;
     }
-    Ok(())
+    Ok(Done::OK)
+}
+
+/// The seams one copy uses: the pasteboard, the clearer launcher and the clock.
+///
+/// They are fields rather than global calls so an automated test can drive the
+/// whole copy tail — the audit gate, the write, the ledger, the clearer — with a
+/// scripted pasteboard and without a real clipboard (design §6.4; the real
+/// pasteboard stays with the `#[ignore]`d attended test).
+struct CopySeams {
+    pasteboard: Arc<dyn ConcealedPasteboard>,
+    spawner: Arc<dyn ClearerSpawner>,
+    clock: Arc<dyn CopyClock>,
+    sleeper: Arc<dyn CopySleeper>,
+}
+
+impl CopySeams {
+    /// The native concealed pasteboard, the detached clearer and the system
+    /// clock.
+    fn production() -> Self {
+        Self {
+            pasteboard: symvault_platform::native_concealed_pasteboard(),
+            spawner: Arc::new(ProcessClearerSpawner),
+            clock: Arc::new(SystemCopyClock),
+            sleeper: Arc::new(SystemSleeper),
+        }
+    }
+}
+
+/// What one copy writes and what the ledger must record.
+#[derive(Clone, Copy, Debug)]
+struct CopyTarget<'a> {
+    path: &'a str,
+    field: &'a str,
+    /// The token the approval bound; the receipt reports it.
+    version: VersionToken,
+    ttl: Duration,
+}
+
+/// The value-free receipt of one copy (§6.4, §6.6).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CopyReceipt {
+    path: String,
+    field: String,
+    version: VersionToken,
+    copy_id: String,
+    ttl: Duration,
+    expires_at: i64,
+    /// Whether the detached clearer was started. `false` is not a failed copy:
+    /// the ledger still names the write, so `clipboard-clear --copy-id` and the
+    /// next copy clear it.
+    clearer: bool,
+    req_id: String,
+}
+
+/// `access copy`: one field, one approval, one write to the pasteboard, no value
+/// on stdout (§6.2, §6.4).
+fn run_copy(
+    globals: &Globals,
+    path: &str,
+    field_name: &str,
+    expect_version: VersionToken,
+    ttl: Duration,
+    timeout: Option<Duration>,
+) -> Result<Done, AccessError> {
+    let vault = resolve(globals)?;
+    require_initialized(&vault)?;
+    check_availability(&vault)?;
+    let identity = unlock(&vault)?;
+    let store = open_store(&vault, &identity)?;
+    compare_expect_version(&store, &identity, path, expect_version)?;
+
+    let request = value_gate::ApprovalRequest::single(GateOperation::Copy, path)
+        .path(path)
+        .field(field_name);
+    // The `access` prompt channel (§6.3, ADR 0045 row 2a).
+    let approval = value_gate::VaultApproval::for_access(&vault, &store, &identity, timeout);
+    let call = approval
+        .authorize(&request)
+        .map_err(|error| AccessError::from_gate(&vault, error))?;
+    bind_expect_version(&call, path, expect_version)?;
+
+    // Decrypt exactly the bytes the approval bound; a change after the grant is
+    // `entry_changed` with no plaintext.
+    let entry = store
+        .release(&call, path, &identity)
+        .map_err(AccessError::from_store)?;
+    let text = copied_scalar(&vault, &entry, field_name)?;
+    let receipt = copy_to_pasteboard(
+        &approval,
+        &call,
+        &CopySeams::production(),
+        &vault,
+        CopyTarget {
+            path,
+            field: field_name,
+            version: expect_version,
+            ttl,
+        },
+        &text,
+    )?;
+    emit_copy_receipt(globals, &receipt)
+}
+
+/// The one value `copy` may release: a scalar string of the approved field.
+fn copied_scalar(
+    vault: &Path,
+    entry: &Entry,
+    field_name: &str,
+) -> Result<Zeroizing<String>, AccessError> {
+    let attachment = entry.secret_metadata.attachments.contains_key(field_name);
+    let stored = entry
+        .data
+        .get(field_name)
+        .map(|value| value.expose_secret());
+    let kind = stored.map(|value| symvault_core::metadata::field_kind(value, attachment));
+    field::check(kind, FieldAccess::CopyScalar)
+        .map_err(|error| AccessError::from_gate(vault, error))?;
+    match stored {
+        Some(serde_json::Value::String(text)) => Ok(Zeroizing::new(text.clone())),
+        // `field::check` admitted only a string; anything else is a
+        // classification bug and releasing it is never the answer.
+        _ => Err(AccessError::from_gate(vault, GateError::FieldNotRevealable)),
+    }
+}
+
+/// The audit-before-write tail every copy shares (`copy` and `totp --copy`).
+///
+/// Order, and why (design §6.5, §6.4): the `released` row is appended first and
+/// a failure stops the command with nothing on the pasteboard; the ledger is
+/// swept so an expired record of a killed clearer is re-checked before this copy
+/// takes the pasteboard; the write happens through this process only; the record
+/// is persisted before the clearer is started, so the value is always
+/// addressable; a ledger that cannot be written clears the pasteboard again and
+/// fails, because an unaddressable secret is the one outcome nothing later can
+/// repair.
+#[allow(clippy::too_many_arguments)]
+fn copy_to_pasteboard(
+    approval: &dyn value_gate::ValueApproval,
+    call: &ApprovedCall,
+    seams: &CopySeams,
+    vault: &Path,
+    target: CopyTarget<'_>,
+    text: &Zeroizing<String>,
+) -> Result<CopyReceipt, AccessError> {
+    approval
+        .released(call)
+        .map_err(|error| AccessError::from_gate(vault, error))?;
+
+    let now = seams.clock.now_unix();
+    let mut ledger = CopyLedger::load(vault);
+    sweep_expired(&mut ledger, seams.pasteboard.as_ref(), now);
+
+    let write = seams.pasteboard.write(text.as_str()).map_err(|error| {
+        AccessError::pasteboard(format!("write the concealed pasteboard: {}", error.message))
+    })?;
+    let copy_id =
+        new_copy_id().map_err(|message| AccessError::new("random_unavailable", 1, message))?;
+    let expires_at = now.saturating_add(i64::try_from(target.ttl.as_secs()).unwrap_or(i64::MAX));
+    ledger.insert(CopyRecord::new(
+        copy_id.clone(),
+        write.change_count,
+        expires_at,
+        target.path,
+        target.field,
+    ));
+    ledger.prune(now);
+    if let Err(error) = ledger.save(vault) {
+        // The value is on the pasteboard and no record names it: take it back
+        // immediately instead of leaving a secret that no later command can
+        // find.
+        let _ =
+            crate::access_clipboard::guarded_clear(seams.pasteboard.as_ref(), write.change_count);
+        return Err(AccessError::new(
+            "write_failed",
+            1,
+            format!("record the copy: {error}"),
+        ));
+    }
+
+    let clearer = match seams.spawner.spawn(vault, &copy_id) {
+        Ok(()) => true,
+        // The honest receipt: the timer is not running, the record is.
+        Err(_) => false,
+    };
+    Ok(CopyReceipt {
+        path: target.path.to_owned(),
+        field: target.field.to_owned(),
+        version: call.version_of(target.path).unwrap_or(target.version),
+        copy_id,
+        ttl: target.ttl,
+        expires_at,
+        clearer,
+        req_id: call.request().as_str().to_owned(),
+    })
+}
+
+/// Re-checks every expired record before a new copy takes the pasteboard
+/// (design §6.4: a killed clearer is re-checked by the next copy).
+///
+/// Only a record whose change count still matches clears anything, so at most
+/// the newest write can be taken back and a newer, unrelated clipboard write is
+/// never destroyed. An unreachable pasteboard leaves the records untouched for
+/// the next attempt.
+fn sweep_expired(ledger: &mut CopyLedger, pasteboard: &dyn ConcealedPasteboard, now: i64) -> usize {
+    let mut cleared = 0;
+    for record in &mut ledger.records {
+        if record.cleared.is_some() || !record.is_expired(now) {
+            continue;
+        }
+        if let Ok(result) = crate::access_clipboard::guarded_clear(pasteboard, record.change_count)
+        {
+            record.cleared = Some(result.cleared);
+            cleared += usize::from(result.cleared);
+        }
+    }
+    cleared
+}
+
+/// Writes the copy receipt: a document with `--json`, tab-separated rows
+/// otherwise. Never a value.
+fn emit_copy_receipt(globals: &Globals, receipt: &CopyReceipt) -> Result<Done, AccessError> {
+    if globals.json {
+        let document = json!({
+            "schema_version": 1,
+            "path": receipt.path,
+            "field": receipt.field,
+            "version": receipt.version.as_hex(),
+            "copy_id": receipt.copy_id,
+            "ttl": receipt.ttl.as_secs(),
+            "expires_at": receipt.expires_at,
+            "clearer": receipt.clearer,
+            "req_id": receipt.req_id,
+        });
+        print_json(&document.to_string());
+        return Ok(Done::OK);
+    }
+    let mut out = io::stdout().lock();
+    for (key, value) in [
+        ("path", receipt.path.clone()),
+        ("field", receipt.field.clone()),
+        ("copy_id", receipt.copy_id.clone()),
+        ("ttl", receipt.ttl.as_secs().to_string()),
+        ("expires_at", receipt.expires_at.to_string()),
+        ("clearer", receipt.clearer.to_string()),
+    ] {
+        writeln!(out, "{key}\t{value}").map_err(write_error)?;
+    }
+    Ok(Done::OK)
+}
+
+/// The answer of one guarded clear.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ClearOutcome {
+    copy_id: String,
+    cleared: bool,
+}
+
+/// `access clipboard-clear`: the guarded clear of one recorded copy, and the
+/// entry point the detached clearer runs (§6.4).
+///
+/// No approval is needed: a clear releases nothing. No unlock either — the
+/// record is in the vault directory, and a closer must be able to finish after
+/// the session, the Desktop or the application that copied has gone.
+fn run_clipboard_clear(
+    globals: &Globals,
+    copy_id: Option<&str>,
+    clearer: bool,
+) -> Result<Done, AccessError> {
+    let vault = resolve(globals)?;
+    require_initialized(&vault)?;
+    let outcome = clear_record(&vault, copy_id, clearer, &CopySeams::production())?;
+    if globals.json {
+        let document = json!({
+            "schema_version": 1,
+            "copy_id": outcome.copy_id,
+            "cleared": outcome.cleared,
+        });
+        print_json(&document.to_string());
+        return Ok(Done::OK);
+    }
+    let mut out = io::stdout().lock();
+    writeln!(out, "copy_id\t{}", outcome.copy_id).map_err(write_error)?;
+    writeln!(out, "cleared\t{}", outcome.cleared).map_err(write_error)?;
+    Ok(Done::OK)
+}
+
+/// The guarded clear body, over injectable seams.
+fn clear_record(
+    vault: &Path,
+    copy_id: Option<&str>,
+    clearer: bool,
+    seams: &CopySeams,
+) -> Result<ClearOutcome, AccessError> {
+    let mut ledger = CopyLedger::load(vault);
+    let id = match copy_id {
+        Some(id) => id.to_owned(),
+        None => ledger
+            .newest()
+            .map(|record| record.copy_id.clone())
+            .ok_or_else(|| AccessError::copy_not_found("latest"))?,
+    };
+    let Some(record) = ledger.find(&id).cloned() else {
+        return Err(AccessError::copy_not_found(&id));
+    };
+    let cleared = match record.cleared {
+        // A second query reports what the first one recorded. Clearing again
+        // would answer `cleared:false` about a pasteboard this vault did clear,
+        // because our own clear moved the change count on.
+        Some(previous) => previous,
+        None => {
+            if clearer {
+                // The parent records the deadline; the child sleeps until it and
+                // not a second longer (design §6.4 "clears after the TTL").
+                let wait = record.expires_at.saturating_sub(seams.clock.now_unix());
+                if wait > 0 {
+                    seams
+                        .sleeper
+                        .sleep(Duration::from_secs(u64::try_from(wait).unwrap_or(u64::MAX)));
+                }
+            }
+            let result = crate::access_clipboard::guarded_clear(
+                seams.pasteboard.as_ref(),
+                record.change_count,
+            )
+            .map_err(|message| {
+                AccessError::pasteboard(format!("clear the clipboard: {message}"))
+            })?;
+            ledger.mark(&id, result.cleared);
+            result.cleared
+        }
+    };
+    ledger.prune(seams.clock.now_unix());
+    ledger.save(vault).map_err(|error| {
+        AccessError::new(
+            "write_failed",
+            1,
+            format!("record the clipboard clear: {error}"),
+        )
+    })?;
+    Ok(ClearOutcome {
+        copy_id: id,
+        cleared,
+    })
+}
+
+/// The result of one write: the new token, the field count and whether the
+/// re-read matched the input (design §6.7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WriteOutcome {
+    version: VersionToken,
+    field_count: usize,
+    verified: bool,
+}
+
+/// `access set` and `access set --clear` (design §6.7).
+///
+/// No approval: nothing is released, the value travels *into* the vault. The
+/// write is compare-and-set on the ciphertext token and runs inside
+/// `Store::with_write_lock`, so the token that was compared is the snapshot that
+/// is edited.
+fn run_set(
+    globals: &Globals,
+    path: &str,
+    field_name: &str,
+    clear: bool,
+    expect_version: VersionToken,
+) -> Result<Done, AccessError> {
+    if symvault_core::config_secrets::is_reserved_entry_path(path) {
+        return Err(AccessError::reserved(path));
+    }
+    let vault = resolve(globals)?;
+    require_initialized(&vault)?;
+    // The value is read before the unlock, so a malformed request never asks for
+    // a passphrase (the order `symvault set` uses).
+    let value = if clear {
+        None
+    } else {
+        Some(read_stdin_value()?)
+    };
+    let identity = unlock(&vault)?;
+    let store = open_store(&vault, &identity)?;
+    let outcome = store
+        .with_write_lock(|store| {
+            apply_set_locked(
+                store,
+                &identity,
+                path,
+                field_name,
+                value.as_ref(),
+                expect_version,
+            )
+        })
+        .map_err(|error| AccessError::new("write_failed", 1, error.to_string()))??;
+    crate::write_commands::auto_commit(&store, &identity, path, "Update");
+    emit_write_receipt(
+        globals,
+        WriteReceiptJson {
+            ok: true,
+            path: path.to_owned(),
+            field: Some(field_name.to_owned()),
+            version: outcome.version,
+            verified: outcome.verified,
+            field_count: outcome.field_count,
+            req_id: write_request_id()?,
+        },
+    )
+}
+
+/// `access create` (design §6.7): a new entry from a JSON object on stdin.
+fn run_create(
+    globals: &Globals,
+    path: &str,
+    secret_type: Option<&str>,
+    tags: &[String],
+    expires_at: Option<&str>,
+) -> Result<Done, AccessError> {
+    if symvault_core::config_secrets::is_reserved_entry_path(path) {
+        return Err(AccessError::reserved(path));
+    }
+    let vault = resolve(globals)?;
+    require_initialized(&vault)?;
+    let data = read_stdin_fields()?;
+    let identity = unlock(&vault)?;
+    let store = open_store(&vault, &identity)?;
+    // An untyped `create` is `custom`: the seven typed entries name their type,
+    // and guessing one from the value would store a claim nobody made.
+    let secret_type = secret_type.unwrap_or(SecretType::Custom.as_str());
+    let outcome = store
+        .with_write_lock(|store| {
+            apply_create_locked(store, &identity, path, &data, secret_type, tags, expires_at)
+        })
+        .map_err(|error| AccessError::new("write_failed", 1, error.to_string()))??;
+    crate::write_commands::auto_commit(&store, &identity, path, "Add");
+    emit_write_receipt(
+        globals,
+        WriteReceiptJson {
+            ok: true,
+            path: path.to_owned(),
+            field: None,
+            version: outcome.version,
+            verified: outcome.verified,
+            field_count: outcome.field_count,
+            req_id: write_request_id()?,
+        },
+    )
+}
+
+/// The receipt of one write. `verified: false` still prints the receipt and
+/// exits `1` (design §6.7): the receipt *is* the answer, so no second document
+/// may follow it.
+fn emit_write_receipt(globals: &Globals, receipt: WriteReceiptJson) -> Result<Done, AccessError> {
+    let exit = if receipt.verified { 0 } else { 1 };
+    if globals.json {
+        // `schema_version` is part of every `access` document (§6.6); the S2
+        // receipt type predates the group, so the envelope field is added here
+        // rather than by changing the shared shape.
+        let mut document = serde_json::to_value(&receipt).unwrap_or_else(|_| json!({}));
+        if let Some(object) = document.as_object_mut() {
+            object.insert("schema_version".to_owned(), json!(1));
+        }
+        print_json(&document.to_string());
+        return Ok(Done(exit));
+    }
+    let mut out = io::stdout().lock();
+    let rows = [
+        ("path", receipt.path.clone()),
+        ("field", receipt.field.clone().unwrap_or_default()),
+        ("version", receipt.version.as_hex()),
+        ("ok", receipt.ok.to_string()),
+        ("verified", receipt.verified.to_string()),
+        ("field_count", receipt.field_count.to_string()),
+        ("req_id", receipt.req_id.as_str().to_owned()),
+    ];
+    for (key, value) in rows {
+        writeln!(out, "{key}\t{value}").map_err(write_error)?;
+    }
+    Ok(Done(exit))
+}
+
+/// One request id per write, so the receipt correlates with anything the store
+/// records (`meta.write_history`) for the same operation.
+fn write_request_id() -> Result<RequestId, AccessError> {
+    RequestId::generate().map_err(AccessError::gate)
+}
+
+/// The compare-and-set body of `set` / `set --clear`, run under the vault write
+/// lock (design §6.7).
+///
+/// The outer `Result` is the store's (lock, I/O); the inner one is a refusal
+/// that must reach the caller as the §6.6 envelope.
+fn apply_set_locked(
+    store: &Store,
+    identity: &symvault_crypto::Identity,
+    path: &str,
+    field_name: &str,
+    value: Option<&Zeroizing<String>>,
+    expect_version: VersionToken,
+) -> Result<Result<WriteOutcome, AccessError>, StoreError> {
+    let Some(bytes) = store.ciphertext(path, identity)? else {
+        return Ok(Err(AccessError::new(
+            "entry_not_found",
+            2,
+            format!("entry not found: {path}"),
+        )));
+    };
+    if VersionToken::from_ciphertext(&bytes) != expect_version {
+        return Ok(Err(AccessError::gate(GateError::EntryChanged)));
+    }
+    let mut entry = store.get(path, identity)?;
+    match value {
+        Some(value) => {
+            if field_name == "password" {
+                entry.metadata.tags.retain(|tag| tag != "weak-password");
+                if !value.is_empty()
+                    && symvault_core::password::assess_password_strength(value).weak
+                {
+                    entry.metadata.tags.push("weak-password".to_owned());
+                }
+            }
+            entry.data.insert(
+                field_name.to_owned(),
+                serde_json::Value::String(value.as_str().to_owned()),
+            );
+        }
+        None => {
+            // The type's own primary field is not removable: an entry of type
+            // `password` without a password is not a smaller entry, it is a
+            // broken one (design §6.7 `required_field`, exit 9).
+            if primary_field(&entry).as_deref() == Some(field_name) {
+                return Ok(Err(AccessError::new(
+                    "required_field",
+                    9,
+                    format!(
+                        "field {field_name:?} is required by the entry's type {:?}",
+                        entry.secret_metadata.secret_type
+                    ),
+                )));
+            }
+            if entry.data.remove(field_name).is_none() {
+                return Ok(Err(AccessError::new(
+                    "field_not_found",
+                    2,
+                    format!("entry {path} has no field {field_name:?}"),
+                )));
+            }
+            if field_name == "password" {
+                entry.metadata.tags.retain(|tag| tag != "weak-password");
+            }
+        }
+    }
+    store.write_entry_with_recipients_locked(
+        path,
+        &entry,
+        identity,
+        &GoTime::now().to_rfc3339_nano(),
+        None,
+    )?;
+
+    // Verification re-reads under the same lock and compares the stored bytes
+    // with the input (design §6.7). It never repairs: a mismatch is reported.
+    let stored = store.get(path, identity)?;
+    let verified = match value {
+        Some(value) => matches!(
+            stored.data.get(field_name).map(|field| field.expose_secret()),
+            Some(serde_json::Value::String(stored)) if stored == value.as_str()
+        ),
+        None => !stored.data.contains_key(field_name),
+    };
+    let field_count = stored.data.len();
+    let version = store
+        .ciphertext(path, identity)?
+        .map_or(expect_version, |bytes| {
+            VersionToken::from_ciphertext(&bytes)
+        });
+    Ok(Ok(WriteOutcome {
+        version,
+        field_count,
+        verified,
+    }))
+}
+
+/// The compare-and-set body of `create`, run under the vault write lock
+/// (design §6.7).
+fn apply_create_locked(
+    store: &Store,
+    identity: &symvault_crypto::Identity,
+    path: &str,
+    data: &BTreeMap<String, String>,
+    secret_type: &str,
+    tags: &[String],
+    expires_at: Option<&str>,
+) -> Result<Result<WriteOutcome, AccessError>, StoreError> {
+    if store.entry_exists(path, identity)? {
+        return Ok(Err(AccessError::new(
+            "entry_exists",
+            9,
+            format!("entry already exists: {path} (use 'access set' to change it)"),
+        )));
+    }
+    let mut entry = Entry::default();
+    for (field, value) in data {
+        entry
+            .data
+            .insert(field.clone(), serde_json::Value::String(value.clone()));
+    }
+    entry.metadata.tags = tags.to_vec();
+    entry.secret_metadata = SecretMetadata {
+        secret_type: secret_type.to_owned(),
+        usage_hint: SecretType::from_name(secret_type)
+            .map_or_else(String::new, |kind| kind.usage_hint().to_owned()),
+        expires_at: expires_at.map(str::to_owned),
+        ..SecretMetadata::default()
+    };
+    // The pending write record is what `symvault set` stamps on a new entry; an
+    // existing entry rereads instead (write_commands::write_fields).
+    let record = WriteRecord {
+        action: "create".to_owned(),
+        ..WriteRecord::default()
+    };
+    store.write_entry_with_recipients_locked(
+        path,
+        &entry,
+        identity,
+        &GoTime::now().to_rfc3339_nano(),
+        Some(&record),
+    )?;
+
+    let stored = store.get(path, identity)?;
+    let verified = data.iter().all(|(field, value)| {
+        matches!(
+            stored.data.get(field).map(|field| field.expose_secret()),
+            Some(serde_json::Value::String(stored)) if stored == value
+        )
+    });
+    let field_count = stored.data.len();
+    // A write that just happened has bytes; naming `entry_not_found` here would
+    // blame the caller for an I/O inconsistency.
+    let Some(bytes) = store.ciphertext(path, identity)? else {
+        return Err(StoreError::EntryNotFound(path.to_owned()));
+    };
+    Ok(Ok(WriteOutcome {
+        version: VersionToken::from_ciphertext(&bytes),
+        field_count,
+        verified,
+    }))
+}
+
+/// The primary field the entry's stored type declares, if the type is one of the
+/// ten this build knows (`write_commands::primary_field`).
+fn primary_field(entry: &Entry) -> Option<String> {
+    SecretType::from_name(&entry.secret_metadata.secret_type)
+        .map(crate::add_commands::primary_field)
+}
+
+/// Reads one value from stdin (design §6.7 "value on stdin").
+fn read_stdin_value() -> Result<Zeroizing<String>, AccessError> {
+    let bytes = read_stdin_bytes()?;
+    if bytes.is_empty() {
+        return Err(AccessError::invalid(
+            "empty stdin: a value is required, and an empty stdin is never a clear (use --clear)",
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(AccessError::invalid(
+            "the value must not contain a NUL byte",
+        ));
+    }
+    if bytes.len() > MAX_FIELD_BYTES {
+        return Err(AccessError::invalid(format!(
+            "the value exceeds the {MAX_FIELD_BYTES}-byte field limit"
+        )));
+    }
+    String::from_utf8(bytes.to_vec())
+        .map(Zeroizing::new)
+        .map_err(|_| AccessError::invalid("the value on stdin is not UTF-8"))
+}
+
+/// Reads a JSON object of field names to string values from stdin (`create`).
+fn read_stdin_fields() -> Result<BTreeMap<String, String>, AccessError> {
+    let bytes = read_stdin_bytes()?;
+    if bytes.is_empty() {
+        return Err(AccessError::invalid(
+            "empty stdin: a JSON object of field names to string values is required",
+        ));
+    }
+    let document: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| AccessError::invalid(format!("stdin is not JSON: {error}")))?;
+    let serde_json::Value::Object(map) = document else {
+        return Err(AccessError::invalid(
+            "stdin must be a JSON object of field names to string values",
+        ));
+    };
+    if map.is_empty() {
+        return Err(AccessError::invalid("the JSON object names no field"));
+    }
+    let mut data = BTreeMap::new();
+    for (field, value) in map {
+        if field.is_empty() || field.contains('\0') {
+            return Err(AccessError::invalid(format!(
+                "invalid field name {field:?}"
+            )));
+        }
+        let serde_json::Value::String(text) = value else {
+            return Err(AccessError::invalid(format!(
+                "field {field:?} must be a string: 'access create' writes scalars"
+            )));
+        };
+        if text.contains('\0') {
+            return Err(AccessError::invalid(format!(
+                "field {field:?} must not contain a NUL byte"
+            )));
+        }
+        if text.len() > MAX_FIELD_BYTES {
+            return Err(AccessError::invalid(format!(
+                "field {field:?} exceeds the {MAX_FIELD_BYTES}-byte field limit"
+            )));
+        }
+        data.insert(field, text);
+    }
+    Ok(data)
+}
+
+/// All of stdin, minus one trailing line terminator.
+///
+/// The terminator is the caller's shell, not the value: `printf secret |`,
+/// `echo secret |` and a here-document must all store the same bytes.
+fn read_stdin_bytes() -> Result<Zeroizing<Vec<u8>>, AccessError> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    io::stdin()
+        .lock()
+        .read_to_end(&mut bytes)
+        .map_err(|error| AccessError::new("read_failed", 1, format!("read stdin: {error}")))?;
+    let len = bytes.len();
+    if bytes.ends_with(b"\r\n") {
+        bytes.truncate(len - 2);
+    } else if bytes.ends_with(b"\n") {
+        bytes.truncate(len - 1);
+    }
+    Ok(bytes)
 }
 
 fn open_store(vault: &Path, identity: &symvault_crypto::Identity) -> Result<Store, AccessError> {
@@ -912,11 +2012,26 @@ fn write_error(error: io::Error) -> AccessError {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccessError, Globals, Invocation, TOTP_FIELD, USAGE, command_index, parse_access};
+    use super::{
+        AccessError, CopySeams, CopyTarget, Done, Globals, Invocation, TOTP_FIELD, USAGE,
+        clear_record, command_index, copy_to_pasteboard, emit_write_receipt, parse_access,
+    };
+    use crate::access_clipboard::{ClearerSpawner, CopyClock, CopyLedger, CopyRecord, CopySleeper};
+    use crate::value_gate::ValueApproval as _;
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use symvault_core::gate::VersionToken;
+    use symvault_core::gate::{
+        ApprovalAvailability, ApprovalDecision, ApprovalMethod, EffectiveGate, GateApprover,
+        GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform, MemoryApprovalState,
+        PromptText, RefusalClass, SealCheck, ValueGate, VersionToken, WriteReceiptJson,
+    };
+    use symvault_core::platform::{PlatformError, PlatformErrorKind};
+    use symvault_platform::ConcealedPasteboard;
+    use symvault_platform::concealed_clipboard::{PasteboardClear, PasteboardWrite};
+    use symvault_store::{Entry, Store};
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
@@ -1123,6 +2238,7 @@ mod tests {
                 path,
                 expect_version,
                 timeout,
+                ..
             } => {
                 assert_eq!(path, "github");
                 assert_eq!(expect_version.as_hex(), "0123456789abcdef");
@@ -1207,8 +2323,885 @@ mod tests {
         );
         assert!(USAGE.contains("access reveal <path> --field <name> --expect-version <tok>"));
         assert!(USAGE.contains("access totp"));
-        assert!(!USAGE.contains("access copy"), "copy is slice S9");
-        assert!(!USAGE.contains("access set"), "set is slice S10");
+        // S9 and S10 extend the same block; the hidden-group property is a
+        // property of the frozen artifacts, not of this text.
+        assert!(USAGE.contains("access copy"));
+        assert!(USAGE.contains("access set"));
+        assert!(USAGE.contains("access create"));
+        assert!(USAGE.contains("access clipboard-clear"));
+    }
+
+    // ---------------------------------------------------------------- S9 ----
+
+    /// A pasteboard double: records every write, moves the change count the way
+    /// the real one does, and shares an event log with the audit double so the
+    /// order of the copy tail is asserted, not inferred.
+    ///
+    /// Its state sits behind an `Arc`, so a `CopySeams` can own a clone of the
+    /// double and the test keeps another (design §6.4: automated tests use
+    /// fakes; the real pasteboard stays with the `#[ignore]`d attended test).
+    #[derive(Clone)]
+    struct FakePasteboard(Arc<PasteboardState>);
+
+    struct PasteboardState {
+        count: AtomicI64,
+        writes: Mutex<Vec<String>>,
+        clears: AtomicUsize,
+        events: Arc<Mutex<Vec<String>>>,
+        unavailable: bool,
+    }
+
+    impl FakePasteboard {
+        fn new(events: Arc<Mutex<Vec<String>>>) -> Self {
+            Self(Arc::new(PasteboardState {
+                count: AtomicI64::new(0),
+                writes: Mutex::new(Vec::new()),
+                clears: AtomicUsize::new(0),
+                events,
+                unavailable: false,
+            }))
+        }
+
+        fn unavailable(events: Arc<Mutex<Vec<String>>>) -> Self {
+            let pasteboard = Self::new(events);
+            // Rebuild with `unavailable` set; the state is shared, so the seam
+            // clone sees the same flag.
+            Self(Arc::new(PasteboardState {
+                count: AtomicI64::new(0),
+                writes: Mutex::new(Vec::new()),
+                clears: AtomicUsize::new(0),
+                events: Arc::clone(&pasteboard.0.events),
+                unavailable: true,
+            }))
+        }
+
+        fn values(&self) -> Vec<String> {
+            self.0.writes.lock().expect("writes").clone()
+        }
+
+        fn clears(&self) -> usize {
+            self.0.clears.load(Ordering::SeqCst)
+        }
+
+        /// Simulates another application taking the pasteboard.
+        fn foreign_copy(&self) {
+            self.0.count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl ConcealedPasteboard for FakePasteboard {
+        fn write(&self, text: &str) -> Result<PasteboardWrite, PlatformError> {
+            self.0
+                .events
+                .lock()
+                .expect("events")
+                .push("pasteboard.write".into());
+            if self.0.unavailable {
+                return Err(PlatformError {
+                    kind: PlatformErrorKind::Unavailable,
+                    message: "pasteboard backend unavailable".into(),
+                });
+            }
+            self.0.writes.lock().expect("writes").push(text.to_owned());
+            Ok(PasteboardWrite {
+                change_count: self.0.count.fetch_add(1, Ordering::SeqCst) + 1,
+            })
+        }
+
+        fn clear_if_unchanged(
+            &self,
+            write: PasteboardWrite,
+        ) -> Result<PasteboardClear, PlatformError> {
+            let current = self.0.count.load(Ordering::SeqCst);
+            if current != write.change_count {
+                return Ok(PasteboardClear {
+                    cleared: false,
+                    change_count: current,
+                });
+            }
+            self.0.clears.fetch_add(1, Ordering::SeqCst);
+            Ok(PasteboardClear {
+                cleared: true,
+                change_count: self.0.count.fetch_add(1, Ordering::SeqCst) + 1,
+            })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeSpawner(Arc<Mutex<Vec<String>>>);
+
+    impl ClearerSpawner for FakeSpawner {
+        fn spawn(&self, _: &Path, copy_id: &str) -> Result<(), String> {
+            self.0.lock().expect("spawned").push(copy_id.to_owned());
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeClock(Arc<AtomicI64>);
+
+    impl FakeClock {
+        fn at(now: i64) -> Self {
+            Self(Arc::new(AtomicI64::new(now)))
+        }
+    }
+
+    impl CopyClock for FakeClock {
+        fn now_unix(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeSleeper(Arc<Mutex<Vec<Duration>>>);
+
+    impl CopySleeper for FakeSleeper {
+        fn sleep(&self, duration: Duration) {
+            self.0.lock().expect("slept").push(duration);
+        }
+    }
+
+    struct RecordingAudit {
+        events: Arc<Mutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    impl GateAudit for RecordingAudit {
+        fn append(&self, row: GateAuditRow<'_>) -> Result<(), GateError> {
+            if self.fail {
+                return Err(GateError::AuditUnavailable);
+            }
+            self.events
+                .lock()
+                .expect("events")
+                .push(format!("audit.{}", row.stage.as_str()));
+            Ok(())
+        }
+    }
+
+    struct GrantingApprover;
+    impl GateApprover for GrantingApprover {
+        fn availability(&self) -> ApprovalAvailability {
+            ApprovalAvailability::TouchId
+        }
+        fn approve(&self, _: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
+            ApprovalDecision::Granted(ApprovalMethod::TouchId)
+        }
+    }
+
+    struct DenyingApprover;
+    impl GateApprover for DenyingApprover {
+        fn availability(&self) -> ApprovalAvailability {
+            ApprovalAvailability::TouchId
+        }
+        fn approve(&self, _: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
+            ApprovalDecision::Refused(RefusalClass::Denied)
+        }
+    }
+
+    fn gate(
+        approver: Arc<dyn GateApprover>,
+        events: Arc<Mutex<Vec<String>>>,
+        fail: bool,
+    ) -> ValueGate {
+        ValueGate::new(
+            EffectiveGate::resolve(
+                Some(symvault_core::config::ValueApproval::Required),
+                None,
+                GatePlatform::MacOs,
+                SealCheck::Verified,
+            ),
+            approver,
+            Arc::new(RecordingAudit { events, fail }),
+            Arc::new(MemoryApprovalState::new()),
+        )
+    }
+
+    /// A throw-away vault with one entry, the fixture `value_gate`'s own tests
+    /// use.
+    fn entry_vault() -> (tempfile::TempDir, Store, symvault_crypto::Identity) {
+        let dir = tempfile::tempdir().expect("temp vault");
+        std::fs::create_dir_all(dir.path().join("entries")).expect("entries");
+        let identity = symvault_crypto::generate_identity();
+        let store = Store::open_lenient(
+            symvault_store::data_safety::test_support_pre_marked(dir.path()),
+            &identity,
+        )
+        .expect("open vault");
+        let mut entry = Entry {
+            path: "github/login".to_owned(),
+            ..Entry::default()
+        };
+        entry.data.insert(
+            "password".to_owned(),
+            serde_json::Value::String("copy-canary".to_owned()),
+        );
+        store
+            .write_entry("github/login", &entry, &identity)
+            .expect("write entry");
+        (dir, store, identity)
+    }
+
+    /// The copy tail's seams, over the doubles the test keeps.
+    fn seams(
+        pasteboard: &FakePasteboard,
+        spawner: &FakeSpawner,
+        clock: &FakeClock,
+        sleeper: &FakeSleeper,
+    ) -> CopySeams {
+        CopySeams {
+            pasteboard: Arc::new(pasteboard.clone()),
+            spawner: Arc::new(spawner.clone()),
+            clock: Arc::new(clock.clone()),
+            sleeper: Arc::new(sleeper.clone()),
+        }
+    }
+
+    #[test]
+    fn a_copy_appends_the_release_row_before_the_single_pasteboard_write() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let approval = crate::value_gate::VaultApproval::with_gate(
+            vault,
+            &store,
+            &identity,
+            gate(Arc::new(GrantingApprover), Arc::clone(&events), false),
+        );
+        let request =
+            crate::value_gate::ApprovalRequest::single(GateOperation::Copy, "github/login")
+                .path("github/login")
+                .field("password");
+        let call = approval.authorize(&request).expect("approved");
+
+        let pasteboard = FakePasteboard::new(Arc::clone(&events));
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_700_000_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = seams(&pasteboard, &spawner, &clock, &sleeper);
+
+        let text = zeroize::Zeroizing::new("copy-canary".to_owned());
+        let receipt = copy_to_pasteboard(
+            &approval,
+            &call,
+            &borrowed,
+            vault,
+            CopyTarget {
+                path: "github/login",
+                field: "password",
+                version: call.version_of("github/login").expect("token"),
+                ttl: Duration::from_secs(30),
+            },
+            &text,
+        )
+        .expect("copied");
+
+        // Exactly one write, of exactly the released value, and it is the last
+        // thing that happens: the `released` row is appended first (design §6.5),
+        // the pasteboard write follows it.
+        assert_eq!(pasteboard.values(), ["copy-canary"]);
+        let order = events.lock().expect("events").clone();
+        assert_eq!(
+            order[order.len() - 2..],
+            ["audit.released", "pasteboard.write"],
+            "{order:?}"
+        );
+        assert_eq!(
+            order
+                .iter()
+                .filter(|event| *event == "pasteboard.write")
+                .count(),
+            1
+        );
+        assert_eq!(receipt.ttl, Duration::from_secs(30));
+        assert_eq!(receipt.expires_at, 1_700_000_030);
+        assert_eq!(receipt.field, "password");
+        assert!(receipt.clearer, "the clearer was started");
+        assert_eq!(
+            spawner.0.lock().expect("spawned").as_slice(),
+            [receipt.copy_id.as_str()]
+        );
+        // The ledger names the write and holds no value.
+        let ledger = CopyLedger::load(vault);
+        assert_eq!(ledger.records.len(), 1);
+        assert_eq!(ledger.records[0].copy_id, receipt.copy_id);
+        assert_eq!(ledger.records[0].change_count, 1);
+        assert_eq!(ledger.records[0].cleared, None);
+        let raw = std::fs::read_to_string(vault.join(crate::access_clipboard::LEDGER_FILE))
+            .expect("ledger file");
+        assert!(!raw.contains("copy-canary"), "{raw}");
+    }
+
+    #[test]
+    fn an_audit_failure_leaves_the_pasteboard_and_the_ledger_untouched() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        // The approval itself succeeds; the `released` row cannot be appended.
+        let approval = crate::value_gate::VaultApproval::with_gate(
+            vault,
+            &store,
+            &identity,
+            gate(Arc::new(GrantingApprover), Arc::clone(&events), false),
+        );
+        let request =
+            crate::value_gate::ApprovalRequest::single(GateOperation::Copy, "github/login")
+                .path("github/login")
+                .field("password");
+        let call = approval.authorize(&request).expect("approved");
+        let failing = crate::value_gate::VaultApproval::with_gate(
+            vault,
+            &store,
+            &identity,
+            gate(Arc::new(GrantingApprover), Arc::clone(&events), true),
+        );
+
+        let pasteboard = FakePasteboard::new(Arc::clone(&events));
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_700_000_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = seams(&pasteboard, &spawner, &clock, &sleeper);
+        let text = zeroize::Zeroizing::new("copy-canary".to_owned());
+
+        let error = copy_to_pasteboard(
+            &failing,
+            &call,
+            &borrowed,
+            vault,
+            CopyTarget {
+                path: "github/login",
+                field: "password",
+                version: call.version_of("github/login").expect("token"),
+                ttl: Duration::from_secs(30),
+            },
+            &text,
+        )
+        .expect_err("the release row cannot be appended");
+
+        assert_eq!(error.code, "audit_unavailable");
+        assert_eq!(error.exit, 1);
+        assert!(
+            pasteboard.values().is_empty(),
+            "no byte reached the pasteboard"
+        );
+        assert!(
+            spawner.0.lock().expect("spawned").is_empty(),
+            "no clearer was started"
+        );
+        assert!(
+            !vault.join(crate::access_clipboard::LEDGER_FILE).exists(),
+            "no record of a copy that did not happen"
+        );
+        let _ = approval;
+    }
+
+    #[test]
+    fn a_denied_approval_never_touches_the_pasteboard() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let approval = crate::value_gate::VaultApproval::with_gate(
+            vault,
+            &store,
+            &identity,
+            gate(Arc::new(DenyingApprover), Arc::clone(&events), false),
+        );
+        let request =
+            crate::value_gate::ApprovalRequest::single(GateOperation::Copy, "github/login")
+                .path("github/login")
+                .field("password");
+        let error = approval.authorize(&request).expect_err("denied");
+        assert_eq!(error, GateError::ApprovalDenied);
+        assert_eq!(error.exit_status(), 5);
+
+        // The refusal happens before the copy tail exists, so there is nothing
+        // to write and nothing to record.
+        let pasteboard = FakePasteboard::new(events);
+        assert!(pasteboard.values().is_empty());
+        assert!(CopyLedger::load(vault).records.is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_pasteboard_is_a_refusal_and_leaves_no_record() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let approval = crate::value_gate::VaultApproval::with_gate(
+            vault,
+            &store,
+            &identity,
+            gate(Arc::new(GrantingApprover), Arc::clone(&events), false),
+        );
+        let request =
+            crate::value_gate::ApprovalRequest::single(GateOperation::Copy, "github/login")
+                .path("github/login")
+                .field("password");
+        let call = approval.authorize(&request).expect("approved");
+
+        let pasteboard = FakePasteboard::unavailable(Arc::clone(&events));
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_700_000_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = seams(&pasteboard, &spawner, &clock, &sleeper);
+
+        let error = copy_to_pasteboard(
+            &approval,
+            &call,
+            &borrowed,
+            vault,
+            CopyTarget {
+                path: "github/login",
+                field: "password",
+                version: call.version_of("github/login").expect("token"),
+                ttl: Duration::from_secs(30),
+            },
+            &zeroize::Zeroizing::new("copy-canary".to_owned()),
+        )
+        .expect_err("no pasteboard");
+        assert_eq!(error.code, "pasteboard_unavailable");
+        assert_eq!(error.exit, 1);
+        assert!(CopyLedger::load(vault).records.is_empty());
+        assert!(spawner.0.lock().expect("spawned").is_empty());
+    }
+
+    #[test]
+    fn a_recorded_copy_is_cleared_once_and_a_newer_clipboard_is_left_alone() {
+        let (dir, _store, _identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pasteboard = FakePasteboard::new(events);
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = seams(&pasteboard, &spawner, &clock, &sleeper);
+
+        // Our own write at change count 1, recorded as expired already.
+        let write = pasteboard.write("ours").expect("write");
+        let mut ledger = CopyLedger::default();
+        ledger.insert(CopyRecord::new(
+            "0011223344556677".to_owned(),
+            write.change_count,
+            999,
+            "github/login",
+            "password",
+        ));
+        ledger.save(vault).expect("save");
+
+        let outcome = clear_record(vault, None, false, &borrowed).expect("cleared");
+        assert!(outcome.cleared);
+        assert_eq!(outcome.copy_id, "0011223344556677");
+        assert_eq!(pasteboard.clears(), 1);
+
+        // A second query reports the recorded result instead of clearing again
+        // (our own clear moved the count, so a second attempt would say false).
+        let again = clear_record(vault, Some("0011223344556677"), false, &borrowed).expect("again");
+        assert!(again.cleared);
+        assert_eq!(pasteboard.clears(), 1);
+
+        // A foreign write after our copy is never destroyed.
+        let mut ledger = CopyLedger::default();
+        let write = pasteboard.write("ours-again").expect("write");
+        ledger.insert(CopyRecord::new(
+            "0011223344556688".to_owned(),
+            write.change_count,
+            999,
+            "github/login",
+            "password",
+        ));
+        ledger.save(vault).expect("save");
+        pasteboard.foreign_copy();
+        let outcome =
+            clear_record(vault, Some("0011223344556688"), false, &borrowed).expect("guarded clear");
+        assert!(!outcome.cleared);
+        assert_eq!(pasteboard.clears(), 1, "nothing was destroyed");
+    }
+
+    #[test]
+    fn an_unknown_copy_id_is_a_not_found_refusal() {
+        let (dir, _store, _identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pasteboard = FakePasteboard::new(events);
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = seams(&pasteboard, &spawner, &clock, &sleeper);
+
+        let error = clear_record(vault, None, false, &borrowed).expect_err("no copy at all");
+        assert_eq!(error.code, "copy_not_found");
+        assert_eq!(error.exit, 2);
+        let error = clear_record(vault, Some("0011223344556677"), false, &borrowed)
+            .expect_err("unknown id");
+        assert_eq!(error.code, "copy_not_found");
+        assert_eq!(pasteboard.clears(), 0);
+    }
+
+    #[test]
+    fn the_clearer_waits_for_the_recorded_deadline_only() {
+        let (dir, _store, _identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pasteboard = FakePasteboard::new(events);
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = seams(&pasteboard, &spawner, &clock, &sleeper);
+
+        let write = pasteboard.write("ours").expect("write");
+        let mut ledger = CopyLedger::default();
+        ledger.insert(CopyRecord::new(
+            "0011223344556677".to_owned(),
+            write.change_count,
+            1_030,
+            "github/login",
+            "password",
+        ));
+        ledger.save(vault).expect("save");
+
+        let outcome = clear_record(vault, None, true, &borrowed).expect("cleared");
+        assert!(outcome.cleared);
+        assert_eq!(
+            sleeper.0.lock().expect("slept").clone(),
+            [Duration::from_secs(30)],
+            "the clearer waits exactly the remaining ttl"
+        );
+
+        // An expired record is cleared without any wait.
+        let mut ledger = CopyLedger::default();
+        ledger.insert(CopyRecord::new(
+            "0011223344556688".to_owned(),
+            pasteboard.write("second").expect("write").change_count,
+            900,
+            "github/login",
+            "password",
+        ));
+        ledger.save(vault).expect("save");
+        let _ = clear_record(vault, Some("0011223344556688"), true, &borrowed).expect("cleared");
+        assert_eq!(
+            sleeper.0.lock().expect("slept").len(),
+            1,
+            "an expired deadline is not slept on"
+        );
+    }
+
+    #[test]
+    fn the_next_copy_rechecks_an_expired_record_before_it_writes() {
+        let (dir, _store, _identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pasteboard = FakePasteboard::new(events);
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(5_000);
+        let sleeper = FakeSleeper::default();
+        let borrowed = seams(&pasteboard, &spawner, &clock, &sleeper);
+
+        // A killed clearer leaves an expired, uncleared record behind.
+        let write = pasteboard.write("abandoned").expect("write");
+        let mut ledger = CopyLedger::default();
+        ledger.insert(CopyRecord::new(
+            "0011223344556677".to_owned(),
+            write.change_count,
+            1_000,
+            "github/login",
+            "password",
+        ));
+        ledger.save(vault).expect("save");
+
+        let cleared = super::sweep_expired(&mut ledger, &*borrowed.pasteboard, 5_000);
+        assert_eq!(cleared, 1);
+        assert_eq!(pasteboard.clears(), 1, "the abandoned value was taken back");
+        assert_eq!(ledger.records[0].cleared, Some(true));
+    }
+
+    #[test]
+    fn a_version_mismatch_after_the_grant_is_entry_changed() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let approval = crate::value_gate::VaultApproval::with_gate(
+            vault,
+            &store,
+            &identity,
+            gate(Arc::new(GrantingApprover), events, false),
+        );
+        let request =
+            crate::value_gate::ApprovalRequest::single(GateOperation::Copy, "github/login")
+                .path("github/login")
+                .field("password");
+        let call = approval.authorize(&request).expect("approved");
+        let bound = call.version_of("github/login").expect("token");
+        assert_eq!(
+            super::bind_expect_version(&call, "github/login", bound),
+            Ok(())
+        );
+
+        // A well-formed token that cannot match: the first character flipped.
+        let hex = bound.as_hex();
+        let first = if hex.starts_with('0') { '1' } else { '0' };
+        let drifted =
+            VersionToken::parse(&format!("{first}{}", &hex[1..])).expect("well-formed token");
+        assert_ne!(drifted, bound);
+        let error = super::bind_expect_version(&call, "github/login", drifted)
+            .expect_err("the manifest the prompt approved is not the caller's token");
+        assert_eq!(error.code, "entry_changed");
+        assert_eq!(error.exit, 1);
+    }
+
+    // --------------------------------------------------------------- S10 ----
+
+    #[test]
+    fn a_receipt_with_verified_false_still_answers_and_exits_one() {
+        let globals = Globals::default();
+        let receipt = WriteReceiptJson {
+            ok: true,
+            path: "a/b".into(),
+            field: Some("password".into()),
+            version: VersionToken::from_ciphertext(b"bytes"),
+            verified: false,
+            field_count: 2,
+            req_id: symvault_core::gate::RequestId::generate().expect("id"),
+        };
+        let done = emit_write_receipt(&globals, receipt).expect("the receipt is the answer");
+        assert_eq!(done, Done(1));
+    }
+
+    #[test]
+    fn the_write_verbs_parse_with_their_own_flags_only() {
+        // `set` takes the field, the token and `--clear`.
+        match parsed(&[
+            "symvault",
+            "access",
+            "set",
+            "github/login",
+            "--field",
+            "password",
+            "--expect-version",
+            "0123456789abcdef",
+        ])
+        .1
+        {
+            Invocation::Set {
+                path, field, clear, ..
+            } => {
+                assert_eq!(path, "github/login");
+                assert_eq!(field, "password");
+                assert!(!clear);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            error(&[
+                "symvault",
+                "access",
+                "set",
+                "github/login",
+                "--field",
+                "password",
+                "--expect-version",
+                "0123456789abcdef",
+                "--ttl",
+                "10s",
+            ])
+            .message,
+            "unknown flag for 'access set': --ttl"
+        );
+
+        // `create` takes metadata flags and no token.
+        match parsed(&[
+            "symvault",
+            "access",
+            "create",
+            "new/entry",
+            "--type",
+            "api_key",
+            "--tags",
+            " work , ops ",
+            "--expires-at",
+            "2026-12-31T00:00:00Z",
+        ])
+        .1
+        {
+            Invocation::Create {
+                path,
+                secret_type,
+                tags,
+                expires_at,
+            } => {
+                assert_eq!(path, "new/entry");
+                assert_eq!(secret_type.as_deref(), Some("api_key"));
+                assert_eq!(tags, ["work", "ops"]);
+                assert_eq!(expires_at.as_deref(), Some("2026-12-31T00:00:00Z"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            error(&["symvault", "access", "create", "a", "--type", "login"]).code,
+            "invalid_value"
+        );
+        assert_eq!(
+            error(&[
+                "symvault",
+                "access",
+                "create",
+                "a",
+                "--expires-at",
+                "tomorrow"
+            ])
+            .code,
+            "invalid_value"
+        );
+        assert_eq!(
+            error(&[
+                "symvault",
+                "access",
+                "create",
+                "a",
+                "--expect-version",
+                "0123456789abcdef"
+            ])
+            .message,
+            "unknown flag for 'access create': --expect-version"
+        );
+    }
+
+    #[test]
+    fn copy_and_clipboard_clear_parse_their_documented_surface() {
+        match parsed(&[
+            "symvault",
+            "access",
+            "copy",
+            "github",
+            "--field",
+            "password",
+            "--expect-version",
+            "0123456789abcdef",
+            "--ttl",
+            "45s",
+        ])
+        .1
+        {
+            Invocation::Copy { ttl, field, .. } => {
+                assert_eq!(ttl, Duration::from_secs(45));
+                assert_eq!(field, "password");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The default is the documented 30 s.
+        match parsed(&[
+            "symvault",
+            "access",
+            "copy",
+            "github",
+            "--field",
+            "password",
+            "--expect-version",
+            "0123456789abcdef",
+        ])
+        .1
+        {
+            Invocation::Copy { ttl, .. } => assert_eq!(ttl, Duration::from_secs(30)),
+            other => panic!("{other:?}"),
+        }
+        // The ceiling and the zero case.
+        assert_eq!(
+            error(&[
+                "symvault",
+                "access",
+                "copy",
+                "github",
+                "--field",
+                "password",
+                "--expect-version",
+                "0123456789abcdef",
+                "--ttl",
+                "301s",
+            ])
+            .code,
+            "invalid_value"
+        );
+        assert_eq!(
+            error(&[
+                "symvault",
+                "access",
+                "copy",
+                "github",
+                "--field",
+                "password",
+                "--expect-version",
+                "0123456789abcdef",
+                "--ttl",
+                "0s",
+            ])
+            .code,
+            "invalid_value"
+        );
+
+        match parsed(&[
+            "symvault",
+            "access",
+            "clipboard-clear",
+            "--copy-id",
+            "0011223344556677",
+        ])
+        .1
+        {
+            Invocation::ClipboardClear { copy_id, clearer } => {
+                assert_eq!(copy_id.as_deref(), Some("0011223344556677"));
+                assert!(!clearer);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parsed(&["symvault", "access", "clipboard-clear"]).1,
+            Invocation::ClipboardClear {
+                copy_id: None,
+                clearer: false
+            }
+        );
+        assert_eq!(
+            error(&["symvault", "access", "clipboard-clear", "--copy-id", "xyz"]).code,
+            "invalid_value"
+        );
+        assert_eq!(
+            error(&["symvault", "access", "clipboard-clear", "extra"]).code,
+            "invalid_value"
+        );
+    }
+
+    #[test]
+    fn totp_copy_is_a_flag_and_not_a_second_verb() {
+        match parsed(&[
+            "symvault",
+            "access",
+            "totp",
+            "github",
+            "--expect-version",
+            "0123456789abcdef",
+            "--copy",
+            "--ttl",
+            "10s",
+        ])
+        .1
+        {
+            Invocation::Totp { copy, ttl, .. } => {
+                assert!(copy);
+                assert_eq!(ttl, Duration::from_secs(10));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_usage_block_names_every_verb_this_slice_adds() {
+        for line in [
+            "symvault access copy   <path> --field <name> --expect-version <tok>",
+            "symvault access clipboard-clear [--copy-id <id>]",
+            "symvault access set    <path> --field <name> --clear --expect-version <tok>",
+            "symvault access create <path>",
+        ] {
+            assert!(USAGE.contains(line), "usage must name {line:?}");
+        }
+        assert!(USAGE.contains("Exit codes: 0 ok"));
     }
 
     #[test]
