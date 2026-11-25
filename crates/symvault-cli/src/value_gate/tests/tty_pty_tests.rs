@@ -149,7 +149,8 @@ fn run_child(correct: bool) {
         "security:\n  value_approval: required\n",
     )
     .expect("fixture config");
-    let store = Store::open(test_support_pre_marked(&vault), &identity).expect("open fixture store");
+    let store =
+        Store::open(test_support_pre_marked(&vault), &identity).expect("open fixture store");
     let mut entry = Entry::default();
     entry
         .data
