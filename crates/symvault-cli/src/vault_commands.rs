@@ -85,19 +85,37 @@ pub fn open_vault(root: &Path, identity: &Identity) -> Result<Store, String> {
 /// The passphrase is borrowed only for the encryption call.  Session storage
 /// and prompts remain outside this module so tests and platform callers can
 /// inject their own policy without touching a real keychain.
+#[cfg(test)] // the CLI keeps this lock through its additional Git initialization
 pub fn initialize(root: &Path, passphrase: &SecretBytes) -> Result<Identity, String> {
     if passphrase.as_bytes().is_empty() {
         return Err("passphrase is empty".to_owned());
     }
-    if root.join("config.yaml").exists() || root.join("identity.age").exists() {
+    let lock = lock_for_init(root)?;
+    initialize_locked(root, &lock, passphrase)
+}
+
+pub(crate) fn lock_for_init(root: &Path) -> Result<symvault_store::VaultWriteLock, String> {
+    symvault_sync::archive::prepare_restore_destination(root)
+        .map_err(|error| format!("create vault dir: {error}"))?;
+    let lock = symvault_store::VaultWriteLock::acquire(root)
+        .map_err(|error| format!("cannot lock the vault: {error}"))?;
+    if lock.has_vault_state() {
         return Err(format!("vault already initialized at {}", root.display()));
     }
+    Ok(lock)
+}
 
+pub(crate) fn initialize_locked(
+    requested_root: &Path,
+    lock: &symvault_store::VaultWriteLock,
+    passphrase: &SecretBytes,
+) -> Result<Identity, String> {
+    let root = lock.root();
     safeio::create_dir_all(&root.join("entries"))
         .map_err(|error| format!("create vault dir: {error}"))?;
 
     let config = Config {
-        vault_dir: root.to_string_lossy().into_owned(),
+        vault_dir: requested_root.to_string_lossy().into_owned(),
         default_agent: "cli".to_owned(),
         agents: BTreeMap::from([(
             "cli".to_owned(),
@@ -141,6 +159,56 @@ pub fn initialize(root: &Path, passphrase: &SecretBytes) -> Result<Identity, Str
     symvault_store::data_safety::mark_created(root)
         .map_err(|error| format!("write rust marker: {error}"))?;
     Ok(identity)
+}
+
+#[cfg(test)]
+mod creation_lock_tests {
+    use super::*;
+    use std::{
+        sync::{Barrier, mpsc},
+        thread,
+        time::Duration,
+    };
+    use symvault_store::VaultWriteLock;
+
+    #[test]
+    fn creation_lock_init_vs_init() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let held = VaultWriteLock::acquire(tmp.path()).expect("hold shared creation lock");
+        let started = Barrier::new(3);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                let tx = tx.clone();
+                let started = &started;
+                let root = tmp.path();
+                scope.spawn(move || {
+                    started.wait();
+                    let result = initialize(root, &SecretBytes::new(b"synthetic init passphrase"));
+                    tx.send(result).expect("send outcome");
+                });
+            }
+            started.wait();
+            let premature = rx.recv_timeout(Duration::from_millis(300));
+            let touched = tmp.path().join("entries").exists();
+            drop(held);
+            assert!(
+                premature.is_err() && !touched,
+                "init wrote before the creation lock was released"
+            );
+            let results = [
+                rx.recv().expect("first result"),
+                rx.recv().expect("second result"),
+            ];
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+            assert!(
+                results
+                    .into_iter()
+                    .filter_map(Result::err)
+                    .all(|error| error.contains("already initialized"))
+            );
+        });
+    }
 }
 
 /// Lists entry metadata, optionally restricted to a path prefix.

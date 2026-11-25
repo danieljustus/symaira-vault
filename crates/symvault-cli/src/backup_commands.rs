@@ -697,6 +697,7 @@ pub fn restore_backup_with_hook(
             archive::go_reason(&error)
         )
     })?;
+    let initial_state = symvault_store::vault_bootstrap_state(root);
     let spool = archive::ArchiveSpool::capture(source)
         .map_err(|error| format!("restore failed: {error}"))?;
     let members = spool
@@ -718,48 +719,31 @@ pub fn restore_backup_with_hook(
         return Err("restore failed: missing required file: identity.age".to_owned());
     }
     after_validation(source);
-    // Every validation step is done. When the target already is a directory the
-    // restore holds the vault write lock from the first written member to the
-    // final `finish_restore` reconciliation, so no entry writer can replace a
-    // member between the extraction and the check and no writer can publish into
-    // a tree that is being replaced (review fix-2 N3). A target that does not
-    // exist yet is created by the extractor itself — Go's `SafeMkdirAll`
-    // semantics, including its refusal of a non-root symlink ancestor and its
-    // exact "create vault directory" error — and needs no lock: a vault nobody
-    // has written cannot have a concurrent writer.
-    let _lock = restore_lock(root)?;
+    // Validation stays outside the write transaction. Fresh targets and
+    // replacements then share the same lock through reconciliation.
+    let lock = restore_lock(root, initial_state)?;
     let outcome = spool
-        .restore(source, root, true, |relative| !options.allows(relative))
+        .restore(source, lock.root(), true, |relative| {
+            !options.allows(relative)
+        })
         .map_err(|error| format!("restore failed: {error}"))?;
-    finish_restore(root, outcome)
+    finish_restore(lock.root(), root, outcome)
 }
 
-/// The vault write lock of a restore, when the target is an existing vault.
-///
-/// See [`restore_backup_with_hook`] for why a target without vault state needs
-/// none. It never creates the target and never follows a symlinked one, so a
-/// restore the extractor will refuse leaves no runtime state in the directory
-/// the link points at. It also leaves no `.lock` behind in a directory that did
-/// not hold a vault: the reviewed S17 contract compares the restored tree with
-/// the archive (tests/s17_backup_round2.rs), and a vault nobody has written has
-/// no writer to serialize with.
-fn restore_lock(root: &Path) -> Result<Option<symvault_store::VaultWriteLock>, String> {
-    let existing_directory = fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir());
-    if !existing_directory || !holds_vault_state(root) {
-        return Ok(None);
+fn restore_lock(
+    root: &Path,
+    initial_state: symvault_store::VaultBootstrapState,
+) -> Result<symvault_store::VaultWriteLock, String> {
+    archive::prepare_restore_destination(root)
+        .map_err(|error| format!("restore failed: {error}"))?;
+    let lock = symvault_store::VaultWriteLock::acquire(root)
+        .map_err(|error| format!("restore failed: cannot lock the vault: {error}"))?;
+    if symvault_store::vault_bootstrap_state(lock.root()) != initial_state {
+        return Err(
+            "restore failed: destination was initialized while preparing the restore".to_owned(),
+        );
     }
-    symvault_store::VaultWriteLock::acquire(root)
-        .map(Some)
-        .map_err(|error| format!("restore failed: cannot lock the vault: {error}"))
-}
-
-/// True when `root` already holds the files a store needs before it can publish
-/// an entry, i.e. when the restore overwrites a vault another process could have
-/// open.
-fn holds_vault_state(root: &Path) -> bool {
-    ["identity.age", "config.yaml", "manifest.age", "entries"]
-        .iter()
-        .any(|name| fs::symlink_metadata(root.join(name)).is_ok())
+    Ok(lock)
 }
 
 fn restore_members(
@@ -774,16 +758,14 @@ fn restore_members(
             archive::go_reason(&error)
         )
     })?;
-    let outcome = {
-        // The Go-parity primitive writes members directly, so it takes the same
-        // vault write lock as the allow-listed restore and holds it across the
-        // extraction and the reconciliation (review fix-2 N3); a target that
-        // does not exist yet is created by the extractor and needs no lock.
-        let _lock = restore_lock(root)?;
-        archive::restore_skipping(source, root, true, |relative| !options.allows(relative))
-            .map_err(|error| format!("restore failed: {error}"))?
-    };
-    finish_restore(root, outcome)
+    let initial_state = symvault_store::vault_bootstrap_state(root);
+    let lock = restore_lock(root, initial_state)?;
+    let outcome = archive::restore_skipping(source, lock.root(), true, |relative| {
+        // Even a legacy archive cannot replace the inode we are locking.
+        relative.eq_ignore_ascii_case(".lock") || !options.allows(relative)
+    })
+    .map_err(|error| format!("restore failed: {error}"))?;
+    finish_restore(lock.root(), root, outcome)
 }
 
 /// The checks every restore makes once its members are written.
@@ -793,14 +775,18 @@ fn restore_members(
 /// which resolves to `required` on macOS (D2). An existing target config is
 /// never overwritten by the minimal one. The identity is checked first so a
 /// restore that cannot succeed writes nothing.
-fn finish_restore(root: &Path, outcome: archive::RestoreOutcome) -> Result<Vec<String>, String> {
+fn finish_restore(
+    root: &Path,
+    requested_root: &Path,
+    outcome: archive::RestoreOutcome,
+) -> Result<Vec<String>, String> {
     fs::metadata(root.join("identity.age"))
         .map_err(|_| "restore failed: missing required file: identity.age".to_owned())?;
     let config = root.join("config.yaml");
     if fs::metadata(&config).is_err() {
         let minimal = format!(
             "vault_dir: {}\n",
-            yaml_single_quoted(&root.to_string_lossy())
+            yaml_single_quoted(&requested_root.to_string_lossy())
         );
         write_private_file(&config, minimal.as_bytes())
             .map_err(|error| format!("restore failed: write config.yaml: {error}"))?;

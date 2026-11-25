@@ -334,7 +334,10 @@ fn a_default_backup_round_trips_recipients_and_legacy_entries() {
         }
     );
     assert!(!restored.join("mcp-token.work").exists());
-    assert!(!restored.join(".lock").exists());
+    assert!(
+        restored.join(".lock").is_file(),
+        "restore creates its own runtime lock, never restores one from the archive"
+    );
 }
 
 /// Review fix-2 N3: a restore into an existing vault waits for the vault write

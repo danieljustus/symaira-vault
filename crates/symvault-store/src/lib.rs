@@ -4076,36 +4076,70 @@ pub struct VaultWriteLock {
 }
 
 impl VaultWriteLock {
-    /// Takes the write lock of `root`.
+    /// Takes the write lock of an existing, trusted vault directory. No
+    /// data-safety gate or backup runs here.
     ///
     /// # Errors
-    /// [`StoreError::Read`] when the root cannot be resolved, the lock file's
-    /// open/lock errors, or the data-safety gate's refusal.
+    /// The root resolution, opening or locking error.
     pub fn acquire(root: &Path) -> Result<Self, StoreError> {
         #[cfg(unix)]
-        let root = root.canonicalize().map_err(|source| StoreError::Read {
-            path: root.to_path_buf(),
-            source,
-        })?;
+        let root = resolve_trusted_root(root)?;
         #[cfg(not(unix))]
         let root = root.to_path_buf();
-        // A plain open, not `ensure_directory`: taking the lock must never
-        // create a vault root that the caller's own command would have refused.
-        let capability = fs::File::open(&root).map_err(|source| StoreError::Read {
-            path: root.clone(),
-            source,
-        })?;
-        // No data-safety gate here: this lock also covers commands that write a
-        // tree the gate has not opened yet (a restore into a fresh target), and
-        // the command that owns the gate runs it before its first mutation.
+        let capability = ensure_directory(&root)?;
         let file = lock_root(&capability, &root, false)?;
         Ok(Self { _file: file, root })
+    }
+
+    /// Whether this locked root already has state a fresh initializer must
+    /// leave alone. A non-directory `entries` obstruction is checked by the
+    /// caller's directory creation path, not mistaken for an initialized vault.
+    #[must_use]
+    pub fn has_vault_state(&self) -> bool {
+        vault_bootstrap_state(&self.root).files != 0
     }
 
     /// The root the lock belongs to.
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+}
+
+/// Presence of the vault's creation artifacts, not their contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultBootstrapState {
+    files: u8,
+    rust_marker: bool,
+}
+
+/// Snapshot the creation artifacts before archive validation. A restore must
+/// compare this snapshot under [`VaultWriteLock`] before writing any members;
+/// a partially initialized root must not be mistaken for an existing vault.
+#[must_use]
+pub fn vault_bootstrap_state(root: &Path) -> VaultBootstrapState {
+    let names = [
+        IDENTITY_FILE,
+        "config.yaml",
+        "manifest.age",
+        "recipients.txt",
+        "entries",
+    ];
+    let mut files = 0;
+    for (index, name) in names.into_iter().enumerate() {
+        let path = root.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| {
+            name != "entries"
+                || metadata.file_type().is_symlink()
+                || (metadata.is_dir()
+                    && fs::read_dir(&path).map_or(true, |mut entries| entries.next().is_some()))
+        }) {
+            files |= 1 << index;
+        }
+    }
+    VaultBootstrapState {
+        files,
+        rust_marker: fs::symlink_metadata(root.join(data_safety::MARKER_FILE)).is_ok(),
     }
 }
 
