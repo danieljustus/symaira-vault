@@ -57,7 +57,7 @@ fn test_gate_key_override() -> Option<Vec<u8>> {
         .map(|pair| {
             let high = (pair[0] as char).to_digit(16)?;
             let low = (pair[1] as char).to_digit(16)?;
-            Some(u8::try_from((high << 4) | low).ok()?)
+            u8::try_from((high << 4) | low).ok()
         })
         .collect()
 }

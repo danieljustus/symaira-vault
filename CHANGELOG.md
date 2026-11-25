@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- OAuth grants need the Symaira Vault approval prompt. `GET /mcp/oauth/authorize`
+  now persists the whole request — client, redirect, scopes, agent, `state`,
+  S256 challenge and expiry — in `<vault>/.oauth-pending/<flow_id>.json` under
+  an HMAC-SHA-256 key (`K_gate`) only the signed binary can read, renders a page
+  that can only deny, and waits for `symvault mcp oauth approve --flow <id>` in
+  a separate terminal: that command re-reads the record as untrusted input,
+  revalidates it against the client registry, runs the system dialog and hands
+  the approved digest back under a second MAC. A TTY `y`, a browser field or an
+  API call can no longer authorize anything, and the consent type can no longer
+  express approval. `/token` now requires the exact approved `redirect_uri`
+  besides the PKCE verifier, and a consumed, expired or tampered flow issues
+  nothing. See `docs/adr/0049-slice-s19-oauth-grant-approval.md`.
 - `symvault config get` classifies a dotted path by the leaf it **resolves**,
   not by its final segment: a sequence element (`mcp.perplexity.api_keys.0`), a
   leaf inside a sequence of mappings (`mcp.credentials.1.token`) and a path that

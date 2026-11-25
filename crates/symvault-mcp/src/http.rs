@@ -3182,8 +3182,7 @@ mod tests {
     /// The `K_gate` a test vault's flow records are sealed with (design §5.12.3).
     fn test_gate_key() -> std::sync::Arc<symvault_core::gate::GateMacKey> {
         std::sync::Arc::new(
-            symvault_core::gate::GateMacKey::new(b"http-test-gate-key".to_vec())
-                .expect("gate key"),
+            symvault_core::gate::GateMacKey::new(b"http-test-gate-key".to_vec()).expect("gate key"),
         )
     }
 
@@ -5034,7 +5033,10 @@ mod tests {
             stream.try_clone().expect("clone stream"),
         ));
         assert_eq!(raw_status(&response), 200, "{response}");
-        assert!(raw_body(&response).contains("Authorize MCP client"), "{response}");
+        assert!(
+            raw_body(&response).contains("Authorize MCP client"),
+            "{response}"
+        );
         drop(stream);
         server.join().expect("server thread");
     }

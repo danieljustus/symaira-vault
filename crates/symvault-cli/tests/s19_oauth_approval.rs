@@ -26,8 +26,7 @@ const PASSPHRASE: &str = "s19-oauth-acceptance-passphrase";
 const REDIRECT: &str = "http://localhost/callback";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
-const GATE_KEY_HEX: &str =
-    "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+const GATE_KEY_HEX: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 
 fn certs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/port/approval/certs")
@@ -244,10 +243,10 @@ impl Server {
             return;
         }
         let mut buffer = [0_u8; 4096];
-        if let Some(stderr) = self.child.stderr.as_mut() {
-            if let Ok(read) = stderr.read(&mut buffer) {
-                self.seen.extend_from_slice(&buffer[..read]);
-            }
+        if let Some(stderr) = self.child.stderr.as_mut()
+            && let Ok(read) = stderr.read(&mut buffer)
+        {
+            self.seen.extend_from_slice(&buffer[..read]);
         }
     }
 
@@ -304,12 +303,7 @@ fn register(http: &reqwest::blocking::Client, port: u16) -> String {
 }
 
 /// Runs one browser authorization and returns the flow id on the page.
-fn authorize(
-    http: &reqwest::blocking::Client,
-    port: u16,
-    client_id: &str,
-    state: &str,
-) -> String {
+fn authorize(http: &reqwest::blocking::Client, port: u16, client_id: &str, state: &str) -> String {
     let response = http
         .get(format!(
             "https://127.0.0.1:{port}/mcp/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={REDIRECT}&state={state}&code_challenge={CHALLENGE}&code_challenge_method=S256"
@@ -342,7 +336,7 @@ fn post_approval(vault: &Vault, port: u16, flow_id: &str) -> reqwest::blocking::
     let record = OAuthPendingRecord::from_json(&bytes).expect("record parses");
     let flow = FlowId::parse(flow_id).expect("flow id");
     let verified = record
-        .verify(&Vault::gate_key(), 0_u64.max(record.created_at()), Some(&flow))
+        .verify(&Vault::gate_key(), record.created_at(), Some(&flow))
         .expect("record verifies");
     let digest = verified.manifest_digest().as_hex();
     let mac = handoff_mac(&Vault::gate_key(), flow_id, &digest).expect("mac");
@@ -380,11 +374,13 @@ fn the_flow_survives_a_restart_and_needs_the_handoff_before_any_code() {
             "stderr: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let body: serde_json::Value =
-            serde_json::from_slice(&output.stdout).expect("json refusal");
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json refusal");
         assert_eq!(body["error"], "approval_unavailable");
         assert_eq!(body["exit_code"], 5);
-        assert!(vault.flow_path(&flow_id).is_file(), "the flow stays pending");
+        assert!(
+            vault.flow_path(&flow_id).is_file(),
+            "the flow stays pending"
+        );
         // The server's own map has no approval, so the poll still waits.
         assert_eq!(poll(&http, server.port, &flow_id).status().as_u16(), 202);
         flow_id
@@ -435,7 +431,9 @@ fn the_flow_survives_a_restart_and_needs_the_handoff_before_any_code() {
     let client_id = register(&http, server.port);
     let flow_id = authorize(&http, server.port, &client_id, "state-2");
     assert_eq!(
-        post_approval(&vault, server.port, &flow_id).status().as_u16(),
+        post_approval(&vault, server.port, &flow_id)
+            .status()
+            .as_u16(),
         200
     );
     let location = poll(&http, server.port, &flow_id)

@@ -135,9 +135,10 @@ Symaira Vault implements [OAuth 2.1](https://datatracker.ietf.org/doc/html/draft
 
 1. **Discovery**: The client fetches `/.well-known/oauth-authorization-server` to find the authorize, token, and registration endpoints.
 2. **Registration**: The client sends a `POST /oauth/register` with its redirect URIs. The server returns a `client_id`.
-3. **Authorization**: The client redirects the user to `/mcp/oauth/authorize` with PKCE challenge. The server prompts for user consent via TTY and issues a short-lived authorization code.
-4. **Token Exchange**: The client exchanges the authorization code for an access token + refresh token at `/mcp/oauth/token`.
-5. **Refresh**: When the access token expires, the client uses the refresh token to obtain a new pair without user interaction.
+3. **Authorization**: The client sends the user to `/mcp/oauth/authorize` with the PKCE challenge. The server validates the client and the exact registered redirect, then **persists the whole request** in `<vault-dir>/.oauth-pending/<flow_id>.json` under an HMAC-SHA-256 key only the signed binary can read, and renders a page that names the client, the agent, the scope wording, the redirect host and the `flow_id`. The page polls `/mcp/oauth/authorize/poll`.
+4. **Approval**: the vault owner runs `symvault mcp oauth approve --flow <flow_id>` in a local terminal. That command re-reads the record as untrusted input, revalidates it, shows the Symaira Vault approval prompt (Touch ID, or the account password as the weaker fallback) and posts the approved digest to the running server, which then answers the poll with one redirect carrying the authorization code. **No TTY answer, browser field or API call can approve a grant**; only that prompt can.
+5. **Token Exchange**: The client exchanges the code for an access token + refresh token at `/mcp/oauth/token`, naming the same `redirect_uri` and the PKCE verifier.
+6. **Refresh**: When the access token expires, the client uses the refresh token to obtain a new pair without another approval.
 
 ### Endpoint Reference
 
@@ -146,7 +147,10 @@ Symaira Vault implements [OAuth 2.1](https://datatracker.ietf.org/doc/html/draft
 | `/.well-known/oauth-protected-resource` | GET | 200 | Protected resource metadata (RFC 9728) |
 | `/.well-known/oauth-authorization-server` | GET | 200 | Authorization server metadata (RFC 8414) |
 | `/oauth/register` | POST | 201 | Dynamic client registration (RFC 7591) |
-| `/mcp/oauth/authorize` | GET | 302/400 | Authorization request (RFC 6749 §4.1.1) |
+| `/mcp/oauth/authorize` | GET | 200/302/400 | Authorization request (RFC 6749 §4.1.1); renders the waiting page |
+| `/mcp/oauth/authorize/poll` | GET | 202/302/400 | Consent page poll: `202` while pending, one redirect with the code when approved |
+| `/mcp/oauth/authorize/confirm` | POST | 302/403 | Deny (`access_denied`); an `approve` answer is always `403` |
+| `/mcp/oauth/approval` | POST | 200/400/409 | `signed CLI only`: the `K_gate` handoff that records the approval |
 | `/mcp/oauth/token` | POST | 200/400 | Token exchange and refresh (RFC 6749 §4.1.3, §6) |
 
 ### Discovery Endpoints
@@ -215,8 +219,13 @@ Content-Type: application/x-www-form-urlencoded
 
 grant_type=authorization_code&
 code=AUTH_CODE&
-code_verifier=VERIFIER
+code_verifier=VERIFIER&
+redirect_uri=http://127.0.0.1:4321/callback
 ```
+
+`redirect_uri` must be exactly the redirect the grant was approved for; a
+different or missing value is `invalid_grant`, and the code is consumed either
+way (one attempt per code).
 
 Response (200 OK):
 

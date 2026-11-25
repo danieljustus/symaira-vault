@@ -553,26 +553,22 @@ fn approval(
             return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
         }
     };
-    let handoff = match verified.accept_handoff(
-        key,
-        &post.flow_id,
-        &post.manifest_sha256,
-        &post.mac,
-    ) {
-        Ok(handoff) => handoff,
-        Err(GateError::OAuthFlowChanged) => {
-            // The CLI approved a digest these bytes do not have: the flow is
-            // consumed and will never issue.
-            let _ = remove_record(&state.root, &flow_id);
-            return OAuthResponse::Http(error(409, "oauth_flow_changed"));
-        }
-        Err(_) => {
-            // A POST MAC that does not verify approves nothing; the flow stays
-            // pending so the person can run the approval again (nothing was
-            // granted and no poll can issue without an approval entry).
-            return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
-        }
-    };
+    let handoff =
+        match verified.accept_handoff(key, &post.flow_id, &post.manifest_sha256, &post.mac) {
+            Ok(handoff) => handoff,
+            Err(GateError::OAuthFlowChanged) => {
+                // The CLI approved a digest these bytes do not have: the flow is
+                // consumed and will never issue.
+                let _ = remove_record(&state.root, &flow_id);
+                return OAuthResponse::Http(error(409, "oauth_flow_changed"));
+            }
+            Err(_) => {
+                // A POST MAC that does not verify approves nothing; the flow stays
+                // pending so the person can run the approval again (nothing was
+                // granted and no poll can issue without an approval entry).
+                return OAuthResponse::Http(error(400, "oauth_flow_invalid"));
+            }
+        };
     state.purge_approvals(now);
     let Ok(mut approvals) = state.approvals.lock() else {
         return OAuthResponse::Http(error(500, "server_error"));
@@ -584,7 +580,10 @@ fn approval(
             expires_at: now + APPROVAL_TTL,
         },
     );
-    OAuthResponse::Http(json_response(200, serde_json::json!({ "status": "approved" })))
+    OAuthResponse::Http(json_response(
+        200,
+        serde_json::json!({ "status": "approved" }),
+    ))
 }
 
 /// `202` + `Cache-Control: no-store` for a flow that is still waiting.
@@ -697,7 +696,9 @@ fn redirect_host(uri: &str) -> String {
     let rest = uri.split_once(':').map_or(uri, |(_, rest)| rest);
     let rest = rest.strip_prefix("//").unwrap_or(rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     authority.to_owned()
 }
 
@@ -1207,7 +1208,11 @@ mod support {
         approval(state, "application/json", &body, at)
     }
 
-    pub(super) fn poll_flow(state: &OAuthState, flow_id: &str, at: OffsetDateTime) -> OAuthResponse {
+    pub(super) fn poll_flow(
+        state: &OAuthState,
+        flow_id: &str,
+        at: OffsetDateTime,
+    ) -> OAuthResponse {
         poll(state, &format!("flow_id={flow_id}"), at)
     }
 
@@ -1276,9 +1281,8 @@ mod tests {
     }
 
     fn exchange_request(code: &str, verifier: &str, redirect: Option<&str>) -> String {
-        let mut request = format!(
-            "grant_type=authorization_code&code={code}&code_verifier={verifier}"
-        );
+        let mut request =
+            format!("grant_type=authorization_code&code={code}&code_verifier={verifier}");
         if let Some(redirect) = redirect {
             request.push_str("&redirect_uri=");
             request.push_str(redirect);
@@ -1682,10 +1686,14 @@ mod tests {
             let client_id = register(&state);
             let now = OffsetDateTime::now_utc();
             let flow_id = open_flow(&state, &client_id, now, "s");
-            let path = oauth_pending::record_path(directory.path(), &FlowId::parse(&flow_id).unwrap());
+            let path =
+                oauth_pending::record_path(directory.path(), &FlowId::parse(&flow_id).unwrap());
             let json = fs::read_to_string(&path).unwrap();
             let tampered = json.replace(from, to);
-            assert_ne!(tampered, json, "{label}: the tamper case must change the file");
+            assert_ne!(
+                tampered, json,
+                "{label}: the tamper case must change the file"
+            );
             fs::write(&path, tampered.as_bytes()).unwrap();
             let (status, _) = response_body(poll_flow(&state, &flow_id, now));
             assert_eq!(status, 400, "{label}: a tampered record is never answered");
@@ -1700,7 +1708,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let state = pending_state(directory.path());
         let client_id = register(&state);
-        let flow_id = open_flow(&state, &client_id, OffsetDateTime::now_utc(), "browser-state");
+        let flow_id = open_flow(
+            &state,
+            &client_id,
+            OffsetDateTime::now_utc(),
+            "browser-state",
+        );
         let path = oauth_pending::record_path(directory.path(), &FlowId::parse(&flow_id).unwrap());
         assert!(path.exists());
 

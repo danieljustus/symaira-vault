@@ -79,10 +79,7 @@ impl Flow {
         )
         .expect("sealed");
         symvault_mcp::oauth_pending::write_record(directory.path(), &sealed).expect("write");
-        Self {
-            directory,
-            flow_id,
-        }
+        Self { directory, flow_id }
     }
 
     fn root(&self) -> &Path {
@@ -163,12 +160,7 @@ impl GateApprover for Scripted {
         self.availability
     }
 
-    fn approve(
-        &self,
-        _: &PromptText,
-        _: Duration,
-        _: bool,
-    ) -> ApprovalDecision {
+    fn approve(&self, _: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
         self.calls.fetch_add(1, Ordering::AcqRel);
         if let Some(side_effect) = &self.during_prompt {
             side_effect();
@@ -264,14 +256,17 @@ fn the_approval_prompts_once_and_posts_the_approved_digest_under_the_gate_mac() 
         "the handoff MAC is HMAC-SHA-256(K_gate, \"oauth-approval-v1\" || flow_id || digest)"
     );
     // The manifest digest is the record's, not a caller's.
-    let bytes = symvault_mcp::oauth_pending::read_record_bytes(flow.root(), &flow.flow_id)
-        .expect("bytes");
+    let bytes =
+        symvault_mcp::oauth_pending::read_record_bytes(flow.root(), &flow.flow_id).expect("bytes");
     let record = OAuthPendingRecord::from_json(&bytes).expect("record");
     assert_eq!(
         digest,
         &record.manifest().expect("manifest").digest().as_hex()
     );
-    assert!(flow.path().exists(), "the server still needs the record to issue");
+    assert!(
+        flow.path().exists(),
+        "the server still needs the record to issue"
+    );
 }
 
 /// T-O2/T-O4: a refusal or an unavailable prompt leaves the flow pending and
@@ -292,7 +287,10 @@ fn a_denied_unavailable_or_timed_out_prompt_keeps_the_flow_pending() {
             ))),
             GateError::ApprovalTimeout,
         ),
-        (Arc::new(Scripted::unavailable()), GateError::ApprovalUnavailable),
+        (
+            Arc::new(Scripted::unavailable()),
+            GateError::ApprovalUnavailable,
+        ),
     ] {
         let flow = Flow::new();
         let poster = Recorder::default();
@@ -316,12 +314,13 @@ fn a_record_edited_during_the_prompt_is_consumed_and_never_handed_off() {
     let path = flow.path();
     let tamper = path.clone();
     let approver = Arc::new(
-        Scripted::new(ApprovalDecision::Granted(ApprovalMethod::TouchId))
-            .with_side_effect(move || {
+        Scripted::new(ApprovalDecision::Granted(ApprovalMethod::TouchId)).with_side_effect(
+            move || {
                 let json = fs::read_to_string(&tamper).expect("read");
                 fs::write(&tamper, json.replace(REDIRECT, "http://localhost/other"))
                     .expect("tamper");
-            }),
+            },
+        ),
     );
     let poster = Recorder::default();
     let error = approve(&flow, approver, &poster).expect_err("changed");
@@ -547,7 +546,10 @@ fn the_gate_key_is_created_once_and_read_back() {
     assert_eq!(format!("{first:?}"), "GateMacKey(<hidden>)");
     assert_eq!(format!("{second:?}"), "GateMacKey(<hidden>)");
     let item = gate_key_item(vault.path());
-    assert_eq!(item, gate_key_item(&std::fs::canonicalize(vault.path()).expect("real")));
+    assert_eq!(
+        item,
+        gate_key_item(&std::fs::canonicalize(vault.path()).expect("real"))
+    );
     assert!(item.ends_with("|gate-key"));
     assert_eq!(keyring.get(&item).expect("stored").len(), 32);
     // A malformed item is refused rather than silently regenerated.
@@ -613,8 +615,8 @@ fn the_audit_rows_name_the_oauth_grant_operation() {
 fn the_summary_digest_is_the_verified_manifest_digest() {
     assert_required();
     let flow = Flow::new();
-    let bytes = symvault_mcp::oauth_pending::read_record_bytes(flow.root(), &flow.flow_id)
-        .expect("bytes");
+    let bytes =
+        symvault_mcp::oauth_pending::read_record_bytes(flow.root(), &flow.flow_id).expect("bytes");
     let record = OAuthPendingRecord::from_json(&bytes).expect("record");
     let verified: VerifiedFlow = record
         .verify(&key(), NOW, Some(&flow.flow_id))

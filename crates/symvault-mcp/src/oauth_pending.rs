@@ -136,7 +136,9 @@ fn open_untrusted(path: &Path) -> Result<File, GateError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    let file = options.open(path).map_err(|_| GateError::OAuthFlowInvalid)?;
+    let file = options
+        .open(path)
+        .map_err(|_| GateError::OAuthFlowInvalid)?;
     let metadata = file.metadata().map_err(|_| GateError::OAuthFlowInvalid)?;
     if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
         return Err(GateError::OAuthFlowInvalid);
@@ -337,7 +339,8 @@ mod tests {
     }
 
     fn request() -> OAuthRequest {
-        OAuthRequest::new("x", REDIRECT, Vec::new(), "default", "state", CHALLENGE).expect("request")
+        OAuthRequest::new("x", REDIRECT, Vec::new(), "default", "state", CHALLENGE)
+            .expect("request")
     }
 
     fn record(expires_at: u64) -> OAuthPendingRecord {
@@ -368,11 +371,7 @@ mod tests {
             0o700
         );
         assert_eq!(
-            std::fs::metadata(&path)
-                .expect("stat")
-                .permissions()
-                .mode()
-                & 0o777,
+            std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777,
             0o600
         );
         let (parsed, verified) =
@@ -487,7 +486,8 @@ mod tests {
             }
         });
         std::fs::write(
-            dir.path().join(symvault_store::token_registry::OAUTH_CLIENTS_FILE),
+            dir.path()
+                .join(symvault_store::token_registry::OAUTH_CLIENTS_FILE),
             serde_json::to_vec(&clients).expect("json"),
         )
         .expect("write registry");
@@ -557,7 +557,10 @@ mod tests {
             "http://localhost/callback?x=1",
             &["http://localhost/callback".to_owned()]
         ));
-        assert_eq!(unix_seconds(OffsetDateTime::from_unix_timestamp(5).expect("time")), 5);
+        assert_eq!(
+            unix_seconds(OffsetDateTime::from_unix_timestamp(5).expect("time")),
+            5
+        );
         assert!(pending_dir(std::path::Path::new("/v")).ends_with(OAUTH_PENDING_DIR));
     }
 }

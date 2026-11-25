@@ -204,7 +204,8 @@ pub(crate) fn approve_flow(
     let (record, verified) = read_flow(root, flow, deps.key, now)?;
 
     // (3) Revalidate independently of the original GET.
-    if let Err(refusal) = symvault_mcp::oauth_pending::revalidate_request(root, record.request(), now)
+    if let Err(refusal) =
+        symvault_mcp::oauth_pending::revalidate_request(root, record.request(), now)
     {
         // A flow whose client, redirect or scope no longer holds can never be
         // approved; consuming it keeps the directory honest.
@@ -245,8 +246,7 @@ pub(crate) fn approve_flow(
 
     // (6) The handoff: the digest the person approved, under `K_gate`.
     let digest = manifest.digest().as_hex();
-    let mac = handoff_mac(deps.key, flow.as_str(), &digest)
-        .map_err(|error| ApprovalError::Gate(error))?;
+    let mac = handoff_mac(deps.key, flow.as_str(), &digest).map_err(ApprovalError::Gate)?;
     deps.poster
         .post(flow.as_str(), &digest, &mac)
         .map_err(ApprovalError::Transport)?;
@@ -333,8 +333,8 @@ fn redirect_host(uri: &str) -> String {
 /// prints the result (or the refusal).
 pub(crate) fn run(vault: &Path, flow: &str, json: bool) -> std::process::ExitCode {
     let report = (|| -> Result<ApprovalSummary, ApprovalError> {
-        let flow = FlowId::parse(flow)
-            .map_err(|_| ApprovalError::Gate(GateError::OAuthFlowInvalid))?;
+        let flow =
+            FlowId::parse(flow).map_err(|_| ApprovalError::Gate(GateError::OAuthFlowInvalid))?;
         let key = gate_mac_key(vault).map_err(ApprovalError::Storage)?;
         let gate = crate::value_gate::ManifestApproval::new(vault);
         let poster = match RuntimePortPoster::for_vault(vault) {
@@ -461,7 +461,9 @@ impl HandoffPoster for RuntimePortPoster {
                     })
             })
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-        Err(format!("the running server refused the approval: {description}"))
+        Err(format!(
+            "the running server refused the approval: {description}"
+        ))
     }
 }
 
