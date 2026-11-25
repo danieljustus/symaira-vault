@@ -357,6 +357,11 @@ fn status_reports_the_capabilities_the_desktop_handshake_reads() {
     );
     let document = json_of(&status);
     assert_eq!(document["schema_version"], 1);
+    assert_eq!(
+        document["features"],
+        serde_json::json!(["clipboard_recovery_token"]),
+        "Desktop must discover exact-attempt recovery before sending the flag"
+    );
     let capabilities = document["capabilities"]
         .as_object()
         .expect("a capabilities object, the form D1 reads");

@@ -41,6 +41,29 @@ are needed before Desktop D1–D8 can exist:
 | 9 | A ledger that cannot be written | — | before publication: `write_failed`, no new value sent. After possible publication: guarded rollback. A mismatch is `clipboard_not_ours`; a failed read or clear is `clipboard_clear_failed`. Both retain the record | a refusal after an uncertain write does not claim that nothing happened (decision 18) | `copy_to_pasteboard`; `a_write_that_may_have_published_keeps_the_record_and_names_the_repair` |
 | 10 | A clearer that cannot start | — | the receipt says `clearer: false` and the record stays | the copy itself succeeded and the record still names it, so `clipboard-clear --copy-id` (Desktop D7) and the next copy clear it. Claiming a running timer would be a lie | `copy_to_pasteboard`, `CopyReceipt::clearer` |
 | 11 | New refusal codes | §6.6 lists no pasteboard or copy code | `pasteboard_unavailable` (exit 1), `copy_not_found` (exit 2) | the group already answers with codes outside §6.6's sampler (`entry_not_found`, `read_failed`, `open_failed`, `unlock_failed`, `write_failed`); both new codes follow the documented numeric classes (1 = state/IO, 2 = not found) | `AccessError::{pasteboard, copy_not_found}`; unit tests `an_unreachable_pasteboard_is_a_refusal_and_leaves_no_record`, `an_unknown_copy_id_is_a_not_found_refusal` |
+| 12 | Recover the exact interrupted attempt (S9b, D4D8-2) | a client that lost the copy receipt could only guess which copy to clear; ID-less clear can select a newer legitimate copy in the same vault | the client discovers `features: ["clipboard_recovery_token"]` via `access status --json` (schema 1), then durably saves a new random 128-bit token for the selected vault before `access copy … --recovery-token TOKEN --json`. `access clipboard-clear --recovery-token TOKEN --json` is mutually exclusive with `--copy-id` and `--clearer`; it has no approval or unlock and selects only the matching record under the ledger lock | the token selects a ledger record, not permission to clear: the same exact-item, keyed digest and change-count guard applies. The detached clearer remains ID-only. Neither the raw token nor its hash is included in receipts, errors or audit rows | `RecoveryTokenHash`, `CopyLedger::find_recovery`, `ClearSelector::Recovery`; the CLI, status and pasteboard-seam tests named `recovery_token_*` |
+
+**S9b wire and storage details.** `TOKEN` must be exactly 32 lowercase ASCII
+hex characters; malformed or missing values return `invalid_value` (exit 2),
+and conflicting selectors return `invalid_value` (exit 9). Vault stores
+SHA-256 of the validated token encoding with the pending record before writing
+any item, compares fixed-size digests in constant time, and rejects a token
+already in the selected vault's ledger (`recovery_token_reused`, exit 9)
+before sweeping or publishing. Both cleanly failed and rolled-back publication
+keep their registered hashes while their records are retained. This is not an
+unbounded registry: existing record pruning and recovery-state loss also remove
+the association. Clients must generate a fresh cryptographically random token
+for every new attempt, not reuse a previously dispatched token or log it.
+
+A matched token returns the existing `{schema_version:1,copy_id,cleared:true}`
+(exit 0) or `{schema_version:1,copy_id,cleared:false,code:"clipboard_not_ours"}`
+(exit 1), including an already settled result. A missing match returns a
+schema-1 error envelope with `copy_not_found` (exit 2). An ownership guard that
+cannot run returns `pasteboard_unavailable` (exit 1) and leaves the record for
+retry; unreadable or invalid ledger state is `write_failed` (exit 1), not a
+false report of absence. No fallback to the newest record, sweep, or pruning
+is done during token recovery. An app that restarts while a copy process is
+still able to publish must not treat an early `copy_not_found` as final.
 
 ### S10 — `access set`, `set --clear`, `access create`
 

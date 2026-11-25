@@ -4014,6 +4014,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.11.1",
  "signal-hook 0.4.6",
+ "subtle",
  "symaira-core-version",
  "symvault-core",
  "symvault-crypto",

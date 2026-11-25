@@ -58,7 +58,7 @@ use zeroize::Zeroizing;
 use crate::access_clipboard::{
     ClearerSpawner, CopyClock, CopyIdSource, CopyLedger, CopyRecord, CopySleeper, DEFAULT_TTL,
     FileLedger, LedgerLock, LedgerStore, MAX_TTL, OsCopyIds, ProcessClearerSpawner,
-    SystemCopyClock, SystemSleeper,
+    RecoveryTokenHash, SystemCopyClock, SystemSleeper,
 };
 use crate::value_gate;
 use crate::value_gate::ValueApproval as _;
@@ -71,6 +71,9 @@ use crate::value_gate::ValueApproval as _;
 /// be searched for one after the approval (§6.2 fixes the target before the
 /// prompt).
 const TOTP_FIELD: &str = "totp";
+
+/// Status handshake for the two `--recovery-token` flags, not a value verb.
+const CLIPBOARD_RECOVERY_FEATURE: &str = "clipboard_recovery_token";
 
 /// The longest value `set` accepts for one field: the same 4096-byte limit the
 /// ordinary writer enforces (`write_commands::validate_field_lengths`).
@@ -216,9 +219,9 @@ Usage:
   symvault access status [--json]
   symvault access fields <path> [--json]
   symvault access reveal <path> --field <name> --expect-version <tok> [--timeout DUR] [--json]
-  symvault access copy   <path> --field <name> --expect-version <tok> [--ttl 30s] [--timeout DUR] [--json]
+  symvault access copy   <path> --field <name> --expect-version <tok> [--ttl 30s] [--timeout DUR] [--recovery-token TOKEN] [--json]
   symvault access totp   <path> --expect-version <tok> [--copy] [--ttl 30s] [--timeout DUR] [--json]
-  symvault access clipboard-clear [--copy-id <id>] [--json]
+  symvault access clipboard-clear [--copy-id <id> | --recovery-token TOKEN] [--json]
   symvault access set    <path> --field <name> --expect-version <tok> [--json]
   symvault access set    <path> --field <name> --clear --expect-version <tok> [--json]
   symvault access create <path> [--type <name>] [--tags <a,b>] [--expires-at <ts>] [--json]
@@ -274,6 +277,22 @@ impl AccessError {
             "copy_not_found",
             2,
             format!("no copy {id:?} of this vault is waiting to be cleared"),
+        )
+    }
+
+    fn invalid_recovery_token() -> Self {
+        Self::new(
+            "invalid_value",
+            2,
+            "--recovery-token requires exactly 32 lowercase hex characters",
+        )
+    }
+
+    fn reused_recovery_token() -> Self {
+        Self::new(
+            "recovery_token_reused",
+            9,
+            "--recovery-token is already registered for a copy of this vault",
         )
     }
 
@@ -378,9 +397,11 @@ enum Invocation {
         expect_version: VersionToken,
         ttl: Duration,
         timeout: Option<Duration>,
+        recovery_token: Option<RecoveryTokenHash>,
     },
     ClipboardClear {
         copy_id: Option<String>,
+        recovery_token: Option<RecoveryTokenHash>,
         /// `--clearer`: this process *is* the detached clearer and waits for the
         /// recorded deadline before it clears.
         clearer: bool,
@@ -495,9 +516,29 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
             expect_version,
             ttl,
             timeout,
-        } => run_copy(&globals, &path, &field, expect_version, ttl, timeout),
-        Invocation::ClipboardClear { copy_id, clearer } => {
-            run_clipboard_clear(&globals, copy_id.as_deref(), clearer)
+            recovery_token,
+        } => run_copy(
+            &globals,
+            CopyTarget {
+                path: &path,
+                field: &field,
+                version: expect_version,
+                ttl,
+                recovery_token,
+            },
+            timeout,
+        ),
+        Invocation::ClipboardClear {
+            copy_id,
+            recovery_token,
+            clearer,
+        } => {
+            let selector = match (copy_id.as_deref(), recovery_token) {
+                (_, Some(hash)) => ClearSelector::Recovery(hash),
+                (Some(id), None) => ClearSelector::Id(id),
+                (None, None) => ClearSelector::Latest,
+            };
+            run_clipboard_clear(&globals, selector, clearer)
         }
         Invocation::Set {
             path,
@@ -536,20 +577,30 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
 /// select the vault and the output format, so dropping them would silently run
 /// the operation against the default vault.
 fn parse_access(args: &[OsString]) -> Option<Result<(Globals, Invocation), AccessError>> {
-    let words: Vec<&str> = args
-        .iter()
-        .map(|word| word.to_str())
-        .collect::<Option<Vec<_>>>()?;
-    // `words[0]` is the program name.
-    let tail = words.get(1..)?;
-    let index = command_index(tail)?;
-    if *tail.get(index)? != "access" {
+    // `args[0]` is the program name. Recognize the command even if a later
+    // argument is not UTF-8, so malformed recovery tokens never reach another
+    // dispatcher or a diagnostic that prints their bytes.
+    let tail = args.get(1..)?;
+    let words: Vec<&str> = tail.iter().map_while(|word| word.to_str()).collect();
+    let index = command_index(&words)?;
+    if *words.get(index)? != "access" {
         return None;
     }
-    let mut words = Vec::with_capacity(tail.len().saturating_sub(1));
-    words.extend_from_slice(&tail[..index]);
-    words.extend_from_slice(&tail[index + 1..]);
-    Some(parse(&words))
+    if let Some(invalid) = tail.get(words.len()) {
+        return Some(Err(
+            if words.last() == Some(&"--recovery-token")
+                || invalid.as_encoded_bytes().starts_with(b"--recovery-token=")
+            {
+                AccessError::invalid_recovery_token()
+            } else {
+                AccessError::invalid("access arguments must be valid UTF-8")
+            },
+        ));
+    }
+    let mut parsed_words = Vec::with_capacity(words.len().saturating_sub(1));
+    parsed_words.extend_from_slice(&words[..index]);
+    parsed_words.extend_from_slice(&words[index + 1..]);
+    Some(parse(&parsed_words))
 }
 
 /// The index of the command word, skipping the root flags that precede it.
@@ -598,6 +649,7 @@ struct Flags {
     copy: bool,
     clear: bool,
     copy_id: Option<String>,
+    recovery_token: Option<RecoveryTokenHash>,
     clearer: bool,
     secret_type: Option<String>,
     tags: Option<String>,
@@ -691,6 +743,20 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
                 "copy-id" => {
                     flags.note("--copy-id");
                     flags.copy_id = Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "recovery-token" => {
+                    if flags.recovery_token.is_some() {
+                        return Err(AccessError::invalid(
+                            "--recovery-token may only be given once",
+                        ));
+                    }
+                    flags.note("--recovery-token");
+                    let value = take_value(tail, &mut index, inline, name)
+                        .map_err(|_| AccessError::invalid_recovery_token())?;
+                    flags.recovery_token = Some(
+                        RecoveryTokenHash::parse(value)
+                            .ok_or_else(AccessError::invalid_recovery_token)?,
+                    );
                 }
                 "clearer" => {
                     flags.note("--clearer");
@@ -797,7 +863,13 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
             reject_unexpected(positionals.len(), 1, "copy")?;
             flags.only(
                 "copy",
-                &["--field", "--expect-version", "--timeout", "--ttl"],
+                &[
+                    "--field",
+                    "--expect-version",
+                    "--timeout",
+                    "--ttl",
+                    "--recovery-token",
+                ],
             )?;
             Ok((
                 globals,
@@ -807,17 +879,29 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
                     expect_version: required_version(flags.expect_version.as_deref())?,
                     ttl: ttl_value(flags.ttl.as_deref())?,
                     timeout: timeout_value(flags.timeout.as_deref())?,
+                    recovery_token: flags.recovery_token,
                 },
             ))
         }
         "clipboard-clear" => {
             reject_unexpected(positionals.len(), 0, "clipboard-clear")?;
-            flags.only("clipboard-clear", &["--copy-id", "--clearer"])?;
+            flags.only(
+                "clipboard-clear",
+                &["--copy-id", "--clearer", "--recovery-token"],
+            )?;
+            if flags.recovery_token.is_some()
+                && (flags.copy_id.is_some() || flags.given.contains(&"--clearer"))
+            {
+                return Err(AccessError::invalid(
+                    "--recovery-token cannot be combined with --copy-id or --clearer",
+                ));
+            }
             let copy_id = flags.copy_id.as_deref().map(checked_copy_id).transpose()?;
             Ok((
                 globals,
                 Invocation::ClipboardClear {
                     copy_id,
+                    recovery_token: flags.recovery_token,
                     clearer: flags.clearer,
                 },
             ))
@@ -1067,13 +1151,14 @@ fn run_status(globals: &Globals) -> Result<Done, AccessError> {
         rotation: RotationState::None,
         legacy_pending: 0,
     };
-    let document = symvault_core::gate::status::status_document(
+    let mut document = symvault_core::gate::status::status_document(
         gate,
         || value_gate::availability().0,
         "unavailable",
         capabilities(),
         keychain,
     );
+    document.features.push(CLIPBOARD_RECOVERY_FEATURE);
     if globals.json {
         print_json(&document.to_json());
         return Ok(Done::OK);
@@ -1353,6 +1438,7 @@ fn run_totp(
                 field: TOTP_FIELD,
                 version: expect_version,
                 ttl,
+                recovery_token: None,
             },
             &code,
         )?;
@@ -1424,6 +1510,7 @@ struct CopyTarget<'a> {
     /// The token the approval bound; the receipt reports it.
     version: VersionToken,
     ttl: Duration,
+    recovery_token: Option<RecoveryTokenHash>,
 }
 
 /// The value-free receipt of one copy (§6.4, §6.6).
@@ -1446,12 +1533,15 @@ struct CopyReceipt {
 /// on stdout (§6.2, §6.4).
 fn run_copy(
     globals: &Globals,
-    path: &str,
-    field_name: &str,
-    expect_version: VersionToken,
-    ttl: Duration,
+    target: CopyTarget<'_>,
     timeout: Option<Duration>,
 ) -> Result<Done, AccessError> {
+    let CopyTarget {
+        path,
+        field: field_name,
+        version: expect_version,
+        ..
+    } = target;
     let vault = resolve(globals)?;
     require_initialized(&vault)?;
     check_availability(&vault)?;
@@ -1480,12 +1570,7 @@ fn run_copy(
         &call,
         &CopySeams::production(),
         &vault,
-        CopyTarget {
-            path,
-            field: field_name,
-            version: expect_version,
-            ttl,
-        },
+        target,
         &text,
     )?;
     emit_copy_receipt(globals, &receipt)
@@ -1522,8 +1607,9 @@ fn copied_scalar(
 /// 2. the `copy_id` and proof key are generated next, so OS random failure is a refusal
 ///    before any byte reaches the pasteboard — a copy without an id could not be
 ///    re-checked, and reporting that after the write would strand the value;
-/// 3. under the ledger lock, the expired records are swept and a **pending**
-///    record is saved, so a ledger that cannot be written refuses before the
+/// 3. under the ledger lock, a reused recovery token is refused, expired records
+///    are swept and a **pending** record (including the optional token hash) is
+///    saved, so a ledger that cannot be written refuses before the
 ///    write instead of after it;
 /// 4. the single pasteboard write happens through this process only, and it
 ///    stores both markers before the value;
@@ -1567,7 +1653,25 @@ fn copy_to_pasteboard(
 
     let lock = LedgerLock::acquire(vault)
         .map_err(|message| AccessError::new("write_failed", 1, message))?;
-    let mut ledger = seams.ledger.load(vault);
+    let mut ledger = if let Some(hash) = target.recovery_token {
+        let ledger = seams
+            .ledger
+            .load_for_recovery(vault)
+            .map_err(|message| AccessError::new("write_failed", 1, message))?;
+        if ledger.find_recovery(hash).is_some() {
+            return Err(AccessError::reused_recovery_token());
+        }
+        ledger
+    } else {
+        seams.ledger.load(vault)
+    };
+    if ledger.find(&copy_id).is_some() {
+        return Err(AccessError::new(
+            "random_unavailable",
+            1,
+            "generated clipboard copy id is already in use",
+        ));
+    }
     sweep_expired(&mut ledger, seams.pasteboard.as_ref(), now);
 
     // The record exists before the value does: a ledger that cannot be saved is
@@ -1580,6 +1684,7 @@ fn copy_to_pasteboard(
         target.field,
     );
     pending.proof_key = Some(proof_key);
+    pending.recovery_token_hash = target.recovery_token;
     ledger.insert(pending);
     ledger.prune(now);
     if let Err(error) = seams.ledger.save(vault, &ledger) {
@@ -1593,10 +1698,10 @@ fn copy_to_pasteboard(
     let write = match seams.pasteboard.write(text.as_str(), &marker) {
         Ok(write) => write,
         // The platform proved nothing of ours is on the pasteboard, so the
-        // pending record must not outlive the attempt. Its own failure is not a
-        // second secret: the record names a copy that never happened.
+        // tokenless pending record can be removed. Keep a settled record for
+        // a registered token so that another attempt cannot reuse it.
         Err(failure) if !failure.may_have_published => {
-            ledger.remove(&copy_id);
+            settle_failed_copy(&mut ledger, &copy_id, false);
             let _ = seams.ledger.save(vault, &ledger);
             return Err(AccessError::pasteboard(format!(
                 "write the concealed pasteboard: {}",
@@ -1666,7 +1771,7 @@ fn roll_back_copy(
         .expect("pending copy saved under the ledger lock");
     match crate::access_clipboard::guarded_clear_record(seams.pasteboard.as_ref(), record) {
         Ok(result) if result.cleared => {
-            ledger.remove(copy_id);
+            settle_failed_copy(ledger, copy_id, true);
             // A failed cleanup save leaves an addressable record; the next
             // recheck settles it without clearing a different payload.
             let _ = seams.ledger.save(vault, ledger);
@@ -1689,6 +1794,18 @@ fn roll_back_copy(
              cleared ({message}) — the copy record was kept: clear the clipboard by hand or run \
              `symvault access clipboard-clear --copy-id {copy_id}`"
         )),
+    }
+}
+
+/// A failed tokenized write still reserves its registered token while retained.
+fn settle_failed_copy(ledger: &mut CopyLedger, id: &str, cleared: bool) {
+    if ledger
+        .find(id)
+        .is_some_and(|record| record.recovery_token_hash.is_some())
+    {
+        ledger.mark(id, cleared);
+    } else {
+        ledger.remove(id);
     }
 }
 
@@ -1747,6 +1864,13 @@ struct ClearOutcome {
     cleared: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ClearSelector<'a> {
+    Latest,
+    Id(&'a str),
+    Recovery(RecoveryTokenHash),
+}
+
 /// `access clipboard-clear`: the guarded clear of one recorded copy, and the
 /// entry point the detached clearer runs (§6.4).
 ///
@@ -1755,12 +1879,12 @@ struct ClearOutcome {
 /// the session, the Desktop or the application that copied has gone.
 fn run_clipboard_clear(
     globals: &Globals,
-    copy_id: Option<&str>,
+    selector: ClearSelector<'_>,
     clearer: bool,
 ) -> Result<Done, AccessError> {
     let vault = resolve(globals)?;
     require_initialized(&vault)?;
-    let outcome = clear_record(&vault, copy_id, clearer, &CopySeams::production())?;
+    let outcome = clear_record(&vault, selector, clearer, &CopySeams::production())?;
     emit_clear_outcome(globals, &outcome)
 }
 
@@ -1801,7 +1925,7 @@ fn emit_clear_outcome(globals: &Globals, outcome: &ClearOutcome) -> Result<Done,
 /// * two clearers of the same id clear once: the second sees `cleared` set.
 fn clear_record(
     vault: &Path,
-    copy_id: Option<&str>,
+    selector: ClearSelector<'_>,
     clearer: bool,
     seams: &CopySeams,
 ) -> Result<ClearOutcome, AccessError> {
@@ -1809,23 +1933,39 @@ fn clear_record(
     loop {
         let lock = LedgerLock::acquire(vault)
             .map_err(|message| AccessError::new("write_failed", 1, message))?;
-        let mut ledger = seams.ledger.load(vault);
-        let id = match copy_id {
-            Some(id) => id.to_owned(),
-            None => ledger
+        let exact_recovery = matches!(selector, ClearSelector::Recovery(_));
+        let mut ledger = if exact_recovery {
+            seams
+                .ledger
+                .load_for_recovery(vault)
+                .map_err(|message| AccessError::new("write_failed", 1, message))?
+        } else {
+            seams.ledger.load(vault)
+        };
+        let record = match selector {
+            ClearSelector::Latest => ledger
                 .newest()
-                .map(|record| record.copy_id.clone())
                 .ok_or_else(|| AccessError::copy_not_found("latest"))?,
+            ClearSelector::Id(id) => ledger
+                .find(id)
+                .ok_or_else(|| AccessError::copy_not_found(id))?,
+            ClearSelector::Recovery(hash) => ledger.find_recovery(hash).ok_or_else(|| {
+                AccessError::new(
+                    "copy_not_found",
+                    2,
+                    "no copy of this vault matches the recovery token",
+                )
+            })?,
         };
-        let Some(record) = ledger.find(&id).cloned() else {
-            return Err(AccessError::copy_not_found(&id));
-        };
+        let id = record.copy_id.clone();
         if let Some(previous) = record.cleared {
             // A second query reports what the first one recorded. Clearing again
             // would answer `cleared:false` about a pasteboard this vault did
             // clear, because our own clear moved the change count on.
-            ledger.prune(seams.clock.now_unix());
-            save_clear(vault, seams, &ledger)?;
+            if !exact_recovery {
+                ledger.prune(seams.clock.now_unix());
+                save_clear(vault, seams, &ledger)?;
+            }
             return Ok(ClearOutcome {
                 copy_id: id,
                 cleared: previous,
@@ -1845,13 +1985,17 @@ fn clear_record(
             continue;
         }
         let cleared =
-            crate::access_clipboard::guarded_clear_record(seams.pasteboard.as_ref(), &record)
+            crate::access_clipboard::guarded_clear_record(seams.pasteboard.as_ref(), record)
                 .map_err(|message| {
                     AccessError::pasteboard(format!("clear the clipboard: {message}"))
                 })?
                 .cleared;
         ledger.mark(&id, cleared);
-        ledger.prune(seams.clock.now_unix());
+        // Exact recovery only settles the matched copy; do not prune or sweep
+        // unrelated records, including any newer copy in the same vault.
+        if !exact_recovery {
+            ledger.prune(seams.clock.now_unix());
+        }
         save_clear(vault, seams, &ledger)?;
         return Ok(ClearOutcome {
             copy_id: id,
@@ -2522,13 +2666,13 @@ fn write_error(error: io::Error) -> AccessError {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACCESS_COMMANDS, AccessCommand, AccessError, CopySeams, CopyTarget, Done, Globals,
-        Invocation, TOTP_FIELD, USAGE, capabilities, clear_record, command_for, command_index,
-        copy_to_pasteboard, emit_write_receipt, parse_access, validate_commands,
+        ACCESS_COMMANDS, AccessCommand, AccessError, ClearSelector, CopySeams, CopyTarget, Done,
+        Globals, Invocation, TOTP_FIELD, USAGE, capabilities, clear_record, command_for,
+        command_index, copy_to_pasteboard, emit_write_receipt, parse_access, validate_commands,
     };
     use crate::access_clipboard::{
         ClearerSpawner, CopyClock, CopyIdSource, CopyLedger, CopyRecord, CopySleeper, FileLedger,
-        LedgerStore, OsCopyIds,
+        LedgerStore, OsCopyIds, RecoveryTokenHash,
     };
     use crate::value_gate::ValueApproval as _;
     use std::ffi::OsString;
@@ -2551,6 +2695,27 @@ mod tests {
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_token_non_utf8_argv_is_refused_without_fallthrough() {
+        use std::os::unix::ffi::OsStringExt;
+
+        for inline in [false, true] {
+            let mut argv = args(&["symvault", "access", "clipboard-clear"]);
+            let invalid = if inline {
+                b"--recovery-token=\xff".to_vec()
+            } else {
+                argv.push("--recovery-token".into());
+                vec![0xff]
+            };
+            argv.push(OsString::from_vec(invalid));
+            let error = parse_access(&argv)
+                .expect("recognized access argv")
+                .expect_err("invalid token");
+            assert_eq!((error.code, error.exit), ("invalid_value", 2));
+        }
     }
 
     /// A valid argv for one registered verb; a table row without one is a test
@@ -3345,12 +3510,214 @@ mod tests {
             self.inner.load(vault)
         }
 
+        fn load_for_recovery(&self, vault: &Path) -> Result<CopyLedger, String> {
+            self.inner.load_for_recovery(vault)
+        }
+
         fn save(&self, vault: &Path, ledger: &CopyLedger) -> Result<(), String> {
             let call = self.saves.fetch_add(1, Ordering::SeqCst) + 1;
             if self.fail_on.contains(&call) {
                 return Err("injected ledger failure".to_owned());
             }
             self.inner.save(vault, ledger)
+        }
+    }
+
+    const RECOVERY_TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn recovery_target(
+        call: &symvault_core::gate::ApprovedCall,
+        token: &str,
+    ) -> CopyTarget<'static> {
+        CopyTarget {
+            path: "github/login",
+            field: "password",
+            version: call.version_of("github/login").expect("version"),
+            ttl: Duration::from_secs(30),
+            recovery_token: Some(RecoveryTokenHash::parse(token).expect("test token")),
+        }
+    }
+
+    #[test]
+    fn recovery_token_clears_a_published_pending_write_and_retries_guard_io() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (approval, call) = approved_copy(vault, &store, &identity, Arc::clone(&events));
+        let pasteboard = FakePasteboard::new(events);
+        let spawner = FakeSpawner::default();
+        let clock = FakeClock::at(1_000);
+        let sleeper = FakeSleeper::default();
+        let seams = seams_with(
+            &pasteboard,
+            &spawner,
+            &clock,
+            &sleeper,
+            Arc::new(FixedIds),
+            Arc::new(FlakyLedger::failing_on(&[2])),
+        );
+        let target = recovery_target(&call, RECOVERY_TOKEN);
+        let hash = target.recovery_token.expect("hash");
+        let selector = ClearSelector::Recovery(hash);
+        let text = zeroize::Zeroizing::new("copy-canary".to_owned());
+
+        // Publish, then fail the confirming save and rollback. This leaves the
+        // exact durable state of a process interrupted in the publication window.
+        pasteboard.refuse_clears();
+        let refused = copy_to_pasteboard(&approval, &call, &seams, vault, target, &text)
+            .expect_err("no receipt or clearer after the failure");
+        assert_eq!(refused.code, "clipboard_clear_failed");
+        assert!(spawner.0.lock().expect("spawned").is_empty());
+        let ledger_path = vault.join(crate::access_clipboard::LEDGER_FILE);
+        let persisted = std::fs::read_to_string(&ledger_path).expect("pending ledger");
+        assert!(!persisted.contains(RECOVERY_TOKEN));
+        assert!(!persisted.contains(&*text));
+        let ledger = FileLedger.load(vault);
+        let pending = ledger
+            .find_recovery(hash)
+            .expect("token was stored before publication");
+        assert_eq!((pending.change_count, pending.cleared), (None, None));
+
+        let blocked = clear_record(vault, selector, false, &seams).expect_err("guard I/O");
+        assert_eq!((blocked.code, blocked.exit), ("pasteboard_unavailable", 1));
+        assert_eq!(
+            std::fs::read_to_string(ledger_path).expect("ledger"),
+            persisted
+        );
+
+        pasteboard.allow_clears();
+        let cleared = clear_record(vault, selector, false, &seams).expect("pending recovery");
+        assert!(cleared.cleared);
+        assert_eq!(cleared.copy_id, pending.copy_id);
+        assert_eq!(pasteboard.clears(), 1);
+        assert_eq!(pasteboard.owner(), None);
+    }
+
+    #[test]
+    fn recovery_token_never_settles_a_newer_same_vault_copy_or_foreign_text() {
+        let (dir, store, identity) = entry_vault();
+        let vault = dir.path();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (approval, call) = approved_copy(vault, &store, &identity, Arc::clone(&events));
+        let pasteboard = FakePasteboard::new(events);
+        let seams = seams(
+            &pasteboard,
+            &FakeSpawner::default(),
+            &FakeClock::at(1_000),
+            &FakeSleeper::default(),
+        );
+        // Even the same text on a subsequent legitimate copy has a different proof.
+        let text = zeroize::Zeroizing::new("copy-canary".to_owned());
+        let first = recovery_target(&call, RECOVERY_TOKEN);
+        let second = recovery_target(&call, "fedcba9876543210fedcba9876543210");
+        let older =
+            copy_to_pasteboard(&approval, &call, &seams, vault, first, &text).expect("older copy");
+        let newer =
+            copy_to_pasteboard(&approval, &call, &seams, vault, second, &text).expect("newer copy");
+        let owner = pasteboard.owner();
+        let mut before = FileLedger.load(vault);
+        // A crash may leave no recorded count for the older attempt. The
+        // selector must still prove that the newer item's marker is not ours.
+        before.records[0].change_count = None;
+        FileLedger.save(vault, &before).expect("pending older copy");
+        let outcome = clear_record(
+            vault,
+            ClearSelector::Recovery(first.recovery_token.unwrap()),
+            false,
+            &seams,
+        )
+        .expect("older copy matched by token");
+        assert_eq!((outcome.copy_id, outcome.cleared), (older.copy_id, false));
+        assert_eq!(pasteboard.owner(), owner);
+        assert_eq!(
+            before.find(&newer.copy_id),
+            FileLedger.load(vault).find(&newer.copy_id)
+        );
+
+        // Model a plain text item (no concealment or proof markers).
+        pasteboard.foreign_copy();
+        *pasteboard.0.owner.lock().expect("owner") = None;
+        pasteboard
+            .0
+            .writes
+            .lock()
+            .expect("text")
+            .push("foreign".to_owned());
+        let outcome = clear_record(
+            vault,
+            ClearSelector::Recovery(second.recovery_token.unwrap()),
+            false,
+            &seams,
+        )
+        .expect("newer copy matched by token");
+        assert_eq!((outcome.copy_id, outcome.cleared), (newer.copy_id, false));
+        assert_eq!(pasteboard.clears(), 0);
+        assert_eq!(
+            pasteboard.values().last().map(String::as_str),
+            Some("foreign")
+        );
+    }
+
+    #[test]
+    fn recovery_token_handles_both_detached_clearer_outcomes_and_refuses_reuse() {
+        struct FailingSpawner;
+        impl ClearerSpawner for FailingSpawner {
+            fn spawn(&self, _: &Path, _: &str) -> Result<(), String> {
+                Err("injected spawn failure".to_owned())
+            }
+        }
+
+        for starts in [false, true] {
+            let (dir, store, identity) = entry_vault();
+            let vault = dir.path();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let (approval, call) = approved_copy(vault, &store, &identity, Arc::clone(&events));
+            let pasteboard = FakePasteboard::new(events);
+            let sleeper = FakeSleeper::default();
+            let mut seams = seams(
+                &pasteboard,
+                &FakeSpawner::default(),
+                &FakeClock::at(1_000),
+                &sleeper,
+            );
+            if !starts {
+                seams.spawner = Arc::new(FailingSpawner);
+            }
+            let target = recovery_target(&call, RECOVERY_TOKEN);
+            let selector = ClearSelector::Recovery(target.recovery_token.unwrap());
+            let text = zeroize::Zeroizing::new("copy-canary".to_owned());
+            let receipt =
+                copy_to_pasteboard(&approval, &call, &seams, vault, target, &text).expect("copy");
+            assert_eq!(receipt.clearer, starts);
+            let before = FileLedger.load(vault);
+            let reused = copy_to_pasteboard(&approval, &call, &seams, vault, target, &text)
+                .expect_err("registered token");
+            assert_eq!((reused.code, reused.exit), ("recovery_token_reused", 9));
+            assert!(!reused.message.contains(RECOVERY_TOKEN));
+            assert_eq!(FileLedger.load(vault), before);
+            assert_eq!(pasteboard.values().len(), 1);
+            if starts {
+                let detached =
+                    clear_record(vault, ClearSelector::Id(&receipt.copy_id), true, &seams)
+                        .expect("detached clear");
+                assert!(detached.cleared);
+                assert_eq!(
+                    *sleeper.0.lock().expect("TTL sleep"),
+                    [Duration::from_secs(30)]
+                );
+            }
+            // Treat the receipt as lost on the client side; only its token is used.
+            let recovered =
+                clear_record(vault, selector, false, &seams).expect("recovery without receipt");
+            assert_eq!(
+                (recovered.copy_id, recovered.cleared),
+                (receipt.copy_id, true)
+            );
+            assert_eq!(pasteboard.clears(), 1);
+            let reused = copy_to_pasteboard(&approval, &call, &seams, vault, target, &text)
+                .expect_err("settled token");
+            assert_eq!(reused.code, "recovery_token_reused");
+            assert_eq!(pasteboard.values().len(), 1);
         }
     }
 
@@ -3388,6 +3755,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &text,
         )
@@ -3470,6 +3838,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &text,
         )
@@ -3551,6 +3920,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &zeroize::Zeroizing::new("copy-canary".to_owned()),
         )
@@ -3584,14 +3954,21 @@ mod tests {
         ));
         FileLedger.save(vault, &ledger).expect("save");
 
-        let outcome = clear_record(vault, None, false, &borrowed).expect("cleared");
+        let outcome =
+            clear_record(vault, ClearSelector::Latest, false, &borrowed).expect("cleared");
         assert!(outcome.cleared);
         assert_eq!(outcome.copy_id, "0011223344556677");
         assert_eq!(pasteboard.clears(), 1);
 
         // A second query reports the recorded result instead of clearing again
         // (our own clear moved the count, so a second attempt would say false).
-        let again = clear_record(vault, Some("0011223344556677"), false, &borrowed).expect("again");
+        let again = clear_record(
+            vault,
+            ClearSelector::Id("0011223344556677"),
+            false,
+            &borrowed,
+        )
+        .expect("again");
         assert!(again.cleared);
         assert_eq!(pasteboard.clears(), 1);
 
@@ -3609,8 +3986,13 @@ mod tests {
         ));
         FileLedger.save(vault, &ledger).expect("save");
         pasteboard.foreign_copy();
-        let outcome =
-            clear_record(vault, Some("0011223344556688"), false, &borrowed).expect("guarded clear");
+        let outcome = clear_record(
+            vault,
+            ClearSelector::Id("0011223344556688"),
+            false,
+            &borrowed,
+        )
+        .expect("guarded clear");
         assert!(!outcome.cleared);
         assert_eq!(pasteboard.clears(), 1, "nothing was destroyed");
     }
@@ -3626,11 +4008,17 @@ mod tests {
         let sleeper = FakeSleeper::default();
         let borrowed = seams(&pasteboard, &spawner, &clock, &sleeper);
 
-        let error = clear_record(vault, None, false, &borrowed).expect_err("no copy at all");
+        let error = clear_record(vault, ClearSelector::Latest, false, &borrowed)
+            .expect_err("no copy at all");
         assert_eq!(error.code, "copy_not_found");
         assert_eq!(error.exit, 2);
-        let error = clear_record(vault, Some("0011223344556677"), false, &borrowed)
-            .expect_err("unknown id");
+        let error = clear_record(
+            vault,
+            ClearSelector::Id("0011223344556677"),
+            false,
+            &borrowed,
+        )
+        .expect_err("unknown id");
         assert_eq!(error.code, "copy_not_found");
         assert_eq!(pasteboard.clears(), 0);
     }
@@ -3657,7 +4045,7 @@ mod tests {
         ));
         FileLedger.save(vault, &ledger).expect("save");
 
-        let outcome = clear_record(vault, None, true, &borrowed).expect("cleared");
+        let outcome = clear_record(vault, ClearSelector::Latest, true, &borrowed).expect("cleared");
         assert!(outcome.cleared);
         assert_eq!(
             sleeper.0.lock().expect("slept").clone(),
@@ -3680,7 +4068,13 @@ mod tests {
             "password",
         ));
         FileLedger.save(vault, &ledger).expect("save");
-        let _ = clear_record(vault, Some("0011223344556688"), true, &borrowed).expect("cleared");
+        let _ = clear_record(
+            vault,
+            ClearSelector::Id("0011223344556688"),
+            true,
+            &borrowed,
+        )
+        .expect("cleared");
         assert_eq!(
             sleeper.0.lock().expect("slept").len(),
             1,
@@ -3775,6 +4169,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &zeroize::Zeroizing::new("copy-canary".to_owned()),
         )
@@ -3829,6 +4224,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &zeroize::Zeroizing::new("copy-canary".to_owned()),
         )
@@ -3878,6 +4274,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &zeroize::Zeroizing::new("copy-canary".to_owned()),
         )
@@ -3933,6 +4330,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &zeroize::Zeroizing::new("copy-canary".to_owned()),
         )
@@ -3981,6 +4379,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &zeroize::Zeroizing::new("copy-canary".to_owned()),
         )
@@ -4012,7 +4411,8 @@ mod tests {
         // The kept record is actionable: once the pasteboard can be reached
         // again, the ownership id clears it.
         pasteboard.allow_clears();
-        let outcome = clear_record(vault, None, false, &borrowed).expect("ownership clear");
+        let outcome =
+            clear_record(vault, ClearSelector::Latest, false, &borrowed).expect("ownership clear");
         assert!(outcome.cleared);
         assert_eq!(pasteboard.clears(), 1);
         assert_eq!(FileLedger.load(vault).records.len(), 1);
@@ -4043,6 +4443,7 @@ mod tests {
                 field: "password",
                 version: call.version_of("github/login").expect("token"),
                 ttl: Duration::from_secs(30),
+                recovery_token: None,
             },
             &zeroize::Zeroizing::new("copy-canary".to_owned()),
         )
@@ -4083,7 +4484,8 @@ mod tests {
         ));
         FileLedger.save(vault, &ledger).expect("save");
 
-        let outcome = clear_record(vault, None, false, &borrowed).expect("ownership clear");
+        let outcome =
+            clear_record(vault, ClearSelector::Latest, false, &borrowed).expect("ownership clear");
         assert!(outcome.cleared, "the value was recovered and cleared");
         assert_eq!(pasteboard.clears(), 1);
 
@@ -4151,7 +4553,8 @@ mod tests {
         ));
         FileLedger.save(vault, &ledger).expect("save");
 
-        let outcome = clear_record(vault, None, false, &borrowed).expect("ownership clear");
+        let outcome =
+            clear_record(vault, ClearSelector::Latest, false, &borrowed).expect("ownership clear");
         assert!(!outcome.cleared, "another copy owns the pasteboard");
         assert_eq!(pasteboard.clears(), 0, "nothing was destroyed");
         let records = FileLedger.load(vault).records;
@@ -4202,7 +4605,8 @@ mod tests {
                 pasteboard.owner().as_deref(),
                 Some(original_marker.as_str())
             );
-            let outcome = clear_record(vault, None, false, &borrowed).expect("clear response");
+            let outcome = clear_record(vault, ClearSelector::Latest, false, &borrowed)
+                .expect("clear response");
             assert!(
                 !outcome.cleared,
                 "must refuse (replaced text: {replace_text})"
@@ -4345,7 +4749,8 @@ mod tests {
         FileLedger.save(vault, &ledger).expect("save");
 
         std::thread::scope(|scope| {
-            let clearer = scope.spawn(|| clear_record(vault, None, false, &borrowed));
+            let clearer =
+                scope.spawn(|| clear_record(vault, ClearSelector::Latest, false, &borrowed));
             entered
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the clearer entered its transaction");
@@ -4361,6 +4766,7 @@ mod tests {
                         field: "password",
                         version: call.version_of("github/login").expect("token"),
                         ttl: Duration::from_secs(30),
+                        recovery_token: None,
                     },
                     &zeroize::Zeroizing::new("copy-canary".to_owned()),
                 )
@@ -4432,13 +4838,25 @@ mod tests {
         FileLedger.save(vault, &ledger).expect("save");
 
         std::thread::scope(|scope| {
-            let first =
-                scope.spawn(|| clear_record(vault, Some("0011223344556677"), false, &borrowed));
+            let first = scope.spawn(|| {
+                clear_record(
+                    vault,
+                    ClearSelector::Id("0011223344556677"),
+                    false,
+                    &borrowed,
+                )
+            });
             entered
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the first clearer entered the pasteboard call");
-            let second =
-                scope.spawn(|| clear_record(vault, Some("0011223344556677"), false, &borrowed));
+            let second = scope.spawn(|| {
+                clear_record(
+                    vault,
+                    ClearSelector::Id("0011223344556677"),
+                    false,
+                    &borrowed,
+                )
+            });
             std::thread::sleep(Duration::from_millis(150));
             release.send(()).expect("release");
             let first = first.join().expect("first").expect("cleared");
@@ -4488,7 +4906,7 @@ mod tests {
         ledger.records[0].ttl_seconds = 30;
         FileLedger.save(vault, &ledger).expect("save");
 
-        let outcome = clear_record(vault, None, true, &borrowed).expect("cleared");
+        let outcome = clear_record(vault, ClearSelector::Latest, true, &borrowed).expect("cleared");
         assert!(outcome.cleared);
         assert_eq!(
             sleeper.0.lock().expect("slept").clone(),
@@ -4932,7 +5350,9 @@ mod tests {
         ])
         .1
         {
-            Invocation::ClipboardClear { copy_id, clearer } => {
+            Invocation::ClipboardClear {
+                copy_id, clearer, ..
+            } => {
                 assert_eq!(copy_id.as_deref(), Some("0011223344556677"));
                 assert!(!clearer);
             }
@@ -4942,6 +5362,7 @@ mod tests {
             parsed(&["symvault", "access", "clipboard-clear"]).1,
             Invocation::ClipboardClear {
                 copy_id: None,
+                recovery_token: None,
                 clearer: false
             }
         );
