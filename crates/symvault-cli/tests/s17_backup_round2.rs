@@ -337,6 +337,58 @@ fn a_default_backup_round_trips_recipients_and_legacy_entries() {
     assert!(!restored.join(".lock").exists());
 }
 
+/// Review fix-2 N3: a restore into an existing vault waits for the vault write
+/// lock, so no entry writer can publish into a tree that is being replaced and
+/// no member can be swapped between the extraction and the final check.
+#[test]
+fn a_restore_into_an_existing_vault_waits_for_the_vault_lock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let archive = temp.path().join("backup.tar.gz");
+    write_archive(
+        &archive,
+        &[
+            ("identity.age", b"archived-identity"),
+            ("entries/login.age", b"entry-bytes"),
+        ],
+    );
+    let restored = temp.path().join("restored");
+    fs::create_dir_all(restored.join("entries")).expect("entries");
+    fs::write(restored.join("identity.age"), b"existing-identity").expect("identity");
+
+    let lock = symvault_store::VaultWriteLock::acquire(&restored).expect("hold the vault lock");
+    let (done, finished) = mpsc::channel();
+    let target = restored.clone();
+    let handle = std::thread::spawn(move || {
+        let outcome = backup_commands::restore_backup(
+            &target,
+            &archive,
+            backup_commands::RestoreOptions::default(),
+        );
+        let _ = done.send(());
+        outcome
+    });
+    assert!(
+        finished.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the restore finished although the vault lock was held"
+    );
+    drop(lock);
+    let skipped = handle
+        .join()
+        .expect("restore thread")
+        .expect("the restore succeeds once the lock is free");
+    assert!(
+        skipped.is_empty(),
+        "nothing is skipped by default: {skipped:?}"
+    );
+    assert_eq!(
+        fs::read(restored.join("entries/login.age")).expect("restored entry"),
+        b"entry-bytes"
+    );
+}
+
 /// The default member rule itself: the content classes the store enumerates are
 /// admitted, everything else keeps its old verdict.
 #[test]

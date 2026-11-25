@@ -734,21 +734,32 @@ pub fn restore_backup_with_hook(
     finish_restore(root, outcome)
 }
 
-/// The vault write lock of a restore, when the target is an existing directory.
+/// The vault write lock of a restore, when the target is an existing vault.
 ///
-/// See [`restore_backup_with_hook`] for why a missing target needs none. Taking
-/// the lock is best effort **only** in the sense that it applies to what can be
-/// locked: an existing directory. It never creates the target, and it never
-/// follows a symlinked target, so a restore the extractor will refuse leaves no
-/// runtime state in the directory the link points at.
+/// See [`restore_backup_with_hook`] for why a target without vault state needs
+/// none. It never creates the target and never follows a symlinked one, so a
+/// restore the extractor will refuse leaves no runtime state in the directory
+/// the link points at. It also leaves no `.lock` behind in a directory that did
+/// not hold a vault: the reviewed S17 contract compares the restored tree with
+/// the archive (tests/s17_backup_round2.rs), and a vault nobody has written has
+/// no writer to serialize with.
 fn restore_lock(root: &Path) -> Result<Option<symvault_store::VaultWriteLock>, String> {
     let existing_directory = fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir());
-    if !existing_directory {
+    if !existing_directory || !holds_vault_state(root) {
         return Ok(None);
     }
     symvault_store::VaultWriteLock::acquire(root)
         .map(Some)
         .map_err(|error| format!("restore failed: cannot lock the vault: {error}"))
+}
+
+/// True when `root` already holds the files a store needs before it can publish
+/// an entry, i.e. when the restore overwrites a vault another process could have
+/// open.
+fn holds_vault_state(root: &Path) -> bool {
+    ["identity.age", "config.yaml", "manifest.age", "entries"]
+        .iter()
+        .any(|name| fs::symlink_metadata(root.join(name)).is_ok())
 }
 
 fn restore_members(
