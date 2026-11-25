@@ -370,33 +370,26 @@ impl ValueGate {
         let targets = request.manifest.targets().to_vec();
         let digest = request.manifest.digest();
 
-        // (1) Policy. An `off` gate needs no approval, no prompt, no row: the
-        // capability is issued with `ApprovalMethod::None`, which every caller
-        // and every audit row can distinguish from a human decision.
-        if !self.policy.requires_approval() {
-            return Ok(ApprovedCall::new(
-                operation,
-                targets,
-                digest,
-                ApprovalMethod::None,
-                request_id,
-                granted_at,
-            ));
-        }
-
-        // (2) Availability, before any entry read: nothing is decrypted and no
-        // prompt library is touched when this process cannot present a method.
-        let availability = self.approver.availability();
-        if matches!(
-            availability,
-            ApprovalAvailability::Unavailable | ApprovalAvailability::None
-        ) {
-            return Err(GateError::ApprovalUnavailable);
-        }
-        if matches!(availability, ApprovalAvailability::DevicePassword)
-            && !self.policy.allows_device_password()
+        // (1) Policy and (2) availability, before any entry read. An off gate
+        // issues a capability with no probe, prompt or approval audit row.
+        match self
+            .policy
+            .effective_approval_availability(|| self.approver.availability())
         {
-            return Err(GateError::ApprovalUnavailable);
+            ApprovalAvailability::None => {
+                return Ok(ApprovedCall::new(
+                    operation,
+                    targets,
+                    digest,
+                    ApprovalMethod::None,
+                    request_id,
+                    granted_at,
+                ));
+            }
+            ApprovalAvailability::Unavailable => return Err(GateError::ApprovalUnavailable),
+            ApprovalAvailability::TouchId
+            | ApprovalAvailability::DevicePassword
+            | ApprovalAvailability::PassphraseTty => {}
         }
 
         // (3) Compose the prompt from validated parts.
@@ -698,6 +691,121 @@ mod tests {
     fn requester() -> Requester {
         Requester::AgentProfile {
             name: "hermes".into(),
+        }
+    }
+
+    #[test]
+    fn status_approval_matches_the_value_gate_policy() {
+        use crate::gate::json::{
+            CapabilitiesJson, HardeningStatus, KeychainStatusJson, PassphrasePresence,
+            RotationState,
+        };
+        use crate::gate::status::status_document;
+        use ApprovalAvailability as Raw;
+        use ApprovalMethod as Method;
+
+        for (fallback, device_password_allowed) in [
+            (Some(ApprovalFallback::None), false),
+            (Some(ApprovalFallback::PassphraseTty), false),
+            (None, true),
+            (Some(ApprovalFallback::DevicePassword), true),
+        ] {
+            for (platform, raw, native_method) in [
+                (
+                    GatePlatform::MacOs,
+                    Raw::DevicePassword,
+                    Some(Method::DevicePassword),
+                ),
+                (GatePlatform::MacOs, Raw::TouchId, Some(Method::TouchId)),
+                (GatePlatform::MacOs, Raw::Unavailable, None),
+                (
+                    GatePlatform::Linux,
+                    Raw::PassphraseTty,
+                    Some(Method::PassphraseTty),
+                ),
+                (GatePlatform::Linux, Raw::Unavailable, None),
+                (GatePlatform::Other, Raw::Unavailable, None),
+                (GatePlatform::Other, Raw::None, None),
+            ] {
+                for configured in [
+                    Some(ValueApproval::Required),
+                    Some(ValueApproval::Off),
+                    None,
+                ] {
+                    let label = format!("{configured:?}/{fallback:?}/{platform:?}/{raw:?}");
+                    let off = configured == Some(ValueApproval::Off)
+                        || (configured.is_none() && platform == GatePlatform::Linux);
+                    let expected = if off {
+                        Some(Method::None)
+                    } else if raw == Raw::DevicePassword && !device_password_allowed {
+                        None
+                    } else {
+                        native_method
+                    };
+                    let policy = EffectiveGate::resolve(
+                        configured,
+                        fallback,
+                        platform,
+                        SealCheck::Unavailable,
+                    );
+                    let status = status_document(
+                        policy,
+                        || {
+                            assert!(!off, "{label}: no platform probe for an off gate");
+                            raw
+                        },
+                        "unavailable",
+                        CapabilitiesJson::default(),
+                        KeychainStatusJson {
+                            hardening: HardeningStatus::Unavailable,
+                            origin: "unknown".into(),
+                            passphrase_presence: PassphrasePresence::Absent,
+                            presence_slots: 0,
+                            generation: 0,
+                            rotation: RotationState::None,
+                            legacy_pending: 0,
+                        },
+                    );
+                    assert_eq!(
+                        status.approval.as_str(),
+                        expected.map_or("unavailable", Method::as_str),
+                        "{label}"
+                    );
+
+                    let replies = native_method
+                        .into_iter()
+                        .map(ApprovalDecision::Granted)
+                        .collect();
+                    let approver = std::sync::Arc::new(ScriptedApprover::new(raw, replies));
+                    let gate = ValueGate::new(
+                        policy,
+                        approver.clone(),
+                        std::sync::Arc::new(RecordingAudit::default()),
+                        std::sync::Arc::new(MemoryApprovalState::new()),
+                    )
+                    .with_clock(std::sync::Arc::new(FixedClock));
+                    let result = gate.require(
+                        GateRequest::new(
+                            GateOperation::Reveal,
+                            &manifest(),
+                            &requester(),
+                            &mut Vault::new(),
+                        )
+                        .path(ENTRY)
+                        .field("password"),
+                    );
+                    assert_eq!(
+                        result.map(|call| call.method()),
+                        expected.ok_or(GateError::ApprovalUnavailable),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        approver.calls.load(Ordering::SeqCst),
+                        usize::from(expected.is_some() && !off),
+                        "{label}"
+                    );
+                }
+            }
         }
     }
 

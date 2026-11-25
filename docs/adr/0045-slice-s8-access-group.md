@@ -45,7 +45,14 @@ availability from the §6.6 string (`touch_id` and `device_password` count;
 do not), so the contract keeps `approval` a string. Turning it into an object
 would change a documented §6.6 key without adding information, and would break
 every reader that expects the method name. The informational part D1 needs is
-therefore unchanged: the method, `value_gate` and now the capability set.
+therefore the policy-effective method, `value_gate` and the capability set.
+`access status` and the value gate use the same availability decision:
+`value_approval: off` reports `none`; a required gate reports `touch_id` when
+usable, and `device_password` only if it is usable and the fallback policy
+allows it (the macOS default). With only device-owner authentication and
+`approval_fallback: none` or `passphrase_tty`, status reports `unavailable`
+and the value command refuses. Linux's native `passphrase_tty` still does not
+count for Desktop.
 
 ### Divergences from the Go oracle
 

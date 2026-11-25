@@ -23,9 +23,8 @@
 //!
 //! No case reaches a real approval sheet: a `required` gate in a `CI=1` process
 //! has no usable method by construction (`value_gate::availability`). Every
-//! child is spawned with `env_clear()` and therefore carries the guard pair
-//! (`CI=1`, `SYMVAULT_TEST_KEYRING=memory`) explicitly, plus the fixture's own
-//! vault path — never the real vault, never the login keychain.
+//! child carries the guard pair (`CI=1`, `SYMVAULT_TEST_KEYRING=memory`) and
+//! uses the fixture's vault path for vault operations.
 
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
@@ -291,6 +290,53 @@ fn status_is_a_value_free_document_on_both_gate_states() {
         assert_eq!(text.status.code(), Some(0), "{}", stderr_of(&text));
         assert!(stdout_of(&text).contains("value_gate\t"));
         assert_no_value("status text", &text);
+    }
+}
+
+#[test]
+fn status_approval_matches_reveal_under_the_configured_policy() {
+    let vault = test_temp_root::TempRoot::existing("symvault-s8-status-policy-");
+    // A synthetic identity marker lets reveal reach the availability check.
+    // The refusal must come before unlock could try to read this marker.
+    fs::write(vault.join("identity.age"), "not a real identity").expect("identity marker");
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .env("CI", "1")
+            .env("SYMVAULT_TEST_KEYRING", "memory")
+            .arg("--vault")
+            .arg(vault.as_path())
+            .current_dir(vault.as_path())
+            .args(args)
+            .output()
+            .expect("run guarded symvault")
+    };
+    for (policy, approval) in [("required", "unavailable"), ("off", "none")] {
+        fs::write(
+            vault.join("config.yaml"),
+            format!(
+                "vault:\n  format_version: 1\nsecurity:\n  value_approval: {policy}\n  approval_fallback: none\n"
+            ),
+        )
+        .expect("synthetic config");
+        let status = run(&["access", "status", "--json"]);
+        assert_eq!(status.status.code(), Some(0), "{}", stderr_of(&status));
+        assert!(status.stderr.is_empty(), "{}", stderr_of(&status));
+        let document = json_of(&status);
+        assert_eq!(document["value_gate"], policy);
+        assert_eq!(document["approval"], approval);
+        if policy == "required" {
+            let reveal = run(&[
+                "access",
+                "reveal",
+                LOGIN,
+                "--field",
+                "password",
+                "--expect-version",
+                "0000000000000000",
+                "--json",
+            ]);
+            assert_refusal("required CI gate", &reveal, "approval_unavailable", 5);
+        }
     }
 }
 

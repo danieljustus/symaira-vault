@@ -27,8 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because slice S9/S10 has not registered them; when those verbs are registered
   the same derivation reports them without a second list to update.
   `schema_version` stays `1` (the field is additive and a consumer that does not
-  know it ignores it). The text form gains the six `capabilities.<name>` rows and
-  nothing else in the document changes.
+  know it ignores it). The text form gains the six `capabilities.<name>` rows.
+
+### Fixed
+- `symvault access status` now reports the approval method the vault's value
+  gate can use. It reports `none` when approval is off and no longer advertises
+  `device_password` when the configured fallback forbids it.
 
 ### Security
 - The config-secret classifier is now an **allow-list**, and a YAML shape it

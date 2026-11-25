@@ -653,23 +653,15 @@ fn require_initialized(vault: &Path) -> Result<(), AccessError> {
 /// operation that cannot ask must not open the vault first.
 fn check_availability(vault: &Path) -> Result<(), AccessError> {
     let gate = value_gate::effective_gate(vault);
-    if !gate.requires_approval() {
-        return Ok(());
-    }
-    let (availability, _reason) = value_gate::availability();
-    let usable = match availability {
-        ApprovalAvailability::TouchId | ApprovalAvailability::PassphraseTty => true,
-        ApprovalAvailability::DevicePassword => gate.allows_device_password(),
-        ApprovalAvailability::None | ApprovalAvailability::Unavailable => false,
-    };
-    if usable {
-        Ok(())
-    } else {
-        Err(AccessError::from_gate(
+    if gate.effective_approval_availability(|| value_gate::availability().0)
+        == ApprovalAvailability::Unavailable
+    {
+        return Err(AccessError::from_gate(
             vault,
             GateError::ApprovalUnavailable,
-        ))
+        ));
     }
+    Ok(())
 }
 
 fn unlock(vault: &Path) -> Result<symvault_crypto::Identity, AccessError> {
@@ -693,7 +685,6 @@ fn unlock(vault: &Path) -> Result<symvault_crypto::Identity, AccessError> {
 fn run_status(globals: &Globals) -> Result<(), AccessError> {
     let vault = resolve(globals)?;
     let gate = value_gate::effective_gate(&vault);
-    let (availability, _reason) = value_gate::availability();
     // Slice HK3 replaces this block with the state record's values (§4.4.2);
     // until then the only honest report is "no hardening state exists": the
     // block names that, rather than claiming a fresh or a migrated vault.
@@ -708,7 +699,7 @@ fn run_status(globals: &Globals) -> Result<(), AccessError> {
     };
     let document = symvault_core::gate::status::status_document(
         gate,
-        availability,
+        || value_gate::availability().0,
         "unavailable",
         capabilities(),
         keychain,
