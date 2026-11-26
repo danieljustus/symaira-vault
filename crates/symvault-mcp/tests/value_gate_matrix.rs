@@ -2193,12 +2193,20 @@ fn assert_search_discovery_fails(case: &str) {
         assert_eq!(take_entry_read_counts(), (0, 0), "{tool}/{case}");
         assert_eq!(audit.count(AuditStage::Released), 0, "{tool}/{case}");
         assert!(is_error(&response), "{tool}/{case}: {response}");
-        assert_eq!(
-            text_of(&response),
+        let expected = if case == "size-mismatch" {
+            // int8 M6 (commit 1e9b7190): the catalog's size/hash drift is a
+            // concurrent-writer race, not a broken catalog, so never advise an
+            // ineffective `verify --rebuild` for this case. Other discovery
+            // failures keep the repair hint (see assert_search_discovery_fails).
+            format!(
+                "{tool} refused: a concurrent writer changed an entry while discovering the search scope; retry the call (entry_changed)"
+            )
+        } else {
             format!(
                 "{tool} refused: could not discover in-scope entries; to repair the name catalog, run symvault verify --rebuild locally (search_discovery_failed)"
             )
-        );
+        };
+        assert_eq!(text_of(&response), expected);
     }
 }
 
