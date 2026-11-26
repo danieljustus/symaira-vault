@@ -17,6 +17,7 @@ use symvault_crypto::{
     Identity, Recipient, SecretBytes, encrypt_identity_scrypt, fingerprint, generate_identity,
     identity_string, parse_identity, parse_recipient, recipient_string, reencrypt,
 };
+use symvault_sync::git::pairing::{ArtifactKind, PairingRemote, ReceivedArtifact};
 use symvault_sync::{
     CommitOptions, DeviceRegistry, GitRepository, GoTime, JoinResponse, PairingFile,
     RecipientsFile, generate_token, marshal_join_response, marshal_pairing_file,
@@ -322,21 +323,41 @@ pub(crate) fn reencrypt_all_entries(
     identity: &Identity,
     recipients: &[Recipient],
 ) -> Result<(), String> {
+    reencrypt_entry_paths(vault, identity, recipients).map(drop)
+}
+
+fn reencrypt_entry_paths(
+    vault: &Path,
+    identity: &Identity,
+    recipients: &[Recipient],
+) -> Result<Vec<String>, String> {
     let vault = fs::canonicalize(vault).map_err(|e| format!("resolve vault directory: {e}"))?;
     let Some(entries_dir) = validate_reencrypt_entries_root(&vault)? else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let store = symvault_store::Store::open(&vault, identity)
         .map_err(|e| format!("open store for re-encryption: {e}"))?;
 
     store
         .with_write_lock(|store| {
-            let result: Result<(), String> = (|| {
+            let result: Result<Vec<String>, String> = (|| {
                 let manifest = snapshot_file(&vault.join("manifest.age"))?;
                 let files = collect_reencrypt_files(&entries_dir, identity, recipients)?;
                 if files.is_empty() {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
+                let mut paths = files
+                    .iter()
+                    .map(|file| {
+                        file.path
+                            .strip_prefix(&vault)
+                            .ok()
+                            .and_then(Path::to_str)
+                            .map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"))
+                            .ok_or_else(|| "invalid re-encryption path".to_owned())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                paths.push("manifest.age".to_owned());
 
                 let mut journal = ReencryptJournal::new(&vault, &files)?;
                 persist_reencrypt_journal(&vault, &journal)?;
@@ -377,7 +398,8 @@ pub(crate) fn reencrypt_all_entries(
                 let current = load_reencrypt_journal(&vault)?;
                 verify_installed_targets(&current)?;
                 cleanup_reencrypt_artifacts(&vault, &current)?;
-                remove_reencrypt_journal(&vault)
+                remove_reencrypt_journal(&vault)?;
+                Ok(paths)
             })();
             result.map_err(symvault_store::StoreError::Config)
         })
@@ -1078,8 +1100,20 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
         "pair a new device with this vault",
     )?;
 
+    let remote = match PairingRemote::configured(vault, &token) {
+        Ok(remote) => remote,
+        Err(_) => {
+            eprintln!("Warning: Git pairing is unavailable; use the pairing file");
+            None
+        }
+    };
+    let digest = pairing_token_digest(&token);
     let pairing_data = PairingFile {
-        token: token.clone(),
+        token: if remote.is_some() {
+            digest.clone()
+        } else {
+            token.clone()
+        },
         public_key: public_key.clone(),
         created_at: GoTime::now(),
     };
@@ -1088,20 +1122,34 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
     safeio::create_dir_all(&pairing_dir).map_err(|e| format!("create pairing dir: {e}"))?;
     let encoded =
         marshal_pairing_file(&pairing_data).map_err(|e| format!("save pairing file: {e}"))?;
-    safeio::write_atomic(&pairing_dir.join(format!("{token}.json")), &encoded)
+    let filename = if remote.is_some() {
+        format!("{digest}-invite.json")
+    } else {
+        format!("{token}.json")
+    };
+    safeio::write_atomic(&pairing_dir.join(&filename), &encoded)
         .map_err(|e| format!("save pairing file: {e}"))?;
 
     crate::value_gate::record_manifest_release(vault, &approval, &call)?;
+    let mut delivered = false;
+    if let Some(remote) = remote {
+        match remote.publish(ArtifactKind::Invitation, &encoded) {
+            Ok(()) => delivered = true,
+            Err(error) => eprintln!("Warning: {error}; use the pairing file"),
+        }
+    }
 
     if !quiet {
         let fp = fingerprint(&public_key);
-        let pairing_rel = Path::new(".symvault")
-            .join("pairing")
-            .join(format!("{token}.json"));
+        let pairing_rel = Path::new(".symvault").join("pairing").join(filename);
         print!("\n=== Pairing Token ===\n");
         println!("Token: {token}\n");
         println!("This device's public key: {public_key}");
         println!("Key fingerprint:          {fp} (SHA-256)");
+        if delivered {
+            println!("\nGit invitation delivered to origin. On the joining device, run:");
+            println!("  symvault device join <remote-url> {token}");
+        }
         println!(
             "\nShare {} with the joining device and run:",
             pairing_rel.display()
@@ -1136,49 +1184,55 @@ pub(super) fn join(
     pairing_file: Option<PathBuf>,
     quiet: bool,
 ) -> Result<(), String> {
-    let Some(pf_path) = pairing_file else {
+    let (token, remote_url) = if pairing_file.is_some() {
+        if args.len() != 1 {
+            return Err("with --pairing-file, pass only the pairing token: 'device join --pairing-file <path> <token>'".to_owned());
+        }
+        (args[0].trim(), None)
+    } else {
         if args.len() != 2 {
             return Err(format!(
                 "accepts between 1 and 2 arg(s), received {} — either '<remote-url> <token>' or '--pairing-file <path> <token>'",
                 args.len()
             ));
         }
-        let remote_url = args[0].trim();
-        let token = args[1].trim();
-        validate_pairing_token(token).map_err(|e| format!("invalid pairing token: {e}"))?;
-        if vault.to_string_lossy().contains(token) {
-            return Err("the pairing token must not be part of the vault path".into());
-        }
-        check_join_target(vault)?;
-        if let Some(error) = symvault_sync::remote_url::userinfo_refusal(remote_url) {
-            return Err(error.replace(token, "[redacted]"));
-        }
-        if remote_url.contains(token) {
-            return Err("the pairing token must not be part of the remote URL".into());
-        }
-        // The Git allow-list excludes all pairing runtime state, including
-        // legacy invitations. Do not clone or claim delivery through Git.
-        return Err("Git pairing cannot deliver a join response; use --pairing-file".into());
+        (args[1].trim(), Some(args[0].trim()))
     };
-    if args.len() != 1 {
-        return Err("with --pairing-file, pass only the pairing token: 'device join --pairing-file <path> <token>'".to_owned());
-    }
-    let token = args[0].trim();
     validate_pairing_token(token).map_err(|e| format!("invalid pairing token: {e}"))?;
-    // Invitations use token-derived filenames, potentially containing a
-    // different token from argv. Report only the I/O condition.
-    let pf_data = std::fs::read(pf_path).map_err(|error| {
-        let reason = crate::config::go_errno_text(&error).unwrap_or("could not read pairing file");
-        format!("read pairing file: {reason}")
-    })?;
-    let pairing_pf = parse_pairing_file(&pf_data).map_err(|_| "invalid pairing file".to_owned())?;
-    check_pairing_invitation(&pairing_pf, token)?;
     if vault.to_string_lossy().contains(token) {
         return Err("the pairing token must not be part of the vault path".into());
     }
-    check_join_target(vault)?;
+    let remote = if let Some(url) = remote_url {
+        check_join_target(vault)?;
+        Some(PairingRemote::clone_for_join(vault, url, token)?)
+    } else {
+        None
+    };
+    let pf_data = if let Some(remote) = &remote {
+        remote.receive(ArtifactKind::Invitation)?
+            .ok_or("no verified Git pairing invitation; run device pair on the inviting device and use the new token")?.bytes
+    } else if let Some(path) = pairing_file {
+        // The filename can contain a different token than argv; report only the I/O condition.
+        std::fs::read(path).map_err(|error| {
+            let reason =
+                crate::config::go_errno_text(&error).unwrap_or("could not read pairing file");
+            format!("read pairing file: {reason}")
+        })?
+    } else {
+        return Err("no pairing transport selected".into());
+    };
+    let pairing_pf = parse_pairing_file(&pf_data).map_err(|_| "invalid pairing file".to_owned())?;
+    check_pairing_invitation(&pairing_pf, token)?;
+    if let Some(remote) = &remote {
+        if pairing_pf.token != pairing_token_digest(token) {
+            return Err("invalid Git pairing invitation".into());
+        }
+        remote.checkout_for_join()?;
+    } else {
+        check_join_target(vault)?;
+        eprintln!("Pairing without git transport using the supplied pairing file");
+    }
 
-    eprintln!("Pairing without git transport using the supplied pairing file");
     eprintln!(
         "Pairing with device (public key: {})",
         truncate_pubkey(&pairing_pf.public_key)
@@ -1230,27 +1284,28 @@ pub(super) fn join(
         created_at: GoTime::now(),
     };
 
-    let [_, response_filename] = response_filenames(&digest);
-
     let response_encoded =
         marshal_join_response(&joined_data).map_err(|e| format!("save joined file: {e}"))?;
-    let response_path = vault
-        .join(".symvault")
-        .join("pairing")
-        .join(&response_filename);
-    safeio::write_atomic(&response_path, &response_encoded)
-        .map_err(|e| format!("save joined file: {e}"))?;
-
-    println!(
-        "\nResponse artifact written to: {}\n",
-        response_path.display()
-    );
-
-    if let Ok(repo) = GitRepository::open(vault) {
-        let _ = repo.commit(CommitOptions {
-            message: "Device join".to_owned(),
-            ..Default::default()
-        });
+    if let Some(remote) = &remote {
+        remote.publish(ArtifactKind::Response, &response_encoded)?;
+    } else {
+        let [_, response_filename] = response_filenames(&digest);
+        let response_path = vault
+            .join(".symvault")
+            .join("pairing")
+            .join(response_filename);
+        safeio::write_atomic(&response_path, &response_encoded)
+            .map_err(|e| format!("save joined file: {e}"))?;
+        println!(
+            "\nResponse artifact written to: {}\n",
+            response_path.display()
+        );
+        if let Ok(repo) = GitRepository::open(vault) {
+            let _ = repo.commit(CommitOptions {
+                message: "Device join".to_owned(),
+                ..Default::default()
+            });
+        }
     }
 
     eprintln!("=== Join Successful ===");
@@ -1261,6 +1316,13 @@ pub(super) fn join(
         println!("Your public key: {my_pubkey}");
         println!("Key fingerprint: {fp} (SHA-256)\n");
         println!("IMPORTANT: Entries cannot be decrypted yet.");
+        if remote.is_some() {
+            println!("The encrypted response was delivered to origin; no file transfer is needed.");
+        } else {
+            println!(
+                "Deliver the response file to the existing device's .symvault/pairing/ directory."
+            );
+        }
         println!("On the existing device, accept using the original pairing token:");
         println!("  symvault device accept <pairing-token>\n");
     }
@@ -1278,6 +1340,88 @@ fn check_join_target(vault: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct GitResponse<'a> {
+    remote: PairingRemote<'a>,
+    invitation: ReceivedArtifact,
+    response: ReceivedArtifact,
+    local_invitation: PathBuf,
+}
+
+fn git_response<'a>(
+    vault: &'a Path,
+    identity: &Identity,
+    token: &'a str,
+    digest: &str,
+) -> Result<Option<GitResponse<'a>>, String> {
+    let local_invitation = vault
+        .join(".symvault/pairing")
+        .join(format!("{digest}-invite.json"));
+    let Some(local) = safeio::read_bounded(&local_invitation, 64 * 1024)
+        .map_err(|_| "could not read this device's Git pairing invitation")?
+    else {
+        return Ok(None);
+    };
+    let local = parse_pairing_file(&local).map_err(|_| "invalid local Git pairing invitation")?;
+    if local.token != digest || local.public_key != recipient_string(identity) {
+        return Err("no Git pairing invitation was issued by this device".into());
+    }
+    let Some(remote) = PairingRemote::configured(vault, token)? else {
+        return Ok(None);
+    };
+    let Some(invitation) = remote.receive(ArtifactKind::Invitation)? else {
+        return Ok(None);
+    };
+    let remote_invite =
+        parse_pairing_file(&invitation.bytes).map_err(|_| "invalid Git pairing invitation")?;
+    if remote_invite != local {
+        return Err("Git pairing invitation does not match the one issued by this device".into());
+    }
+    let Some(response) = remote.receive(ArtifactKind::Response)? else {
+        return Ok(None);
+    };
+    remote.require_clean_index()?;
+    Ok(Some(GitResponse {
+        remote,
+        invitation,
+        response,
+        local_invitation,
+    }))
+}
+
+fn sync_accepted_git_entries(
+    vault: &Path,
+    paths: Vec<String>,
+    token: &str,
+    remote: &PairingRemote<'_>,
+) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    if paths.iter().any(|path| path.contains(token)) || remote.require_clean_index().is_err() {
+        return false;
+    }
+    let Ok(repo) = GitRepository::open(vault) else {
+        return false;
+    };
+    if repo
+        .commit(CommitOptions {
+            message: "Accept device join".to_owned(),
+            affected_paths: paths,
+            ..Default::default()
+        })
+        .is_err()
+    {
+        return false;
+    }
+    // Preserve the existing user's automatic push choice.
+    Config::load(vault.join("config.yaml"))
+        .ok()
+        .and_then(|config| config.git)
+        .is_some_and(|git| git.auto_push)
+        && repo.push("origin").success
+}
+
+#[allow(clippy::too_many_lines)] // One grant through approval, local commit and delivery guidance.
 pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), String> {
     validate_pairing_token(token).map_err(|e| format!("invalid pairing token: {e}"))?;
     let identity = unlock_vault(vault)?;
@@ -1307,14 +1451,23 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
         }
     }
 
-    let jf_data = jf_data.ok_or_else(|| {
+    let git = if jf_data.is_none() {
+        git_response(vault, &identity, token, &digest)?
+    } else {
+        None
+    };
+    let jf_data = jf_data.as_deref().or_else(|| git.as_ref().map(|git| git.response.bytes.as_slice())).ok_or_else(|| {
         "no join request found for the supplied token; deliver the joining device's response artifact"
             .to_owned()
     })?;
-    let jf = parse_join_response(&jf_data).map_err(|_| "invalid join response".to_owned())?;
+    let mut jf = parse_join_response(jf_data).map_err(|_| "invalid join response".to_owned())?;
     if jf.token != expected {
         return Err("join response token does not match the pairing request".to_owned());
     }
+    if jf.public_key.contains(token) || parse_recipient(&jf.public_key).is_err() {
+        return Err("invalid join response public key".into());
+    }
+    jf.name = jf.name.replace(token, "[redacted]");
 
     let fp = fingerprint(&jf.public_key);
     if !quiet {
@@ -1347,20 +1500,38 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
         all_recipients.len()
     );
 
-    reencrypt_all_entries(vault, &identity, &all_recipients)?;
+    let paths = reencrypt_entry_paths(vault, &identity, &all_recipients)?;
 
     crate::value_gate::record_manifest_release(vault, &approval, &call)?;
 
-    let _ = std::fs::remove_file(vault.join(".symvault").join("pairing").join(&found_name));
-
-    auto_commit_and_push(vault, &format!("Accept device join: {}", jf.name));
+    if let Some(git) = &git {
+        if !sync_accepted_git_entries(vault, paths, token, &git.remote) {
+            eprintln!(
+                "Warning: pairing was accepted locally; sync the re-encrypted entries from this device before the joining device pulls"
+            );
+        }
+        if std::fs::remove_file(&git.local_invitation).is_err()
+            || git.remote.retire(&git.invitation, &git.response).is_err()
+        {
+            eprintln!("Warning: could not fully retire the Git pairing invitation and response");
+        }
+    } else {
+        let _ = std::fs::remove_file(vault.join(".symvault").join("pairing").join(&found_name));
+        auto_commit_and_push(vault, &format!("Accept device join: {}", jf.name));
+    }
 
     if !quiet {
         print!("\n=== Pairing Complete ===\n");
         println!("Device {:?} can now access all vault entries.\n", jf.name);
-        println!(
-            "On the joining device, run 'symvault git pull' to fetch the re-encrypted entries."
-        );
+        if git.is_some() {
+            println!(
+                "After the re-encrypted entries reach origin, run 'symvault git pull' on the joining device."
+            );
+        } else {
+            println!(
+                "Transfer the re-encrypted entries to the joining vault without replacing its identity.age or config.yaml."
+            );
+        }
     }
 
     Ok(())

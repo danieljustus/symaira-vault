@@ -82,6 +82,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry between a compare-and-set's check and its publication.
 
 ### Fixed
+- Approved MCP value search works on pseudonymized vaults and rejects entries
+  changed while approval is pending. The shared store distinguishes logical
+  paths from the ciphertext locations used by CLI bulk releases.
+- Restored Git device pairing with encrypted invitation and response commits
+  on dedicated refs, separate from the vault branch. Join reports success only
+  after it verifies the pushed response on origin. Manual file pairing remains
+  available.
 - `symvault access status` now reports the approval method the vault's value
   gate can use. It reports `none` when approval is off and no longer advertises
   `device_password` when the configured fallback forbids it.

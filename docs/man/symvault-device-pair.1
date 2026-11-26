@@ -13,13 +13,13 @@ symvault-device-pair - Generate a pairing token for a new device
 Generate a pairing token that another device can use to join this vault.
 
 .PP
-This saves the pairing token and this device's public key to the vault,
-commits and pushes the token file. The joining device reads this file
-to obtain this device's public key for encryption.
+With a usable Git origin, this publishes a verified encrypted invitation in a
+dedicated Git ref, not on the vault branch. A local invitation file is available
+as a manual alternative. Share the token only with the intended joining device.
 
 .PP
 IMPORTANT: After the joining device submits its public key (via 'symvault device join'),
-you must run 'symvault device accept \&' to re-encrypt all entries
+you must run 'symvault device accept <token>' to re-encrypt all entries
 for the new device.
 
 

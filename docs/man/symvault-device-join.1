@@ -6,16 +6,20 @@ symvault-device-join - Join an existing vault as a new device
 
 
 .SH SYNOPSIS
-\fBsymvault device join   [flags]\fP
+\fBsymvault device join <remote-url> <token> [flags]\fP
+.br
+\fBsymvault device join --pairing-file <path> <token> [flags]\fP
 
 
 .SH DESCRIPTION
-Join an existing vault using the invitation file and token produced by
-\fBsymvault device pair\fP. The Git remote form is refused before cloning:
-Git does not transfer pairing invitations or responses.
+Join an existing vault using the token produced by \fBsymvault device pair\fP.
+Git join clones the vault and reads an encrypted invitation. It reports success
+only after the encrypted response commit is pushed and read back from origin.
+If response delivery cannot be verified, keep the local vault and check origin
+before retrying with a new invitation.
 
 .PP
-Transfer the invitation securely to the joining device. The join command
+For file transport, transfer the invitation securely to the joining device. Join
 creates a new device identity and prints the path to its response artifact.
 Copy that artifact to \fB.symvault/pairing/\fP in the accepting vault, then
 run \fBsymvault device accept <token>\fP on the existing device to re-encrypt
@@ -71,6 +75,7 @@ recognizes response filenames that use a digest instead of the token.
 
 .SH EXAMPLE
 .EX
+  symvault device join git@example.org:vault.git <token>
   symvault device join --pairing-file ./invitation.json <token>
 .EE
 

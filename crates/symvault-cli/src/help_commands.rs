@@ -1,4 +1,5 @@
 use crate::cli_artifacts as artifact;
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 pub fn flag_help_topic(args: &[std::ffi::OsString]) -> Option<&'static str> {
@@ -13,7 +14,7 @@ pub fn write_nested<W: Write>(topic: &str, output: &mut W) -> io::Result<()> {
     };
     let help =
         artifact::help_page(&path).ok_or_else(|| io::Error::other("unknown frozen help topic"))?;
-    output.write_all(artifact::render(&help).as_bytes())
+    output.write_all(device_pairing_help(&path, artifact::render(&help)).as_bytes())
 }
 
 pub fn write<W: Write>(_root: clap::Command, path: &[String], output: &mut W) -> io::Result<()> {
@@ -36,7 +37,32 @@ pub fn write<W: Write>(_root: clap::Command, path: &[String], output: &mut W) ->
     }
     let page = artifact::help_page(&selected.path)
         .ok_or_else(|| io::Error::other("missing frozen help page"))?;
-    output.write_all(artifact::render(&page).as_bytes())
+    output.write_all(device_pairing_help(&selected.path, artifact::render(&page)).as_bytes())
+}
+
+/// ADR 0056: the captured Go pages predate verified encrypted Git delivery.
+/// Replace the affected command prose; keep frozen flag and global usage data.
+fn device_pairing_help<'a>(path: &str, frozen: Cow<'a, str>) -> Cow<'a, str> {
+    let prose = match path {
+        "symvault device pair" => {
+            "Generate a pairing token for an existing vault.\n\nWith a usable origin, publish an encrypted invitation in a dedicated Git ref.\nThe pairing file remains available for manual transfer. Only give the token\nto the intended device. After it joins, run 'symvault device accept <token>'.\n\nUsage:\n  symvault device pair [flags]\n\n"
+        }
+        "symvault device join" => {
+            "Join an existing vault and generate a local device identity.\n\nGit transport requires a verified encrypted invitation from 'device pair'.\nJoin succeeds only after the encrypted response commit is pushed and read back\nfrom origin. If delivery cannot be verified, keep the local vault and check\norigin before retrying with a new invitation.\n\nFor file transport, copy the printed response artifact to .symvault/pairing/\non the existing device. With either transport, run 'device accept <token>'\non the existing device to re-encrypt the entries.\n\nUsage:\n  symvault device join <remote-url> <token> [flags]\n  symvault device join --pairing-file <path> <token> [flags]\n\n"
+        }
+        "symvault device accept" => {
+            "Accept a device join request and re-encrypt the vault entries.\n\nFor Git pairing, the issuing device reads the encrypted response from origin.\nOnce the updated entries reach origin, pull them on the joining device. For\nfile pairing, deliver the response to .symvault/pairing/ before accepting;\nthen transfer the re-encrypted entries without overwriting the new identity.\n\nUsage:\n  symvault device accept <token> [flags]\n\n"
+        }
+        _ => return frozen,
+    };
+    let Some((_, flags)) = frozen.split_once("\nFlags:\n") else {
+        return frozen;
+    };
+    let flags = flags.replace(
+        "path to the <token>.json invitation artifact",
+        "path to the invitation artifact",
+    );
+    format!("{prose}Flags:\n{flags}").into()
 }
 
 fn write_unknown_topic<W: Write>(path: &[String], output: &mut W) -> io::Result<()> {

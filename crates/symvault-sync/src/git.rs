@@ -1,5 +1,7 @@
 use crate::gitpolicy::{self, DenyClass};
 use crate::offline::{NETWORK_MESSAGE, PushError, is_offline_error};
+
+pub mod pairing;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1677,6 +1679,16 @@ fn run_process_with_timeout(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<Output, GitError> {
+    run_process_with_timeout_and_input(program, args, cwd, timeout, None)
+}
+
+fn run_process_with_timeout_and_input(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    pairing_input: Option<Stdio>,
+) -> Result<Output, GitError> {
     let (stdout_path, stdout_file) = temporary_output_file("stdout")?;
     let (stderr_path, stderr_file) = match temporary_output_file("stderr") {
         Ok(value) => value,
@@ -1688,6 +1700,26 @@ fn run_process_with_timeout(
 
     let mut command = Command::new(program);
     pin_stable_locale(&mut command);
+    if let Some(input) = pairing_input {
+        // Pairing uses an explicitly selected repository, operator-independent
+        // commit metadata and isolated stdin for Git's fixed object plumbing.
+        command.stdin(input);
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "EMAIL",
+        ] {
+            command.env_remove(name);
+        }
+    }
     command
         .args(args)
         .env_remove("SYMVAULT_PASSPHRASE")

@@ -72,6 +72,9 @@ impl TestVault {
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_symvault"))
             .env("CI", "1")
+            .env("SYMVAULT_TEST_KEYRING", "memory")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("SYMVAULT_ALLOW_ENV_PASSPHRASE", "1")
             .env("SYMVAULT_PASSPHRASE", &self.passphrase)
             .env("HOME", &self.path)
@@ -220,6 +223,9 @@ fn device_join_and_accept_file_transport_end_to_end() {
         "accept stderr: {}",
         String::from_utf8_lossy(&accept_output.stderr)
     );
+    let guidance = String::from_utf8_lossy(&accept_output.stdout);
+    assert!(guidance.contains("Transfer the re-encrypted entries"));
+    assert!(!guidance.contains("git pull"));
 
     // Verify response artifact was removed on accept
     assert!(!primary_resp_file.exists());
@@ -229,7 +235,13 @@ fn device_join_and_accept_file_transport_end_to_end() {
     assert!(recipients_content.contains(&join_resp.public_key));
 
     // 5. Verify the entry was re-encrypted and joining device can decrypt it
-    let reencrypted_entry = fs::read(primary.path.join("entries/mysecret.age")).unwrap();
+    let joined_entry = join_dir.join("entries/mysecret.age");
+    fs::copy(primary.path.join("entries/mysecret.age"), &joined_entry).unwrap();
+    assert_eq!(
+        fs::read(join_dir.join("identity.age")).unwrap(),
+        join_id_bytes
+    );
+    let reencrypted_entry = fs::read(joined_entry).unwrap();
     let decrypted_by_joining = decrypt(&reencrypted_entry, &join_identity).unwrap();
     assert_eq!(decrypted_by_joining, b"sensitive-data-payload");
 
@@ -238,6 +250,231 @@ fn device_join_and_accept_file_transport_end_to_end() {
     assert_eq!(decrypted_by_primary, b"sensitive-data-payload");
 
     let _ = fs::remove_dir_all(&join_dir);
+}
+
+fn git(path: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "fixture git failed: {args:?}");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn join_git(primary: &TestVault, join_dir: &std::path::Path, remote: &str, token: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_symvault"))
+        .env("CI", "1")
+        .env("SYMVAULT_TEST_KEYRING", "memory")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("SYMVAULT_PASSPHRASE")
+        .stdin(test_input(primary, b"joining-device-passphrase-123\n"))
+        .env("HOME", &primary.path)
+        .env("USERPROFILE", &primary.path)
+        .arg("--vault")
+        .arg(join_dir)
+        .args(["device", "join", remote, token, "--name", token])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn git_join_delivers_an_encrypted_response_and_acceptor_can_use_it() {
+    git_pairing_roundtrip(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_join_refuses_rejected_push_or_missing_ref_after_successful_push() {
+    git_pairing_roundtrip(Some("pre-receive"));
+    git_pairing_roundtrip(Some("post-receive"));
+}
+
+#[allow(clippy::too_many_lines)]
+fn git_pairing_roundtrip(hook: Option<&str>) {
+    use sha2::{Digest, Sha256};
+
+    let primary = TestVault::new("git-primary");
+    let isolated = tempfile::tempdir().unwrap();
+    let remote = isolated.path().join("remote.git");
+    let url = remote.to_str().unwrap();
+    let join_dir = isolated.path().join("joining");
+    git(
+        isolated.path(),
+        &["init", "--bare", "-q", "-b", "main", url],
+    );
+    git(&primary.path, &["init", "-q", "-b", "main"]);
+    primary.write_secret_entry("git-payload", b"git-pairing-fixture");
+    git(&primary.path, &["add", "entries"]);
+    git(
+        &primary.path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Fixture",
+        ],
+    );
+    git(&primary.path, &["remote", "add", "origin", url]);
+    git(&primary.path, &["push", "-qu", "origin", "main"]);
+    let config_file = primary.path.join("config.yaml");
+    let mut config = symvault_core::config::Config::load(&config_file).unwrap();
+    config.git = Some(symvault_core::config::GitConfig::default());
+    fs::write(&config_file, config.to_yaml_bytes().unwrap()).unwrap();
+    let base = git(&remote, &["rev-parse", "refs/heads/main"]);
+
+    let issued = primary.run(&["device", "pair"]);
+    assert!(issued.status.success(), "could not issue Git invitation");
+    let issuance = String::from_utf8(issued.stdout).unwrap();
+    let token = issuance
+        .lines()
+        .find_map(|line| line.strip_prefix("Token: "))
+        .unwrap();
+    let digest = hex::encode(Sha256::digest(token));
+    let invitation_ref = format!("refs/heads/symvault-pairing/{digest}/invite");
+    let response_ref = format!("refs/heads/symvault-pairing/{digest}/response");
+    assert!(
+        !git(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", &invitation_ref]
+        )
+        .is_empty()
+    );
+
+    #[cfg(unix)]
+    if let Some(hook) = hook {
+        use std::os::unix::fs::PermissionsExt;
+        let path = remote.join("hooks").join(hook);
+        let script = if hook == "pre-receive" {
+            "#!/bin/sh\nexit 1\n".to_owned()
+        } else {
+            format!("#!/bin/sh\ngit update-ref -d {response_ref}\n")
+        };
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let joined = join_git(&primary, &join_dir, url, token);
+    for output in [&joined.stdout, &joined.stderr] {
+        assert!(!String::from_utf8_lossy(output).contains(token));
+    }
+    let diagnostic = String::from_utf8_lossy(&joined.stderr);
+    assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), base);
+    if hook.is_some() {
+        assert!(!joined.status.success());
+        assert!(
+            diagnostic.contains("could not verify Git pairing response delivery"),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("Join Successful"));
+        assert!(joined.stdout.is_empty());
+        assert!(
+            git(
+                &remote,
+                &["for-each-ref", "--format=%(refname)", &response_ref]
+            )
+            .is_empty()
+        );
+        return;
+    }
+    assert!(joined.status.success(), "{diagnostic}");
+    assert!(diagnostic.contains("Join Successful"));
+    for reference in [&invitation_ref, &response_ref] {
+        let log = git(&remote, &["rev-list", "--count", reference]);
+        assert_eq!(
+            log.trim(),
+            "1",
+            "pairing commits must not inherit the vault tree"
+        );
+        assert!(!git(&remote, &["cat-file", "commit", reference]).contains(token));
+        assert_eq!(
+            git(&remote, &["ls-tree", "--name-only", reference]).trim(),
+            "artifact.age"
+        );
+        let encrypted = git(&remote, &["show", &format!("{reference}:artifact.age")]);
+        assert!(encrypted.starts_with("age-encryption.org/v1\n"));
+        assert!(!encrypted.contains(token));
+    }
+    let accepted = primary.run(&["device", "accept", token]);
+    assert!(
+        accepted.status.success(),
+        "could not accept Git response: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&accepted.stderr).contains(token));
+    assert!(!String::from_utf8_lossy(&accepted.stdout).contains(token));
+    assert!(
+        git(
+            &remote,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/heads/symvault-pairing/"
+            ]
+        )
+        .is_empty()
+    );
+
+    let pulled = Command::new(env!("CARGO_BIN_EXE_symvault"))
+        .env("CI", "1")
+        .env("SYMVAULT_TEST_KEYRING", "memory")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", &join_dir)
+        .env("USERPROFILE", &join_dir)
+        .arg("--vault")
+        .arg(&join_dir)
+        .args(["git", "pull"])
+        .output()
+        .unwrap();
+    let diagnostics = String::from_utf8_lossy(&pulled.stderr);
+    assert!(
+        pulled.status.success(),
+        "could not pull accepted entries: {diagnostics}"
+    );
+    assert!(!diagnostics.contains(token));
+    assert!(!String::from_utf8_lossy(&pulled.stdout).contains(token));
+    let join_identity = decrypt_identity(
+        &fs::read(join_dir.join("identity.age")).unwrap(),
+        &SecretBytes::new(b"joining-device-passphrase-123"),
+    )
+    .unwrap();
+    assert_eq!(
+        decrypt(
+            &fs::read(join_dir.join("entries/git-payload.age")).unwrap(),
+            &join_identity
+        )
+        .unwrap(),
+        b"git-pairing-fixture"
+    );
+}
+
+#[test]
+fn git_join_unreachable_remote_never_reports_success() {
+    let primary = TestVault::new("missing-git-remote");
+    let isolated = tempfile::tempdir().unwrap();
+    let missing = isolated.path().join("missing.git");
+    let token = "ABCDEFGHIJKLMNOPQRSTUV0123456789";
+    let output = join_git(
+        &primary,
+        &isolated.path().join("join"),
+        missing.to_str().unwrap(),
+        token,
+    );
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(diagnostic.contains("clone vault:"), "{diagnostic}");
+    assert!(!diagnostic.contains("Join Successful"));
+    assert!(!diagnostic.contains(token));
+    assert!(output.stdout.is_empty());
 }
 
 #[test]

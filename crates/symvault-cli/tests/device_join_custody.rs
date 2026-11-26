@@ -148,7 +148,7 @@ fn unreadable_token_named_invitation_does_not_disclose_either_token() {
 }
 
 #[test]
-fn git_join_refuses_before_cloning_even_with_a_legacy_tracked_invitation() {
+fn git_join_never_checks_out_a_legacy_tracked_invitation() {
     let fixture = tempfile::tempdir().unwrap();
     let remote = fixture.path().join("remote");
     required_git_vault(&remote);
@@ -184,9 +184,11 @@ fn git_join_refuses_before_cloning_even_with_a_legacy_tracked_invitation() {
     assert_no_token(&result.stderr);
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("Git pairing cannot deliver a join response; use --pairing-file"));
+    assert!(stderr.contains("no verified Git pairing invitation"));
     assert!(!stderr.contains("Join Successful"));
-    assert!(!vault.exists());
+    assert!(vault.join(".git").is_dir());
+    assert!(!vault.join(".symvault").exists());
+    assert!(!vault.join("identity.age").exists());
     assert_eq!(git(&remote, &["rev-parse", "HEAD"]), head);
     assert_eq!(files(&remote), before);
 }
