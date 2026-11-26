@@ -10,25 +10,17 @@ symvault-device-join - Join an existing vault as a new device
 
 
 .SH DESCRIPTION
-Join an existing vault from a remote git repository.
+Join an existing vault using the invitation file and token produced by
+\fBsymvault device pair\fP. The Git remote form is refused before cloning:
+Git does not transfer pairing invitations or responses.
 
 .PP
-Clones the vault repository, reads the pairing token file to obtain
-the existing device's public key, generates a new identity for this device,
-and submits this device's public key back to the vault.
-
-.PP
-After completion, the existing device must run 'symvault device accept \&'
-to re-encrypt all entries for this new device.
-
-.PP
-To join without a git remote, pass the invitation artifact directly with
---pairing-file. The file is the \&.json written by 'symvault device pair'
-on the existing device; it can travel over any channel (synced folder, AirDrop,
-manual copy). The response artifact is then left in the local vault directory
-as -response.json for delivery back to the existing device by any
-means; 'symvault device accept' accepts both -joined.json (git flow)
-and -response.json (file flow).
+Transfer the invitation securely to the joining device. The join command
+creates a new device identity and prints the path to its response artifact.
+Copy that artifact to \fB.symvault/pairing/\fP in the accepting vault, then
+run \fBsymvault device accept <token>\fP on the existing device to re-encrypt
+the entries for the new device. Update the accepting device first so it
+recognizes response filenames that use a digest instead of the token.
 
 
 .SH OPTIONS
@@ -41,7 +33,7 @@ and -response.json (file flow).
 
 .PP
 \fB--pairing-file\fP=""
-	Join without a git remote: path to the \&.json invitation artifact produced by 'device pair'
+	Path to the invitation artifact produced by 'device pair'
 
 
 .SH OPTIONS INHERITED FROM PARENT COMMANDS
@@ -79,8 +71,7 @@ and -response.json (file flow).
 
 .SH EXAMPLE
 .EX
-  symvault device join ssh://user@host/path/to/vault.git 123456
-  symvault device join --pairing-file ~/Downloads/ABCD1234.json
+  symvault device join --pairing-file ./invitation.json <token>
 .EE
 
 

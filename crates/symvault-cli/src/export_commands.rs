@@ -265,8 +265,12 @@ fn sensitive_output_options() -> OpenOptions {
 }
 
 fn open_error(path: &Path, error: &io::Error) -> String {
-    let reason = crate::config::go_errno_text(error)
-        .map_or_else(|| symvault_sync::archive::go_reason(error), str::to_owned);
+    let reason = match error.kind() {
+        // tempfile's path context wraps these OS errors and strips raw_os_error.
+        io::ErrorKind::NotFound => "no such file or directory".into(),
+        io::ErrorKind::PermissionDenied => "permission denied".into(),
+        _ => symvault_sync::archive::go_reason(error),
+    };
     format!("create output file: open {}: {reason}", path.display())
 }
 
