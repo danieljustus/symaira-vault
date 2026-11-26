@@ -35,8 +35,14 @@ let package = Package(
             path: "Sources/SymvaultFFI",
             // The wrapper is written for Swift 5 mode (package tools 5.9).
             swiftSettings: [.swiftLanguageMode(.v5)],
-            // libiconv: the Rust standard library needs it.
-            linkerSettings: [.linkedLibrary("iconv")]
+            linkerSettings: [
+                .linkedLibrary("iconv"),
+                .linkedFramework("Security"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("Foundation"),
+                .linkedFramework("LocalAuthentication"),
+                .linkedFramework("UIKit", .when(platforms: [.iOS])),
+            ]
         ),
         .target(
             name: "SymvaultKit",
@@ -76,6 +82,8 @@ let package = Package(
                 "SymvaultApp.swift",
                 "UnlockView.swift",
                 "VaultStore.swift",
+                "VaultIdentitySettingsView.swift",
+                "SyncedGateDisplay.swift",
             ]
         ),
         .testTarget(

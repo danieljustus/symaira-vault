@@ -10,8 +10,8 @@ struct EntryListView: View {
         NavigationStack {
             content
                 .navigationTitle(L("Vault"))
-                .navigationDestination(for: MobileVaultEntry.self) { entry in
-                    EntryDetailView(entry: entry)
+                .navigationDestination(for: String.self) { path in
+                    EntryDetailView(path: path)
                 }
                 .searchable(text: $searchText, prompt: L("Search entries"))
                 .refreshable { await store.loadEntries() }
@@ -43,17 +43,21 @@ struct EntryListView: View {
             .padding(SymairaSpacing.xLarge)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List(filtered) { entry in
-                NavigationLink(value: entry) {
-                    VStack(alignment: .leading, spacing: SymairaSpacing.xSmall) {
-                        Text(verbatim: entry.path).symairaText(.bodyEmphasized)
-                        if let user = entry.fields["username"] {
-                            Text(verbatim: user).symairaText(.secondary)
-                        }
-                    }
-                    .padding(.vertical, SymairaSpacing.xSmall)
+            List {
+                if let error = store.error {
+                    SymairaNotice(message: error, tone: .warning) { store.error = nil }
+                        .listRowBackground(SymairaTokens.surface)
                 }
-                .listRowBackground(SymairaTokens.surface)
+                ForEach(filtered) { entry in
+                    NavigationLink(value: entry.path) {
+                        VStack(alignment: .leading, spacing: SymairaSpacing.xSmall) {
+                            Text(verbatim: entry.title).symairaText(.bodyEmphasized)
+                            Text(L("Fields: %d", entry.fieldCount)).symairaText(.secondary)
+                        }
+                        .padding(.vertical, SymairaSpacing.xSmall)
+                    }
+                    .listRowBackground(SymairaTokens.surface)
+                }
             }
             .scrollContentBackground(.hidden)
         }
