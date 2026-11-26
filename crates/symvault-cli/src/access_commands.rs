@@ -482,7 +482,17 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     // status). Silence session diagnostics for both migration and dispatch;
     // access reserves stderr even when an allow-listed env passphrase is used.
     crate::session_input::set_quiet(true);
+    // The detached clearer is a timer process spawned by an earlier `access
+    // copy`, not a user command: re-running the first-command migration hook
+    // would make a conflict abort the clear after the copy already started it
+    // (int7 M-5). Every other access verb, including an interactive
+    // clipboard-clear, keeps the hook.
+    let detached_clearer = matches!(
+        &invocation,
+        Invocation::ClipboardClear { clearer: true, .. }
+    );
     if invocation != Invocation::Help
+        && !detached_clearer
         && let Err(error) = crate::config_secret_migration::startup(
             globals.vault.as_deref(),
             globals.profile.as_deref(),
@@ -1190,6 +1200,9 @@ fn run_status(globals: &Globals) -> Result<Done, AccessError> {
             format!("capabilities.{}", capability.as_str()),
             document.capabilities.provides(capability).to_string(),
         ));
+    }
+    for feature in &document.features {
+        lines.push((format!("features.{feature}"), "true".to_owned()));
     }
     lines.extend([
         (

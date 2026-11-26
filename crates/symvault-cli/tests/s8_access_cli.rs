@@ -390,6 +390,12 @@ fn status_reports_the_capabilities_the_desktop_handshake_reads() {
             "the text form is missing capabilities.{name}: {printed}"
         );
     }
+    assert!(
+        printed
+            .lines()
+            .any(|line| line == "features.clipboard_recovery_token\ttrue"),
+        "the text form must advertise the recovery-token feature: {printed}"
+    );
     assert_no_value("status capabilities text", &text);
 }
 
