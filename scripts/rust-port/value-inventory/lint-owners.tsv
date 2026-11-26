@@ -18,21 +18,17 @@ crates/symvault-cli/src/intake_commands.rs	write_batch	internal collision, dedup
 crates/symvault-cli/src/masking.rs	mask_get_result	build the fixed redacted get projection, not plaintext output
 crates/symvault-cli/src/run_commands.rs	format_go_map	serialize values for the already-approved renderer
 crates/symvault-cli/src/run_commands.rs	format_resolved_value	format the selected value for the approved execution sink
-crates/symvault-cli/src/run_commands.rs	resolve_secret_ref_in_session	resolve referenced entries only after the run manifest approval
 crates/symvault-cli/src/search_commands.rs	entry_has_host	compare URL only from an authorized value-search entry
 crates/symvault-cli/src/search_commands.rs	find	read entries only for the approved value-search scope
 crates/symvault-cli/src/search_commands.rs	path_and_name_matches	evaluate classification and URL filters in the authorized value pass
 crates/symvault-cli/src/search_commands.rs	value_matches	match the approved value-search query without returning matched fields
 crates/symvault-cli/src/template_commands.rs	generate_bytes	resolve the approved template render; dry-run emits masks
-crates/symvault-cli/src/template_commands.rs	resolve	unwrap a selected reference in the authorized render scope
 crates/symvault-cli/src/tui.rs	copy_field	select an approved clipboard value; this helper performs no store read
 crates/symvault-cli/src/tui.rs	copy_selected	copy only after a separate tui_copy grant
 crates/symvault-cli/src/tui.rs	draw	show values solely from the approved, temporary reveal snapshot
 crates/symvault-cli/src/tui.rs	drop	wipe the temporary TUI entry, never display it here
-crates/symvault-cli/src/tui.rs	ensure_metadata	legacy sort/filter uses entry metadata internally, without field output
 crates/symvault-cli/src/tui.rs	toggle_reveal	release the selected entry only after a tui_display grant
 crates/symvault-cli/src/vault_commands.rs	entry_totp	derive the code at the already-approved get sink
-crates/symvault-cli/src/vault_commands.rs	read_exact	legacy entry read used by the get formatter
 crates/symvault-cli/src/vault_commands.rs	read_target	build masked structured output or a release result for the approved get sink
 crates/symvault-cli/src/vault_commands.rs	structural_fields	mask every value while retaining TOTP structural parameters
 crates/symvault-cli/src/write_commands.rs	set_secret_type	read only to merge existing data for the write
