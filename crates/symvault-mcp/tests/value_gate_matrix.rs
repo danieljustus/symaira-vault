@@ -2034,6 +2034,207 @@ fn bulk_value_search_rechecks_scope_changes_during_approval() {
     }
 }
 
+fn assert_search_discovery_fails(case: &str) {
+    use symvault_store::test_hooks::{install_ciphertext_read_hook, take_entry_read_counts};
+
+    for tool in ["find_entries", "search"] {
+        let (matrix, identity) = vault_with_layout(true);
+        let store = Store::open(matrix.root.path(), &identity).unwrap();
+        let catalog = matrix.root.path().join("manifest.age");
+        let github = store.configured_entry_path("github", &identity).unwrap();
+        let mut read_hook = None;
+        match case {
+            "missing" => std::fs::remove_file(catalog).unwrap(),
+            "corrupt" => std::fs::write(catalog, b"sensitive-raw-error-canary").unwrap(),
+            "incomplete" | "size-mismatch" => {
+                let mut manifest = store.load_manifest(&identity).unwrap();
+                if case == "incomplete" {
+                    assert!(manifest.entries.remove("github").is_some());
+                } else {
+                    // Leave the SHA-256 intact: the catalog length must be checked too.
+                    manifest.entries.get_mut("github").unwrap().size += 1;
+                }
+                let recipient =
+                    symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&identity))
+                        .unwrap();
+                let encrypted =
+                    symvault_crypto::encrypt(&serde_json::to_vec(&manifest).unwrap(), &[recipient])
+                        .unwrap();
+                std::fs::write(catalog, encrypted).unwrap();
+            }
+            "initial-read" => {
+                read_hook = Some(install_ciphertext_read_hook(move |_, path| {
+                    if std::path::Path::new(path) == github {
+                        // Replace the listed file by a directory at the actual open.
+                        std::fs::remove_file(&github).unwrap();
+                        std::fs::create_dir(&github).unwrap();
+                    }
+                }));
+            }
+            _ => unreachable!(),
+        }
+        let approver = ScriptedApprover::granting();
+        let audit = RecordingAudit::new();
+        let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
+        let _ = take_entry_read_counts();
+        let response = call(&runtime, tool, json!({"query": SECRET}));
+        drop(read_hook);
+        assert_eq!(approver.calls(), 0, "{tool}/{case}");
+        assert_eq!(take_entry_read_counts(), (0, 0), "{tool}/{case}");
+        assert_eq!(audit.count(AuditStage::Released), 0, "{tool}/{case}");
+        assert!(is_error(&response), "{tool}/{case}: {response}");
+        assert_eq!(
+            text_of(&response),
+            format!(
+                "{tool} refused: could not discover in-scope entries (search_discovery_failed)"
+            )
+        );
+    }
+}
+
+#[test]
+fn bulk_search_refuses_a_missing_catalog() {
+    assert_search_discovery_fails("missing");
+}
+
+#[test]
+fn bulk_search_refuses_a_corrupt_catalog() {
+    assert_search_discovery_fails("corrupt");
+}
+
+#[test]
+fn bulk_search_refuses_an_incomplete_catalog() {
+    assert_search_discovery_fails("incomplete");
+}
+
+#[test]
+fn bulk_search_refuses_an_initial_ciphertext_read_failure() {
+    assert_search_discovery_fails("initial-read");
+}
+
+#[test]
+fn bulk_search_refuses_a_size_mismatch_even_with_a_matching_digest() {
+    assert_search_discovery_fails("size-mismatch");
+}
+
+#[test]
+fn bulk_search_an_empty_discovered_scope_is_a_success() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        let (matrix, identity) = vault_with_layout(true);
+        let store = Store::open(matrix.root.path(), &identity).unwrap();
+        store
+            .delete_entry_with_identity("github", &identity)
+            .unwrap();
+        let approver = ScriptedApprover::granting();
+        let audit = RecordingAudit::new();
+        let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
+        let _ = take_entry_read_counts();
+        let response = call(&runtime, tool, json!({"query": SECRET}));
+        assert!(
+            !is_error(&response) && response.get("error").is_none(),
+            "{response}"
+        );
+        assert_eq!(text_of(&response), "[]", "{tool}");
+        assert_eq!(approver.calls(), 0, "{tool}");
+        assert_eq!(take_entry_read_counts(), (0, 0), "{tool}");
+        assert_eq!(audit.count(AuditStage::Released), 0, "{tool}");
+    }
+}
+
+#[test]
+fn bulk_search_refuses_swapped_pseudonymized_ciphertext_before_grant() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        let (matrix, identity) = vault_with_layout(true);
+        let store = Store::open(matrix.root.path(), &identity).unwrap();
+        let github = store.configured_entry_path("github", &identity).unwrap();
+        let recipient =
+            symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&identity))
+                .unwrap();
+        for name in ["github", "githab"] {
+            let entry = Entry {
+                path: name.into(),
+                ..Entry::default()
+            };
+            let ciphertext = symvault_crypto::encrypt(
+                &serde_json::to_vec(&entry).unwrap(),
+                std::slice::from_ref(&recipient),
+            )
+            .unwrap();
+            let path = store.configured_entry_path(name, &identity).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, &ciphertext).unwrap();
+            store
+                .update_manifest_entry(name, &ciphertext, &identity)
+                .unwrap();
+        }
+        let other = store.configured_entry_path("githab", &identity).unwrap();
+        let a = std::fs::read(&github).unwrap();
+        let b = std::fs::read(&other).unwrap();
+        assert_eq!(a.len(), b.len(), "the test must exercise SHA-256, not size");
+        std::fs::write(github, b).unwrap();
+        std::fs::write(other, a).unwrap();
+        let approver = ScriptedApprover::granting();
+        let audit = RecordingAudit::new();
+        let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
+        let _ = take_entry_read_counts();
+        let response = call(&runtime, tool, json!({"query": SECRET}));
+        assert_eq!(approver.calls(), 0, "{tool}: {response}");
+        assert_eq!(take_entry_read_counts(), (0, 0));
+        assert_eq!(audit.count(AuditStage::Released), 0);
+        assert!(is_error(&response), "{tool}: {response}");
+        assert!(text_of(&response).ends_with("(search_discovery_failed)"));
+    }
+}
+
+#[test]
+fn bulk_search_refuses_an_embedded_name_mismatch_even_when_bytes_are_pinned() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        for layout in ["plain", "legacy", "pseudonymized"] {
+            let (matrix, identity) = vault_with_layout(layout == "pseudonymized");
+            let store = Store::open(matrix.root.path(), &identity).unwrap();
+            let mut github = store.configured_entry_path("github", &identity).unwrap();
+            if layout == "legacy" {
+                std::fs::remove_file(&github).unwrap();
+                github = matrix.root.path().join("github.age");
+            }
+            let recipient =
+                symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&identity))
+                    .unwrap();
+            let mismatch = Entry {
+                path: "outside-embedded-name-canary".into(),
+                data: EntryData::from([("outside-field-canary".into(), json!(SECRET))]),
+                ..Entry::default()
+            };
+            let ciphertext =
+                symvault_crypto::encrypt(&serde_json::to_vec(&mismatch).unwrap(), &[recipient])
+                    .unwrap();
+            std::fs::write(github, &ciphertext).unwrap();
+            // Exercise the second layer even if the catalog itself vouches for these bytes.
+            store
+                .update_manifest_entry("github", &ciphertext, &identity)
+                .unwrap();
+            let approver = ScriptedApprover::granting();
+            let runtime =
+                scoped_bulk_runtime(&matrix, identity, &approver, "none", RecordingAudit::new());
+            let _ = take_entry_read_counts();
+            let response = call(&runtime, tool, json!({"query": SECRET}));
+            assert_eq!(approver.calls(), 1, "{tool}/{layout}: {response}");
+            assert_eq!(take_entry_read_counts(), (0, 1));
+            assert!(
+                response.get("error").is_some() || is_error(&response),
+                "{tool}/{layout}: {response}"
+            );
+            assert!(!response.to_string().contains("outside-"), "{response}");
+        }
+    }
+}
+
 fn scoped_bulk_runtime(
     matrix: &Matrix,
     identity: symvault_crypto::Identity,

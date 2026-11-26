@@ -111,6 +111,119 @@ fn test_input(vault: &TestVault, input: &[u8]) -> fs::File {
     fs::File::open(path).unwrap()
 }
 
+fn assert_catalog_maintenance_preserves_mcp_search(args: &[&str], remove_catalog: bool) {
+    use std::{sync::Arc, time::Duration};
+    use symvault_core::gate::{
+        ApprovalAvailability, ApprovalDecision, ApprovalMethod, EffectiveGate, GateApprover,
+        GateAudit, GateAuditRow, GateError, GatePlatform, MemoryApprovalState, PromptText,
+        SealCheck, ValueGate,
+    };
+    use symvault_mcp::{ReadOnlyRuntimeConfig, StoreReadOnlyRuntime, ToolCallRuntime};
+    use symvault_store::test_hooks::take_entry_read_counts;
+    use symvault_store::{Entry, EntryData, Store};
+
+    struct Approver(AtomicUsize);
+    impl GateApprover for Approver {
+        fn availability(&self) -> ApprovalAvailability {
+            ApprovalAvailability::TouchId
+        }
+
+        fn approve(&self, _: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
+            assert_eq!(take_entry_read_counts(), (0, 0), "before granting search");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ApprovalDecision::Granted(ApprovalMethod::TouchId)
+        }
+    }
+
+    struct TestAudit;
+    impl GateAudit for TestAudit {
+        fn append(&self, _: GateAuditRow<'_>) -> Result<(), GateError> {
+            Ok(())
+        }
+    }
+
+    let vault = TestVault::new("mcp-catalog-maintenance");
+    let config_path = vault.path.join("config.yaml");
+    let mut config = symvault_core::config::Config::load(&config_path).unwrap();
+    let settings = config.vault.get_or_insert_with(Default::default);
+    settings.format_version = 2;
+    settings.pseudonymize_paths = true;
+    fs::write(&config_path, config.to_yaml_bytes().unwrap()).unwrap();
+    let store = Store::open(&vault.path, &vault.identity).unwrap();
+    for (path, value) in [("in/scope", "catalog-probe"), ("outside", "out-of-scope")] {
+        store
+            .write_new_entry(
+                path,
+                &Entry {
+                    data: EntryData::from([("password".into(), serde_json::json!(value))]),
+                    ..Entry::default()
+                },
+                &vault.identity,
+            )
+            .unwrap();
+    }
+    assert!(!vault.path.join("entries/in/scope.age").exists());
+    if remove_catalog {
+        fs::remove_file(vault.path.join("manifest.age")).unwrap();
+    }
+    let output = vault.run(args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    let manifest = store.load_manifest(&vault.identity).unwrap();
+    assert_eq!(
+        manifest
+            .entries
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["in/scope", "outside"],
+        "{args:?} must write logical keys"
+    );
+    let approver = Arc::new(Approver(AtomicUsize::new(0)));
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
+        &vault.path,
+        decrypt_identity(
+            &fs::read(vault.path.join("identity.age")).unwrap(),
+            &SecretBytes::new(vault.passphrase.as_bytes()),
+        )
+        .unwrap(),
+        ReadOnlyRuntimeConfig {
+            allowed_paths: vec!["in/scope".into()],
+            available_tools: vec!["find_entries".into(), "search".into()],
+            ..ReadOnlyRuntimeConfig::default()
+        },
+        None,
+        None,
+    )
+    .unwrap()
+    .with_value_gate(Arc::new(ValueGate::new(
+        EffectiveGate::resolve(None, None, GatePlatform::MacOs, SealCheck::Unavailable),
+        approver.clone(),
+        Arc::new(TestAudit),
+        Arc::new(MemoryApprovalState::new()),
+    )));
+    for tool in ["find_entries", "search"] {
+        let _ = take_entry_read_counts();
+        let result = runtime
+            .call(tool, &serde_json::json!({"query":"catalog-probe"}))
+            .unwrap();
+        assert!(!result.is_error, "{tool}: {}", result.text);
+        assert!(result.text.contains("in/scope"), "{tool}: {}", result.text);
+        assert!(!result.text.contains("outside"), "{tool}: {}", result.text);
+        assert_eq!(take_entry_read_counts(), (0, 1), "{tool}");
+    }
+    assert_eq!(approver.0.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn verify_rebuild_preserves_the_pseudonymized_mcp_search_catalog() {
+    assert_catalog_maintenance_preserves_mcp_search(&["verify", "--rebuild"], false);
+}
+
+#[test]
+fn unlocked_open_rebuilds_a_missing_pseudonymized_mcp_search_catalog() {
+    assert_catalog_maintenance_preserves_mcp_search(&["list"], true);
+}
+
 #[test]
 fn device_pair_creates_pairing_file_and_prints_token_info() {
     let vault = TestVault::new("pair");

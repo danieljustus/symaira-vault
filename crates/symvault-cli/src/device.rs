@@ -2370,6 +2370,39 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn reencrypt_publishes_a_logical_catalog_for_pseudonymized_entries() {
+        let (root, identity, _) = encrypted_fixture();
+        fs::create_dir(root.join("entries")).unwrap();
+        fs::write(
+            root.join("config.yaml"),
+            "vault:\n  pseudonymize_paths: true\n",
+        )
+        .unwrap();
+        let store = symvault_store::Store::open(&root, &identity).unwrap();
+        let name = "team/credential";
+        store
+            .write_new_entry(name, &symvault_store::Entry::default(), &identity)
+            .unwrap();
+        let before = store.load_manifest(&identity).unwrap();
+        let new_identity = generate_identity();
+        let recipients = [
+            parse_recipient(&recipient_string(&identity)).unwrap(),
+            parse_recipient(&recipient_string(&new_identity)).unwrap(),
+        ];
+        reencrypt_all_entries(&root, &identity, &recipients).unwrap();
+        let after = store.load_manifest(&identity).unwrap();
+        assert_eq!(
+            after.entries.keys().map(String::as_str).collect::<Vec<_>>(),
+            [name]
+        );
+        assert_ne!(before.entries[name].sha256, after.entries[name].sha256);
+        assert_eq!(store.verify_manifest(&identity).unwrap().ok, 1);
+        assert_eq!(store.scoped_search_paths(&identity).unwrap(), [name]);
+        assert!(!journal_path(&root).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn reencrypt_through_ancestor_alias_covers_success_and_preflight_failure() {

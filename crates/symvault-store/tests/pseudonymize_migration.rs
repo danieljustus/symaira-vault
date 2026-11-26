@@ -160,6 +160,21 @@ fn migrate_pseudonymize_second_run_is_noop() {
         store.list(&identity).unwrap(),
         vec!["only.entry".to_owned()]
     );
+
+    // Older migrations skipped already-opaque entries even when the catalog
+    // was gone. Repair the logical key without rewriting the ciphertext.
+    let target = store
+        .configured_entry_path("only.entry", &identity)
+        .unwrap();
+    let ciphertext = fs::read(&target).unwrap();
+    fs::remove_file(root.join("manifest.age")).unwrap();
+    assert_eq!(store.migrate_pseudonymize(&identity).unwrap().migrated, 0);
+    assert_eq!(fs::read(target).unwrap(), ciphertext);
+    assert_eq!(
+        store.scoped_search_paths(&identity).unwrap(),
+        ["only.entry"]
+    );
+    assert_eq!(store.verify_manifest(&identity).unwrap().ok, 1);
 }
 
 /// Running with the flag off is refused instead of destroying the vault.

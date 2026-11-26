@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use symvault_core::gate::{
     ApprovedCall, FieldKind, GateError, GateOperation, GateRequest, Manifest, ManifestSource,
-    Requester, ValueGate,
+    Requester, ValueGate, VersionToken,
 };
 use symvault_core::metadata::TotpStructure;
 use symvault_core::secret_ref::SecretHandle;
@@ -311,6 +311,21 @@ pub trait ReadOnlyStore: Send + Sync {
     /// without a structural names source cannot safely plan a scoped search.
     fn bulk_entry_paths(&self) -> Result<Vec<String>, String> {
         Err("value gate: this store cannot enumerate search paths without decryption".into())
+    }
+
+    /// Initial ciphertext pins, restricted to the caller's scope. Stores
+    /// with an integrity catalog verify the name-to-bytes mapping here.
+    fn bulk_entry_versions(
+        &self,
+        allowed_paths: &[String],
+    ) -> Result<Vec<(String, VersionToken)>, String> {
+        scoped_bulk_paths(self, allowed_paths)?
+            .into_iter()
+            .map(|path| {
+                let bytes = self.ciphertext(&path)?.ok_or("search entry disappeared")?;
+                Ok((path, VersionToken::from_ciphertext(&bytes)))
+            })
+            .collect()
     }
 
     /// The ungated metadata of one entry (design §5.10). The default projects
@@ -820,7 +835,7 @@ impl<S: ReadOnlyStore> ToolCallRuntime for ReadOnlyRuntime<S> {
     ) -> Result<ToolCallResult, String> {
         context.check()?;
         let approved = match self.plan_gated_call(name, arguments) {
-            Err(PlanStop::Tool(result)) => return Ok(result),
+            Err(PlanStop::Tool(result) | PlanStop::SearchDiscovery(result)) => return Ok(result),
             Err(PlanStop::Internal(message)) => return Err(message),
             Ok(None) => None,
             Ok(Some(call)) => Some(call),
@@ -881,8 +896,17 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
 pub(crate) enum PlanStop {
     /// A tool-result refusal (`isError: true`).
     Tool(ToolCallResult),
+    /// Broken initial discovery, not an empty scope or a handler preflight
+    /// that the adapter may repeat. Never carry raw store diagnostics here.
+    SearchDiscovery(ToolCallResult),
     /// A handler error (the protocol's internal error).
     Internal(String),
+}
+
+fn search_discovery_refusal(name: &str) -> PlanStop {
+    PlanStop::SearchDiscovery(ToolCallResult::error(format!(
+        "{name} refused: could not discover in-scope entries (search_discovery_failed)"
+    )))
 }
 
 fn plan_tool(message: impl Into<String>) -> PlanStop {
@@ -897,7 +921,7 @@ struct GatedPlan {
     manifest: Manifest,
 }
 
-fn scoped_bulk_paths<S: ReadOnlyStore>(
+fn scoped_bulk_paths<S: ReadOnlyStore + ?Sized>(
     store: &S,
     allowed_paths: &[String],
 ) -> Result<Vec<String>, String> {
@@ -1198,23 +1222,12 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 {
                     return Ok(None);
                 }
-                let paths = scoped_bulk_paths(&self.store, &self.config.allowed_paths)
-                    .map_err(|error| PlanStop::Internal(format!("find entries: {error}")))?;
-                for entry in &paths {
-                    // Only ciphertext is read here; the in-scope entry itself
-                    // is opened/decrypted only against the granted snapshot.
-                    let Some(bytes) = self
-                        .store
-                        .ciphertext(entry)
-                        .map_err(|error| PlanStop::Internal(format!("find entries: {error}")))?
-                    else {
-                        return Err(PlanStop::Tool(gate_refusal(
-                            name,
-                            GateError::EntryChanged,
-                            &self.config.vault_dir,
-                        )));
-                    };
-                    manifest.expect_bytes(entry.as_str(), &bytes);
+                let versions = self
+                    .store
+                    .bulk_entry_versions(&self.config.allowed_paths)
+                    .map_err(|_| search_discovery_refusal(name))?;
+                for (entry, version) in versions {
+                    manifest.expect_version(entry, version);
                 }
                 reason = "search secret values over MCP".into();
             }
@@ -1287,8 +1300,8 @@ fn bind_single(
 }
 
 /// The MCP sentence for a gate refusal (design §5.3, §6.6).
-fn gate_refusal(name: &str, error: symvault_core::gate::GateError, vault: &str) -> ToolCallResult {
-    if matches!(error, symvault_core::gate::GateError::ApprovalUnavailable) {
+fn gate_refusal(name: &str, error: GateError, vault: &str) -> ToolCallResult {
+    if matches!(error, GateError::ApprovalUnavailable) {
         return ToolCallResult::error(format!(
             "value access on vault \"{vault}\" needs approval at this Mac (Touch ID or account \
              password). Unattended callers must use a vault with security.value_approval: off — \

@@ -1211,41 +1211,86 @@ impl Store {
     /// filesystem so a stale catalog never hides a newly arrived ciphertext.
     /// Unmapped opaque names are refused, not recovered by decrypting entries.
     pub fn scoped_search_paths(&self, identity: &Identity) -> Result<Vec<String>, StoreError> {
-        if !self.config.pseudonymize_paths {
-            return self.list(identity);
+        Ok(self
+            .scoped_search_candidates(identity)?
+            .into_keys()
+            .collect())
+    }
+
+    /// Bind only in-scope ciphertexts. In a pseudonymized layout the catalog
+    /// supplies the expected size and SHA-256 for each fresh entry. Pin the
+    /// approval against the exact bytes that passed that comparison.
+    pub fn scoped_search_versions(
+        &self,
+        identity: &Identity,
+        in_scope: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, VersionToken)>, StoreError> {
+        let batch = read_admission::Batch::default();
+        let mut versions = Vec::new();
+        for (name, (candidate, record)) in self.scoped_search_candidates(identity)? {
+            if !in_scope(&name) {
+                continue;
+            }
+            validate_entry_path(&name)?;
+            let _lease = read_admission::acquire()?;
+            let bytes = self.read_candidate_bytes(&candidate, Some(&batch))?;
+            if record.is_some_and(|record| {
+                usize::try_from(record.size).ok() != Some(bytes.len())
+                    || record.sha256 != sha256_hex(&bytes)
+            }) {
+                return Err(StoreError::ApprovedEntryChanged(name));
+            }
+            versions.push((name, VersionToken::from_ciphertext(&bytes)));
         }
+        Ok(versions)
+    }
+
+    fn scoped_search_candidates(
+        &self,
+        identity: &Identity,
+    ) -> Result<BTreeMap<String, (Candidate, Option<ManifestEntry>)>, StoreError> {
         let candidates = self.entry_candidates()?;
         let mut names_by_location = BTreeMap::new();
-        if candidates.iter().any(|candidate| candidate.fresh) {
+        if self.config.pseudonymize_paths && candidates.iter().any(|candidate| candidate.fresh) {
             let manifest = self.load_manifest(identity).map_err(|_| {
                 StoreError::Config("pseudonymized search requires a readable name manifest".into())
             })?;
-            for name in manifest.entries.into_keys() {
+            for (name, record) in manifest.entries {
                 validate_entry_path(&name)?;
                 let relative = self.relative_path(&self.configured_entry_path(&name, identity)?)?;
-                names_by_location.insert(relative, name);
+                names_by_location.insert(relative, (name, record));
             }
         }
         let mut path_bytes = 0;
-        let mut paths = BTreeSet::new();
-        for candidate in candidates {
-            let name = if candidate.fresh {
-                names_by_location
-                    .remove(&candidate.relative)
-                    .ok_or_else(|| {
-                        StoreError::Config(
-                            "pseudonymized search found an entry outside the name manifest".into(),
-                        )
-                    })?
+        let mut paths = BTreeMap::new();
+        for mut candidate in candidates {
+            let record = if self.config.pseudonymize_paths && candidate.fresh {
+                let (name, record) =
+                    names_by_location
+                        .remove(&candidate.relative)
+                        .ok_or_else(|| {
+                            StoreError::Config(
+                                "pseudonymized search found an entry outside the name manifest"
+                                    .into(),
+                            )
+                        })?;
+                candidate.logical = name;
+                Some(record)
             } else {
-                candidate.logical
+                None
             };
-            if !paths.contains(&name) {
-                read_admission::add_path_bytes(&mut path_bytes, &name)?;
-                paths.insert(name);
+            match paths.entry(candidate.logical.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    read_admission::add_path_bytes(&mut path_bytes, entry.key())?;
+                    entry.insert((candidate, record));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) if candidate.fresh => {
+                    entry.insert((candidate, record));
+                }
+                _ => {}
             }
         }
-        Ok(paths.into_iter().collect())
+        Ok(paths)
     }
 
     /// Lists targets for a whole-vault approval without decrypting entries.
@@ -1482,7 +1527,17 @@ impl Store {
         validate_entry_path(path)?;
         for candidate in self.candidates_for(path, identity)? {
             if self.regular_exists_path(&candidate.path)? {
-                return self.read_candidate_snapshot(&candidate, identity, Some(batch), expected);
+                let (version, entry) =
+                    self.read_candidate_snapshot(&candidate, identity, Some(batch), expected)?;
+                // Plain or legacy entries may omit path. An explicit name
+                // (required on opaque entries) must agree before projection.
+                if expected.is_some()
+                    && (!entry.path.is_empty() || self.config.pseudonymize_paths && candidate.fresh)
+                    && entry.path != path
+                {
+                    return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
+                }
+                return Ok((version, entry));
             }
         }
         Err(StoreError::EntryNotFound(path.to_owned()))
@@ -1913,6 +1968,15 @@ impl Store {
         candidate: &Candidate,
         batch: Option<&read_admission::Batch>,
     ) -> Result<Vec<u8>, StoreError> {
+        self.read_candidate_file(candidate, batch)
+            .map(|(bytes, _)| bytes)
+    }
+
+    fn read_candidate_file(
+        &self,
+        candidate: &Candidate,
+        batch: Option<&read_admission::Batch>,
+    ) -> Result<(Vec<u8>, fs::Metadata), StoreError> {
         // Design T-A20: a test can act between two reads only if it sees the
         // ordinal of each one. `test-support` only; a shipped build has no hook
         // and no branch here.
@@ -1931,7 +1995,6 @@ impl Store {
             MAX_ENTRY_CIPHERTEXT_BYTES_V1,
             batch,
         )
-        .map(|(bytes, _)| bytes)
     }
 }
 
@@ -3410,6 +3473,26 @@ impl Store {
             }
             scanned += 1;
             let entry = self.read_candidate_with_budget(&candidate, identity, Some(&read_batch))?;
+            // A physical HMAC is not a recoverable logical name. Refuse to
+            // migrate an opaque file whose embedded name does not locate it.
+            if candidate
+                .logical
+                .split_once('/')
+                .is_some_and(|(shard, hash)| {
+                    hash.len() == 64
+                        && hash.starts_with(shard)
+                        && shard.len() == 2
+                        && hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                && (entry.path.is_empty()
+                    || self.configured_entry_path(&entry.path, identity)? != candidate.path)
+            {
+                return Err(StoreError::Config(
+                    "cannot recover a logical name for pseudonymized entry".into(),
+                ));
+            }
             let plain = if entry.path.is_empty() {
                 candidate.logical.clone()
             } else {
@@ -3443,6 +3526,16 @@ impl Store {
                 })?;
             }
             migrated += 1;
+        }
+        // Repair incomplete catalogs left by older migrations, including
+        // runs which skipped already-pseudonymized files. Leave a complete
+        // catalog untouched on a no-op migration.
+        if migrated != 0
+            || !self.load_manifest(identity).is_ok_and(|manifest| {
+                self.has_out_of_band_entries(&manifest, identity) == Some(false)
+            })
+        {
+            self.rebuild_manifest_locked(identity)?;
         }
         Ok(PseudonymizeSummary { scanned, migrated })
     }
@@ -3664,7 +3757,9 @@ impl Store {
         Ok(result)
     }
 
-    /// Rebuilds the manifest from regular fresh-layout entry files.
+    /// Rebuilds the manifest from regular fresh-layout entry files. This is
+    /// unlocked local maintenance: pseudonymized filenames require reading
+    /// their embedded logical names. MCP search must never invoke it.
     pub fn rebuild_manifest(&self, identity: &Identity) -> Result<Manifest, StoreError> {
         self.with_write_lock(|store| store.rebuild_manifest_locked(identity))
     }
@@ -3737,13 +3832,31 @@ impl Store {
             if !candidate.fresh {
                 continue;
             }
-            let (digest, size, metadata) = self.hash_file(
-                &candidate.relative,
-                MAX_ENTRY_CIPHERTEXT_BYTES_V1,
-                Some(batch),
-            )?;
+            let (logical, digest, size, metadata) = if self.config.pseudonymize_paths {
+                let _lease = read_admission::acquire()?;
+                let (mut raw, metadata) = self.read_candidate_file(&candidate, Some(batch))?;
+                let digest = sha256_hex(&raw);
+                let size = raw.len() as u64;
+                // Hash and decode the very same snapshot. A valid encrypted
+                // entry placed at someone else's HMAC must not seed a catalog.
+                let Entry { path, .. } =
+                    Self::decode_candidate(&candidate, identity, Some(batch), &mut raw)?;
+                if self.configured_entry_path(&path, identity)? != candidate.path {
+                    return Err(StoreError::Config(
+                        "pseudonymized entry does not match its logical name".into(),
+                    ));
+                }
+                (path, digest, size, metadata)
+            } else {
+                let (digest, size, metadata) = self.hash_file(
+                    &candidate.relative,
+                    MAX_ENTRY_CIPHERTEXT_BYTES_V1,
+                    Some(batch),
+                )?;
+                (candidate.logical, digest, size, metadata)
+            };
             manifest.entries.insert(
-                candidate.logical.clone(),
+                logical,
                 ManifestEntry {
                     sha256: digest,
                     size: size as i64,
@@ -3756,7 +3869,6 @@ impl Store {
                     )?,
                 },
             );
-            let _ = metadata;
         }
         self.write_manifest(&manifest, identity)
     }
