@@ -2034,6 +2034,21 @@ fn bulk_value_search_rechecks_scope_changes_during_approval() {
     }
 }
 
+fn rewrite_search_catalog(
+    store: &Store,
+    identity: &symvault_crypto::Identity,
+    catalog: &std::path::Path,
+    change: impl FnOnce(&mut symvault_store::Manifest),
+) {
+    let mut manifest = store.load_manifest(identity).unwrap();
+    change(&mut manifest);
+    let recipient =
+        symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(identity)).unwrap();
+    let encrypted =
+        symvault_crypto::encrypt(&serde_json::to_vec(&manifest).unwrap(), &[recipient]).unwrap();
+    std::fs::write(catalog, encrypted).unwrap();
+}
+
 fn assert_search_discovery_fails(case: &str) {
     use symvault_store::test_hooks::{install_ciphertext_read_hook, take_entry_read_counts};
 
@@ -2047,20 +2062,14 @@ fn assert_search_discovery_fails(case: &str) {
             "missing" => std::fs::remove_file(catalog).unwrap(),
             "corrupt" => std::fs::write(catalog, b"sensitive-raw-error-canary").unwrap(),
             "incomplete" | "size-mismatch" => {
-                let mut manifest = store.load_manifest(&identity).unwrap();
-                if case == "incomplete" {
-                    assert!(manifest.entries.remove("github").is_some());
-                } else {
-                    // Leave the SHA-256 intact: the catalog length must be checked too.
-                    manifest.entries.get_mut("github").unwrap().size += 1;
-                }
-                let recipient =
-                    symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&identity))
-                        .unwrap();
-                let encrypted =
-                    symvault_crypto::encrypt(&serde_json::to_vec(&manifest).unwrap(), &[recipient])
-                        .unwrap();
-                std::fs::write(catalog, encrypted).unwrap();
+                rewrite_search_catalog(&store, &identity, &catalog, |manifest| {
+                    if case == "incomplete" {
+                        assert!(manifest.entries.remove("github").is_some());
+                    } else {
+                        // Leave the SHA-256 intact: the catalog length must be checked too.
+                        manifest.entries.get_mut("github").unwrap().size += 1;
+                    }
+                })
             }
             "initial-read" => {
                 read_hook = Some(install_ciphertext_read_hook(move |_, path| {
@@ -2151,30 +2160,22 @@ fn bulk_search_refuses_swapped_pseudonymized_ciphertext_before_grant() {
         let (matrix, identity) = vault_with_layout(true);
         let store = Store::open(matrix.root.path(), &identity).unwrap();
         let github = store.configured_entry_path("github", &identity).unwrap();
-        let recipient =
-            symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&identity))
-                .unwrap();
-        for name in ["github", "githab"] {
-            let entry = Entry {
-                path: name.into(),
-                ..Entry::default()
-            };
-            let ciphertext = symvault_crypto::encrypt(
-                &serde_json::to_vec(&entry).unwrap(),
-                std::slice::from_ref(&recipient),
-            )
-            .unwrap();
-            let path = store.configured_entry_path(name, &identity).unwrap();
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, &ciphertext).unwrap();
-            store
-                .update_manifest_entry(name, &ciphertext, &identity)
-                .unwrap();
-        }
-        let other = store.configured_entry_path("githab", &identity).unwrap();
+        let other = store.configured_entry_path("totp", &identity).unwrap();
         let a = std::fs::read(&github).unwrap();
         let b = std::fs::read(&other).unwrap();
-        assert_eq!(a.len(), b.len(), "the test must exercise SHA-256, not size");
+        // Age can randomize header length even for equal plaintext sizes.
+        // Match the incoming size in the fixture, but retain the old SHA-256.
+        rewrite_search_catalog(
+            &store,
+            &identity,
+            &matrix.root.path().join("manifest.age"),
+            |manifest| {
+                let record = manifest.entries.get_mut("github").unwrap();
+                assert_eq!(record.sha256, symvault_store::sha256_hex(&a));
+                assert_ne!(record.sha256, symvault_store::sha256_hex(&b));
+                record.size = i64::try_from(b.len()).unwrap();
+            },
+        );
         std::fs::write(github, b).unwrap();
         std::fs::write(other, a).unwrap();
         let approver = ScriptedApprover::granting();
