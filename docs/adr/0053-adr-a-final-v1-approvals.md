@@ -1,7 +1,8 @@
 # ADR 0053: final V1 ADR-A — value approval, output hardening, Keychain hardening and the FFI host approver
 
 Status: **Accepted for the previously accepted rows only** (documentation slice
-`v1/s11b`, base `v1/int6` at `64a074bf`). This is the "ADR-A final" of design
+`v1/s11b`, refreshed for the `v1/int8` release candidate). This is the "ADR-A
+final" of design
 §8.3. It consolidates accepted decisions and records implemented but still
 proposed rows for context. It does not ratify proposals 0043, 0047 or 0048,
 change a fixture, or assert that pending V1 gate slices have shipped. Number
@@ -16,7 +17,7 @@ metadata and output redaction; config-secret migration and backup policy; a
 Keychain-hardening engine with a helper and an 8-hour session; and an iOS FFI
 host approver. Each slice recorded its own divergences in ADRs 0038–0050 as
 "rows for ADR-A". This ADR is the final collection those rows point at. The
-source of truth for current behaviour is the merged `v1/int6` tree, its
+source of truth for current behaviour is the `v1/int8` candidate tree, its
 `CHANGELOG.md` `[Unreleased]` section and the named slice ADRs; the design text
 is the contract for work that has not landed.
 
@@ -84,17 +85,16 @@ boundary, because the host holds the key material.
   `hardening migrate` is not registered in this build.
 - **S14 / H1**: agent-vault bootstrap, presence-free headless storage, `access
   migrate`, and the Hermes launcher cutover with main-passphrase rotation.
-- **S6c / HK7**: the iOS app adapter, identity slots, passcode mode, per-field
-  reveal/copy and device evidence; the shipped library contract exists but the
-  app in this tree still uses `@MainActor` `DeviceIdentityStore` with the
-  single `masterIdentity` account. The Info.plist Face ID text does not yet name
-  *per-value* approval (release probe 11).
+- **S6c / HK7**: the iOS app adapter, identity slots, passcode mode and per-field
+  reveal/copy are merged in the tree; signed TestFlight and device evidence
+  (T-I1–T-I25) and the per-value Face ID wording remain HK7 release work. The
+  library contract is source-verified.
 - **Desktop D1–D8**: GUI consumers live in `symaira-desktop`, outside this
   repository; old-Desktop/new-CLI degradation is a release-train gate.
 - **Release probes** §8.2 items 1–13: source guards and the staticlib symbol
-  contract are present and `v1/int6` recorded rc 0 for the host-shim and symbol
-  checks, but signed artefacts, shipped XCFramework slices, TestFlight and
-  release-binary backup probe are unverified.
+  contract are present and earlier candidates recorded rc 0 for the host-shim
+  and symbol checks, but signed artefacts, shipped XCFramework slices,
+  TestFlight and release-binary backup probe are unverified.
 
 ## Consequences
 

@@ -1,10 +1,9 @@
 # Draft release note — Symaira Vault 0.26.0
 
-> **Draft, not published.** This is a documentation slice (`v1/s11b`) prepared
-> from the merged `v1/int6` source at `64a074bf`. It is not a tag, a GitHub
-> release, or a claim that the 0.26.0 release gate has passed. Items marked
-> **Pending (V1 gate item, not in this build)** are design targets, not shipped
-> behaviour. See [docs/access-approval.md](access-approval.md) for the full
+> **Draft, not published.** This is a documentation slice refreshed for the
+> `v1/int8` release candidate. It is not a tag, a GitHub release, or a claim
+> that the 0.26.0 release gate has passed. Items marked **Pending (V1 gate item,
+> not in this build)** are design targets, not shipped behaviour. See [docs/access-approval.md](access-approval.md) for the full
 > description and [ADR 0053](adr/0053-adr-a-final-v1-approvals.md) for the
 > ratified decisions.
 
@@ -48,8 +47,8 @@
   `requested`, `granted` or `released` audit append fails. All audit rows for
   a gate operation share a `req_id`. The iOS library still gates F23 reads,
   but has a silent core audit sink: the app contract calls for a local,
-  value-free diagnostic line, not fail-closed file audit. The app integration
-  is pending in this build.
+  value-free diagnostic line, not fail-closed file audit. The S6c app adapter
+  is merged; signed device evidence is pending.
 - `find`/`search` default to path and field *name* matching; `--scope values`
   asks for one bulk approval before scanning.
 - Gate state is observable: `symvault doctor` reports `value_approval`,
@@ -58,8 +57,9 @@
   gate MAC exists yet.
 - On iOS the library resolves value approval as required regardless of a
   synced `off`, and one F23 call carries one presence evaluation, one
-  in-flight slot and a compiled 60-second deadline. The app UI that consumes
-  this contract is still pending.
+  in-flight slot and a compiled 60-second deadline. The merged S6c app calls
+  F23 through an approval service with per-field reveal/copy; device evidence
+  is still pending.
 
 ### Security
 
@@ -85,7 +85,7 @@ run `symvault hardening migrate`. Editing `config.yaml` by hand is detected,
 not blocked."
 
 The quoted paragraph is the **release-gate wording**, not a statement that
-every sentence is true of `v1/int6`. In this build, the following parts of it
+every sentence is true of `v1/int8`. In this candidate, the following parts of it
 are still design promises:
 
 > **Pending (V1 gate item, not in this build)** — No helper/XPC session, no
@@ -94,9 +94,9 @@ are still design promises:
 > only. `symvault hardening migrate` is not a registered command. Gate MAC
 > detection of a hand-edited `off` (HK4), a separate agent vault with headless
 > protected storage and `access migrate` (S14), the Hermes launcher cutover and
-> passphrase rotation (H1), the Desktop D1–D8 consumer changes, and the iOS app
-> per-value approve flow (S6c/HK7) are pending. iOS code signing and the app
-> sandbox — not the gate — are the controls against a modified or self-built
+> passphrase rotation (H1), and the Desktop D1–D8 consumer changes are pending.
+> The iOS S6c app adapter is merged; signed TestFlight/device evidence (HK7) is
+> not. iOS code signing and the app sandbox — not the gate — are the controls against a modified or self-built
 > library. Approved prompts do not survive release: values remain in the
 > process, terminal, editor, child or pasteboard after disclosure. A person who
 > approves a prompt caused by an agent releases that value to the agent (the
@@ -105,10 +105,12 @@ are still design promises:
 ### Fixes
 
 - Approval refusals keep their exit class (5) and one JSON envelope; the hidden
-  group's Linux `/dev/tty` prompt no longer leaves prose on stderr. The Linux
-  prompt is not fresh verification of the vault passphrase in this build.
-- `access status` reports the policy-effective approval method and the
-  capabilities of the installed command table rather than a fixed list.
+  group's Linux `/dev/tty` prompt no longer leaves prose on stderr. That prompt
+  now verifies the typed passphrase against the active vault identity before
+  release; wrong, empty or mismatched answers deny and count toward the limiter.
+- `access status --json` reports the `clipboard_recovery_token` feature (S9b)
+  together with the policy-effective approval method and the capabilities of
+  the installed command table.
 - F23 re-checks application state and the version token after the prompt and
   releases a TOTP code instead of refusing the whole `totp` field.
 
@@ -117,10 +119,12 @@ are still design promises:
 - Test inventory and hidden-group absence checks (S11a).
 - Contract tests for the access group, OAuth grants, backup opt-ins, config
   migration, MCP single-owner gate and the FFI ABI.
-- Integration gate `v1/int6` recorded formatting, clippy, 3,090 tests, doctests,
-  frozen fixtures, ordered MCP fixtures, docs, the release symbol contract, the
-  iOS shim host type-check and the S19 release seam with rc 0. Real native
-  sheets, the real pasteboard, signed binaries and a device were not exercised.
+- Integration candidate `v1/int8` records formatting, clippy, the workspace
+  nextest suite, doctests, frozen fixtures, ordered MCP fixtures, docs and the
+  release symbol contract in `evidence/v1/int8`. The counts and exit codes are
+  bound to the final candidate SHA in that evidence directory, not in this
+  draft. Real native sheets, the real pasteboard, signed binaries and a device
+  were not exercised.
 
 ### CI & Docs
 
@@ -131,7 +135,7 @@ are still design promises:
 
 These probes are release-gate requirements, not results of this docs slice.
 
-| Probe | Status from `v1/int6` evidence |
+| Probe | Status from `v1/int8` evidence |
 |---|---|
 | 1–3 test-double builds/markers for CLI, MCP, FFI | Source guards and tests exist; negative release builds are a release-gate step |
 | 4 FFI staticlib marker | Covered by the 18-symbol contract check (`08a`, rc 0) |

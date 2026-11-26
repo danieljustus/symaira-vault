@@ -2,11 +2,10 @@
 
 **Audience:** people who use `symvault` interactively, script it, run agents
 against it, or ship the macOS/iOS clients. This page describes the behaviour of
-the merged `v1/int6` source (commit `64a074bf`) only. Where the V1 design
-promises a control that this build does not contain, the text says so in a
-boxed **Pending (V1 gate item, not in this build)** note; those notes are not
-release claims. The design itself lives outside this repository; the decisions
-ratified here are in [ADR 0053](adr/0053-adr-a-final-v1-approvals.md) and the
+the `v1/int8` release candidate. Where the V1 design promises a control that
+this candidate does not contain, the text says so in a boxed **Pending (V1 gate
+item, not in this build)** note; those notes are not release claims. The design
+itself lives outside this repository; the decisions ratified here are in [ADR 0053](adr/0053-adr-a-final-v1-approvals.md) and the
 slice ADRs it collects ([ADR 0038](adr/0038-slice-s1-output-hardening-divergences.md)
 through [ADR 0050](adr/0050-slice-s6b-ffi-abi-v2.md)).
 
@@ -166,8 +165,12 @@ usable LocalAuthentication method; a controlling TTY is irrelevant. On Linux,
 `passphrase_tty` requires a controlling `/dev/tty` that can be opened; the
 `access` prompt also needs it to be writable. MCP has no Linux approval route,
 even with a TTY. An unavailable method refuses the requested release with
-`approval_unavailable` (exit 5 on the CLI). The current Linux TTY prompt is
-not a fresh check of the vault passphrase; do not rely on it for that guarantee.
+`approval_unavailable` (exit 5 on the CLI). The Linux TTY prompt **is** a fresh
+check of the vault passphrase: it re-reads `identity.age`, decrypts it with the
+typed answer, and compares the resulting recipient with the active release
+identity. An empty, wrong or mismatched answer denies the operation
+(`approval_denied`, exit 5) and counts toward the limiter; a successful answer
+does not unlock the vault for later commands.
 
 The prompt names Symaira Vault, the entry path, the field, the operation and the
 caller. Verified Symaira callers are named "Symaira (verified)" only when code
@@ -205,7 +208,17 @@ and only the approved scalar is released.
 
 `symvault access set`, `set --clear`, `create` and `clipboard-clear` release no
 value, so they need no approval; writes use compare-and-set on the version token
-and a verified receipt. The `access` group is deliberately absent from frozen
+and a verified receipt.
+
+For S9b recovery, `access status --json` advertises
+`features: ["clipboard_recovery_token"]`. A client that loses the copy receipt
+can save a random 128-bit token before `access copy --recovery-token TOKEN
+--json` and later call `access clipboard-clear --recovery-token TOKEN --json`.
+The token is a ledger selector, not an approval or a capability to clear: the
+same exact-item, keyed-digest and change-count guards apply, the selector is
+mutually exclusive with `--copy-id` and `--clearer`, and neither the token nor
+its hash appears in receipts, errors or audit rows. The detached clearer stays
+ID-only and needs no approval. The `access` group is deliberately absent from frozen
 help, completion and manual-page output; it parses its own arguments and returns
 one JSON document with empty stderr for every refusal.
 
@@ -258,17 +271,19 @@ supersession. No context may be reused between value and identity reads. A
 revealed value is meant to be masked after 30 seconds and a copy sent to a
 local-only pasteboard with a 30-second expiry.
 
-> **Pending (V1 gate item, not in this build)** — The iOS *app* slice (S6c) is
-> not merged into `v1/int6`. In this tree `DeviceIdentityStore` is still
-> `@MainActor` and uses the single `masterIdentity` account; `VaultStore` is
-> `@MainActor` and has no approval-service actor; there is no
-> `VaultApprovalService`, no identity slot upgrade, no passcode-mode switch, no
-> per-field Show/Copy gate in `EntryDetailView`, no 30-second reveal lifecycle
-> and no `scenePhase` masking. Device evidence (T-I1–T-I25), the signed
-> TestFlight build, the exact 18-export check on shipped XCFramework slices,
-> and the `NSFaceIDUsageDescription` wording naming *per-value* approval are
-> HK7/S6c work. The library contract above is source-verified; the app flow is
-> not.
+The iOS **app** slice S6c merged at `731f594e`: `VaultStore` now has a
+non-`@MainActor` `VaultApprovalService`, an identity slot upgrade and a
+passcode-mode path, and `EntryDetailView` gates per-field Show/Copy with a
+30-second reveal lifecycle and `scenePhase` masking. The library contract above
+is source-verified in the merged tree. Device evidence (T-I1–T-I25), the signed
+TestFlight build, the exact 18-export check on shipped XCFramework slices and
+the `NSFaceIDUsageDescription` wording naming *per-value* approval remain
+HK7 release work; they are not claims of this source candidate.
+
+> **Pending (V1 gate item, not in this build)** — Signed/notarised artefacts,
+> shipped XCFramework slices, an actual device run and TestFlight evidence are
+> outside this source candidate. The S6c app flow is merged but not proven on a
+> device here.
 
 ## 5. Migration and existing installs
 
@@ -327,7 +342,9 @@ without `--reveal`. An unresolvable reference is
 
 A default `backup` contains allow-listed vault content: `identity.age`,
 `manifest.age`, `entries/**`, `versions/**`, `templates/**`, store-enumerated
-legacy `*.age` entries, and `recipients.txt` when present. `recipients.txt` is
+legacy `*.age` entries, `recipients.txt` when present, and the non-secret
+`.symvault-layout` marker when the vault uses pseudonymized paths. The marker
+carries only that boolean layout flag, no path or value. `recipients.txt` is
 a plaintext list of public recipients, not an encrypted file. **`config.yaml`
 and `mcp-token*` are not in the default archive.** `backup --include-config`
 adds `config.yaml` only when every secret-bearing leaf is a `symvault://`
@@ -338,7 +355,10 @@ sheet and warning name the extra members, never their values.
 
 `restore` accepts an archive without `config.yaml`: it writes a minimal config
 with no `security` block (⇒ `required` on macOS) and keeps an existing target
-config. An archived config/token store is restored only with `--with-config` /
+config. When the archive carries the layout marker, the minimal config also
+gets `vault.pseudonymize_paths: true` so logical entry names survive the
+restore; `verify` and `doctor` fail on the inconsistent state where the marker
+exists but the config flag is missing. An archived config/token store is restored only with `--with-config` /
 `--with-secrets`. One credential-path deny-list governs backup members, Git
 staging, the pre-push scan and the generated `.gitignore`; a tracked legacy
 config is untracked by the hidden `symvault sync migrate-config`, while values
@@ -360,7 +380,7 @@ this repository and is a pre-tag release gate.
 > protected headless storage, `unlock --ttl 8h`, `access migrate` with byte-exact
 > one-field copy) and H1 (removing the launcher's environment passphrase,
 > restarting, rotating the main passphrase and proving the unattended denial)
-> are not part of `v1/int6`. Do not claim a working agent-vault migration or a
+> are not part of `v1/int8`. Do not claim a working agent-vault migration or a
 > completed Hermes cutover from this document.
 
 ## 6. Exit codes and JSON
