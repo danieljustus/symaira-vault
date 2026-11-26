@@ -1977,29 +1977,19 @@ struct HarnessDivergence {
 }
 
 // ADR 0056: compare exit, stdout, surrounding stderr, and the file tree as
-// usual. Only these exact legacy diagnostic lines are allowed to differ.
-const HARNESS_DIVERGENCES: &[HarnessDivergence] = &[
-    HarnessDivergence {
-        base: "device-accept-missing",
-        go_diagnostic: |case| {
-            let token = &case.argv[2];
-            format!(
-                "Error: no join request found for token {token}. Ensure the joining device has completed 'symvault device join' and the response artifact ({token}-joined.json or {token}-response.json) is present in the vault\n"
-            )
-        },
-        rust_diagnostic: "Error: no join request found for the supplied token; deliver the joining device's response artifact\n",
-        reason: "Go includes the credential and names clear-token response files",
+// usual. Only the exact legacy diagnostic line that prints the invitation
+// token is allowed to differ; the missing-file read error is Go-identical.
+const HARNESS_DIVERGENCES: &[HarnessDivergence] = &[HarnessDivergence {
+    base: "device-accept-missing",
+    go_diagnostic: |case| {
+        let token = &case.argv[2];
+        format!(
+            "Error: no join request found for token {token}. Ensure the joining device has completed 'symvault device join' and the response artifact ({token}-joined.json or {token}-response.json) is present in the vault\n"
+        )
     },
-    HarnessDivergence {
-        base: "device-join-missing-file",
-        go_diagnostic: |case| {
-            let path = &case.argv[3];
-            format!("Error: read pairing file: open {path}: no such file or directory\n")
-        },
-        rust_diagnostic: "Error: could not read pairing file\n",
-        reason: "A caller-provided invitation filename can contain the token",
-    },
-];
+    rust_diagnostic: "Error: no join request found for the supplied token; deliver the joining device's response artifact\n",
+    reason: "Go includes the credential and names clear-token response files",
+}];
 
 fn expected_harness_stderr(case: &Case) -> Vec<u8> {
     let recorded = expected_bytes(&case.stderr, &case.stderr_b64);

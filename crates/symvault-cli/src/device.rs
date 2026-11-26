@@ -1146,10 +1146,15 @@ pub(super) fn join(
         }
         let token = args[0].trim().to_owned();
         validate_pairing_token(&token).map_err(|e| format!("invalid pairing token: {e}"))?;
-        // The invitation path conventionally contains the token; neither it
-        // nor untrusted JSON error details belong in a diagnostic.
-        let pf_data =
-            std::fs::read(pf_path).map_err(|_| "could not read pairing file".to_owned())?;
+        // The path is supplied by the caller and is not a credential: Go's
+        // `os.ReadFile` diagnostic is restored for mapped I/O errors. Only the
+        // path and the errno wording are formatted here, never file contents or
+        // the pairing token; unmapped failures keep a generic line.
+        let pf_data = std::fs::read(pf_path).map_err(|error| {
+            crate::config::go_path_error(pf_path, &error, true)
+                .map(|path_error| format!("read pairing file: {path_error}"))
+                .unwrap_or_else(|| "read pairing file: could not read pairing file".to_owned())
+        })?;
         let pf = parse_pairing_file(&pf_data).map_err(|_| "invalid pairing file".to_owned())?;
         check_pairing_invitation(&pf, &token)?;
         (token, pf, true)
