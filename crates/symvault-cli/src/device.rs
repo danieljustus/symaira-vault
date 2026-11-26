@@ -1199,11 +1199,8 @@ pub(super) fn join(
         (args[1].trim(), Some(args[0].trim()))
     };
     validate_pairing_token(token).map_err(|e| format!("invalid pairing token: {e}"))?;
-    if vault.to_string_lossy().contains(token) {
-        return Err("the pairing token must not be part of the vault path".into());
-    }
     let remote = if let Some(url) = remote_url {
-        check_join_target(vault)?;
+        check_join_target(vault, token)?;
         Some(PairingRemote::clone_for_join(vault, url, token)?)
     } else {
         None
@@ -1229,7 +1226,9 @@ pub(super) fn join(
         }
         remote.checkout_for_join()?;
     } else {
-        check_join_target(vault)?;
+        // Keep the sanitized invitation-read error ahead of vault path checks
+        // for file transport; neither branch may print a token-bearing path.
+        check_join_target(vault, token)?;
         eprintln!("Pairing without git transport using the supplied pairing file");
     }
 
@@ -1330,7 +1329,10 @@ pub(super) fn join(
     Ok(())
 }
 
-fn check_join_target(vault: &Path) -> Result<(), String> {
+fn check_join_target(vault: &Path, token: &str) -> Result<(), String> {
+    if vault.to_string_lossy().contains(token) {
+        return Err("the pairing token must not be part of the vault path".into());
+    }
     if is_initialized(vault) {
         return Err(format!(
             "vault already initialized at {}. Use a different --vault or remove the existing vault first",
