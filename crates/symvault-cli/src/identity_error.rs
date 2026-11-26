@@ -35,6 +35,10 @@ const EXCEEDS: &str = "header exceeds 2 MiB";
 /// A legacy zero-key identity is healed here, before any error text is built,
 /// exactly where Go does it: after the real passphrase failed to unwrap an
 /// Argon2id envelope with a non-resource error.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "classify identity-envelope errors and heal only a pinned zero-key identity"
+)]
 pub(crate) fn open_identity(
     vault: &Path,
     envelope: &[u8],

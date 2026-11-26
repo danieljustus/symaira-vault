@@ -345,6 +345,10 @@ impl<'a> PairingRemote<'a> {
         })
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "unwrap a verified pairing artifact with the paired token only"
+    )]
     fn receive_inner(&self, kind: ArtifactKind) -> Result<Option<ReceivedArtifact>, String> {
         let reference = self.reference(kind);
         let Some(commit) = self.remote_commit(&reference)? else {

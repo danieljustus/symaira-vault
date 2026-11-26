@@ -176,6 +176,10 @@ fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 ///
 /// # Errors
 /// Go's error text without its `load identity: ` prefix.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "heal a zero-key identity only under independent trusted authorities"
+)]
 pub fn heal_zero_key_identity(
     vault: &Path,
     raw: &[u8],
@@ -202,6 +206,10 @@ pub fn heal_zero_key_identity(
 
 /// `rewriteIdentityAtomicExpected`: back the old file up, write the new wrap,
 /// verify it opens with the passphrase, otherwise put the old bytes back.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "verify a freshly written zero-key identity envelope"
+)]
 fn rewrite_identity(
     vault: &Path,
     expected: &[u8],

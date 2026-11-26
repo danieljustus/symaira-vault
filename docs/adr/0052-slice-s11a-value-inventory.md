@@ -33,13 +33,28 @@ that the supported type is usable by a caller. A separate locked optimized
 Cargo probe requires the actual compile-time rejection of `approver-test-double`
 for CLI, MCP and FFI; an unrelated compilation error is not evidence.
 
-Clippy denies seven raw entry/decrypt/exposure APIs outside tests. The exact
-function-local allowances live in `lint-owners.tsv` with reasons; the guard
-requires an exact match to source and rejects non-function allowances in product
-sources. Existing callers include storage projections, approved sinks,
-format/parity internals and write-side merges. An exception does not authorize
-a new release; review callers and its corresponding inventory/test row. Do not
-add a crate-wide or module-wide relaxation.
+Clippy denies 16 raw value APIs outside tests: the original seven
+(entry decrypt, bounded decrypt, age decryptor, both `Secret` exposures,
+both raw entry readers) plus `decrypt_scrypt`, `decrypt_argon2id`,
+`decrypt_index`, `decrypt_identity`,
+`decrypt_identity_for_legacy_kdf_migration`, both zero-key identity
+recoverers, `Store::entry_snapshot` and `decode_entry_plaintext`. The scope is
+APIs that return entry plaintext, a full `Entry`, raw decrypted plaintext from
+a stored envelope, or a decrypted identity. Value-free metadata projections,
+ciphertext reads, keyring session custody and plaintext scanners over
+caller-supplied configuration documents are outside that boundary and stay
+exempt by their own reviewed rows.
+
+The exact function-local allowances live in `lint-owners.tsv` with reasons; the
+guard requires an exact match to source and rejects non-function allowances in
+product sources. Existing callers include storage projections, identity and KDF
+owners, approved sinks, format/parity internals and write-side merges. An
+exception does not authorize a new release; review callers and its corresponding
+inventory/test row. Do not add a crate-wide or module-wide relaxation. A
+throwaway downstream probe crate runs `clippy` once with a type-correct call to
+every configured path and requires the exact `disallowed_methods` diagnostic
+for each, plus a passing `Store::release` control; the driver refuses a config
+whose path set differs from the probed set.
 
 ## Limits and maintenance
 

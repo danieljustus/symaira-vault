@@ -397,6 +397,10 @@ impl PassphraseTtyApprover {
     ///
     /// The seam exists for the channel test: an unattended host has nothing to
     /// type into, and the real `/dev/tty` read would block the suite.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "verify a freshly typed passphrase against the selected identity"
+    )]
     fn ask_with(
         &self,
         prompt: &PromptText,

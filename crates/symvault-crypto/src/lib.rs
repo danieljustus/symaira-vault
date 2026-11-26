@@ -230,6 +230,10 @@ pub fn decrypt_identity_for_legacy_kdf_migration(
 }
 
 /// Decrypts an identity from an age envelope with a passphrase.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "identity owner unwraps a passphrase envelope into a typed Identity"
+)]
 pub fn decrypt_identity(
     ciphertext: &[u8],
     passphrase: &SecretBytes,

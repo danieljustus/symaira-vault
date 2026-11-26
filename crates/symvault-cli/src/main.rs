@@ -5783,6 +5783,10 @@ fn run_migrate_pseudonymize(
     finish_vault_result(result)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "unlock the on-disk identity for an explicit KDF migration"
+)]
 fn run_migrate_kdf(
     explicit_vault: Option<&Path>,
     profile: Option<&str>,

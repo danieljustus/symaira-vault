@@ -1955,6 +1955,10 @@ impl Store {
         Self::decode_candidate(candidate, identity, batch, &mut raw)
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "storage owner decodes bounded plaintext from its own decrypt"
+    )]
     fn decode_candidate(
         candidate: &Candidate,
         identity: &Identity,
@@ -4240,6 +4244,10 @@ impl SearchIndex {
     /// A missing index is reported as `Ok(None)`. Invalid persisted state is
     /// removed on a best-effort basis and returned as an error, so callers can
     /// distinguish an absent optimization from a failed integrity check.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "search index owner decrypts the derived index it validates"
+    )]
     pub fn load(store: &Store, identity: &Identity) -> Result<Option<Self>, StoreError> {
         let path = store.root.join(".search-index");
         let lease = read_admission::acquire()?;

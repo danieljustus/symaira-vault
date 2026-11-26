@@ -89,6 +89,10 @@ pub fn inspect_identity(root: &Path) -> Result<MigrationResult, String> {
 /// been atomically written.  If a later write fails, the original identity is
 /// restored from its in-memory bytes.  The backup is intentionally retained
 /// after both success and rollback, matching the Go command's recovery aid.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "verify the identity being re-encrypted before and after migration"
+)]
 pub fn migrate_kdf(
     root: &Path,
     identity: &Identity,
@@ -321,6 +325,10 @@ pub fn migrate_resource_policy(root: &Path, passphrase: &SecretBytes) -> Result<
     migrate_resource_policy_locked(root, passphrase, &mut safeio::write_atomic)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "KDF migration unwraps the active identity for re-encryption only"
+)]
 fn migrate_resource_policy_locked(
     root: &Path,
     passphrase: &SecretBytes,

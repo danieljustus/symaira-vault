@@ -630,6 +630,10 @@ fn inspection_identity(vault: &Path, config: &[u8]) -> Option<symvault_crypto::I
     })
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "resolve an env-supplied identity without healing or entry reads"
+)]
 fn env_identity_without_healing(
     config: &[u8],
     read_envelope: impl FnOnce() -> Option<Vec<u8>>,
@@ -1000,6 +1004,10 @@ fn existing_field_value(
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "compare a migration field value in memory; no output sink"
+)]
 fn field_value(entry: &Entry, field: &str) -> Option<String> {
     entry
         .data
@@ -1816,6 +1824,10 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
 
 /// Compare only the targets G2 would still attempt. The check never runs
 /// recovery, config rewrite, lock creation or journal bookkeeping.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "compare G2 collision targets without running migration or output"
+)]
 fn inspect_g2(
     vault: &Path,
     config: &[u8],

@@ -165,7 +165,14 @@ def lint_owners():
         'symvault_crypto::decrypt', 'symvault_crypto::decrypt_bounded',
         'symvault_crypto::entry_decryptor', 'symvault_core::secret::Secret::expose_secret',
         'symvault_core::secret::Secret::expose_secret_mut', 'symvault_store::Store::get',
-        'symvault_store::ReadSession::get',
+        'symvault_store::ReadSession::get', 'symvault_crypto::decrypt_scrypt',
+        'symvault_crypto::decrypt_argon2id', 'symvault_crypto::decrypt_index',
+        'symvault_crypto::decrypt_identity',
+        'symvault_crypto::decrypt_identity_for_legacy_kdf_migration',
+        'symvault_crypto::recover_zero_key_identity',
+        'symvault_crypto::recover_zero_key_identity_with_authorities',
+        'symvault_store::Store::entry_snapshot',
+        'symvault_store::decode_entry_plaintext',
     ])
 
 

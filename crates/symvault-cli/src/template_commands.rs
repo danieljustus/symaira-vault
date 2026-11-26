@@ -216,6 +216,10 @@ fn split_reference(reference: &str) -> Result<(String, String), String> {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "unwrap the field from the manifest-approved template render"
+)]
 fn resolve(entry: &Entry, field: &str, reference: &str) -> Result<String, String> {
     let value = entry.data.get(field).ok_or_else(|| {
         format!(
