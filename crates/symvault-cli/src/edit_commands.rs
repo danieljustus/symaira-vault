@@ -41,6 +41,10 @@ pub struct EditResult {
 /// the editor never receives values that were not approved (design §5.1,
 /// §3.4). `approval` is the gate seam; the `add` path has no stored value to
 /// approve and does not take one.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "load the one approved entry for the selected editor"
+)]
 pub fn edit(
     root: &Path,
     identity: &Identity,

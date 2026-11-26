@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 //! Standalone synchronization and import/export contracts for Symaira Vault.
 //! The Go implementation remains the production oracle; this crate exposes

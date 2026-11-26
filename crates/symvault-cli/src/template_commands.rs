@@ -18,6 +18,10 @@ use crate::value_gate::{self, ManifestApproval, PromptSpec, VaultSnapshot};
 ///
 /// `dry_run` renders `***` for every reference and asks for nothing; every
 /// other call is gated.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "resolve the approved template render; dry-run emits masks"
+)]
 pub fn generate_bytes(
     root: &Path,
     identity: &Identity,

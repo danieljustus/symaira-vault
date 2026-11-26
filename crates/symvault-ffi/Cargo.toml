@@ -45,3 +45,6 @@ symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }
 base64 = "=0.23.1"
 sha2 = "=0.11.1"
 tempfile = "=3.27.0"
+
+[lints]
+workspace = true

@@ -324,6 +324,10 @@ fn resolve_error(reference: &str, error: StoreError) -> String {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "format the selected value for the approved execution sink"
+)]
 fn format_resolved_value(path: &str, field: Option<&str>, entry: &Entry) -> Result<String, String> {
     if let Some(field) = field {
         let value = entry
@@ -335,6 +339,10 @@ fn format_resolved_value(path: &str, field: Option<&str>, entry: &Entry) -> Resu
     Ok(format_go_map(&entry.data))
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "serialize values for the already-approved renderer"
+)]
 fn format_go_map(values: &symvault_store::EntryData) -> String {
     let mut rendered = String::from("map[");
     for (index, (key, value)) in values.iter().enumerate() {

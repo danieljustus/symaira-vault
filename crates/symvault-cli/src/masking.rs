@@ -40,6 +40,10 @@ pub fn mask_field_value(value: &Value) -> Value {
 /// `expose_secret`, and the replacement map is built before the `EntryData` is
 /// swapped in, so the dropped `Secret`s wipe their old contents on drop.
 #[must_use]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "build the fixed redacted get projection, not plaintext output"
+)]
 pub fn mask_get_result(result: GetResult) -> GetResult {
     match result {
         GetResult::Field { path, field, .. } => GetResult::Field {

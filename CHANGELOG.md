@@ -131,6 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses only structural timestamps. Device join responses use a digest locator
   instead of repeating the pairing token. For mixed versions, update the
   accepting device first. See [ADR 0056](docs/adr/0056-slice-s11d-cli-release-boundary.md).
+- CI now checks the reviewed inventory of CLI commands (including hidden
+  `access`), MCP tools, the FFI ABI, TUI actions, and broker, backup/export,
+  and config APIs. Synthetic vault tests exercise required-gate refusal and
+  value-free outputs. Compiler checks protect the approval capability and the
+  release build, and Clippy limits raw value APIs to named, reviewed functions.
+  See [ADR 0052](docs/adr/0052-slice-s11a-value-inventory.md).
 - The config-secret classifier is now an **allow-list**, and a YAML shape it
   does not positively understand is **opaque** and fails closed on every
   surface. Understood: mappings whose keys are plain or quoted string scalars

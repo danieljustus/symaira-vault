@@ -142,6 +142,10 @@ struct MaterializedFile {
     length: u64,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "write-side merge with no existing field output"
+)]
 pub fn add(
     root: &Path,
     identity: &Identity,
@@ -243,6 +247,10 @@ pub fn get(read: AttachmentRead, output: &Path) -> Result<GetResult, String> {
     })
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "materialize the attachment selected by the approved file get or file use"
+)]
 pub fn read_attachment(
     store: &symvault_store::Store,
     identity: &Identity,
@@ -501,6 +509,10 @@ fn resolve_attachment_field(
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "decode approved attachment fields for the file read sink"
+)]
 fn decode_attachment_content(entry: &Entry, field: &str) -> Result<Vec<u8>, String> {
     let raw = entry
         .data

@@ -281,6 +281,10 @@ enum Action {
 }
 struct SecretEntry(Entry);
 impl Drop for SecretEntry {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "wipe the temporary TUI entry, never display it here"
+    )]
     fn drop(&mut self) {
         for value in self.0.data.values_mut() {
             erase(value.expose_secret_mut());
@@ -448,6 +452,10 @@ impl<'a> Model<'a> {
     /// prompt per field. The decrypted
     /// snapshot is wiped when the reveal ends, the selection moves or the model
     /// is dropped. The pane holds nothing to show before the grant.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "release the selected entry only after a tui_display grant"
+    )]
     fn toggle_reveal(&mut self) {
         if self.revealed {
             self.revealed = false;
@@ -673,6 +681,10 @@ impl<'a> Model<'a> {
         }
         Action::None
     }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "copy only after a separate tui_copy grant"
+    )]
     fn copy_selected(&mut self) {
         let Some(path) = self.path().map(str::to_owned) else {
             return;
@@ -737,6 +749,10 @@ impl<'a> Model<'a> {
             self.status = error.message;
         }
     }
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "show values solely from the approved, temporary reveal snapshot"
+    )]
     fn draw(&self, frame: &mut Frame) {
         let vertical = Layout::vertical([
             Constraint::Min(4),
@@ -851,6 +867,10 @@ impl Drop for Model<'_> {
     }
 }
 // Release site: the TUI copy action puts one value on the pasteboard.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "select an approved clipboard value; this helper performs no store read"
+)]
 fn copy_field(data: &symvault_store::EntryData) -> Option<(&str, &Value)> {
     for name in [
         "password",
@@ -1264,19 +1284,29 @@ mod tests {
     #[test]
     fn a_required_gate_refuses_the_reveal_without_a_sheet() {
         let (root, id) = fixture();
+        fs::write(
+            root.path().join("config.yaml"),
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: required\n",
+        )
+        .unwrap();
         let store = open_store(root.path(), &id);
         let approval = VaultApproval::new(root.path(), &store, &id);
+        let clipboard = Arc::new(TestClipboard::default());
         let mut m = Model::new(
             &store,
             &id,
             &approval,
-            Arc::new(TestClipboard::default()),
+            clipboard.clone(),
             Duration::from_secs(30),
         )
         .unwrap();
         m.key(key('r'));
         assert!(m.values.is_none());
         assert!(m.status.contains("needs approval"), "{}", m.status);
+        assert!(!screen(&m).contains("canary-"));
+        m.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(m.status.contains("needs approval"), "{}", m.status);
+        assert!(clipboard.values.lock().unwrap().is_empty());
         assert!(!screen(&m).contains("canary-"));
     }
     fn required_navigation_model() -> (tempfile::TempDir, Identity) {
@@ -1337,6 +1367,30 @@ mod tests {
         );
         assert_eq!(m.filtered, ["alpha/login", "beta/api"]);
         assert!(m.status.contains("Tag filtering is unavailable"));
+        assert_navigation_does_not_release(&m, &clipboard);
+    }
+
+    #[test]
+    fn required_navigation_escape_discards_tag_input_without_reading_tags() {
+        let (root, id) = required_navigation_model();
+        let store = open_store(root.path(), &id);
+        let approval = VaultApproval::new(root.path(), &store, &id);
+        let clipboard = Arc::new(TestClipboard::default());
+        let mut m = Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
+        let read_counts = symvault_store::test_hooks::take_entry_read_counts;
+        let _ = read_counts();
+        m.key(key('t'));
+        for c in "work".chars() {
+            m.key(key(c));
+        }
+        m.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            read_counts(),
+            (0, 0),
+            "escape from the disabled tag prompt must not read entries"
+        );
+        assert_eq!(m.filtered, ["alpha/login", "beta/api"]);
+        assert!(matches!(m.mode, Mode::Normal));
         assert_navigation_does_not_release(&m, &clipboard);
     }
 

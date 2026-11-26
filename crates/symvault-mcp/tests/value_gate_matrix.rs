@@ -793,6 +793,42 @@ fn tm1_every_gated_tool_prompts_once_per_call_and_never_remembers() {
     for case in cases {
         let (matrix, identity) = vault();
         let approver = ScriptedApprover::granting();
+        // Run the same valid request with no usable approver. The legacy
+        // deny profile is intentionally not involved.
+        let (denied_matrix, denied_identity) = vault();
+        let denied_audit = RecordingAudit::new();
+        let (denied, denied_executor, _denied_autotype) = matrix_runtime(
+            &denied_matrix,
+            denied_identity,
+            matrix_gate(Arc::new(NeverAvailable), denied_audit.clone()),
+            "none",
+        );
+        let denied = Arc::new(denied.with_perplexity_config(Some(
+            symvault_mcp::perplexity::PerplexityRuntimeConfig {
+                base_url: "http://127.0.0.1:9".into(),
+                ..symvault_mcp::perplexity::PerplexityRuntimeConfig::default()
+            },
+        )));
+        let refusal = call(&denied, case.tool, case.arguments.clone());
+        assert!(is_error(&refusal), "{}: {refusal}", case.tool);
+        assert_eq!(denied_audit.count(AuditStage::Released), 0, "{}", case.tool);
+        assert!(denied_executor.environments().is_empty(), "{}", case.tool);
+        let rendered = refusal.to_string();
+        for value in [
+            SECRET,
+            "canary-honey-value",
+            "matrix-user",
+            "fixture-api-token",
+            "perplexity-api-token",
+            "4111111111111111",
+            "JBSWY3DPEHPK3PXP",
+        ] {
+            assert!(
+                !rendered.contains(value),
+                "{}: value leaked on refusal",
+                case.tool
+            );
+        }
         let audit = RecordingAudit::new();
         let (runtime, executor, _autotype) = matrix_runtime(
             &matrix,
@@ -1083,7 +1119,7 @@ fn tm3_metadata_surfaces_never_carry_field_values() {
     let (runtime, _executor, _autotype) = matrix_runtime(
         &matrix,
         identity,
-        matrix_gate(ScriptedApprover::granting(), RecordingAudit::new()),
+        matrix_gate(Arc::new(NeverAvailable), RecordingAudit::new()),
         "none",
     );
     let runtime = Arc::new(runtime);

@@ -1,0 +1,11 @@
+# Raw value access is exceptional even in the product's Rust API. Scope
+# exceptions to reviewed owner functions; see ADR 0052 and lint-owners.tsv.
+disallowed-methods = [
+  { path = "symvault_crypto::decrypt", reason = "use the store's typed approved release", allow-invalid = true },
+  { path = "symvault_crypto::decrypt_bounded", reason = "bounded raw decrypt belongs to the store/crypto owner", allow-invalid = true },
+  { path = "symvault_crypto::entry_decryptor", reason = "raw age access belongs to the crypto owner", allow-invalid = true },
+  { path = "symvault_core::secret::Secret::expose_secret", reason = "unwrapping a secret belongs at the reviewed sink", allow-invalid = true },
+  { path = "symvault_core::secret::Secret::expose_secret_mut", reason = "mutable plaintext belongs at the reviewed sink or zeroizer", allow-invalid = true },
+  { path = "symvault_store::Store::get", reason = "use Store::metadata or Store::release rather than an unapproved entry read", allow-invalid = true },
+  { path = "symvault_store::ReadSession::get", reason = "use ReadSession::metadata or ReadSession::release", allow-invalid = true },
+]

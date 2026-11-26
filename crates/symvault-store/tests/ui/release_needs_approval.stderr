@@ -1,0 +1,31 @@
+error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+ --> tests/ui/release_needs_approval.rs:5:56
+  |
+5 |     let _ = |store: &Store, identity: &Identity| store.release("example", identity);
+  |                                                        ^^^^^^^ --------- argument #1 of type `&symvault_core::gate::approved::ApprovedCall` is missing
+  |
+note: method defined here
+ --> src/lib.rs
+  |
+  |     pub fn release(
+  |            ^^^^^^^
+help: provide the argument
+  |
+5 |     let _ = |store: &Store, identity: &Identity| store.release(/* &symvault_core::gate::approved::ApprovedCall */, "example", identity);
+  |                                                                +++++++++++++++++++++++++++++++++++++++++++++++++++
+
+error[E0061]: this method takes 2 arguments but 1 argument was supplied
+ --> tests/ui/release_needs_approval.rs:6:49
+  |
+6 |     let _ = |session: &ReadSession<'_>| session.release("example");
+  |                                                 ^^^^^^^ --------- argument #1 of type `&symvault_core::gate::approved::ApprovedCall` is missing
+  |
+note: method defined here
+ --> src/lib.rs
+  |
+  |     pub fn release(
+  |            ^^^^^^^
+help: provide the argument
+  |
+6 |     let _ = |session: &ReadSession<'_>| session.release(/* &symvault_core::gate::approved::ApprovedCall */, "example");
+  |                                                         +++++++++++++++++++++++++++++++++++++++++++++++++++

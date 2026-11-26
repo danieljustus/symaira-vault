@@ -871,6 +871,10 @@ fn decode_secret_metadata(
 
 /// Decodes `text` as Go's `json.Unmarshal([]byte(text), &entry)`; the error is
 /// the text Go returns (the bridge prefixes it with `unmarshal entry: `).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "decode caller-supplied JSON for a write, not a vault read"
+)]
 pub(crate) fn decode_entry(text: &str) -> Result<Entry, String> {
     check_valid(text.as_bytes())?;
     let mut builder = Builder {
@@ -967,6 +971,10 @@ impl Drop for ScrubbedEntry {
 /// Overwrites the plaintext of an entry's data before it is dropped: `serde_json`
 /// values do not zeroize themselves. Recursion is bounded by the store's nesting
 /// limit (values deeper than that are never materialized, see `any_value`).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "wipe discarded write-side plaintext in place"
+)]
 pub(crate) fn scrub_entry(entry: &mut Entry) {
     for (mut key, mut value) in std::mem::take(&mut entry.data) {
         key.zeroize();

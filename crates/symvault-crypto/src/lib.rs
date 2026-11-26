@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
 //! Age-compatible cryptographic primitives used before Rust storage exists.
 //!
@@ -315,6 +316,10 @@ fn encrypt_to_recipients(
 /// The input is decrypted with `identity`, then encrypted for exactly the
 /// supplied X25519 recipients. This is the pure counterpart of Go's
 /// `vault.ReencryptAll` per-file operation; it performs no filesystem writes.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "recipient migration decrypts internally and returns ciphertext only"
+)]
 pub fn reencrypt(
     ciphertext: &[u8],
     identity: &Identity,
@@ -339,6 +344,10 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>, Cr
 }
 
 /// Decrypts an age entry with an X25519 identity.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "low-level age primitive implementation"
+)]
 pub fn decrypt(ciphertext: &[u8], identity: &Identity) -> Result<Vec<u8>, CryptoError> {
     let decryptor = entry_decryptor(ciphertext).map_err(|_| entry_header_error())?;
     let mut reader = decryptor
@@ -355,6 +364,10 @@ pub fn decrypt(ciphertext: &[u8], identity: &Identity) -> Result<Vec<u8>, Crypto
 ///
 /// The reader is allowed to produce one byte beyond `max_plaintext_bytes` so
 /// callers can distinguish an exact-boundary payload from an oversized one.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "low-level bounded age primitive implementation"
+)]
 pub fn decrypt_bounded(
     ciphertext: &[u8],
     identity: &Identity,

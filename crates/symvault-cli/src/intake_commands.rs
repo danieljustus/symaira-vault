@@ -711,6 +711,10 @@ struct Batch {
 }
 
 /// `target` (`--stdin-as`) replaces the path proposed from the source name.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "internal collision, dedupe and verification for intake writes"
+)]
 fn write_batch(
     root: &Path,
     identity: &Identity,

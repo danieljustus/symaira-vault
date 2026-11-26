@@ -182,6 +182,21 @@ value-gate:
 value-gate-selftest:
 	python3 -B scripts/rust-port/test_valuegate.py
 
+# V1 S11a: declarative surfaces, actual CLI registrations, compiler privacy,
+# and an exact negative release diagnostic for every shipping adapter.
+.PHONY: value-inventory-check
+value-inventory-check:
+	python3 -B scripts/rust-port/value_inventory_check.py
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-cli --bin symvault value_inventory::tests
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-cli --bin symvault a_required_gate_refuses_the_reveal_without_a_sheet
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-cli --test s6_cli_gate a_required_vault_refuses_device_pair_and_accept
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-mcp --test value_gate_matrix tm1_every_gated_tool_prompts_once_per_call_and_never_remembers
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-mcp --test egress_broker egress_without_approval_does_not_contact_upstream_or_expose_a_canary
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-ffi --test list_entries_metadata
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(CARGO) test --locked -p symvault-store --test approval_visibility
+	CI=1 SYMVAULT_TEST_KEYRING=memory python3 -B scripts/rust-port/value_inventory_release_check.py $(CARGO)
+	CI=1 SYMVAULT_TEST_KEYRING=memory $(MAKE) --no-print-directory ffi-release-symbols
+
 # S19-C2: no release artifact may carry the `SYMVAULT_TEST_GATE_KEY` seam.
 # Builds the release CLI and proves the variable name is absent from it, proves
 # a release build with the `test-gate-key` feature refuses to compile (CLI and

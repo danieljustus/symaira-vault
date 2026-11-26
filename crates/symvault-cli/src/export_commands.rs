@@ -114,6 +114,10 @@ pub fn render(
 /// after successful output. Audit failure follows Go: it is reported as a
 /// warning and does not discard an already completed export.
 #[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "load and serialize the manifest-authorized entries only"
+)]
 pub fn run_export<Confirm, Unlock, Authorize, Release, Audit>(
     vault: &Path,
     options: &ExportOptions,
