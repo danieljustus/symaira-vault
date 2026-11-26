@@ -339,6 +339,8 @@ vault clears the in-memory index; the persisted index remains encrypted.
 ## Documentation
 
 - [Configuration reference](docs/configuration.md)
+- [Value approval and per-operation access](docs/access-approval.md)
+- [v0.26.0 release-note draft](docs/release-notes-v0.26.0-draft.md)
 - [Approval devices](docs/approval-devices.md)
 - [Agent integration](docs/agent-integration.md)
 - [MCP API](docs/mcp-api.md)

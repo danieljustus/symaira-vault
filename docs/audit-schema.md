@@ -307,6 +307,32 @@ compliance reporting for SOC 2 / ISO 27001, multi-tenant audit partitioning, and
 centralized cross-vault audit search. The local audit system is fully functional
 and useful on its own for self-hosted deployments.
 
+## Value-approval rows (V1 gate)
+
+The per-value gate adds **no new field** to the JSONL schema. Every row of one
+operation carries the same `req_id`. The core generates a 32-character
+lowercase hex ID for CLI gate rows. MCP gate rows reuse the outer call's
+Go-compatible 16-character lowercase hex ID when present, otherwise they use
+that operation's 32-character core ID. Treat `req_id` as a correlation string,
+not a fixed-width field. The actions are `approval.<operation>.requested`,
+`.granted`, `.denied` and `<operation>.released`,
+where `<operation>` is a name from the closed `GateOperation` set in
+`crates/symvault-core/src/gate/operation.rs` (for example `reveal`, `copy`,
+`totp`, `run`, `search_values`, `ffi_read`, `oauth_grant`). The `ok` column is
+the operation's success column: `granted` and `released` rows are `ok: true`,
+`requested` and `denied` rows are `ok: false`. `field` never carries a value;
+no row carries a TOTP seed, a generated code or an OAuth token. OAuth grant rows
+alone add `client_id`, `flow_id`, `scopes` and `manifest_sha256`.
+
+Desktop CLI and MCP releases through the value gate fail closed if a required
+`requested`, `granted` or `released` append fails: the release is refused with
+`audit_unavailable` and no plaintext is emitted. The CLI uses exit 1 for this
+error. iOS has no file audit sink; the core discards those rows. The app
+contract calls for its own value-free diagnostic line, so the fail-closed
+file rule does not apply there. See
+[docs/access-approval.md](access-approval.md) for the user-facing description
+and [ADR 0053](adr/0053-adr-a-final-v1-approvals.md) for the ratified decision.
+
 ## Related Documentation
 
 - [Audit Retention & Integrity](audit-retention.md) — Retention configuration,
