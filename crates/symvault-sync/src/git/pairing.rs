@@ -111,8 +111,31 @@ impl<'a> PairingRemote<'a> {
 
     /// Check out only after authenticating the invitation. Legacy tracked
     /// pairing state and executable filesystem indirections are not imported.
-    pub fn checkout_for_join(&self) -> Result<(), String> {
-        let tree = self.command(&["ls-tree", "-rz", "HEAD"], None)?;
+    pub fn checkout_for_join(&self, branch: &str) -> Result<(), String> {
+        self.validate_branch(branch)?;
+        let commit = self.vault_branch_commit(branch)?;
+        let name = branch
+            .strip_prefix("refs/heads/")
+            .ok_or("invalid invited vault branch")?;
+        let tracking = format!("refs/remotes/origin/{name}");
+        let refspec = format!("+{branch}:{tracking}");
+        self.command(
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--refmap=",
+                "--",
+                "origin",
+                &refspec,
+            ],
+            None,
+        )
+        .map_err(|_| "could not fetch the invited vault branch")?;
+        if self.object_id(&["rev-parse", "--verify", &tracking], None)? != commit {
+            return Err("invited vault branch changed while fetching; retry the join".into());
+        }
+        let tree = self.command(&["ls-tree", "-rz", &commit], None)?;
         for record in tree.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
             let line = std::str::from_utf8(record).map_err(|_| "invalid vault Git tree")?;
             let (descriptor, path) = line.split_once('\t').ok_or("invalid vault Git tree")?;
@@ -139,9 +162,125 @@ impl<'a> PairingRemote<'a> {
                 );
             }
         }
-        // `clone --no-checkout` left an empty index in a new directory.
-        self.command(&["read-tree", "-m", "-u", "HEAD"], None)?;
+        // Use the exact screened object, never the clone's default branch.
+        self.command(&["read-tree", "-m", "-u", &commit], None)?;
+        self.command(&["update-ref", branch, &commit], None)?;
+        self.command(&["symbolic-ref", "HEAD", branch], None)?;
+        self.command(
+            &[
+                "config",
+                "--local",
+                "--replace-all",
+                "remote.origin.fetch",
+                &refspec,
+            ],
+            None,
+        )?;
+        self.command(
+            &[
+                "config",
+                "--local",
+                &format!("branch.{name}.remote"),
+                "origin",
+            ],
+            None,
+        )?;
+        self.command(
+            &["config", "--local", &format!("branch.{name}.merge"), branch],
+            None,
+        )?;
         Ok(())
+    }
+
+    fn validate_branch(&self, branch: &str) -> Result<(), String> {
+        if !branch.starts_with("refs/heads/")
+            || branch.starts_with("refs/heads/symvault-pairing/")
+            || branch.contains(self.token)
+            || self.command(&["check-ref-format", branch], None).is_err()
+        {
+            return Err("invalid invited vault branch".into());
+        }
+        Ok(())
+    }
+
+    fn local_branch(&self) -> Result<String, String> {
+        let bytes = self
+            .command(&["symbolic-ref", "--quiet", "HEAD"], None)
+            .map_err(|_| "Git pairing requires an active vault branch")?;
+        let branch = String::from_utf8(bytes).map_err(|_| "invalid invited vault branch")?;
+        let branch = branch
+            .strip_suffix('\n')
+            .ok_or("invalid invited vault branch")?;
+        self.validate_branch(branch)?;
+        Ok(branch.to_owned())
+    }
+
+    fn vault_branch_commit(&self, branch: &str) -> Result<String, String> {
+        self.remote_commit(branch)?
+            .ok_or_else(|| "invited vault branch is missing on origin".into())
+    }
+
+    pub fn invitation_branch(&self) -> Result<String, String> {
+        let branch = self.local_branch()?;
+        self.vault_branch_commit(&branch)?;
+        Ok(branch)
+    }
+
+    pub fn require_vault_branch(&self, branch: &str) -> Result<(), String> {
+        self.validate_branch(branch)?;
+        if self.local_branch()? != branch {
+            return Err("invited vault branch does not match the active branch".into());
+        }
+        self.vault_branch_commit(branch)?;
+        Ok(())
+    }
+
+    /// Publish exactly the accepted vault commit to the invitation's branch.
+    /// Scan the actual remote-to-local range and use a lease so deletion or
+    /// concurrent movement cannot redirect or recreate the invited branch.
+    pub fn push_accepted_branch(&self, branch: &str, expected: Option<&str>) -> Result<(), String> {
+        self.require_vault_branch(branch)?;
+        let commit = self.object_id(&["rev-parse", "--verify", branch], None)?;
+        if expected.is_some_and(|expected| expected != commit) {
+            return Err("invited vault branch does not match the accepted commit".into());
+        }
+        let previous = self.vault_branch_commit(branch)?;
+        let result = (|| {
+            let repo =
+                super::GitRepository::open(self.root).map_err(|_| "open vault repository")?;
+            repo.gate()
+                .map_err(|_| "vault migration guard refused the push")?;
+            self.require_clean_index()?;
+            self.command(&["merge-base", "--is-ancestor", &previous, &commit], None)?;
+            if !repo
+                .denied_paths_in_range(&format!("{previous}..{commit}"))
+                .map_err(|_| "could not scan the pairing push scope")?
+                .is_empty()
+            {
+                return Err("pairing push scope contains a deny-list path".into());
+            }
+            let lease = format!("--force-with-lease={branch}:{previous}");
+            let refspec = format!("{commit}:{branch}");
+            self.command(
+                &[
+                    "push",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                    &lease,
+                    "--",
+                    "origin",
+                    &refspec,
+                ],
+                None,
+            )?;
+            if self.vault_branch_commit(branch)? != commit {
+                return Err("invited vault branch did not confirm delivery".into());
+            }
+            Ok::<(), String>(())
+        })();
+        result.map_err(|_| {
+            "could not verify delivery of accepted entries to the invited vault branch".into()
+        })
     }
 
     /// Push a one-file, parentless commit to a create-only ref, then require

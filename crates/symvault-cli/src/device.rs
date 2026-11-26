@@ -1083,6 +1083,20 @@ fn auto_commit_and_push(vault: &Path, message: &str) {
     }
 }
 
+#[derive(Deserialize)]
+struct GitInvitationBranch {
+    vault_branch: Option<String>,
+}
+
+fn git_invitation_branch(bytes: &[u8]) -> Result<String, String> {
+    serde_json::from_slice::<GitInvitationBranch>(bytes)
+        .map_err(|_| "invalid Git pairing invitation")?
+        .vault_branch
+        .ok_or_else(|| {
+            "Git pairing invitation is missing the vault branch; reissue the invitation".into()
+        })
+}
+
 pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
     let identity = unlock_vault_like_go_pair(vault)?;
     let token = generate_token().map_err(|e| format!("generate token: {e}"))?;
@@ -1101,7 +1115,14 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
     )?;
 
     let remote = match PairingRemote::configured(vault, &token) {
-        Ok(remote) => remote,
+        Ok(Some(remote)) => match remote.invitation_branch() {
+            Ok(branch) => Some((remote, branch)),
+            Err(error) => {
+                eprintln!("Warning: {error}; use the pairing file");
+                None
+            }
+        },
+        Ok(None) => None,
         Err(_) => {
             eprintln!("Warning: Git pairing is unavailable; use the pairing file");
             None
@@ -1120,8 +1141,15 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
 
     let pairing_dir = vault.join(".symvault").join("pairing");
     safeio::create_dir_all(&pairing_dir).map_err(|e| format!("create pairing dir: {e}"))?;
-    let encoded =
+    let mut encoded =
         marshal_pairing_file(&pairing_data).map_err(|e| format!("save pairing file: {e}"))?;
+    if let Some((_, branch)) = &remote {
+        let mut invitation: serde_json::Value = serde_json::from_slice(&encoded)
+            .map_err(|_| "could not encode Git pairing invitation")?;
+        invitation["vault_branch"] = serde_json::Value::String(branch.clone());
+        encoded = serde_json::to_vec(&invitation)
+            .map_err(|_| "could not encode Git pairing invitation")?;
+    }
     let filename = if remote.is_some() {
         format!("{digest}-invite.json")
     } else {
@@ -1132,7 +1160,7 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
 
     crate::value_gate::record_manifest_release(vault, &approval, &call)?;
     let mut delivered = false;
-    if let Some(remote) = remote {
+    if let Some((remote, _)) = remote {
         match remote.publish(ArtifactKind::Invitation, &encoded) {
             Ok(()) => delivered = true,
             Err(error) => eprintln!("Warning: {error}; use the pairing file"),
@@ -1224,7 +1252,7 @@ pub(super) fn join(
         if pairing_pf.token != pairing_token_digest(token) {
             return Err("invalid Git pairing invitation".into());
         }
-        remote.checkout_for_join()?;
+        remote.checkout_for_join(&git_invitation_branch(&pf_data)?)?;
     } else {
         // Keep the sanitized invitation-read error ahead of vault path checks
         // for file transport; neither branch may print a token-bearing path.
@@ -1347,6 +1375,7 @@ struct GitResponse<'a> {
     invitation: ReceivedArtifact,
     response: ReceivedArtifact,
     local_invitation: PathBuf,
+    vault_branch: String,
 }
 
 fn git_response<'a>(
@@ -1363,8 +1392,9 @@ fn git_response<'a>(
     else {
         return Ok(None);
     };
-    let local = parse_pairing_file(&local).map_err(|_| "invalid local Git pairing invitation")?;
-    if local.token != digest || local.public_key != recipient_string(identity) {
+    let local_invite =
+        parse_pairing_file(&local).map_err(|_| "invalid local Git pairing invitation")?;
+    if local_invite.token != digest || local_invite.public_key != recipient_string(identity) {
         return Err("no Git pairing invitation was issued by this device".into());
     }
     let Some(remote) = PairingRemote::configured(vault, token)? else {
@@ -1373,11 +1403,11 @@ fn git_response<'a>(
     let Some(invitation) = remote.receive(ArtifactKind::Invitation)? else {
         return Ok(None);
     };
-    let remote_invite =
-        parse_pairing_file(&invitation.bytes).map_err(|_| "invalid Git pairing invitation")?;
-    if remote_invite != local {
+    if invitation.bytes != local {
         return Err("Git pairing invitation does not match the one issued by this device".into());
     }
+    let vault_branch = git_invitation_branch(&local)?;
+    remote.require_vault_branch(&vault_branch)?;
     let Some(response) = remote.receive(ArtifactKind::Response)? else {
         return Ok(None);
     };
@@ -1387,6 +1417,7 @@ fn git_response<'a>(
         invitation,
         response,
         local_invitation,
+        vault_branch,
     }))
 }
 
@@ -1394,33 +1425,45 @@ fn sync_accepted_git_entries(
     vault: &Path,
     paths: Vec<String>,
     token: &str,
-    remote: &PairingRemote<'_>,
-) -> bool {
-    if paths.is_empty() {
-        return true;
+    git: &GitResponse<'_>,
+) -> Result<(), String> {
+    git.remote.require_vault_branch(&git.vault_branch)?;
+    git.remote.require_clean_index()?;
+    if paths.iter().any(|path| path.contains(token)) {
+        return Err(
+            "pairing was accepted locally; could not safely commit the re-encrypted entries".into(),
+        );
     }
-    if paths.iter().any(|path| path.contains(token)) || remote.require_clean_index().is_err() {
-        return false;
-    }
-    let Ok(repo) = GitRepository::open(vault) else {
-        return false;
+    let repo =
+        GitRepository::open(vault).map_err(|_| "could not open the accepted vault repository")?;
+    // For an empty vault, verify delivery of the current commit without staging
+    // anything: an empty affected-path list means auto-discovery to GitRepository.
+    let commit = if paths.is_empty() {
+        None
+    } else {
+        let commit = repo
+            .commit(CommitOptions {
+                message: "Accept device join".to_owned(),
+                affected_paths: paths,
+                ..Default::default()
+            })
+            .map_err(|_| "pairing was accepted locally; could not commit the re-encrypted entries")?
+            .ok_or(
+                "pairing was accepted locally; no Git commit was made for the re-encrypted entries",
+            )?;
+        Some(commit)
     };
-    if repo
-        .commit(CommitOptions {
-            message: "Accept device join".to_owned(),
-            affected_paths: paths,
-            ..Default::default()
-        })
-        .is_err()
-    {
-        return false;
-    }
-    // Preserve the existing user's automatic push choice.
-    Config::load(vault.join("config.yaml"))
+    let auto_push = Config::load(vault.join("config.yaml"))
         .ok()
         .and_then(|config| config.git)
-        .is_some_and(|git| git.auto_push)
-        && repo.push("origin").success
+        .is_some_and(|git| git.auto_push);
+    if !auto_push {
+        return Err("pairing was accepted locally; automatic push is disabled. Push the invited vault branch to origin before the joining device pulls".into());
+    }
+    git.remote.push_accepted_branch(
+        &git.vault_branch,
+        commit.as_ref().map(|commit| commit.hash.as_str()),
+    )
 }
 
 #[allow(clippy::too_many_lines)] // One grant through approval, local commit and delivery guidance.
@@ -1491,6 +1534,9 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
     // re-encrypts (design §5.6), and it runs before the registry changes.
     let (approval, call) =
         crate::grant_commands::device_accept_grant(vault, &identity, &jf.public_key, &jf.name)?;
+    if let Some(git) = &git {
+        git.remote.require_vault_branch(&git.vault_branch)?;
+    }
 
     let rm = RecipientsFile::new(vault);
     rm.add(&jf.public_key)
@@ -1507,11 +1553,7 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
     crate::value_gate::record_manifest_release(vault, &approval, &call)?;
 
     if let Some(git) = &git {
-        if !sync_accepted_git_entries(vault, paths, token, &git.remote) {
-            eprintln!(
-                "Warning: pairing was accepted locally; sync the re-encrypted entries from this device before the joining device pulls"
-            );
-        }
+        sync_accepted_git_entries(vault, paths, token, git)?;
         if std::fs::remove_file(&git.local_invitation).is_err()
             || git.remote.retire(&git.invitation, &git.response).is_err()
         {
@@ -1524,12 +1566,12 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
 
     if !quiet {
         print!("\n=== Pairing Complete ===\n");
-        println!("Device {:?} can now access all vault entries.\n", jf.name);
         if git.is_some() {
             println!(
-                "After the re-encrypted entries reach origin, run 'symvault git pull' on the joining device."
+                "Delivery verified on origin. Run 'symvault git pull' on the joining device to access the re-encrypted entries."
             );
         } else {
+            println!("Device {:?} can now access all vault entries.\n", jf.name);
             println!(
                 "Transfer the re-encrypted entries to the joining vault without replacing its identity.age or config.yaml."
             );

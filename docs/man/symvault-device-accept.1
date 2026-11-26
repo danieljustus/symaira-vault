@@ -15,8 +15,10 @@ as a recipient and re-encrypting all vault entries so the new device
 can decrypt them.
 
 .PP
-For Git pairing, run accept on the issuing device. It reads the encrypted
-response from origin. After the updated entries reach origin, run
+For Git pairing, run accept on the issuing device with the invited vault branch
+checked out. Accept verifies delivery to that branch before reporting success.
+If automatic push is disabled or delivery fails, local acceptance does not mean
+the entries reached origin. Verify or push the invited branch before running
 \fBsymvault git pull\fP on the joining device. For file pairing, first copy
 the response to \fB.symvault/pairing/\fP on the accepting device; after
 acceptance transfer the re-encrypted entries without replacing the joining

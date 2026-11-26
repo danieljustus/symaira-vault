@@ -70,7 +70,12 @@ impl TestVault {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_symvault"))
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_symvault"));
+        command
             .env("CI", "1")
             .env("SYMVAULT_TEST_KEYRING", "memory")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -81,9 +86,8 @@ impl TestVault {
             .env("USERPROFILE", &self.path)
             .arg("--vault")
             .arg(&self.path)
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
     }
 
     fn write_secret_entry(&self, name: &str, content: &[u8]) {
@@ -265,7 +269,19 @@ fn git(path: &std::path::Path, args: &[&str]) -> String {
 }
 
 fn join_git(primary: &TestVault, join_dir: &std::path::Path, remote: &str, token: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_symvault"))
+    join_git_command(primary, join_dir, remote, token)
+        .output()
+        .unwrap()
+}
+
+fn join_git_command(
+    primary: &TestVault,
+    join_dir: &std::path::Path,
+    remote: &str,
+    token: &str,
+) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_symvault"));
+    command
         .env("CI", "1")
         .env("SYMVAULT_TEST_KEYRING", "memory")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -276,9 +292,8 @@ fn join_git(primary: &TestVault, join_dir: &std::path::Path, remote: &str, token
         .env("USERPROFILE", &primary.path)
         .arg("--vault")
         .arg(join_dir)
-        .args(["device", "join", remote, token, "--name", token])
-        .output()
-        .unwrap()
+        .args(["device", "join", remote, token, "--name", token]);
+    command
 }
 
 #[test]
@@ -291,6 +306,73 @@ fn git_join_delivers_an_encrypted_response_and_acceptor_can_use_it() {
 fn git_join_refuses_rejected_push_or_missing_ref_after_successful_push() {
     git_pairing_roundtrip(Some("pre-receive"));
     git_pairing_roundtrip(Some("post-receive"));
+}
+
+#[test]
+fn git_pairing_uses_the_non_default_vault_branch() {
+    git_pairing_roundtrip(Some("non-default"));
+}
+
+#[test]
+fn git_pairing_refuses_missing_or_mismatched_vault_branch() {
+    git_pairing_roundtrip(Some("missing-branch"));
+    git_pairing_roundtrip(Some("branch-mismatch"));
+    git_pairing_roundtrip(Some("tampered-branch"));
+}
+
+#[test]
+fn git_accept_with_automatic_push_disabled_does_not_claim_delivery() {
+    git_pairing_roundtrip(Some("no-auto-push"));
+}
+
+#[cfg(unix)]
+#[test]
+fn git_accept_refuses_a_rejected_content_push() {
+    git_pairing_roundtrip(Some("reject-content-push"));
+}
+
+#[cfg(unix)]
+#[test]
+fn git_pairing_child_environment_is_allowlisted() {
+    git_pairing_roundtrip(Some("environment"));
+}
+
+#[cfg(unix)]
+fn record_git_environment(root: &std::path::Path, command: &mut Command) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let inherited = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&inherited)
+        .map(|path| path.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let log = root.join("git-environment.log");
+    let shim = root.join("git");
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\n{{\nprintf '%s\\n' \"$@\"\nif [ \"${{GIT_TERMINAL_PROMPT-}}\" = 0 ]; then printf '%s\\n' 'non-interactive'; fi\nif [ \"${{SYMVAULT_PASSPHRASE+x}}${{OPENPASS_PASSPHRASE+x}}${{GITHUB_TOKEN+x}}${{SECRET_CANARY+x}}${{GIT_ASKPASS+x}}${{SSH_ASKPASS+x}}\" ]; then printf '%s\\n' 'credential-inherited'; fi\n}} >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            git.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(root.to_path_buf()).chain(std::env::split_paths(&inherited)),
+    )
+    .unwrap();
+    command.env("PATH", path);
+    for name in [
+        "SYMVAULT_PASSPHRASE",
+        "OPENPASS_PASSPHRASE",
+        "GITHUB_TOKEN",
+        "SECRET_CANARY",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+    ] {
+        command.env(name, "fixture-env-canary");
+    }
+    log
 }
 
 #[allow(clippy::too_many_lines)]
@@ -325,9 +407,23 @@ fn git_pairing_roundtrip(hook: Option<&str>) {
     );
     git(&primary.path, &["remote", "add", "origin", url]);
     git(&primary.path, &["push", "-qu", "origin", "main"]);
+    let branch = if matches!(
+        hook,
+        Some("non-default" | "missing-branch" | "branch-mismatch" | "tampered-branch")
+    ) {
+        let branch = "pairing/vault";
+        git(&primary.path, &["switch", "-c", branch]);
+        git(&primary.path, &["push", "-qu", "origin", branch]);
+        branch
+    } else {
+        "main"
+    };
     let config_file = primary.path.join("config.yaml");
     let mut config = symvault_core::config::Config::load(&config_file).unwrap();
-    config.git = Some(symvault_core::config::GitConfig::default());
+    config.git = Some(symvault_core::config::GitConfig {
+        auto_push: hook != Some("no-auto-push"),
+        ..Default::default()
+    });
     fs::write(&config_file, config.to_yaml_bytes().unwrap()).unwrap();
     let base = git(&remote, &["rev-parse", "refs/heads/main"]);
 
@@ -350,7 +446,7 @@ fn git_pairing_roundtrip(hook: Option<&str>) {
     );
 
     #[cfg(unix)]
-    if let Some(hook) = hook {
+    if let Some(hook @ ("pre-receive" | "post-receive")) = hook {
         use std::os::unix::fs::PermissionsExt;
         let path = remote.join("hooks").join(hook);
         let script = if hook == "pre-receive" {
@@ -362,13 +458,57 @@ fn git_pairing_roundtrip(hook: Option<&str>) {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    let joined = join_git(&primary, &join_dir, url, token);
+    if hook == Some("missing-branch") {
+        git(&remote, &["update-ref", "-d", "refs/heads/pairing/vault"]);
+    }
+    let join_command = join_git_command(&primary, &join_dir, url, token);
+    #[cfg(unix)]
+    let (join_command, environment_log) = {
+        let mut command = join_command;
+        let log = (hook == Some("environment"))
+            .then(|| record_git_environment(isolated.path(), &mut command));
+        (command, log)
+    };
+    let joined = { join_command }.output().unwrap();
+    #[cfg(unix)]
+    if let Some(log) = &environment_log {
+        let trace = fs::read_to_string(log).unwrap();
+        assert!(trace.lines().any(|line| line == "push"));
+        assert!(trace.contains("non-interactive"));
+        assert!(
+            !trace.contains("credential-inherited"),
+            "caller credential inherited by Git"
+        );
+        assert!(!trace.contains(token));
+        assert!(
+            !fs::read_to_string(join_dir.join(".git/config"))
+                .unwrap()
+                .contains(token)
+        );
+    }
     for output in [&joined.stdout, &joined.stderr] {
         assert!(!String::from_utf8_lossy(output).contains(token));
     }
     let diagnostic = String::from_utf8_lossy(&joined.stderr);
     assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), base);
-    if hook.is_some() {
+    if hook == Some("missing-branch") {
+        assert!(!joined.status.success());
+        assert!(
+            diagnostic.contains("invited vault branch is missing"),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("Join Successful"));
+        assert!(joined.stdout.is_empty());
+        assert!(
+            git(
+                &remote,
+                &["for-each-ref", "--format=%(refname)", &response_ref]
+            )
+            .is_empty()
+        );
+        return;
+    }
+    if matches!(hook, Some("pre-receive" | "post-receive")) {
         assert!(!joined.status.success());
         assert!(
             diagnostic.contains("could not verify Git pairing response delivery"),
@@ -387,6 +527,19 @@ fn git_pairing_roundtrip(hook: Option<&str>) {
     }
     assert!(joined.status.success(), "{diagnostic}");
     assert!(diagnostic.contains("Join Successful"));
+    if hook == Some("branch-mismatch") {
+        git(&primary.path, &["switch", "main"]);
+        let refused = primary.run(&["device", "accept", token]);
+        assert!(!refused.status.success());
+        assert!(!String::from_utf8_lossy(&refused.stdout).contains("Pairing Complete"));
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("invited vault branch does not match")
+        );
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), base);
+        return;
+    }
+    assert_eq!(git(&join_dir, &["branch", "--show-current"]).trim(), branch);
     for reference in [&invitation_ref, &response_ref] {
         let log = git(&remote, &["rev-list", "--count", reference]);
         assert_eq!(
@@ -403,7 +556,67 @@ fn git_pairing_roundtrip(hook: Option<&str>) {
         assert!(encrypted.starts_with("age-encryption.org/v1\n"));
         assert!(!encrypted.contains(token));
     }
-    let accepted = primary.run(&["device", "accept", token]);
+    if hook == Some("tampered-branch") {
+        let path = primary
+            .path
+            .join(format!(".symvault/pairing/{digest}-invite.json"));
+        let mut invitation: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(invitation["vault_branch"], "refs/heads/pairing/vault");
+        invitation["vault_branch"] = serde_json::json!("refs/heads/main");
+        fs::write(path, serde_json::to_vec(&invitation).unwrap()).unwrap();
+    }
+    #[cfg(unix)]
+    if hook == Some("reject-content-push") {
+        use std::os::unix::fs::PermissionsExt;
+        let path = remote.join("hooks/pre-receive");
+        fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let accept = primary.command(&["device", "accept", token]);
+    #[cfg(unix)]
+    let accept = {
+        let mut command = accept;
+        if environment_log.is_some() {
+            record_git_environment(isolated.path(), &mut command);
+            command.env("SYMVAULT_PASSPHRASE", &primary.passphrase);
+        }
+        command
+    };
+    let accepted = { accept }.output().unwrap();
+    #[cfg(unix)]
+    if let Some(log) = &environment_log {
+        let trace = fs::read_to_string(log).unwrap();
+        assert!(trace.contains("Accept device join"));
+        assert!(!trace.contains("credential-inherited"));
+        assert!(!trace.contains(token));
+    }
+    if let Some(expected) = match hook {
+        Some("tampered-branch") => Some("invitation does not match the one issued"),
+        Some("no-auto-push") => Some("automatic push is disabled"),
+        Some("reject-content-push") => Some("could not verify delivery of accepted entries"),
+        _ => None,
+    } {
+        assert!(!accepted.status.success());
+        let output = String::from_utf8_lossy(&accepted.stdout);
+        let diagnostic = String::from_utf8_lossy(&accepted.stderr);
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(!output.contains("Pairing Complete"));
+        assert!(!output.contains("can now access"));
+        assert!(!output.contains(token) && !diagnostic.contains(token));
+        assert_eq!(
+            git(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
+            base
+        );
+        assert!(
+            !git(
+                &remote,
+                &["for-each-ref", "--format=%(refname)", &response_ref]
+            )
+            .is_empty()
+        );
+        return;
+    }
     assert!(
         accepted.status.success(),
         "could not accept Git response: {}",
@@ -411,6 +624,13 @@ fn git_pairing_roundtrip(hook: Option<&str>) {
     );
     assert!(!String::from_utf8_lossy(&accepted.stderr).contains(token));
     assert!(!String::from_utf8_lossy(&accepted.stdout).contains(token));
+    if branch != "main" {
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), base);
+        assert_ne!(
+            git(&remote, &["rev-parse", "refs/heads/pairing/vault"]),
+            base
+        );
+    }
     assert!(
         git(
             &remote,

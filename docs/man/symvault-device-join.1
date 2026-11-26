@@ -13,8 +13,10 @@ symvault-device-join - Join an existing vault as a new device
 
 .SH DESCRIPTION
 Join an existing vault using the token produced by \fBsymvault device pair\fP.
-Git join clones the vault and reads an encrypted invitation. It reports success
-only after the encrypted response commit is pushed and read back from origin.
+Git join clones the vault, reads an encrypted invitation and checks out its
+authenticated vault branch, not the remote default. It reports success only
+after the encrypted response commit is pushed and read back from origin.
+A missing branch or an old invitation without a branch is refused.
 If response delivery cannot be verified, keep the local vault and check origin
 before retrying with a new invitation.
 
