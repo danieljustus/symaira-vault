@@ -45,6 +45,7 @@ const CONFIG_EXIT: u8 = 6;
 enum MigrationReason {
     EvidenceConflict,
     TargetConflict,
+    RollbackUnavailable,
     InvalidConfig,
     Failed,
 }
@@ -68,6 +69,10 @@ impl MigrationError {
         Self::new(MigrationReason::EvidenceConflict, message)
     }
 
+    fn rollback_unavailable(message: impl Into<String>) -> Self {
+        Self::new(MigrationReason::RollbackUnavailable, message)
+    }
+
     fn config(message: impl Into<String>) -> Self {
         Self::new(MigrationReason::InvalidConfig, message)
     }
@@ -78,7 +83,9 @@ impl MigrationError {
 
     pub(crate) fn exit_status(&self) -> u8 {
         match self.reason {
-            MigrationReason::EvidenceConflict | MigrationReason::TargetConflict => CONFLICT_EXIT,
+            MigrationReason::EvidenceConflict
+            | MigrationReason::TargetConflict
+            | MigrationReason::RollbackUnavailable => CONFLICT_EXIT,
             MigrationReason::InvalidConfig => CONFIG_EXIT,
             MigrationReason::Failed => 1,
         }
@@ -88,6 +95,7 @@ impl MigrationError {
         match self.reason {
             MigrationReason::EvidenceConflict => config_secrets::MIGRATION_CONFLICT,
             MigrationReason::TargetConflict => SECRET_CONFLICT,
+            MigrationReason::RollbackUnavailable => config_secrets::ROLLBACK_UNAVAILABLE,
             MigrationReason::InvalidConfig => "config_invalid",
             MigrationReason::Failed => "migration_failed",
         }
@@ -311,11 +319,20 @@ pub(crate) fn run(vault: &Path) -> Result<Report, MigrationError> {
         match decision {
             Decision::Idle => return Ok(report),
             Decision::Conflict(conflict) => {
-                return Err(MigrationError::conflict(format!(
-                    "config secret migration conflict ({}): {}; nothing was written or deleted, run 'symvault doctor'",
-                    conflict.reason(),
-                    conflict_cause(conflict, journal.as_ref())
-                )));
+                let reason = match conflict {
+                    config_secrets::Conflict::RollbackUnavailable => {
+                        MigrationReason::RollbackUnavailable
+                    }
+                    _ => MigrationReason::EvidenceConflict,
+                };
+                return Err(MigrationError::new(
+                    reason,
+                    format!(
+                        "config secret migration conflict ({}): {}; nothing was written or deleted, run 'symvault doctor'",
+                        conflict.reason(),
+                        conflict_cause(conflict, journal.as_ref())
+                    ),
+                ));
             }
             Decision::RemoveTerminalJournal => {
                 if pass > 0 {
@@ -553,9 +570,9 @@ fn write_journal(vault: &Path, journal: &Journal) -> Result<(), MigrationError> 
 }
 
 /// An open vault and the identity the store was opened with.
-struct VaultSession {
-    store: Store,
-    identity: symvault_crypto::Identity,
+pub(crate) struct VaultSession {
+    pub(crate) store: Store,
+    pub(crate) identity: symvault_crypto::Identity,
 }
 
 /// Opens the vault with an identity that needs no prompt.
@@ -609,17 +626,24 @@ fn cached_identity(vault: &Path) -> Option<symvault_crypto::Identity> {
 /// No cache refresh, env-use warning or legacy identity healing from doctor.
 fn inspection_identity(vault: &Path, config: &[u8]) -> Option<symvault_crypto::Identity> {
     cached_identity(vault).or_else(|| {
-        if !crate::session_input::env_passphrase_selected(config) {
-            return None;
-        }
-        let passphrase = Zeroizing::new(std::env::var("SYMVAULT_PASSPHRASE").ok()?);
-        let data = fs::read(vault.join("identity.age")).ok()?;
-        symvault_crypto::decrypt_identity(
-            &data,
-            &symvault_crypto::SecretBytes::new(passphrase.as_bytes()),
-        )
-        .ok()
+        env_identity_without_healing(config, || fs::read(vault.join("identity.age")).ok())
     })
+}
+
+fn env_identity_without_healing(
+    config: &[u8],
+    read_envelope: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<symvault_crypto::Identity> {
+    if !crate::session_input::env_passphrase_selected(config) {
+        return None;
+    }
+    let passphrase = Zeroizing::new(std::env::var("SYMVAULT_PASSPHRASE").ok()?);
+    let data = read_envelope()?;
+    symvault_crypto::decrypt_identity(
+        &data,
+        &symvault_crypto::SecretBytes::new(passphrase.as_bytes()),
+    )
+    .ok()
 }
 
 /// `config migrate-secrets` (design §5.9.2): run the rules now and report.
@@ -1340,7 +1364,7 @@ fn rollback(
         artifact_state(&copy_path, PRE_MIGRATION_FILE)?,
         Artifact::Absent
     ) {
-        return Err(MigrationError::conflict(format!(
+        return Err(MigrationError::rollback_unavailable(format!(
             "config secret rollback unavailable ({}): {} is missing and {} was rewritten; entries are kept",
             config_secrets::ROLLBACK_UNAVAILABLE,
             PRE_MIGRATION_FILE,
@@ -1352,13 +1376,13 @@ fn rollback(
             MigrationError::general(format!("cannot read {PRE_MIGRATION_FILE}: {error}"))
         })?
         .ok_or_else(|| {
-            MigrationError::conflict(format!(
+            MigrationError::rollback_unavailable(format!(
                 "config secret rollback unavailable ({}): {} is missing and {} was rewritten; entries are kept",
                 config_secrets::ROLLBACK_UNAVAILABLE, PRE_MIGRATION_FILE, CONFIG_FILE
             ))
         })?;
     if config_secrets::sha256_hex(&copy) != journal.old_hash {
-        return Err(MigrationError::conflict(format!(
+        return Err(MigrationError::rollback_unavailable(format!(
             "config secret rollback unavailable ({}): {PRE_MIGRATION_FILE} is not the document the journal recorded; nothing was written or deleted",
             config_secrets::ROLLBACK_UNAVAILABLE
         )));
@@ -1371,7 +1395,7 @@ fn rollback(
         .flatten()
         .unwrap_or_default();
     if config_secrets::sha256_hex(&restored) != journal.old_hash {
-        return Err(MigrationError::conflict(format!(
+        return Err(MigrationError::rollback_unavailable(format!(
             "config secret rollback unavailable ({}): the restored document does not match the journal",
             config_secrets::ROLLBACK_UNAVAILABLE
         )));
@@ -1588,6 +1612,29 @@ pub(crate) enum ResolveError {
     Unresolved(String),
 }
 
+fn reference_locked() -> ResolveError {
+    ResolveError::Locked(
+        "vault locked: run 'symvault unlock' first or enable Touch ID with 'symvault auth set touchid'".to_owned(),
+    )
+}
+
+/// Pins the session identity and store for Linux terminal approval without
+/// reading any entry or triggering open-time recovery before approval.
+pub(crate) fn prepare_reference_session(vault: &Path) -> Result<VaultSession, ResolveError> {
+    let store = Store::open_for_inspection(vault).map_err(|error| {
+        ResolveError::Unresolved(format!(
+            "{REFERENCE_UNRESOLVED}: cannot open the vault: {error}"
+        ))
+    })?;
+    let identity = cached_identity(vault)
+        .or_else(|| {
+            let config = read_optional(&vault.join(CONFIG_FILE)).ok()??;
+            env_identity_without_healing(&config, || store.read_identity_envelope().ok())
+        })
+        .ok_or_else(reference_locked)?;
+    Ok(VaultSession { store, identity })
+}
+
 /// Resolves one `symvault://` reference against the vault.
 ///
 /// The value is returned only to the caller that already holds an approval; an
@@ -1595,18 +1642,27 @@ pub(crate) enum ResolveError {
 pub(crate) fn resolve_reference(
     vault: &Path,
     reference: &str,
+    prepared: Option<Result<VaultSession, ResolveError>>,
 ) -> Result<Zeroizing<String>, ResolveError> {
     let parsed = config_secrets::ConfigSecretRef::parse(reference)
         .map_err(|error| ResolveError::Unresolved(format!("{REFERENCE_UNRESOLVED}: {error}")))?;
     let unresolved =
         |detail: String| ResolveError::Unresolved(format!("{REFERENCE_UNRESOLVED}: {detail}"));
-    let identity = promptless_identity(vault).ok_or_else(|| {
-        ResolveError::Locked(
-            "vault locked: run 'symvault unlock' first or enable Touch ID with 'symvault auth set touchid'".to_owned(),
-        )
-    })?;
-    let store = Store::open_with_legacy_migration(vault, &identity)
-        .map_err(|error| unresolved(format!("cannot open the vault: {error}")))?;
+    let VaultSession { store, identity } = match prepared.transpose()? {
+        Some(session) => {
+            session
+                .store
+                .recover_and_migrate_legacy(&session.identity)
+                .map_err(|error| unresolved(format!("cannot open the vault: {error}")))?;
+            session
+        }
+        None => {
+            let identity = promptless_identity(vault).ok_or_else(reference_locked)?;
+            let store = Store::open_with_legacy_migration(vault, &identity)
+                .map_err(|error| unresolved(format!("cannot open the vault: {error}")))?;
+            VaultSession { store, identity }
+        }
+    };
     let entry = store
         .get(&parsed.path, &identity)
         .map_err(|error| unresolved(format!("{}: {error}", parsed.path)))?;

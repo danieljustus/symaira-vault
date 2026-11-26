@@ -11,7 +11,8 @@
 //!   second run a no-op, the pre-migration copy 0600 while it exists; an
 //!   injected G3 and G4 failure roll back, delete only the journaled entries and
 //!   leave exactly one plaintext copy at every step; a different pre-existing
-//!   value is `config_secret_conflict` with no write and no overwrite;
+//!   value is `config_secret_conflict` without overwriting the target or config
+//!   (any earlier attributable journaled work stays in place);
 //! * **T-K10** — real `kill -9` at every named step, then an unrelated command:
 //!   the journal trigger resumes to `complete`, the values are byte-identical,
 //!   the copy is gone, and no state holds two plaintext copies; a terminal
@@ -512,15 +513,28 @@ fn s11c_access_distinguishes_target_collision_from_journal_hash_drift() {
     let other = "s11c-existing-target-value";
     let fixture = s11c_collision_fixture("access-conflict", other);
     let before = fixture.config_bytes();
-    let out = fixture.run(&["access", "status"]);
+    let out = fixture
+        .command()
+        .env_remove("SYMVAULT_NO_ENV_WARNING")
+        .args(["access", "status"])
+        .output()
+        .expect("access collision with the default env warning policy");
     assert_eq!(out.status.code(), Some(9));
-    assert!(out.stderr.is_empty());
+    assert!(out.stderr.is_empty(), "{}", stderr_of(&out));
     assert_no_values("access collision", &out);
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["error"]["exit_code"], 9);
     assert_eq!(json["error"]["code"], "config_secret_conflict");
     assert!(!stdout_of(&out).contains(other));
+    let ordinary = fixture
+        .command()
+        .env_remove("SYMVAULT_NO_ENV_WARNING")
+        .arg("list")
+        .output()
+        .expect("ordinary CLI collision");
+    assert_eq!(ordinary.status.code(), Some(9));
+    assert!(stderr_of(&ordinary).contains("SYMVAULT_PASSPHRASE is active"));
     assert_eq!(fixture.config_bytes(), before);
     assert_eq!(
         fixture
@@ -549,6 +563,57 @@ fn s11c_access_distinguishes_target_collision_from_journal_hash_drift() {
     assert!(!stdout_of(&out).contains(other));
     assert_eq!(fixture.config_bytes(), changed);
     assert_eq!(fixture.journal_bytes(), journal);
+}
+
+#[test]
+fn s11c_access_fields_keeps_env_unlock_off_stderr() {
+    let fixture = Fixture::with_plaintext_secrets("access-env-unlock");
+    assert_eq!(fixture.run(&["list"]).status.code(), Some(0));
+    let out = fixture
+        .command()
+        .env_remove("SYMVAULT_NO_ENV_WARNING")
+        .args(["--json", "access", "fields", "_config/perplexity/api_key"])
+        .output()
+        .expect("access fields with headless unlock");
+    assert_eq!(out.status.code(), Some(0), "{}", stdout_of(&out));
+    assert!(out.stderr.is_empty(), "{}", stderr_of(&out));
+    assert_no_values("access metadata", &out);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["path"], "_config/perplexity/api_key");
+}
+
+#[test]
+fn s11c_access_reports_rollback_unavailable() {
+    let fixture = Fixture::with_plaintext_secrets("access-rollback-unavailable");
+    assert_eq!(
+        fixture.kill_startup_at("after_g3").as_deref(),
+        Some("config_rewritten")
+    );
+    fs::remove_file(fixture.vault.join(COPY)).expect("remove the rollback copy");
+    delete_entry(
+        &fixture.vault,
+        &identity(&fixture.vault),
+        "_config/perplexity/api_key",
+    );
+    let rewritten = fixture.config_bytes();
+    let journal = fixture.journal_bytes();
+    let out = fixture.run(&["access", "status"]);
+    assert_eq!(out.status.code(), Some(9));
+    assert!(out.stderr.is_empty());
+    assert_no_values("access rollback unavailable", &out);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["error"]["exit_code"], 9);
+    assert_eq!(json["error"]["code"], "config_secret_rollback_unavailable");
+    assert_eq!(fixture.config_bytes(), rewritten);
+    assert_eq!(fixture.journal_bytes(), journal);
+    assert_eq!(
+        fixture
+            .entry_value("_config/acme/token", "credential")
+            .as_deref(),
+        Some(ACME_TOKEN)
+    );
 }
 
 #[test]

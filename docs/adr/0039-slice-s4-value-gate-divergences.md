@@ -37,11 +37,17 @@ because the first version of it said less (review-s4-int M3).
 
 ## Consequences
 
-- On Linux, `passphrase_tty` freshly authenticates the typed answer by
-  decrypting the selected vault's `identity.age`. A cached unlock or a nonempty
-  answer is not proof; an empty or incorrect answer yields `approval_denied`
-  (exit 5), charges the limiter, and writes the requested/denied audit rows
-  without a grant or release. The `access` prompt stays on `/dev/tty`, not stderr.
+- On Linux, `passphrase_tty` freshly decrypts `identity.age` through the same
+  bounded, no-follow store root used for release. The decrypted identity's
+  public recipient must match that of the active identity used for release,
+  including for config reference reveals. A genuinely file-only approval has
+  no active identity: it pins the adjacent envelope before the prompt and
+  requires the same bytes when it verifies the answer. An empty or incorrect
+  answer, an unreadable or changed file-only envelope, or a mismatched identity
+  yields `approval_denied` (exit 5), charges the limiter, and grants or releases
+  nothing. The gate requires the requested audit row and attempts the denial
+  row on a best-effort basis; an audit failure cannot turn denial into approval.
+  The `access` prompt stays on `/dev/tty`, not stderr.
 
 - `status` and `doctor` can now say `off (unauthenticated)`: before slice HK4
   seals the gate state with a gate MAC (§4.3), an explicit `off` is honoured but

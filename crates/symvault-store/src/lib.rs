@@ -789,9 +789,20 @@ impl Store {
         root: impl AsRef<Path>,
         identity: &Identity,
     ) -> Result<Self, StoreError> {
-        let store = Self::open(root, identity)?;
-        store.migrate_legacy()?;
+        let store = Self::open_for_inspection(root)?;
+        store.recover_and_migrate_legacy(identity)?;
         Ok(store)
+    }
+
+    /// Runs the ordinary open-time recovery and migration on this same root
+    /// handle, for callers that needed a read-only open before authorization.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if recovery or migration fails.
+    pub fn recover_and_migrate_legacy(&self, identity: &Identity) -> Result<(), StoreError> {
+        reencrypt_journal::recover_if_present(self, identity)?;
+        self.migrate_legacy()?;
+        Ok(())
     }
 
     /// [`Store::open_lenient`] followed by the legacy migration Go runs during
@@ -901,6 +912,16 @@ impl Store {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Reads the encrypted identity from this handle's vault root, not a
+    /// newly resolved filesystem path. Uses the bounded regular-file reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the envelope cannot be safely read.
+    pub fn read_identity_envelope(&self) -> Result<Vec<u8>, StoreError> {
+        self.read_root_file(IDENTITY_FILE)
     }
 
     fn read_root_file(&self, name: &str) -> Result<Vec<u8>, StoreError> {

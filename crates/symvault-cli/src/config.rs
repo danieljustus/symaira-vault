@@ -197,8 +197,12 @@ pub fn get(
     output: &str,
     quiet: bool,
     reveal: bool,
-    approval: &dyn crate::value_gate::ValueApproval,
 ) -> Result<(), ConfigFailure> {
+    use crate::config_secret_migration::{
+        ResolveError, prepare_reference_session, resolve_reference, reveal_request,
+    };
+    use crate::value_gate::{FileSubjectApproval, ValueApproval, gate_failure, record_release};
+
     let bytes = read_config_file(path, true)?;
     go_syntax_gate(&bytes)?;
     let source = std::str::from_utf8(&bytes)
@@ -241,31 +245,32 @@ pub fn get(
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        // On Linux a reference isn't a file-only release. Pin its actual
+        // store and identity before asking, and never retry identity selection
+        // after approval (even if the vault became unlocked in the meantime).
+        let prepared =
+            (reference && cfg!(target_os = "linux")).then(|| prepare_reference_session(vault));
+        let approval = match &prepared {
+            Some(Ok(session)) => {
+                FileSubjectApproval::for_store(vault, &session.store, &session.identity)
+            }
+            _ => FileSubjectApproval::new(vault),
+        };
         let label = path.to_string_lossy();
-        let request = crate::config_secret_migration::reveal_request(&label, path, bytes.clone());
+        let request = reveal_request(&label, path, bytes);
         let call = approval
             .authorize(&request)
-            .map_err(|error| ConfigFailure::Gate(crate::value_gate::gate_failure(vault, error)))?;
+            .map_err(|error| ConfigFailure::Gate(gate_failure(vault, error)))?;
         // Fail closed before the scalar reaches stdout (design §6.5).
-        crate::value_gate::record_release(vault, approval, &call).map_err(ConfigFailure::Gate)?;
-    }
-    if reference {
-        // Only an approved reveal of a reference resolves it; an unresolvable
-        // reference is an error, never an empty value.
-        let vault = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let resolved = match crate::config_secret_migration::resolve_reference(vault, &value) {
-            Ok(resolved) => resolved,
-            Err(crate::config_secret_migration::ResolveError::Locked(message)) => {
-                return Err(ConfigFailure::Locked(message));
-            }
-            Err(crate::config_secret_migration::ResolveError::Unresolved(message)) => {
-                return Err(ConfigFailure::Reference(message));
-            }
-        };
-        return write_scalar(&resolved, key, output);
+        record_release(vault, &approval, &call).map_err(ConfigFailure::Gate)?;
+        if reference {
+            let resolved =
+                resolve_reference(vault, &value, prepared).map_err(|error| match error {
+                    ResolveError::Locked(message) => ConfigFailure::Locked(message),
+                    ResolveError::Unresolved(message) => ConfigFailure::Reference(message),
+                })?;
+            return write_scalar(&resolved, key, output);
+        }
     }
     write_scalar(&value, key, output)
 }

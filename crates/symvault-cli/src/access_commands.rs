@@ -452,6 +452,10 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
             return Some(ExitCode::from(error.exit));
         }
     };
+    // The intercept owns the rest of this CLI process (run_cli returns its
+    // status). Silence session diagnostics for both migration and dispatch;
+    // access reserves stderr even when an allow-listed env passphrase is used.
+    crate::session_input::set_quiet(true);
     if invocation != Invocation::Help
         && let Err(error) = crate::config_secret_migration::startup(
             globals.vault.as_deref(),

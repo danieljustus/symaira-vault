@@ -13,7 +13,7 @@ use symvault_store::{Entry, Store, audit::LogEntry, data_safety::test_support_pr
 
 use super::super::{
     ApprovalRequest, LIMITER_FILE, PASSPHRASE_PROMPT, PassphraseTtyApprover, PromptChannel,
-    ValueApproval, VaultApproval, assemble_gate,
+    TtyTarget, ValueApproval, VaultApproval, assemble_gate,
 };
 use super::{TTY_FIXTURE_PASSPHRASE, test_vault, write_tty_fixture_identity};
 
@@ -35,7 +35,7 @@ impl Drop for TestChild {
 #[test]
 fn tty_passphrase_approval_verifies_on_an_isolated_linux_pty() {
     if let Ok(case) = std::env::var(CHILD_CASE) {
-        run_child(case == "correct");
+        run_child(&case);
         return;
     }
 
@@ -43,6 +43,8 @@ fn tty_passphrase_approval_verifies_on_an_isolated_linux_pty() {
         ("correct", TTY_FIXTURE_PASSPHRASE),
         ("wrong", "s11c-wrong-fixture-passphrase"),
         ("empty", ""),
+        ("identity-mismatch", TTY_FIXTURE_PASSPHRASE),
+        ("symlink-envelope", TTY_FIXTURE_PASSPHRASE),
     ] {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
             .expect("open PTY master");
@@ -133,7 +135,7 @@ fn tty_passphrase_approval_verifies_on_an_isolated_linux_pty() {
     }
 }
 
-fn run_child(correct: bool) {
+fn run_child(case: &str) {
     assert_eq!(std::env::var("CI").as_deref(), Ok("1"));
     assert_eq!(
         std::env::var("SYMVAULT_TEST_KEYRING").as_deref(),
@@ -158,11 +160,28 @@ fn run_child(correct: bool) {
     store
         .write_new_entry(ENTRY, &entry, &identity)
         .expect("encrypt fixture entry");
+    if case == "identity-mismatch" {
+        // Keep the session and its ciphertext, but replace the on-disk
+        // identity with a different one encrypted under the answer we type.
+        let replacement = write_tty_fixture_identity(&vault);
+        assert_ne!(
+            symvault_crypto::recipient_string(&replacement),
+            symvault_crypto::recipient_string(&identity)
+        );
+    } else if case == "symlink-envelope" {
+        let envelope = vault.join("identity.age");
+        let target = vault.join("identity-copy.age");
+        fs::rename(&envelope, &target).expect("move the genuine envelope");
+        std::os::unix::fs::symlink(&target, &envelope).expect("symlink to the genuine envelope");
+    }
     // Inject only the direct TTY approver. Production selection still refuses
     // real approvals when CI is set; real file audit/limiter use the fake keyring.
     let gate = assemble_gate(
         &vault,
-        Arc::new(PassphraseTtyApprover::new(&vault, PromptChannel::Tty)),
+        Arc::new(PassphraseTtyApprover::new(
+            TtyTarget::Store(&store, &identity),
+            PromptChannel::Tty,
+        )),
     );
     let approval = VaultApproval::with_gate(&vault, &store, &identity, gate);
     let result = approval.authorize(
@@ -170,6 +189,7 @@ fn run_child(correct: bool) {
             .path(ENTRY)
             .field("password"),
     );
+    let correct = case == "correct";
     let stages = if correct {
         let grant = result.expect("correct passphrase grants");
         assert_eq!(grant.method(), ApprovalMethod::PassphraseTty);
@@ -189,8 +209,7 @@ fn run_child(correct: bool) {
             "reveal.released",
         ]
     } else {
-        let error =
-            result.expect_err("wrong or empty passphrase must not grant a release capability");
+        let error = result.expect_err("this answer must not grant a release capability");
         assert_eq!(error, GateError::ApprovalDenied);
         assert_eq!(error.reason(), "approval_denied");
         assert_eq!(error.exit_status(), 5);

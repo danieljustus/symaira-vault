@@ -3373,25 +3373,17 @@ fn run_cli() -> ExitCode {
                 ConfigCommand::MigrateSecrets { .. } => unreachable!("handled by its own arm"),
             };
             let result = match operation {
-                ConfigOperation::Get { key, reveal } => {
-                    let gate_dir = path
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    let approval = value_gate::FileSubjectApproval::new(gate_dir);
-                    config::get(
-                        &path,
-                        &key,
-                        if cli.json {
-                            "json"
-                        } else {
-                            cli.output.as_deref().unwrap_or("text")
-                        },
-                        cli.quiet,
-                        reveal,
-                        &approval,
-                    )
-                }
+                ConfigOperation::Get { key, reveal } => config::get(
+                    &path,
+                    &key,
+                    if cli.json {
+                        "json"
+                    } else {
+                        cli.output.as_deref().unwrap_or("text")
+                    },
+                    cli.quiet,
+                    reveal,
+                ),
                 ConfigOperation::List => config::list(&path, cli.quiet),
                 ConfigOperation::Set { key, value } => config::set(&path, &key, &value, cli.quiet),
             };
