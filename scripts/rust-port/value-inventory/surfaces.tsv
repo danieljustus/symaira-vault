@@ -49,7 +49,7 @@ cli	device add	exempt:Writes the local device registry without releasing or re-e
 cli	device approval-list	exempt:Device/approval registry metadata; credential grants have individual rows.
 cli	device approval-pair	test:cli/approval_pair_differential::approval_pair_stops_at_the_grant_before_any_enroll_request
 cli	device approval-revoke	exempt:Device/approval registry metadata; credential grants have individual rows.
-cli	device join	exempt:Consumes caller-supplied pairing material and publishes public device metadata only.
+cli	device join	test:cli/device_join_custody::required_join_mismatch_names_no_token_and_writes_nothing,cli/device_join_custody::required_join_writes_a_digest_response_without_publishing_the_token,cli/device_join_custody::join_rejects_password_bearing_remote_before_git_or_vault_writes,cli/device_pairing_cli::git_join_delivers_an_encrypted_response_and_acceptor_can_use_it
 cli	device list	exempt:Device/approval registry metadata; credential grants have individual rows.
 cli	device pair	test:cli/s6_cli_gate::a_required_vault_refuses_device_pair_and_accept
 cli	device revoke	exempt:Device/approval registry metadata; credential grants have individual rows.
@@ -143,8 +143,8 @@ cli	unlock	exempt:Establishes a session, without printing key material.
 cli	update	exempt:Updates the application; no vault value source.
 cli	verify	exempt:Reports integrity status and entry paths without values.
 cli	version	exempt:Version text only; no vault value source.
-access	access clipboard-clear	test:cli/s9_s10_access_write::clipboard_clear_refuses_an_unknown_or_malformed_copy_id
-access	access copy	test:cli/s9_s10_access_write::copy_is_refused_without_approval_before_any_pasteboard_write
+access	access clipboard-clear	test:cli/s9_s10_access_write::clipboard_clear_refuses_an_unknown_or_malformed_copy_id,cli/s9_s10_access_write::recovery_token_not_found_never_falls_back_to_a_retained_copy,cli/s9_s10_access_write::recovery_token_validation_and_conflicts_are_value_free
+access	access copy	test:cli/s9_s10_access_write::copy_is_refused_without_approval_before_any_pasteboard_write,cli/s9_s10_access_write::recovery_token_returns_the_selected_result_without_unlock_or_approval,cli/s9_s10_access_write::recovery_token_validation_and_conflicts_are_value_free
 access	access create	test:cli/s9_s10_access_write::create_writes_a_new_entry_and_refuses_an_existing_path
 access	access fields	test:cli/s8_access_cli::fields_is_ungated_metadata_with_the_ciphertext_version_token
 access	access reveal	test:cli/s8_access_cli::a_required_vault_refuses_every_release_with_exit_five
