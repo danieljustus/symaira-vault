@@ -55,6 +55,32 @@ fn help_for_known_subcommand_resolves_the_command_path() {
     assert!(stdout.contains("Usage:"), "missing usage section: {stdout}");
 }
 
+#[test]
+fn device_pairing_help_describes_verified_git_and_manual_transports() {
+    for (verb, expected) in [
+        ("pair", ["encrypted invitation", "manual transfer"]),
+        ("join", ["pushed and read back", "response artifact"]),
+        (
+            "accept",
+            ["encrypted response from origin", "without overwriting"],
+        ),
+    ] {
+        let subcommand = run(&["device", verb, "--help"]);
+        let topic = run(&["help", "device", verb]);
+        for output in [&subcommand, &topic] {
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            let text = std::str::from_utf8(&output.stdout).unwrap();
+            assert!(
+                expected.iter().all(|phrase| text.contains(phrase)),
+                "{text}"
+            );
+            assert!(text.contains("\nFlags:\n"));
+        }
+        assert_eq!(subcommand.stdout, topic.stdout);
+    }
+}
+
 /// Oracle revision the recorded Go help answers come from.
 const ORACLE_COMMIT: &str = go_oracle::CONFIG_CLI_ORACLE;
 

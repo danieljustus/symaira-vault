@@ -1969,6 +1969,83 @@ fn volatile_strip(bytes: &[u8]) -> Vec<u8> {
     bytes.to_vec()
 }
 
+struct HarnessDivergence {
+    base: &'static str,
+    go_diagnostic: fn(&Case) -> String,
+    rust_diagnostic: &'static str,
+    reason: &'static str,
+}
+
+// ADR 0056: compare exit, stdout, surrounding stderr, and the file tree as
+// usual. Only exact Go lines carrying a credential-derived name may differ.
+const HARNESS_DIVERGENCES: &[HarnessDivergence] = &[
+    HarnessDivergence {
+        base: "device-join-missing-file",
+        go_diagnostic: |case| {
+            format!(
+                "Error: read pairing file: open {}: no such file or directory\n",
+                case.argv[3]
+            )
+        },
+        rust_diagnostic: "Error: read pairing file: no such file or directory\n",
+        reason: "the invitation filename can itself be the credential",
+    },
+    HarnessDivergence {
+        base: "device-accept-missing",
+        go_diagnostic: |case| {
+            let token = &case.argv[2];
+            format!(
+                "Error: no join request found for token {token}. Ensure the joining device has completed 'symvault device join' and the response artifact ({token}-joined.json or {token}-response.json) is present in the vault\n"
+            )
+        },
+        rust_diagnostic: "Error: no join request found for the supplied token; deliver the joining device's response artifact\n",
+        reason: "Go includes the credential and names clear-token response files",
+    },
+];
+
+fn expected_harness_stderr(case: &Case) -> Vec<u8> {
+    let recorded = expected_bytes(&case.stderr, &case.stderr_b64);
+    let base = case.id.split('.').next().unwrap_or_default();
+    let Some(divergence) = HARNESS_DIVERGENCES.iter().find(|row| row.base == base) else {
+        return recorded;
+    };
+    let original = (divergence.go_diagnostic)(case);
+    let recorded = String::from_utf8(recorded).expect("device diagnostic recording is UTF-8");
+    assert_eq!(
+        recorded
+            .split_inclusive('\n')
+            .filter(|line| *line == original)
+            .count(),
+        2,
+        "{}: frozen diagnostic differs from the declaration ({})",
+        case.id,
+        divergence.reason,
+    );
+    recorded
+        .split_inclusive('\n')
+        .map(|line| {
+            if line == original {
+                divergence.rust_diagnostic
+            } else {
+                line
+            }
+        })
+        .collect::<String>()
+        .into_bytes()
+}
+
+fn expected_harness_stdout(case: &Case) -> Vec<u8> {
+    let recorded = expected_bytes(&case.stdout, &case.stdout_b64);
+    if !case.id.starts_with("device-pair.") || case.id == "device-pair.quiet" {
+        return recorded;
+    }
+    let original = "On the joining device, run:\n  symvault device join <remote-url> <TOKEN>\n\nWithout a git remote, share .symvault/pairing/<TOKEN>.json by any channel and run:";
+    let replacement = "Share .symvault/pairing/<TOKEN>.json with the joining device and run:";
+    let stdout = String::from_utf8(recorded).expect("device pair stdout is UTF-8");
+    assert_eq!(stdout.matches(original).count(), 1, "{}", case.id);
+    stdout.replace(original, replacement).into_bytes()
+}
+
 fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<String> {
     let mut problems = Vec::new();
     let sandbox = Sandbox::new(binary).for_case(case);
@@ -2016,13 +2093,13 @@ fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<St
         // and "1 active token(s)") is superseded by that recording.
         compare(
             "stdout",
-            &expected_bytes(&case.stdout, &case.stdout_b64),
+            &expected_harness_stdout(case),
             &stdout,
             &mut problems,
         );
         compare(
             "stderr",
-            &expected_bytes(&case.stderr, &case.stderr_b64),
+            &expected_harness_stderr(case),
             &stderr,
             &mut problems,
         );
@@ -2124,6 +2201,30 @@ fn output_modes_match_frozen_go_oracle() {
     ids.dedup();
     assert_eq!(ids.len(), EXPECTED_CASES, "case ids are unique");
     assert_eq!(fixture.seeds.len(), EXPECTED_SEEDS, "seed count");
+    for divergence in HARNESS_DIVERGENCES {
+        let cases: Vec<_> = fixture
+            .cases
+            .iter()
+            .filter(|case| case.id.split('.').next() == Some(divergence.base))
+            .collect();
+        assert_eq!(cases.len(), 5, "{}: output-mode coverage", divergence.base);
+        for case in cases {
+            assert!(case.declared_divergence.is_empty());
+            assert_ne!(
+                expected_harness_stderr(case),
+                expected_bytes(&case.stderr, &case.stderr_b64)
+            );
+        }
+    }
+    assert_eq!(
+        fixture
+            .cases
+            .iter()
+            .filter(|case| expected_harness_stdout(case)
+                != expected_bytes(&case.stdout, &case.stdout_b64))
+            .count(),
+        4
+    );
     let seeds: BTreeMap<&str, &Seed> = fixture
         .seeds
         .iter()

@@ -95,6 +95,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry between a compare-and-set's check and its publication.
 
 ### Fixed
+- MCP value search discovers paths without decrypting entries, searches only
+  approved in-scope entries, and refuses when the scope or bound ciphertext
+  changes while approval is pending. This covers plain and pseudonymized vaults.
+- Restored Git device pairing with encrypted invitation and response commits
+  on dedicated refs, separate from the vault branch. The invitation binds the
+  vault branch used for checkout and delivery. Join verifies its response on
+  origin; accept verifies the re-encrypted entries before claiming delivery.
+  Vault credentials are not inherited by Git subprocesses. Reissue older Git
+  invitations on the updated issuer; manual file pairing is unaffected.
 - `symvault access status` now reports the approval method the vault's value
   gate can use. It reports `none` when approval is off and no longer advertises
   `device_password` when the configured fallback forbids it.
@@ -111,6 +120,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   active identity used for release. An empty or incorrect answer or mismatched
   identity denies the request (`approval_denied`, exit 5), counts toward the
   limiter, and releases no value.
+- CLI and TUI value reads now decrypt only the ciphertext approved for the
+  operation. Changing or removing an approved entry before its read returns
+  `entry_changed` without releasing values or writing the export destination.
+  TUI tag filtering and type sorting are no longer available; updated sorting
+  uses only structural timestamps. Device join responses use a digest locator
+  instead of repeating the pairing token. For mixed versions, update the
+  accepting device first. See [ADR 0056](docs/adr/0056-slice-s11d-cli-release-boundary.md).
 - The config-secret classifier is now an **allow-list**, and a YAML shape it
   does not positively understand is **opaque** and fails closed on every
   surface. Understood: mappings whose keys are plain or quoted string scalars

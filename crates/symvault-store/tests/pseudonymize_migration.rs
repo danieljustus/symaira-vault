@@ -6,8 +6,8 @@
 //! The Go production code once deleted the whole vault: it enabled
 //! `pseudonymize_paths` *after* the rewrite loop, so every write resolved back
 //! to the entry's own plaintext path and the following remove deleted it. The
-//! Rust entry point therefore refuses to run while the flag is off, and the
-//! caller enables it first.
+//! Rust resolves the destination layout in memory and persists the flag only
+//! after every conversion succeeds.
 
 use std::fs;
 use std::path::Path;
@@ -83,20 +83,13 @@ fn migrate_pseudonymize_keeps_every_entry() {
         }
         assert_eq!(count_entry_files(&root), logical_paths.len());
     }
-
-    // Caller order mirrors the Go command: enable the flag, reopen, migrate.
-    fs::write(
-        root.join("config.yaml"),
-        "vault:\n  pseudonymize_paths: true\n",
+    fs::rename(
+        root.join("entries/example.one.age"),
+        root.join("example.one.age"),
     )
     .unwrap();
 
-    let store = Store::open(
-        symvault_store::data_safety::test_support_pre_marked(&root),
-        &identity,
-    )
-    .unwrap();
-    let summary = store.migrate_pseudonymize(&identity).expect("migrate");
+    let summary = Store::migrate_pseudonymize(&root, &identity).expect("migrate");
     assert_eq!(
         summary,
         PseudonymizeSummary {
@@ -106,6 +99,10 @@ fn migrate_pseudonymize_keeps_every_entry() {
     );
 
     // Still exactly one file per entry, and every entry stays readable.
+    let store = Store::open(&root, &identity).unwrap();
+    assert!(store.config().pseudonymize_paths);
+    assert!(!root.join("example.one.age").exists());
+    assert!(root.join(".symvault-migrated").is_file());
     assert_eq!(count_entry_files(&root), logical_paths.len());
     let listed = store.list(&identity).unwrap();
     assert_eq!(listed.len(), logical_paths.len());
@@ -146,11 +143,11 @@ fn migrate_pseudonymize_second_run_is_noop() {
         &identity,
     )
     .unwrap();
-    let first = store.migrate_pseudonymize(&identity).expect("first run");
+    let first = Store::migrate_pseudonymize(&root, &identity).expect("first run");
     assert_eq!(first.migrated, 1);
     let after_first = count_entry_files(&root);
 
-    let second = store.migrate_pseudonymize(&identity).expect("second run");
+    let second = Store::migrate_pseudonymize(&root, &identity).expect("second run");
     assert_eq!(
         second.migrated, 0,
         "second run rewrote an already-pseudonymized entry"
@@ -160,11 +157,31 @@ fn migrate_pseudonymize_second_run_is_noop() {
         store.list(&identity).unwrap(),
         vec!["only.entry".to_owned()]
     );
+
+    // Older migrations skipped already-opaque entries even when the catalog
+    // was gone. Repair the logical key without rewriting the ciphertext.
+    let target = store
+        .configured_entry_path("only.entry", &identity)
+        .unwrap();
+    let ciphertext = fs::read(&target).unwrap();
+    fs::remove_file(root.join("manifest.age")).unwrap();
+    assert_eq!(
+        Store::migrate_pseudonymize(&root, &identity)
+            .unwrap()
+            .migrated,
+        0
+    );
+    assert_eq!(fs::read(target).unwrap(), ciphertext);
+    assert_eq!(
+        store.scoped_search_paths(&identity).unwrap(),
+        ["only.entry"]
+    );
+    assert_eq!(store.verify_manifest(&identity).unwrap().ok, 1);
 }
 
-/// Running with the flag off is refused instead of destroying the vault.
+/// Explicit migration must not replay a journal before checking its inputs.
 #[test]
-fn migrate_pseudonymize_requires_the_flag_first() {
+fn migrate_pseudonymize_refuses_pending_journal_without_replaying_it() {
     let (_temp, identity, root) = vault(false);
     {
         let store = Store::open(
@@ -176,12 +193,11 @@ fn migrate_pseudonymize_requires_the_flag_first() {
             .write_entry("kept.entry", &entry_for("kept.entry"), &identity)
             .expect("write entry");
     }
-    let store = Store::open(
-        symvault_store::data_safety::test_support_pre_marked(&root),
-        &identity,
-    )
-    .unwrap();
-    let error = store.migrate_pseudonymize(&identity).unwrap_err();
+    let journal = root.join(".reencrypt.journal");
+    let journal_bytes = br#"{"version":1,"entries":[]}"#;
+    fs::write(&journal, journal_bytes).unwrap();
+    let config = fs::read(root.join("config.yaml")).unwrap();
+    let error = Store::migrate_pseudonymize(&root, &identity).unwrap_err();
     assert!(
         matches!(error, StoreError::Config(_)),
         "expected a config refusal, got {error:?}"
@@ -191,6 +207,33 @@ fn migrate_pseudonymize_requires_the_flag_first() {
         1,
         "refusal must leave the vault untouched"
     );
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert_eq!(fs::read(root.join("config.yaml")).unwrap(), config);
+}
+
+#[test]
+fn migrate_pseudonymize_rejects_unusable_catalog_target_before_publication() {
+    let (_temp, identity, root) = vault(false);
+    let store = Store::open(
+        symvault_store::data_safety::test_support_pre_marked(&root),
+        &identity,
+    )
+    .unwrap();
+    store
+        .write_entry("account", &entry_for("account"), &identity)
+        .unwrap();
+    let source = root.join("entries/account.age");
+    let manifest = root.join("manifest.age");
+    let config_path = root.join("config.yaml");
+    let config = fs::read(&config_path).unwrap();
+    let ciphertext = fs::read(&source).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    fs::create_dir(&manifest).unwrap();
+    assert!(Store::migrate_pseudonymize(&root, &identity).is_err());
+    assert_eq!(fs::read(&source).unwrap(), ciphertext);
+    assert_eq!(fs::read(&config_path).unwrap(), config);
+    assert!(manifest.is_dir());
+    assert_eq!(count_entry_files(&root), 1);
 }
 
 /// Review fix-2 N3: the migration is **one** locked transaction. While another
@@ -213,22 +256,11 @@ fn migrate_pseudonymize_waits_for_the_vault_lock() {
             .write_entry("example.one", &entry_for("example.one"), &identity)
             .expect("write entry");
     }
-    fs::write(
-        root.join("config.yaml"),
-        "vault:\n  pseudonymize_paths: true\n",
-    )
-    .unwrap();
-    let store = Store::open(
-        symvault_store::data_safety::test_support_pre_marked(&root),
-        &identity,
-    )
-    .unwrap();
-
     let held = symvault_store::VaultWriteLock::acquire(&root).expect("hold the vault lock");
     let (done_tx, done_rx) = mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let result = store.migrate_pseudonymize(&identity);
+            let result = Store::migrate_pseudonymize(&root, &identity);
             let _ = done_tx.send(result.map(|summary| summary.migrated));
         });
         assert!(

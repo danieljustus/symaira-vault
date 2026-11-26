@@ -47,7 +47,13 @@ mod gate_off;
 #[path = "support/temp_root.rs"]
 mod test_temp_root;
 
-use std::{collections::BTreeMap, fs, path::Path, process::Command, sync::OnceLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    process::Command,
+    sync::OnceLock,
+};
 
 use serde::Deserialize;
 
@@ -1232,24 +1238,135 @@ fn native_cli_matches_go_usage_errors() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// ADR 0056: the frozen Go recording of these shapes quotes the token from the
+/// invitation file and the token supplied on the command line. Both are
+/// credentials, so the native CLI pins its credential-free line here instead.
+/// The frozen fixture is never edited; only these six cases use our bytes.
+const SAFE_PAIRING_MISMATCH_STDERR: &str = "Error: pairing file token does not match the given token\nError: pairing file token does not match the given token\n";
+const PAIRING_DIVERGENCE_REASON: &str = "ADR 0056: Go prints both credential values";
+
+#[derive(Debug)]
+struct HarnessDivergence {
+    case: &'static str,
+    reason: &'static str,
+    stderr: &'static str,
+}
+
+const SAFE_PAIRING_READ_STDERR: &str = "Error: read pairing file: no such file or directory\nError: read pairing file: no such file or directory\n";
+const HARNESS_DIVERGENCES: &[HarnessDivergence] = &[
+    HarnessDivergence {
+        case: "join_pairing_file_missing_file",
+        reason: "ADR 0056: the invitation filename can itself be the credential",
+        stderr: SAFE_PAIRING_READ_STDERR,
+    },
+    HarnessDivergence {
+        case: "join_pairing_file_equals_token",
+        reason: PAIRING_DIVERGENCE_REASON,
+        stderr: SAFE_PAIRING_MISMATCH_STDERR,
+    },
+    HarnessDivergence {
+        case: "join_pairing_file_separate_token",
+        reason: PAIRING_DIVERGENCE_REASON,
+        stderr: SAFE_PAIRING_MISMATCH_STDERR,
+    },
+    HarnessDivergence {
+        case: "join_pairing_file_equals_double_dash_token",
+        reason: PAIRING_DIVERGENCE_REASON,
+        stderr: SAFE_PAIRING_MISMATCH_STDERR,
+    },
+    HarnessDivergence {
+        case: "join_pairing_file_separate_double_dash_token",
+        reason: PAIRING_DIVERGENCE_REASON,
+        stderr: SAFE_PAIRING_MISMATCH_STDERR,
+    },
+    HarnessDivergence {
+        case: "join_pairing_file_name_flag_first",
+        reason: PAIRING_DIVERGENCE_REASON,
+        stderr: SAFE_PAIRING_MISMATCH_STDERR,
+    },
+    HarnessDivergence {
+        case: "join_pairing_file_name_flag_last",
+        reason: PAIRING_DIVERGENCE_REASON,
+        stderr: SAFE_PAIRING_MISMATCH_STDERR,
+    },
+];
+
+fn harness_divergence(case: &str) -> Option<&'static HarnessDivergence> {
+    HARNESS_DIVERGENCES
+        .iter()
+        .find(|divergence| divergence.case == case)
+}
+
+/// Replays a shape against Go's bytes unless ADR 0056 records an intentional
+/// divergence. A divergence is used only while our bytes are stable **and** the
+/// native CLI has not started matching Go again; then the case must be promoted
+/// back into the regular comparison.
+fn compare_shape_with_divergence(
+    case: &ShapeCase,
+    failures: &mut Vec<String>,
+    used: &mut BTreeSet<&'static str>,
+) {
+    let actual = run_with_files(&case.observation.args, &case.files);
+    let Some(divergence) = harness_divergence(&case.name) else {
+        record_difference(&case.name, &case.observation, actual, failures);
+        return;
+    };
+    used.insert(divergence.case);
+    let (code, stdout, stderr) = actual;
+    if code == case.observation.exit_code
+        && stdout == case.observation.stdout
+        && stderr == case.observation.stderr
+    {
+        failures.push(format!(
+            "{} now matches Go; remove it from HARNESS_DIVERGENCES (ADR 0056)",
+            case.name
+        ));
+    }
+    if code != 1 || !stdout.is_empty() || stderr != divergence.stderr {
+        failures.push(format!(
+            "{} {:?}\n  pinned native: 1 \"\" {:?}\n  actual: {code} {stdout:?} {stderr:?}\n  reason: {}",
+            case.name, case.observation.args, divergence.stderr, divergence.reason
+        ));
+    }
+}
+
 /// Every shape ends before a vault, a clone or a prompt (the generator refuses any
-/// other row), so all of them can be replayed byte for byte.
+/// other row), so all of them can be replayed byte for byte except the recorded
+/// ADR 0056 divergences, which use our pinned bytes.
 #[test]
 fn native_cli_matches_go_argument_shapes() {
     let fixture = fixture();
     let mut failures = Vec::new();
+    let mut used = BTreeSet::new();
     for case in &fixture.argv_shapes {
-        compare_with_files(&case.name, &case.observation, &case.files, &mut failures);
+        compare_shape_with_divergence(case, &mut failures, &mut used);
     }
+    assert_eq!(
+        used,
+        HARNESS_DIVERGENCES
+            .iter()
+            .map(|divergence| divergence.case)
+            .collect::<BTreeSet<_>>(),
+        "every ADR 0056 divergence must name a replayed shape"
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// `--pairing-file` is a string flag in Go: the three shapes that a bool treatment
-/// rejected before the command ran must reach the invitation file.
+/// rejected before the command ran must reach the invitation file. The Go
+/// recording quotes the credentials, so the native bytes come from the table.
 #[test]
 fn pairing_file_shapes_reach_the_invitation_file() {
+    const SHAPES: [&str; 4] = [
+        "join_pairing_file_equals_token",
+        "join_pairing_file_separate_token",
+        "join_pairing_file_equals_double_dash_token",
+        "join_pairing_file_separate_double_dash_token",
+    ];
     let fixture = fixture();
-    let reached = |name: &str| {
+    let mut failures = Vec::new();
+    let mut used = BTreeSet::new();
+    for name in SHAPES {
         let case = fixture
             .argv_shapes
             .iter()
@@ -1262,14 +1379,46 @@ fn pairing_file_shapes_reach_the_invitation_file() {
             "{name}: Go did not read the file: {:?}",
             case.observation.stderr
         );
-        let (code, _, stderr) = run_with_files(&case.observation.args, &case.files);
-        assert_eq!(code, 1, "{name}");
-        assert_eq!(stderr, case.observation.stderr, "{name}");
-    };
-    reached("join_pairing_file_equals_token");
-    reached("join_pairing_file_separate_token");
-    reached("join_pairing_file_equals_double_dash_token");
-    reached("join_pairing_file_separate_double_dash_token");
+        compare_shape_with_divergence(case, &mut failures, &mut used);
+    }
+    assert_eq!(
+        used,
+        SHAPES.into_iter().collect::<BTreeSet<_>>(),
+        "the pairing-file reachability test covers exactly its four shapes"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The table covers only invitation mismatch and unreadable-path shapes.
+#[test]
+fn harness_divergences_are_exactly_the_invitation_diagnostics() {
+    let fixture = fixture();
+    assert_eq!(HARNESS_DIVERGENCES.len(), 7);
+    for divergence in HARNESS_DIVERGENCES {
+        let case = fixture
+            .argv_shapes
+            .iter()
+            .find(|case| case.name == divergence.case)
+            .unwrap_or_else(|| panic!("divergence {} is not a recorded shape", divergence.case));
+        assert_ne!(case.observation.stderr, divergence.stderr);
+        if divergence.case == "join_pairing_file_missing_file" {
+            assert!(
+                case.observation
+                    .stderr
+                    .contains("open missing.json: no such file or directory")
+            );
+            assert_eq!(divergence.stderr, SAFE_PAIRING_READ_STDERR);
+            continue;
+        }
+        assert!(
+            case.observation.stderr.contains("\"ZZZZ\"")
+                && case.observation.stderr.contains("\"ABCD1234\""),
+            "{}: frozen Go bytes no longer quote both credentials: {:?}",
+            divergence.case,
+            case.observation.stderr
+        );
+        assert!(!divergence.stderr.contains("ZZZZ") && !divergence.stderr.contains("ABCD1234"));
+    }
 }
 
 #[test]

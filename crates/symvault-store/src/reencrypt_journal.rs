@@ -70,9 +70,12 @@ struct ResolvedEntry {
     digest: String,
 }
 
+pub(super) fn is_pending(store: &Store) -> Result<bool, StoreError> {
+    regular_exists(store, &store.root.join(JOURNAL_NAME))
+}
+
 pub(crate) fn recover_if_present(store: &Store, identity: &Identity) -> Result<(), StoreError> {
-    let journal = store.root.join(JOURNAL_NAME);
-    if !regular_exists(store, &journal)? {
+    if !is_pending(store)? {
         return Ok(());
     }
 
@@ -86,8 +89,7 @@ pub(crate) fn recover_locked_if_present(
     store: &Store,
     identity: &Identity,
 ) -> Result<(), StoreError> {
-    let journal = store.root.join(JOURNAL_NAME);
-    if regular_exists(store, &journal)? {
+    if is_pending(store)? {
         recover_locked(store, identity)
     } else {
         Ok(())
@@ -181,7 +183,17 @@ fn recover_locked(store: &Store, identity: &Identity) -> Result<(), StoreError> 
         remove_artifact(store, entry.temp.as_deref())?;
     }
 
-    if let Err(error) = store.rebuild_manifest_with_budget(identity, &batch) {
+    // Journal paths and digests describe ciphertext, not logical names. An
+    // incidental open must not decrypt entries or relabel HMACs as names.
+    // A missing catalog is the durable repair-needed state for opaque vaults.
+    let catalog = if store.config.pseudonymize_paths {
+        store.remove_path(&manifest).map(|_| ())
+    } else {
+        store
+            .rebuild_manifest_with_budget(identity, &batch, false)
+            .map(|_| ())
+    };
+    if let Err(error) = catalog {
         let rollback = rollback_locked(store, &entries);
         let restore = if let Some(old_manifest) = old_manifest.as_deref() {
             crate::publication::replace(&manifest, old_manifest, &store.root_cap)

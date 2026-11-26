@@ -121,6 +121,8 @@ mod policy_commands;
 mod process_signals;
 mod profile_commands;
 mod recipients_commands;
+#[cfg(test)]
+mod release_fault_tests;
 mod remote_commands;
 mod run_commands;
 mod search_commands;
@@ -1543,13 +1545,16 @@ fn main() -> ExitCode {
 }
 
 fn run_cli() -> ExitCode {
+    run_cli_with_args(std::env::args_os().collect())
+}
+
+fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
     // Go's `init` in internal/cli: config deprecation warnings go to stderr.
     // Installed before anything can load a config, `__complete` included.
     symvault_core::config::set_warn_hook(config::warn_sink);
     // D1: the first mutation of a vault without a Rust marker is preceded by a
     // verified backup; the store refuses to proceed without this guard.
     symvault_sync::data_safety::install();
-    let args: Vec<OsString> = std::env::args_os().collect();
     // The hidden `access` group (§6, §10.1 S8) owns its argv and its JSON
     // refusals, including flag-shaped values. Intercept it before the frozen
     // Go handlers so a malformed value such as `--version` is not interpreted
@@ -2073,21 +2078,22 @@ fn run_cli() -> ExitCode {
                 // "all resolved refs and argv hash"); one approval covers this
                 // whole `run`.
                 let mappings = run_commands::parse_reference_mappings(&env, &env_file)?;
-                if !mappings.is_empty() {
-                    let mut targets: Vec<String> = Vec::new();
+                let environment = if mappings.is_empty() {
+                    run_commands::SecretEnvironment::default()
+                } else {
+                    let mut targets = std::collections::BTreeSet::new();
                     for mapping in &mappings {
-                        let candidates =
-                            run_commands::candidate_paths(&store, &identity, &mapping.reference)?;
-                        if candidates.is_empty() {
+                        let mut present = false;
+                        for candidate in run_commands::candidate_paths(&mapping.reference) {
+                            present |= entry_bytes(&store, &identity, candidate)?.is_some();
+                            targets.insert(candidate.to_owned());
+                        }
+                        if !present {
                             return Err(format!("secret ref not found: {}", mapping.reference));
                         }
-                        for candidate in candidates {
-                            if !targets.contains(&candidate) {
-                                targets.push(candidate);
-                            }
-                        }
                     }
-                    let mut request = value_gate::ApprovalRequest::many(
+                    let targets: Vec<_> = targets.into_iter().collect();
+                    let mut request = value_gate::ApprovalRequest::candidates(
                         symvault_core::gate::GateOperation::Run,
                         targets.clone(),
                     )
@@ -2135,21 +2141,28 @@ fn run_cli() -> ExitCode {
                     let call = approval
                         .authorize(&request)
                         .map_err(|error| value_gate::gate_failure(&root, error))?;
-                    // Fail closed before `build_secret_environment` resolves a
-                    // single value (design §6.5).
-                    value_gate::record_release(&root, &approval, &call)?;
-                }
-                let environment =
-                    run_commands::build_secret_environment(&env, &env_file, |reference| {
-                        let resolved =
-                            run_commands::resolve_secret_ref_in_session(&reader, reference);
-                        if resolved.is_ok() {
-                            // The child process receives this value (F1 item e):
-                            // the reference names the entry and its field.
-                            emit_exposure_audit(&root, reference, "");
-                        }
-                        resolved
+                    #[cfg(test)]
+                    crate::release_fault_tests::before_read();
+                    let entries =
+                        run_commands::read_reference_candidates(&store, &identity, &reader, &call)?;
+                    let references: Vec<_> = mappings
+                        .iter()
+                        .map(|mapping| mapping.reference.clone())
+                        .collect();
+                    let environment = run_commands::resolve_environment(mappings, |reference| {
+                        let value =
+                            run_commands::resolve_secret_ref_from_entries(&entries, reference)?;
+                        reader
+                            .charge_projected_bytes(value.len())
+                            .map_err(|error| error.to_string())?;
+                        Ok(value)
                     })?;
+                    value_gate::record_release(&root, &approval, &call)?;
+                    for reference in references {
+                        emit_exposure_audit(&root, &reference, "");
+                    }
+                    environment
+                };
                 let timeout = timeout
                     .as_deref()
                     .map(session_commands::parse_ttl_override)
@@ -4079,7 +4092,7 @@ fn run_file(
         let attachment_gate = |query: &str,
                                field: &str,
                                operation: symvault_core::gate::GateOperation|
-         -> Result<(), String> {
+         -> Result<file_commands::AttachmentRead, String> {
             let (path, embedded_field) = file_commands::split_path_field(query);
             let field = if embedded_field.is_empty() {
                 field.to_owned()
@@ -4106,9 +4119,13 @@ fn run_file(
             let call = approval
                 .authorize(&request)
                 .map_err(|error| value_gate::gate_failure(&vault, error))?;
-            // The attachment leaves as a file or into a child: the `released`
-            // row is fail-closed before either happens (design §6.5).
-            value_gate::record_release(&vault, &approval, &call)
+            #[cfg(test)]
+            crate::release_fault_tests::before_read();
+            let attachment =
+                file_commands::read_attachment(&store, &identity, &call, &path, &field)?;
+            // Audit only after the approved read and before file/child output.
+            value_gate::record_release(&vault, &approval, &call)?;
+            Ok(attachment)
         };
         match command {
             FileCommand::Add {
@@ -4149,16 +4166,9 @@ fn run_file(
                     field.as_deref().unwrap_or_default(),
                     symvault_core::gate::GateOperation::FileExport,
                 ) {
-                    Ok(()) => file_commands::get(
-                        &vault,
-                        &identity,
-                        &file_commands::GetOptions {
-                            query,
-                            field: field.unwrap_or_default(),
-                            output,
-                        },
-                    )
-                    .map_err(report_file_error),
+                    Ok(attachment) => {
+                        file_commands::get(attachment, &output).map_err(report_file_error)
+                    }
                     Err(error) => Err(report_file_error(error)),
                 }?;
                 // The attachment left as a plaintext file (F1 item e).
@@ -4194,12 +4204,9 @@ fn run_file(
                 );
                 let result = match gate {
                     Err(error) => Err(error),
-                    Ok(()) => file_commands::use_attachment(
-                        &vault,
-                        &identity,
+                    Ok(attachment) => file_commands::use_attachment(
+                        attachment,
                         &file_commands::UseOptions {
-                            query,
-                            field: field.unwrap_or_default(),
                             as_name: as_name.unwrap_or_default(),
                             timeout,
                             command,
@@ -4456,13 +4463,12 @@ fn run_get(
                     ));
                 }
             };
-            // The projection decrypts the same value the plain read does, so it
-            // repeats the CLI-side re-hash (review S5-M2): a change while the
-            // prompt was open is `entry_changed`.
-            if let Some(call) = approved.as_ref() {
-                ensure_entry_unchanged(&store, &identity, call, target_path)?;
-            }
-            let value = match vault_commands::read_target(&reader, target_path, target_field)
+            let call = approved
+                .as_ref()
+                .expect("a value projection requires approval");
+            #[cfg(test)]
+            crate::release_fault_tests::before_read();
+            let value = match vault_commands::read_target(&reader, call, target_path, target_field)
                 .map_err(report_get_error)?
             {
                 vault_commands::GetResult::Field { value, .. } => value,
@@ -4479,9 +4485,7 @@ fn run_get(
                 // The fail-closed `released` row goes in once the projection
                 // exists and before a byte of it is printed (design §6.5); a
                 // refused row prints no projection at all.
-                if let Some(call) = approved.as_ref() {
-                    value_gate::record_release(&vault, &approval, call)?;
-                }
+                value_gate::record_release(&vault, &approval, call)?;
                 if length {
                     println!("{}", str_value.len());
                 } else if digest {
@@ -4516,32 +4520,36 @@ fn run_get(
             }
             return Ok(());
         }
-        let result = {
-            if let Some(call) = approved.as_ref() {
-                // The ciphertext that is about to be decrypted must be the one
-                // the manifest hashed for the prompt (§5.6): a path that was
-                // approved as absent must still be absent, a path that was
-                // approved with a token must still hash to that token.
-                ensure_entry_unchanged(&store, &identity, call, &path)?;
+        let report_target_error = |error| match error {
+            // Go reports a miss through the original query, not the split path.
+            vault_commands::GetError::NotFound(_) if path != query => {
+                report_get_error(vault_commands::GetError::NotFound(query.to_owned()))
             }
-            vault_commands::read_target(&reader, &path, field.as_deref()).map_err(|error| {
-                match error {
-                    // Go reports a miss through the query the caller typed, so
-                    // `get a/b.pass` that splits into `a/b` + `pass` names the
-                    // whole query, not the entry it resolved.
-                    vault_commands::GetError::NotFound(_) if path != query => {
-                        report_get_error(vault_commands::GetError::NotFound(query.to_owned()))
-                    }
-                    other => report_get_error(other),
-                }
-            })?
+            other => report_get_error(other),
         };
+        let Some(call) = approved.as_ref() else {
+            let result = vault_commands::read_masked_target(&reader, &path, field.as_deref())
+                .map_err(report_target_error)?;
+            // Already masked from MetadataView. Do not send it through the
+            // plaintext clipboard/TOTP path, even on an interactive terminal.
+            return vault_commands::write_get_at(
+                &mut io::stdout().lock(),
+                &mut io::stderr(),
+                &result,
+                format,
+                quiet,
+                0,
+                false,
+            );
+        };
+        #[cfg(test)]
+        crate::release_fault_tests::before_read();
+        let result = vault_commands::read_target(&reader, call, &path, field.as_deref())
+            .map_err(report_target_error)?;
         // The value exists in memory and has not left yet: the fail-closed
         // `released` row goes in here, so a refused row emits nothing and a read
         // that failed never records a release that did not happen (design §6.5).
-        if let Some(call) = approved.as_ref() {
-            value_gate::record_release(&vault, &approval, call)?;
-        }
+        value_gate::record_release(&vault, &approval, call)?;
         // Exposure audit (F1 item e): every branch that lets a plaintext value
         // out of the vault records it, not only `--print`. Masked structured
         // output and `--quiet` release nothing and record nothing.
@@ -4574,37 +4582,6 @@ fn run_get(
         Ok(())
     })();
     finish_vault_result_doubled_exit3(result)
-}
-
-/// Fails when the ciphertext a call was approved for is no longer on disk.
-///
-/// `ValueGate::require` re-hashes every target after the prompt; this is the
-/// CLI-side second check, so the bytes about to be decrypted are the bytes the
-/// person saw (design §5.6). A path approved as absent must still be absent; a
-/// path approved with a token must still hash to that token.
-fn ensure_entry_unchanged(
-    store: &symvault_store::Store,
-    identity: &symvault_crypto::Identity,
-    call: &symvault_core::gate::ApprovedCall,
-    path: &str,
-) -> Result<(), String> {
-    let current = entry_bytes(store, identity, path)?;
-    let unchanged = match (call.version_of(path), current.as_deref()) {
-        (Some(token), Some(bytes)) => {
-            token == symvault_core::gate::VersionToken::from_ciphertext(bytes)
-        }
-        (None, None) => true,
-        _ => false,
-    };
-    if unchanged {
-        Ok(())
-    } else {
-        Err(reported(
-            1,
-            "entry changed while approval was pending",
-            None,
-        ))
-    }
 }
 
 /// The entry one `get` query names, resolved **without decrypting** (design
@@ -5550,9 +5527,14 @@ fn run_export(
                     symvault_core::gate::GateOperation::Export,
                 )
                 .reason("export");
-                value_gate::VaultApproval::new(&vault, store, identity)
+                let result = value_gate::VaultApproval::new(&vault, store, identity)
                     .authorize(&request)
-                    .map_err(|error| value_gate::gate_failure(&vault, error))
+                    .map_err(|error| value_gate::gate_failure(&vault, error));
+                #[cfg(test)]
+                if result.is_ok() {
+                    crate::release_fault_tests::before_read();
+                }
+                result
             },
             |store, identity, call| {
                 // Every entry has been read and rendered but no byte has left:
@@ -5753,7 +5735,7 @@ fn run_migrate_pseudonymize(
         require_initialized(&vault)?;
         // Go unlocks the vault (environment-passphrase warning, passphrase
         // prompt) before it asks for the confirmation.
-        let identity = device::unlock_vault(&vault)?;
+        let identity = device::unlock_vault_for_pseudonymize(&vault)?;
         if !yes {
             eprint!("Migrate all entries to pseudonymized paths. Make a backup first (y/N): ");
             io::stderr().flush().map_err(|error| error.to_string())?;
@@ -5772,25 +5754,7 @@ fn run_migrate_pseudonymize(
             }
         }
 
-        // The flag must be on before the first rewrite. Every write resolves
-        // its target through the configured storage mode, so enabling it
-        // afterwards rewrites each entry onto its own plaintext path and then
-        // deletes it — the Go command lost the whole vault that way (#1088).
-        let config_path = vault.join("config.yaml");
-        let mut config =
-            Config::load(&config_path).map_err(|error| format!("load config: {error}"))?;
-        let section = config.vault.get_or_insert_with(Default::default);
-        if !section.pseudonymize_paths {
-            section.pseudonymize_paths = true;
-            config
-                .save_to(&config_path)
-                .map_err(|error| format!("save config: {error}"))?;
-        }
-
-        let store = symvault_store::Store::open_with_legacy_migration(&vault, &identity)
-            .map_err(|error| format!("open vault: {error}"))?;
-        let summary = store
-            .migrate_pseudonymize(&identity)
+        let summary = symvault_store::Store::migrate_pseudonymize(&vault, &identity)
             .map_err(|error| format!("migrate pseudonymize: {error}"))?;
 
         if summary.scanned == 0 {

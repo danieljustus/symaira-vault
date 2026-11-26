@@ -54,17 +54,20 @@ pub fn edit(
     let exists = store
         .ciphertext(&options.path, identity)
         .map_err(|error| format!("cannot read entry {}: {error}", options.path))?;
-    let Some(opened_from) = exists else {
+    if exists.is_none() {
         return Err(format!("entry not found: {}", options.path));
-    };
+    }
     let request = ApprovalRequest::single(GateOperation::Edit, &options.path)
         .path(&options.path)
+        .field("all fields")
         .reason("edit");
     let call = approval
         .authorize(&request)
         .map_err(|error| crate::value_gate::gate_failure(root, error))?;
+    #[cfg(test)]
+    crate::release_fault_tests::before_read();
     let entry = store
-        .get(&options.path, identity)
+        .release(&call, &options.path, identity)
         .map_err(|error| match error {
             StoreError::EntryNotFound(_) => format!("entry not found: {}", options.path),
             error => format!("cannot read entry {}: {error}", options.path),
@@ -79,7 +82,10 @@ pub fn edit(
         identity,
         options,
         entry,
-        SavedFrom::Bytes(opened_from),
+        SavedFrom::Version(
+            call.version_of(&options.path)
+                .expect("release verified the token"),
+        ),
         "Edit",
     )
 }
@@ -122,7 +128,7 @@ pub(crate) fn add_from_editor(
 /// that landed while the document was open (review fix-2 N4).
 enum SavedFrom {
     /// The ciphertext the editor's document was rendered from.
-    Bytes(Vec<u8>),
+    Version(symvault_core::gate::VersionToken),
     /// A create: nothing may exist at the path yet.
     Nothing,
 }
@@ -130,7 +136,9 @@ enum SavedFrom {
 impl SavedFrom {
     fn matches(&self, current: Option<&[u8]>) -> bool {
         match self {
-            Self::Bytes(bytes) => current == Some(bytes.as_slice()),
+            Self::Version(version) => current.is_some_and(|bytes| {
+                symvault_core::gate::VersionToken::from_ciphertext(bytes) == *version
+            }),
             Self::Nothing => current.is_none(),
         }
     }

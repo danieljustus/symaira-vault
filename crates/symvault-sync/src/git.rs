@@ -1,5 +1,7 @@
 use crate::gitpolicy::{self, DenyClass};
 use crate::offline::{NETWORK_MESSAGE, PushError, is_offline_error};
+
+pub mod pairing;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -433,13 +435,17 @@ impl GitRepository {
     /// references only, and `symvault://` is not a secret.
     pub fn outgoing_denied_paths(&self, name: &str) -> Result<Vec<HistoryHit>, GitError> {
         let range = self.outgoing_revision_range(name);
+        self.denied_paths_in_range(&range)
+    }
+
+    fn denied_paths_in_range(&self, range: &str) -> Result<Vec<HistoryHit>, GitError> {
         let output = self.command(&[
             "log",
             "--no-renames",
             "--name-only",
             "-z",
             "--format=%x00%H",
-            &range,
+            range,
         ])?;
         Ok(self.collect_hits(&output.stdout))
     }
@@ -1677,6 +1683,16 @@ fn run_process_with_timeout(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<Output, GitError> {
+    run_process_with_timeout_and_input(program, args, cwd, timeout, None)
+}
+
+fn run_process_with_timeout_and_input(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    pairing_input: Option<Stdio>,
+) -> Result<Output, GitError> {
     let (stdout_path, stdout_file) = temporary_output_file("stdout")?;
     let (stderr_path, stderr_file) = match temporary_output_file("stderr") {
         Ok(value) => value,
@@ -1687,13 +1703,42 @@ fn run_process_with_timeout(
     };
 
     let mut command = Command::new(program);
+    command.env_clear();
+    // Preserve access to user configuration, configured credential helpers,
+    // and an SSH agent, not caller-provided credentials or Git overrides.
+    for name in [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "XDG_CONFIG_HOME",
+        "LANG",
+        "TMPDIR",
+        "SSH_AUTH_SOCK",
+        "LC_CTYPE",
+        "LC_NUMERIC",
+        "LC_TIME",
+        "LC_COLLATE",
+        "LC_MONETARY",
+        "LC_MESSAGES",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    #[cfg(windows)]
+    for name in ["SystemRoot", "WINDIR", "USERPROFILE", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     pin_stable_locale(&mut command);
+    if let Some(input) = pairing_input {
+        command.stdin(input);
+    }
     command
         .args(args)
-        .env_remove("SYMVAULT_PASSPHRASE")
         // Never leave a vault operation waiting for an interactive password.
-        // GIT_ASKPASS/SSH_ASKPASS remain available for explicitly configured,
-        // non-interactive callers.
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));

@@ -286,10 +286,14 @@ struct Matrix {
 /// The identity comes back separately: a runtime consumes it by value, and a
 /// drift hook re-parses its own copy from the identity string.
 fn vault() -> (Matrix, symvault_crypto::Identity) {
+    vault_with_layout(false)
+}
+
+fn vault_with_layout(pseudonymized: bool) -> (Matrix, symvault_crypto::Identity) {
     let root = tempfile::tempdir().expect("matrix vault");
     std::fs::write(
         root.path().join("config.yaml"),
-        "vault:\n  format_version: 2\nsecurity:\n  value_approval: required\nauthMethod: passphrase\n",
+        format!("vault:\n  format_version: 2\n  pseudonymize_paths: {pseudonymized}\nsecurity:\n  value_approval: required\nauthMethod: passphrase\n"),
     )
     .expect("vault config");
     std::fs::write(root.path().join("identity.age"), b"matrix identity marker")
@@ -1913,6 +1917,406 @@ fn a_failing_audit_sink_at_release_time_stops_the_plaintext() {
     );
     assert!(!response.to_string().contains(SECRET));
     assert_eq!(approver.calls(), 1, "the person did approve");
+}
+
+#[test]
+fn bulk_value_search_does_not_decrypt_before_grant_or_outside_scope() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        for pseudonymized in [false, true] {
+            for mode in ["grant", "refuse", "deny"] {
+                let (matrix, identity) = vault_with_layout(pseudonymized);
+                let approver = Arc::new(ScriptedApprover {
+                    decision: if mode == "grant" {
+                        ApprovalDecision::Granted(ApprovalMethod::TouchId)
+                    } else {
+                        ApprovalDecision::Refused(RefusalClass::Denied)
+                    },
+                    calls: AtomicUsize::new(0),
+                    between: Some(Arc::new(move || {
+                        assert_eq!(
+                            take_entry_read_counts(),
+                            (0, 0),
+                            "{tool}/{pseudonymized}/{mode}: before grant"
+                        );
+                    })),
+                });
+                let runtime =
+                    scoped_bulk_runtime(&matrix, identity, &approver, mode, RecordingAudit::new());
+                let _ = take_entry_read_counts();
+                let response = call(&runtime, tool, json!({"query": SECRET}));
+                let counts = take_entry_read_counts();
+                assert_eq!(approver.calls(), usize::from(mode != "deny"));
+                if mode == "grant" {
+                    assert!(
+                        !is_error(&response) && response.get("error").is_none(),
+                        "{tool}: {response}"
+                    );
+                    assert!(text_of(&response).contains("github"));
+                    // The one in-scope match was found by its stored value;
+                    // this sole decrypt cannot belong to an out-of-scope entry.
+                    assert_eq!(
+                        counts,
+                        (0, 1),
+                        "{tool}/{pseudonymized}: one in-scope decrypt"
+                    );
+                } else {
+                    assert!(is_error(&response), "{tool}: {response}");
+                    assert_eq!(counts, (0, 0), "{tool}/{pseudonymized}/{mode}: denied");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bulk_value_search_rechecks_scope_changes_during_approval() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        for pseudonymized in [false, true] {
+            for change in ["add-in-scope", "drop-in-scope", "add-out-of-scope"] {
+                let (matrix, identity) = vault_with_layout(pseudonymized);
+                let root = matrix.root.path().to_owned();
+                let key = symvault_crypto::identity_string(&identity);
+                let approver = ScriptedApprover::granting_after(Arc::new(move || {
+                    let id = symvault_crypto::parse_identity(
+                        std::str::from_utf8(key.as_bytes()).unwrap(),
+                    )
+                    .unwrap();
+                    let store = Store::open(&root, &id).unwrap();
+                    if change == "drop-in-scope" {
+                        store.delete_entry_with_identity("github", &id).unwrap();
+                        assert_eq!(take_entry_read_counts(), (0, 0));
+                        return;
+                    }
+                    let path = if change == "add-in-scope" {
+                        "github/added"
+                    } else {
+                        "other/added"
+                    };
+                    let entry = Entry {
+                        path: path.into(),
+                        data: EntryData::from([("password".into(), json!(SECRET))]),
+                        ..Entry::default()
+                    };
+                    store.write_new_entry(path, &entry, &id).unwrap();
+                    assert_eq!(take_entry_read_counts(), (0, 0));
+                }));
+                let audit = RecordingAudit::new();
+                let runtime =
+                    scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
+                let response = call(&runtime, tool, json!({"query": SECRET}));
+                assert_eq!(approver.calls(), 1);
+                if change != "add-out-of-scope" {
+                    assert!(
+                        is_error(&response),
+                        "{tool}/{pseudonymized}/{change}: {response}"
+                    );
+                    assert!(
+                        text_of(&response).contains("entry changed while approval was pending"),
+                        "{response}"
+                    );
+                    assert_eq!(take_entry_read_counts(), (0, 0));
+                    assert_eq!(audit.count(AuditStage::Released), 0);
+                } else {
+                    assert!(
+                        !is_error(&response) && response.get("error").is_none(),
+                        "{response}"
+                    );
+                    assert!(text_of(&response).contains("github"));
+                    assert!(!text_of(&response).contains("other/added"));
+                    assert_eq!(take_entry_read_counts(), (0, 1));
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_search_catalog(
+    store: &Store,
+    identity: &symvault_crypto::Identity,
+    catalog: &std::path::Path,
+    change: impl FnOnce(&mut symvault_store::Manifest),
+) {
+    let mut manifest = store.load_manifest(identity).unwrap();
+    change(&mut manifest);
+    let recipient =
+        symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(identity)).unwrap();
+    let encrypted =
+        symvault_crypto::encrypt(&serde_json::to_vec(&manifest).unwrap(), &[recipient]).unwrap();
+    std::fs::write(catalog, encrypted).unwrap();
+}
+
+fn assert_search_discovery_fails(case: &str) {
+    use symvault_store::test_hooks::{install_ciphertext_read_hook, take_entry_read_counts};
+
+    for tool in ["find_entries", "search"] {
+        let (matrix, identity) = vault_with_layout(true);
+        let store = Store::open(matrix.root.path(), &identity).unwrap();
+        let catalog = matrix.root.path().join("manifest.age");
+        let github = store.configured_entry_path("github", &identity).unwrap();
+        let mut read_hook = None;
+        match case {
+            "missing" => std::fs::remove_file(catalog).unwrap(),
+            "corrupt" => std::fs::write(catalog, b"sensitive-raw-error-canary").unwrap(),
+            "incomplete" | "size-mismatch" => {
+                rewrite_search_catalog(&store, &identity, &catalog, |manifest| {
+                    if case == "incomplete" {
+                        assert!(manifest.entries.remove("github").is_some());
+                    } else {
+                        // Leave the SHA-256 intact: the catalog length must be checked too.
+                        manifest.entries.get_mut("github").unwrap().size += 1;
+                    }
+                })
+            }
+            "initial-read" => {
+                read_hook = Some(install_ciphertext_read_hook(move |_, path| {
+                    if std::path::Path::new(path) == github {
+                        // Replace the listed file by a directory at the actual open.
+                        std::fs::remove_file(&github).unwrap();
+                        std::fs::create_dir(&github).unwrap();
+                    }
+                }));
+            }
+            _ => unreachable!(),
+        }
+        let approver = ScriptedApprover::granting();
+        let audit = RecordingAudit::new();
+        let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
+        let _ = take_entry_read_counts();
+        let response = call(&runtime, tool, json!({"query": SECRET}));
+        drop(read_hook);
+        assert_eq!(approver.calls(), 0, "{tool}/{case}");
+        assert_eq!(take_entry_read_counts(), (0, 0), "{tool}/{case}");
+        assert_eq!(audit.count(AuditStage::Released), 0, "{tool}/{case}");
+        assert!(is_error(&response), "{tool}/{case}: {response}");
+        assert_eq!(
+            text_of(&response),
+            format!(
+                "{tool} refused: could not discover in-scope entries; to repair the name catalog, run symvault verify --rebuild locally (search_discovery_failed)"
+            )
+        );
+    }
+}
+
+#[test]
+fn bulk_search_refuses_a_missing_catalog() {
+    assert_search_discovery_fails("missing");
+}
+
+#[test]
+fn bulk_search_refuses_a_corrupt_catalog() {
+    assert_search_discovery_fails("corrupt");
+}
+
+#[test]
+fn bulk_search_refuses_an_incomplete_catalog() {
+    assert_search_discovery_fails("incomplete");
+}
+
+#[test]
+fn bulk_search_refuses_an_initial_ciphertext_read_failure() {
+    assert_search_discovery_fails("initial-read");
+}
+
+#[test]
+fn bulk_search_refuses_a_size_mismatch_even_with_a_matching_digest() {
+    assert_search_discovery_fails("size-mismatch");
+}
+
+#[test]
+fn bulk_search_an_empty_discovered_scope_is_a_success() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        let (matrix, identity) = vault_with_layout(true);
+        let store = Store::open(matrix.root.path(), &identity).unwrap();
+        store
+            .delete_entry_with_identity("github", &identity)
+            .unwrap();
+        let approver = ScriptedApprover::granting();
+        let audit = RecordingAudit::new();
+        let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
+        let _ = take_entry_read_counts();
+        let response = call(&runtime, tool, json!({"query": SECRET}));
+        assert!(
+            !is_error(&response) && response.get("error").is_none(),
+            "{response}"
+        );
+        assert_eq!(text_of(&response), "[]", "{tool}");
+        assert_eq!(approver.calls(), 0, "{tool}");
+        assert_eq!(take_entry_read_counts(), (0, 0), "{tool}");
+        assert_eq!(audit.count(AuditStage::Released), 0, "{tool}");
+    }
+}
+
+#[test]
+fn bulk_search_refuses_swapped_pseudonymized_ciphertext_before_grant() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        let (matrix, identity) = vault_with_layout(true);
+        let store = Store::open(matrix.root.path(), &identity).unwrap();
+        let github = store.configured_entry_path("github", &identity).unwrap();
+        let other = store.configured_entry_path("totp", &identity).unwrap();
+        let a = std::fs::read(&github).unwrap();
+        let b = std::fs::read(&other).unwrap();
+        // Age can randomize header length even for equal plaintext sizes.
+        // Match the incoming size in the fixture, but retain the old SHA-256.
+        rewrite_search_catalog(
+            &store,
+            &identity,
+            &matrix.root.path().join("manifest.age"),
+            |manifest| {
+                let record = manifest.entries.get_mut("github").unwrap();
+                assert_eq!(record.sha256, symvault_store::sha256_hex(&a));
+                assert_ne!(record.sha256, symvault_store::sha256_hex(&b));
+                record.size = i64::try_from(b.len()).unwrap();
+            },
+        );
+        std::fs::write(github, b).unwrap();
+        std::fs::write(other, a).unwrap();
+        let approver = ScriptedApprover::granting();
+        let audit = RecordingAudit::new();
+        let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
+        let _ = take_entry_read_counts();
+        let response = call(&runtime, tool, json!({"query": SECRET}));
+        assert_eq!(approver.calls(), 0, "{tool}: {response}");
+        assert_eq!(take_entry_read_counts(), (0, 0));
+        assert_eq!(audit.count(AuditStage::Released), 0);
+        assert!(is_error(&response), "{tool}: {response}");
+        assert!(text_of(&response).ends_with("(search_discovery_failed)"));
+    }
+}
+
+#[test]
+fn bulk_search_refuses_an_embedded_name_mismatch_even_when_bytes_are_pinned() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        for layout in ["plain", "legacy", "pseudonymized"] {
+            let (matrix, identity) = vault_with_layout(layout == "pseudonymized");
+            let store = Store::open(matrix.root.path(), &identity).unwrap();
+            let mut github = store.configured_entry_path("github", &identity).unwrap();
+            if layout == "legacy" {
+                std::fs::remove_file(&github).unwrap();
+                github = matrix.root.path().join("github.age");
+            }
+            let recipient =
+                symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(&identity))
+                    .unwrap();
+            let mismatch = Entry {
+                path: "outside-embedded-name-canary".into(),
+                data: EntryData::from([("outside-field-canary".into(), json!(SECRET))]),
+                ..Entry::default()
+            };
+            let ciphertext =
+                symvault_crypto::encrypt(&serde_json::to_vec(&mismatch).unwrap(), &[recipient])
+                    .unwrap();
+            std::fs::write(github, &ciphertext).unwrap();
+            // Exercise the second layer even if the catalog itself vouches for these bytes.
+            store
+                .update_manifest_entry("github", &ciphertext, &identity)
+                .unwrap();
+            let approver = ScriptedApprover::granting();
+            let runtime =
+                scoped_bulk_runtime(&matrix, identity, &approver, "none", RecordingAudit::new());
+            let _ = take_entry_read_counts();
+            let response = call(&runtime, tool, json!({"query": SECRET}));
+            assert_eq!(approver.calls(), 1, "{tool}/{layout}: {response}");
+            assert_eq!(take_entry_read_counts(), (0, 1));
+            assert!(
+                response.get("error").is_some() || is_error(&response),
+                "{tool}/{layout}: {response}"
+            );
+            assert!(!response.to_string().contains("outside-"), "{response}");
+        }
+    }
+}
+
+fn scoped_bulk_runtime(
+    matrix: &Matrix,
+    identity: symvault_crypto::Identity,
+    approver: &Arc<ScriptedApprover>,
+    mode: &str,
+    audit: Arc<RecordingAudit>,
+) -> Arc<StoreReadOnlyRuntime> {
+    let mut config = matrix_config(mode);
+    config.allowed_paths = vec!["github".into()];
+    Arc::new(
+        StoreReadOnlyRuntime::open_with_audit(matrix.root.path(), identity, config, None, None)
+            .expect("scoped bulk runtime")
+            .with_value_gate(matrix_gate(approver.clone(), audit)),
+    )
+}
+
+#[test]
+fn approved_mcp_value_search_on_pseudonymized_vault_binds_logical_targets() {
+    for tool in ["find_entries", "search"] {
+        for drift in [false, true] {
+            let (matrix, identity) = vault_with_layout(true);
+            assert!(!matrix.root.path().join("entries/github.age").exists());
+            let approver = if drift {
+                let root = matrix.root.path().to_owned();
+                let key = symvault_crypto::identity_string(&identity);
+                ScriptedApprover::granting_after(Arc::new(move || {
+                    let id = symvault_crypto::parse_identity(
+                        std::str::from_utf8(key.as_bytes()).unwrap(),
+                    )
+                    .unwrap();
+                    let store = Store::open(&root, &id).unwrap();
+                    store.delete_entry_with_identity("github", &id).unwrap();
+                    store
+                        .write_new_entry(
+                            "github",
+                            &Entry {
+                                path: "github".into(),
+                                data: EntryData::from([(
+                                    "password".into(),
+                                    json!("replacement-canary"),
+                                )]),
+                                ..Entry::default()
+                            },
+                            &id,
+                        )
+                        .unwrap();
+                }))
+            } else {
+                ScriptedApprover::granting()
+            };
+            let (runtime, _, _) = matrix_runtime(
+                &matrix,
+                identity,
+                matrix_gate(approver.clone(), RecordingAudit::new()),
+                "none",
+            );
+            // Match the secret value, not the path. The public search contract
+            // returns the matching entry (and find_entries names the field).
+            let response = call(&Arc::new(runtime), tool, json!({"query": SECRET}));
+            let text = text_of(&response);
+            assert_eq!(approver.calls(), 1);
+            assert!(!response.to_string().contains("replacement-canary"));
+            if drift {
+                assert!(is_error(&response), "{tool}: {response}");
+                assert!(
+                    text.contains("entry changed while approval was pending"),
+                    "{tool}: {response}"
+                );
+                assert!(!text.contains("github"));
+            } else {
+                assert!(
+                    !is_error(&response) && response.get("error").is_none(),
+                    "{tool}: {response}"
+                );
+                assert!(text.contains("github"), "{tool}: {response}");
+                if tool == "find_entries" {
+                    assert!(text.contains("password"), "{tool}: {response}");
+                }
+            }
+        }
+    }
 }
 
 /// Version-token drift: an entry rewritten while the prompt is open is

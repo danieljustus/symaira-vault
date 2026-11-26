@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use symvault_core::gate::{
-    ApprovedCall, FieldKind, GateOperation, GateRequest, Manifest, ManifestSource, Requester,
-    ValueGate,
+    ApprovedCall, FieldKind, GateError, GateOperation, GateRequest, Manifest, ManifestSource,
+    Requester, ValueGate, VersionToken,
 };
 use symvault_core::metadata::TotpStructure;
 use symvault_core::secret_ref::SecretHandle;
@@ -306,6 +306,27 @@ pub struct ReadOnlyEntry {
 pub trait ReadOnlyStore: Send + Sync {
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String>;
     fn get(&self, path: &str) -> Result<Option<ReadOnlyEntry>, String>;
+
+    /// Live logical names, without opening or decrypting entries. A store
+    /// without a structural names source cannot safely plan a scoped search.
+    fn bulk_entry_paths(&self) -> Result<Vec<String>, String> {
+        Err("value gate: this store cannot enumerate search paths without decryption".into())
+    }
+
+    /// Initial ciphertext pins, restricted to the caller's scope. Stores
+    /// with an integrity catalog verify the name-to-bytes mapping here.
+    fn bulk_entry_versions(
+        &self,
+        allowed_paths: &[String],
+    ) -> Result<Vec<(String, VersionToken)>, String> {
+        scoped_bulk_paths(self, allowed_paths)?
+            .into_iter()
+            .map(|path| {
+                let bytes = self.ciphertext(&path)?.ok_or("search entry disappeared")?;
+                Ok((path, VersionToken::from_ciphertext(&bytes)))
+            })
+            .collect()
+    }
 
     /// The ungated metadata of one entry (design §5.10). The default projects
     /// the read-only entry's structure into a value-free view so every existing
@@ -814,7 +835,7 @@ impl<S: ReadOnlyStore> ToolCallRuntime for ReadOnlyRuntime<S> {
     ) -> Result<ToolCallResult, String> {
         context.check()?;
         let approved = match self.plan_gated_call(name, arguments) {
-            Err(PlanStop::Tool(result)) => return Ok(result),
+            Err(PlanStop::Tool(result) | PlanStop::SearchDiscovery(result)) => return Ok(result),
             Err(PlanStop::Internal(message)) => return Err(message),
             Ok(None) => None,
             Ok(Some(call)) => Some(call),
@@ -875,8 +896,17 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
 pub(crate) enum PlanStop {
     /// A tool-result refusal (`isError: true`).
     Tool(ToolCallResult),
+    /// Broken initial discovery, not an empty scope or a handler preflight
+    /// that the adapter may repeat. Never carry raw store diagnostics here.
+    SearchDiscovery(ToolCallResult),
     /// A handler error (the protocol's internal error).
     Internal(String),
+}
+
+fn search_discovery_refusal(name: &str) -> PlanStop {
+    PlanStop::SearchDiscovery(ToolCallResult::error(format!(
+        "{name} refused: could not discover in-scope entries; to repair the name catalog, run symvault verify --rebuild locally (search_discovery_failed)"
+    )))
 }
 
 fn plan_tool(message: impl Into<String>) -> PlanStop {
@@ -889,15 +919,24 @@ struct GatedPlan {
     field: Option<String>,
     reason: String,
     manifest: Manifest,
-    /// The in-scope path set a bulk manifest enumerated (the gate re-checks it
-    /// after the grant).
-    scope_paths: Vec<String>,
+}
+
+fn scoped_bulk_paths<S: ReadOnlyStore + ?Sized>(
+    store: &S,
+    allowed_paths: &[String],
+) -> Result<Vec<String>, String> {
+    let mut paths = store.bulk_entry_paths()?;
+    paths.retain(|path| scope_allows(allowed_paths, path));
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
 }
 
 /// A [`ManifestSource`] over a [`ReadOnlyStore`]: ciphertext only, no decrypt.
 struct StoreGateSource<'a, S> {
     store: &'a S,
-    paths: Vec<String>,
+    allowed_paths: &'a [String],
+    single_path: Option<&'a str>,
 }
 
 impl<S: ReadOnlyStore> ManifestSource for StoreGateSource<'_, S> {
@@ -910,7 +949,11 @@ impl<S: ReadOnlyStore> ManifestSource for StoreGateSource<'_, S> {
     }
 
     fn paths(&mut self) -> Vec<String> {
-        self.paths.clone()
+        if let Some(path) = self.single_path {
+            return vec![path.to_owned()];
+        }
+        // A failed live enumeration cannot equal this nonempty manifest.
+        scoped_bulk_paths(self.store, self.allowed_paths).unwrap_or_default()
     }
 }
 
@@ -959,6 +1002,15 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 GateOperation::RevealEntry
             };
         }
+        // Search cannot enter the store just to discover that its profile
+        // vetoes the prompt. Preserve malformed-query handler diagnostics.
+        if operation == GateOperation::SearchValues
+            && required_string(arguments, "query").is_ok()
+            && self.effective_approval_mode() == "deny"
+        {
+            return Err(plan_tool(format!("{name} denied: approval mode is 'deny'")));
+        }
+
         let plan = self.plan_manifest(name, operation, arguments)?;
         let Some(plan) = plan else {
             return Ok(None);
@@ -969,20 +1021,13 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         // call that already passed it. A `deny` profile is a zero-prompt veto
         // (design §5.4 step 3): when this gate would otherwise ask, defer to
         // the handler — its own mode refusal answers with no prompt, no read
-        // and no value. With the gate off nothing changes: the handler
-        // reaches its refusal with the capability either way, so Go's texts
-        // and audit rows are untouched. The bulk search is the one exception:
-        // its `Missing` answer is a legitimate empty scope, so a `deny`
-        // profile must refuse here instead of claiming an empty success.
+        // and no value. Bulk search already handled its veto before discovery.
         if self
             .value_gate
             .as_ref()
             .is_some_and(|gate| gate.requires_approval())
             && self.effective_approval_mode() == "deny"
         {
-            if operation.is_bulk() {
-                return Err(plan_tool(format!("{name} denied: approval mode is 'deny'")));
-            }
             return Ok(None);
         }
 
@@ -1003,7 +1048,8 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         };
         let mut source = StoreGateSource {
             store: &self.store,
-            paths: plan.scope_paths.clone(),
+            allowed_paths: &self.config.allowed_paths,
+            single_path: plan.path.as_deref(),
         };
         let mut request = GateRequest::new(operation, &plan.manifest, &requester, &mut source)
             .reason(&plan.reason);
@@ -1028,7 +1074,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         arguments: &Value,
     ) -> Result<Option<GatedPlan>, PlanStop> {
         let mut manifest = Manifest::new(operation);
-        let mut scope_paths = Vec::new();
+
         let mut path = None;
         let mut field = None;
         let reason;
@@ -1063,12 +1109,6 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                     .get("field")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                // A field-less reveal is the bulk-classified `reveal_entry`
-                // operation, whose post-grant check re-enumerates the scope:
-                // the scope of one entry is that entry.
-                if operation == GateOperation::RevealEntry {
-                    scope_paths.push(entry.to_owned());
-                }
             }
             "fetch" => {
                 let Ok(id) = required_string(arguments, "id") else {
@@ -1177,27 +1217,18 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             }
             // Bulk value search over every entry in scope (design §5.6).
             "find_entries" | "search" => {
-                if required_string(arguments, "query").is_err() {
+                if required_string(arguments, "query").is_err()
+                    || scope_grants_nothing(&self.config.allowed_paths)
+                {
                     return Ok(None);
                 }
-                // The ungated listing gives the candidate paths without
-                // decrypting; the ciphertext of each one enters the manifest.
-                let mut paths = self
+                let versions = self
                     .store
-                    .list_metadata()
-                    .map_err(|error| PlanStop::Internal(format!("find entries: {error}")))?
-                    .into_iter()
-                    .map(|entry| entry.path().to_owned())
-                    .filter(|entry| self.scope_allows(entry))
-                    .collect::<Vec<_>>();
-                paths.sort();
-                paths.dedup();
-                for entry in &paths {
-                    if let Some(bytes) = self.store.ciphertext(entry).ok().flatten() {
-                        manifest.expect_bytes(entry.as_str(), &bytes);
-                    }
+                    .bulk_entry_versions(&self.config.allowed_paths)
+                    .map_err(|_| search_discovery_refusal(name))?;
+                for (entry, version) in versions {
+                    manifest.expect_version(entry, version);
                 }
-                scope_paths = paths;
                 reason = "search secret values over MCP".into();
             }
             _ => return Ok(None),
@@ -1207,7 +1238,6 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             field,
             reason,
             manifest,
-            scope_paths,
         }))
     }
 
@@ -1270,8 +1300,8 @@ fn bind_single(
 }
 
 /// The MCP sentence for a gate refusal (design §5.3, §6.6).
-fn gate_refusal(name: &str, error: symvault_core::gate::GateError, vault: &str) -> ToolCallResult {
-    if matches!(error, symvault_core::gate::GateError::ApprovalUnavailable) {
+fn gate_refusal(name: &str, error: GateError, vault: &str) -> ToolCallResult {
+    if matches!(error, GateError::ApprovalUnavailable) {
         return ToolCallResult::error(format!(
             "value access on vault \"{vault}\" needs approval at this Mac (Touch ID or account \
              password). Unattended callers must use a vault with security.value_approval: off — \

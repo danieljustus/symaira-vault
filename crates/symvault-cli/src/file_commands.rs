@@ -105,13 +105,6 @@ pub struct AddResult {
     pub shredded: bool,
 }
 
-#[derive(Debug)]
-pub struct GetOptions {
-    pub query: String,
-    pub field: String,
-    pub output: PathBuf,
-}
-
 #[derive(Debug, Eq, PartialEq)]
 pub struct GetResult {
     pub path: String,
@@ -129,8 +122,6 @@ pub struct AttachmentRead {
 
 #[derive(Debug)]
 pub struct UseOptions {
-    pub query: String,
-    pub field: String,
     pub as_name: String,
     pub timeout: Option<Duration>,
     pub command: Vec<String>,
@@ -232,8 +223,7 @@ pub fn add(
     })
 }
 
-pub fn get(root: &Path, identity: &Identity, options: &GetOptions) -> Result<GetResult, String> {
-    let read = read_attachment(root, identity, &options.query, &options.field)?;
+pub fn get(read: AttachmentRead, output: &Path) -> Result<GetResult, String> {
     if let Some(attachment) = &read.attachment {
         let actual = digest(&read.content);
         if actual != attachment.sha256 {
@@ -243,54 +233,40 @@ pub fn get(root: &Path, identity: &Identity, options: &GetOptions) -> Result<Get
             );
         }
     }
-    safeio::write_atomic(&options.output, &read.content)
+    safeio::write_atomic(output, &read.content)
         .map_err(|error| format!("cannot write output file: {error}"))?;
     Ok(GetResult {
         path: read.path,
         field: read.field,
-        output: options.output.clone(),
+        output: output.to_owned(),
         size: read.content.len(),
     })
 }
 
 pub fn read_attachment(
-    root: &Path,
+    store: &symvault_store::Store,
     identity: &Identity,
-    query: &str,
-    requested_field: &str,
+    call: &symvault_core::gate::ApprovedCall,
+    path: &str,
+    field: &str,
 ) -> Result<AttachmentRead, String> {
-    let (path, explicit_field) = split_path_field(query);
-    // A field embedded in PATH#FIELD is the Go command's primary selector;
-    // --field is only used when the query has no embedded field.
-    let field = if explicit_field.is_empty() {
-        requested_field.to_owned()
-    } else {
-        explicit_field
-    };
-    let store = symvault_store::Store::open_with_legacy_migration(root, identity)
-        .map_err(|error| error.to_string())?;
     let entry = store
-        .get(&path, identity)
+        .release(call, path, identity)
         .map_err(|error| format!("cannot read entry: {error}"))?;
-    let (field, attachment) = resolve_attachment_field(&entry, &field)?;
+    let (field, attachment) = resolve_attachment_field(&entry, field)?;
     let content = decode_attachment_content(&entry, &field)?;
     Ok(AttachmentRead {
-        path,
+        path: path.to_owned(),
         field,
         content,
         attachment,
     })
 }
 
-pub fn use_attachment(
-    root: &Path,
-    identity: &Identity,
-    options: &UseOptions,
-) -> Result<UseResult, String> {
+pub fn use_attachment(read: AttachmentRead, options: &UseOptions) -> Result<UseResult, String> {
     if options.command.is_empty() {
         return Err("command must contain at least one element".to_owned());
     }
-    let read = read_attachment(root, identity, &options.query, &options.field)?;
     let name = if options.as_name.is_empty() {
         read.field.to_uppercase()
     } else {

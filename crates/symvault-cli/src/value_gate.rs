@@ -633,6 +633,10 @@ pub fn passphrase_env_present() -> bool {
 
 /// Builds the ordinary CLI gate with the production seams.
 fn build_gate(vault: &Path, target: TtyTarget<'_>) -> ValueGate {
+    #[cfg(test)]
+    if crate::release_fault_tests::active() {
+        return assemble_gate(vault, Arc::new(crate::release_fault_tests::Grant));
+    }
     assemble_gate(vault, approver_for(target, PromptChannel::Stderr))
 }
 
@@ -689,8 +693,9 @@ pub enum ApprovalScope {
     None,
     /// One entry, or one entry revealed whole (`reveal_entry`).
     Single(String),
-    /// A fixed set — the candidate paths of one `run` reference.
-    Many(Vec<String>),
+    /// A fixed set of `run` candidates. Bind absent candidates too: the dotted
+    /// precedence rule must not consider a new entry after the grant.
+    Candidates(Vec<String>),
     /// Every entry currently in the vault (bulk `export`).
     AllEntries,
 }
@@ -702,8 +707,10 @@ impl ApprovalScope {
         match self {
             Self::None => Ok(Vec::new()),
             Self::Single(path) => Ok(vec![path.clone()]),
-            Self::Many(paths) => Ok(paths.clone()),
-            Self::AllEntries => store.list(identity).map_err(|_| GateError::InvalidManifest),
+            Self::Candidates(paths) => Ok(paths.clone()),
+            Self::AllEntries => store
+                .bulk_paths(identity)
+                .map_err(|_| GateError::InvalidManifest),
         }
     }
 }
@@ -756,10 +763,10 @@ impl ApprovalRequest {
         Self::new(operation).in_scope(ApprovalScope::Single(path.to_owned()))
     }
 
-    /// An approval over a fixed set of entries.
+    /// An approval over both candidate paths of every `run` reference.
     #[must_use]
-    pub fn many(operation: GateOperation, paths: Vec<String>) -> Self {
-        Self::new(operation).in_scope(ApprovalScope::Many(paths))
+    pub fn candidates(operation: GateOperation, paths: Vec<String>) -> Self {
+        Self::new(operation).in_scope(ApprovalScope::Candidates(paths))
     }
 
     /// An approval over every entry in the vault (bulk export).
@@ -1023,12 +1030,22 @@ impl<'a> VaultApproval<'a> {
         let paths = request.scope.paths(self.store, self.identity)?;
         for path in &paths {
             // Ciphertext only: nothing is decrypted before the approval.
-            let bytes = self
-                .store
-                .ciphertext(path, self.identity)
-                .map_err(|_| GateError::EntryChanged)?
-                .ok_or(GateError::EntryChanged)?;
-            manifest.expect_bytes(path.as_str(), &bytes);
+            let ciphertext = if matches!(request.scope, ApprovalScope::AllEntries) {
+                self.store.bulk_ciphertext(path, self.identity)
+            } else {
+                self.store.ciphertext(path, self.identity)
+            };
+            match ciphertext {
+                Ok(Some(bytes)) => {
+                    manifest.expect_bytes(path.as_str(), &bytes);
+                }
+                Ok(None) | Err(symvault_store::StoreError::InvalidEntryPath(_))
+                    if matches!(request.scope, ApprovalScope::Candidates(_)) =>
+                {
+                    manifest.expect_absent(path.as_str());
+                }
+                _ => return Err(GateError::EntryChanged),
+            }
         }
         for subject in &request.subjects {
             manifest.bind_subject(&subject.label, subject.kind, &subject.bytes);
@@ -1092,7 +1109,11 @@ impl ManifestSource for VaultSource<'_> {
     fn ciphertext(&mut self, path: &str) -> Option<Vec<u8>> {
         let store = self.store?;
         let identity = self.identity?;
-        store.ciphertext(path, identity).ok().flatten()
+        if matches!(self.scope, ApprovalScope::AllEntries) {
+            store.bulk_ciphertext(path, identity).ok().flatten()
+        } else {
+            store.ciphertext(path, identity).ok().flatten()
+        }
     }
 
     fn subject(&mut self, label: &str) -> Option<Vec<u8>> {

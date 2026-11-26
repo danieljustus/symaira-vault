@@ -63,6 +63,7 @@ pub mod zero_key;
 mod entry_budget;
 mod entry_resources;
 mod file_digest;
+mod pseudonymize_migration;
 mod publication;
 mod read_admission;
 mod reencrypt_journal;
@@ -179,7 +180,7 @@ pub enum StoreError {
     /// The entry no longer holds the bytes the person approved (design §5.6):
     /// the ciphertext changed between the manifest hash and the release, so
     /// nothing is decrypted.
-    #[error("entry changed while the approval was pending: {0}")]
+    #[error("entry_changed: entry changed while approval was pending: {0}")]
     ApprovedEntryChanged(String),
     #[error("{0}")]
     SearchIndex(String),
@@ -690,23 +691,69 @@ pub struct ReadSession<'a> {
     batch: read_admission::Batch,
 }
 
+/// The manifest key has the same representation at hashing and release.
+/// `SearchValues` alone does not identify a layout: MCP binds logical paths
+/// for its per-agent scope, while CLI bulk operations bind `bulk_paths`.
+#[derive(Clone, Copy)]
+enum ReleaseTarget<'a> {
+    Logical(&'a str),
+    Bulk(&'a str),
+}
+
 impl ReadSession<'_> {
     pub fn list(&self) -> Result<Vec<String>, StoreError> {
         self.batch.consume(0)?;
         self.store.list_with_budget(self.identity, &self.batch)
     }
 
+    /// Charges materialized output bytes to the shared decoded allowance when
+    /// aliases can reuse one approved snapshot without another decryption.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::ResourceLimit`] once the batch is exhausted.
+    pub fn charge_projected_bytes(&self, bytes: usize) -> Result<(), StoreError> {
+        self.batch.consume_decoded(bytes)
+    }
+
+    /// Enumerates ciphertext targets without decoding any entries.
+    pub fn bulk_paths(&self) -> Result<Vec<String>, StoreError> {
+        self.store.bulk_paths(self.identity)
+    }
+
+    /// Re-enumerates a bulk release's scope before returning its targets. Every
+    /// subsequent value read must still compare its own token via `release`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::ApprovedEntryChanged`] when the path set no longer
+    /// matches the manifest, or the failure of [`Self::bulk_paths`].
+    pub fn approved_scope(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+    ) -> Result<Vec<String>, StoreError> {
+        let paths = self.bulk_paths()?;
+        let actual: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+        let expected: BTreeSet<&str> = call.targets().iter().map(|target| target.path()).collect();
+        if actual != expected {
+            return Err(StoreError::ApprovedEntryChanged("vault scope".into()));
+        }
+        Ok(paths)
+    }
+
     pub fn get(&self, path: &str) -> Result<Entry, StoreError> {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::note_full_read();
         self.batch.consume(0)?;
         self.store
             .get_with_budget(path, self.identity, Some(&self.batch))
     }
 
     /// The value-free metadata of one entry, under the same read allowance
-    /// (design §5.10). Listing surfaces use this instead of decrypting a full
-    /// entry only to count its fields.
+    /// (design §5.10). The store may decrypt internally to project the view.
     pub fn metadata(&self, path: &str) -> Result<MetadataView, StoreError> {
-        let entry = self.get(path)?;
+        self.batch.consume(0)?;
+        let entry = self
+            .store
+            .get_with_budget(path, self.identity, Some(&self.batch))?;
         Ok(metadata_view_of(entry, path))
     }
 
@@ -726,8 +773,28 @@ impl ReadSession<'_> {
         path: &str,
     ) -> Result<Entry, StoreError> {
         self.batch.consume(0)?;
-        self.store
-            .release_with_batch(call, path, self.identity, &self.batch)
+        self.store.release_with_batch(
+            call,
+            ReleaseTarget::Logical(path),
+            self.identity,
+            &self.batch,
+        )
+    }
+
+    /// Releases a target from [`Self::bulk_paths`], bound by
+    /// [`Store::bulk_ciphertext`]. Callers with a logical path use [`Self::release`].
+    pub fn release_bulk(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+        locator: &str,
+    ) -> Result<Entry, StoreError> {
+        self.batch.consume(0)?;
+        self.store.release_with_batch(
+            call,
+            ReleaseTarget::Bulk(locator),
+            self.identity,
+            &self.batch,
+        )
     }
 }
 
@@ -1168,8 +1235,173 @@ impl Store {
         Ok(paths.into_iter().collect())
     }
 
+    /// Enumerates logical names for scoped approval without opening an entry.
+    /// In a pseudonymized vault `manifest.age` provides names and integrity
+    /// metadata, not entry contents. Reconcile its names against the live
+    /// filesystem so a stale catalog never hides a newly arrived ciphertext.
+    /// Unmapped opaque names are refused, not recovered by decrypting entries.
+    pub fn scoped_search_paths(&self, identity: &Identity) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .scoped_search_candidates(identity)?
+            .into_keys()
+            .collect())
+    }
+
+    /// Bind only in-scope ciphertexts. In a pseudonymized layout the catalog
+    /// supplies the expected size and SHA-256 for each fresh entry. Pin the
+    /// approval against the exact bytes that passed that comparison.
+    pub fn scoped_search_versions(
+        &self,
+        identity: &Identity,
+        in_scope: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, VersionToken)>, StoreError> {
+        let batch = read_admission::Batch::default();
+        let mut versions = Vec::new();
+        for (name, (candidate, record)) in self.scoped_search_candidates(identity)? {
+            if !in_scope(&name) {
+                continue;
+            }
+            validate_entry_path(&name)?;
+            let _lease = read_admission::acquire()?;
+            let bytes = self.read_candidate_bytes(&candidate, Some(&batch))?;
+            if record.is_some_and(|record| {
+                usize::try_from(record.size).ok() != Some(bytes.len())
+                    || record.sha256 != sha256_hex(&bytes)
+            }) {
+                return Err(StoreError::ApprovedEntryChanged(name));
+            }
+            versions.push((name, VersionToken::from_ciphertext(&bytes)));
+        }
+        Ok(versions)
+    }
+
+    fn scoped_search_candidates(
+        &self,
+        identity: &Identity,
+    ) -> Result<BTreeMap<String, (Candidate, Option<ManifestEntry>)>, StoreError> {
+        let candidates = self.entry_candidates()?;
+        let mut names_by_location = BTreeMap::new();
+        if self.config.pseudonymize_paths && candidates.iter().any(|candidate| candidate.fresh) {
+            let manifest = self.load_manifest(identity).map_err(|_| {
+                StoreError::Config("pseudonymized search requires a readable name manifest".into())
+            })?;
+            for (name, record) in manifest.entries {
+                validate_entry_path(&name)?;
+                let relative = self.relative_path(&self.configured_entry_path(&name, identity)?)?;
+                names_by_location.insert(relative, (name, record));
+            }
+        }
+        let mut path_bytes = 0;
+        let mut paths = BTreeMap::new();
+        for mut candidate in candidates {
+            let record = if self.config.pseudonymize_paths && candidate.fresh {
+                let (name, record) =
+                    names_by_location
+                        .remove(&candidate.relative)
+                        .ok_or_else(|| {
+                            StoreError::Config(
+                                "pseudonymized search found an entry outside the name manifest"
+                                    .into(),
+                            )
+                        })?;
+                candidate.logical = name;
+                Some(record)
+            } else {
+                None
+            };
+            match paths.entry(candidate.logical.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    read_admission::add_path_bytes(&mut path_bytes, entry.key())?;
+                    entry.insert((candidate, record));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) if candidate.fresh => {
+                    entry.insert((candidate, record));
+                }
+                _ => {}
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Lists targets for a whole-vault approval without decrypting entries.
+    /// Pseudonymized names are recovered only after release; the manifest uses
+    /// vault-relative ciphertext locations instead. Ordinary vaults keep their
+    /// logical paths and fresh-over-legacy precedence.
+    pub fn bulk_paths(&self, identity: &Identity) -> Result<Vec<String>, StoreError> {
+        if !self.config.pseudonymize_paths {
+            return self.list(identity);
+        }
+        let candidates = self.entry_candidates()?;
+        let fresh: BTreeSet<&Path> = candidates
+            .iter()
+            .filter(|c| c.fresh)
+            .map(|c| c.relative.as_path())
+            .collect();
+        let mut path_bytes = 0;
+        let mut paths = BTreeSet::new();
+        for candidate in &candidates {
+            if !candidate.fresh
+                && fresh.contains(
+                    self.candidates_for(&candidate.logical, identity)?[0]
+                        .relative
+                        .as_path(),
+                )
+            {
+                continue;
+            }
+            let path = candidate
+                .relative
+                .to_str()
+                .ok_or_else(|| StoreError::UnsafePath(candidate.relative.display().to_string()))?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            read_admission::add_path_bytes(&mut path_bytes, &path)?;
+            paths.insert(path);
+        }
+        Ok(paths.into_iter().collect())
+    }
+
+    /// Reads a bulk manifest target as ciphertext only.
+    pub fn bulk_ciphertext(
+        &self,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if !self.config.pseudonymize_paths {
+            return self.ciphertext(path, identity);
+        }
+        let candidate = self.bulk_candidate(path)?;
+        let batch = read_admission::Batch::default();
+        match self.read_candidate_bytes(&candidate, Some(&batch)) {
+            Err(StoreError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    fn bulk_candidate(&self, path: &str) -> Result<Candidate, StoreError> {
+        let relative = PathBuf::from(path);
+        let fresh = relative.starts_with(ENTRIES_DIR);
+        let logical = path.strip_prefix("entries/").unwrap_or(path);
+        let logical = logical
+            .strip_suffix(ENTRY_EXTENSION)
+            .ok_or_else(|| StoreError::InvalidEntryPath(path.to_owned()))?;
+        validate_entry_path(logical)?;
+        if !is_entry_path(&relative) || relative.is_absolute() {
+            return Err(StoreError::InvalidEntryPath(path.to_owned()));
+        }
+        Ok(Candidate {
+            path: self.root.join(&relative),
+            relative,
+            logical: logical.to_owned(),
+            fresh,
+        })
+    }
+
     /// Decrypts and parses one entry. This method never writes or migrates files.
     pub fn get(&self, path: &str, identity: &Identity) -> Result<Entry, StoreError> {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::note_full_read();
         self.get_with_budget(path, identity, Some(&read_admission::Batch::default()))
     }
 
@@ -1236,8 +1468,8 @@ impl Store {
     /// # Errors
     ///
     /// [`StoreError::ApprovedEntryChanged`] when the path is not in the call's
-    /// manifest or its ciphertext moved; [`StoreError::EntryNotFound`] when no
-    /// candidate exists; the read/decrypt errors of [`Self::get`].
+    /// manifest, its ciphertext moved, or the approved entry disappeared;
+    /// otherwise the read/decrypt errors of [`Self::get`].
     pub fn release(
         &self,
         call: &symvault_core::gate::ApprovedCall,
@@ -1245,7 +1477,7 @@ impl Store {
         identity: &Identity,
     ) -> Result<Entry, StoreError> {
         let batch = read_admission::Batch::default();
-        self.release_with_batch(call, path, identity, &batch)
+        self.release_with_batch(call, ReleaseTarget::Logical(path), identity, &batch)
     }
 
     /// [`Store::release`] under a caller-owned read allowance: one tool call
@@ -1256,18 +1488,56 @@ impl Store {
     ///
     /// Those of [`Store::release`], plus [`StoreError::ResourceLimit`] when the
     /// shared allowance is exhausted before this read.
-    pub(crate) fn release_with_batch(
+    fn release_with_batch(
         &self,
         call: &symvault_core::gate::ApprovedCall,
-        path: &str,
+        target: ReleaseTarget<'_>,
         identity: &Identity,
         batch: &read_admission::Batch,
     ) -> Result<Entry, StoreError> {
+        let (path, bulk) = match target {
+            ReleaseTarget::Logical(path) => (path, false),
+            ReleaseTarget::Bulk(locator) => (locator, true),
+        };
         let approved = call
             .version_of(path)
             .ok_or_else(|| StoreError::ApprovedEntryChanged(path.to_owned()))?;
-        self.read_entry_snapshot(path, identity, batch, Some(approved))
-            .map(|(_token, entry)| entry)
+
+        let result = if bulk && self.config.pseudonymize_paths {
+            let candidate = self.bulk_candidate(path)?;
+            self.read_candidate_snapshot(&candidate, identity, Some(batch), Some(approved))
+                .and_then(|(_, mut entry)| {
+                    if !candidate.fresh && entry.path.is_empty() {
+                        entry.path.clone_from(&candidate.logical);
+                    }
+                    validate_entry_path(&entry.path)?;
+                    if !self
+                        .candidates_for(&entry.path, identity)?
+                        .iter()
+                        .any(|expected| expected.relative == candidate.relative)
+                    {
+                        return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
+                    }
+                    Ok(entry)
+                })
+        } else {
+            self.read_entry_snapshot(path, identity, batch, Some(approved))
+                .map(|(_, mut entry)| {
+                    if bulk {
+                        path.clone_into(&mut entry.path);
+                    }
+                    entry
+                })
+        };
+        result.map_err(|error| match error {
+            StoreError::EntryNotFound(_) | StoreError::ApprovedEntryChanged(_) => {
+                StoreError::ApprovedEntryChanged(path.to_owned())
+            }
+            StoreError::Read { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                StoreError::ApprovedEntryChanged(path.to_owned())
+            }
+            other => other,
+        })
     }
 
     /// One entry read: the version token of the ciphertext snapshot and the
@@ -1287,32 +1557,17 @@ impl Store {
         validate_entry_path(path)?;
         for candidate in self.candidates_for(path, identity)? {
             if self.regular_exists_path(&candidate.path)? {
-                let _lease = read_admission::acquire()?;
-                batch.consume(0)?;
-                let mut raw = self.read_candidate_bytes(&candidate, Some(batch))?;
-                let token = VersionToken::from_ciphertext(&raw);
-                if expected.is_some_and(|expected| expected != token) {
-                    raw.zeroize();
+                let (version, entry) =
+                    self.read_candidate_snapshot(&candidate, identity, Some(batch), expected)?;
+                // Plain or legacy entries may omit path. An explicit name
+                // (required on opaque entries) must agree before projection.
+                if expected.is_some()
+                    && (!entry.path.is_empty() || self.config.pseudonymize_paths && candidate.fresh)
+                    && entry.path != path
+                {
                     return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
                 }
-                let decrypted =
-                    symvault_crypto::decrypt_bounded(&raw, identity, MAX_ENTRY_PLAINTEXT_BYTES_V1);
-                raw.zeroize();
-                let mut plaintext = match decrypted {
-                    Ok(plaintext) => plaintext,
-                    Err(error) if error.class() == symvault_crypto::FailureClass::SizeLimit => {
-                        return Err(StoreError::Limit {
-                            path: candidate.path.clone(),
-                            limit: MAX_ENTRY_PLAINTEXT_BYTES_V1,
-                        });
-                    }
-                    Err(error) => return Err(StoreError::Decryption(error.to_string())),
-                };
-                let result =
-                    entry_budget::validate_with_batch(&plaintext, &candidate.logical, Some(batch))
-                        .and_then(|()| decode_entry_plaintext(&plaintext, &candidate.logical));
-                plaintext.zeroize();
-                return result.map(|entry| (token, entry));
+                return Ok((version, entry));
             }
         }
         Err(StoreError::EntryNotFound(path.to_owned()))
@@ -1643,6 +1898,24 @@ impl Store {
         Ok(result)
     }
 
+    fn read_candidate_snapshot(
+        &self,
+        candidate: &Candidate,
+        identity: &Identity,
+        batch: Option<&read_admission::Batch>,
+        expected: Option<VersionToken>,
+    ) -> Result<(VersionToken, Entry), StoreError> {
+        let _lease = read_admission::acquire()?;
+        let mut raw = self.read_candidate_bytes(candidate, batch)?;
+        let token = VersionToken::from_ciphertext(&raw);
+        if expected.is_some_and(|expected| expected != token) {
+            raw.zeroize();
+            return Err(StoreError::ApprovedEntryChanged(candidate.logical.clone()));
+        }
+        let entry = Self::decode_candidate(candidate, identity, batch, &mut raw)?;
+        Ok((token, entry))
+    }
+
     fn read_candidate_with_budget(
         &self,
         candidate: &Candidate,
@@ -1650,12 +1923,20 @@ impl Store {
         batch: Option<&read_admission::Batch>,
     ) -> Result<Entry, StoreError> {
         let _lease = read_admission::acquire()?;
-        if let Some(batch) = batch {
-            batch.consume(0)?;
-        }
         let mut raw = self.read_candidate_bytes(candidate, batch)?;
+        Self::decode_candidate(candidate, identity, batch, &mut raw)
+    }
+
+    fn decode_candidate(
+        candidate: &Candidate,
+        identity: &Identity,
+        batch: Option<&read_admission::Batch>,
+        raw: &mut Vec<u8>,
+    ) -> Result<Entry, StoreError> {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::note_decrypt();
         let decrypted =
-            symvault_crypto::decrypt_bounded(&raw, identity, MAX_ENTRY_PLAINTEXT_BYTES_V1);
+            symvault_crypto::decrypt_bounded(raw, identity, MAX_ENTRY_PLAINTEXT_BYTES_V1);
         raw.zeroize();
         let mut plaintext = match decrypted {
             Ok(plaintext) => plaintext,
@@ -1717,6 +1998,15 @@ impl Store {
         candidate: &Candidate,
         batch: Option<&read_admission::Batch>,
     ) -> Result<Vec<u8>, StoreError> {
+        self.read_candidate_file(candidate, batch)
+            .map(|(bytes, _)| bytes)
+    }
+
+    fn read_candidate_file(
+        &self,
+        candidate: &Candidate,
+        batch: Option<&read_admission::Batch>,
+    ) -> Result<(Vec<u8>, fs::Metadata), StoreError> {
         // Design T-A20: a test can act between two reads only if it sees the
         // ordinal of each one. `test-support` only; a shipped build has no hook
         // and no branch here.
@@ -1735,7 +2025,6 @@ impl Store {
             MAX_ENTRY_CIPHERTEXT_BYTES_V1,
             batch,
         )
-        .map(|(bytes, _)| bytes)
     }
 }
 
@@ -3101,20 +3390,7 @@ impl Store {
         recipients: &[symvault_crypto::Recipient],
         lock_manifest: bool,
     ) -> Result<(), StoreError> {
-        validate_entry_values(entry)?;
-        let plaintext =
-            Zeroizing::new(
-                serde_json::to_vec(entry).map_err(|error| StoreError::Entry {
-                    path: path.to_owned(),
-                    detail: error.to_string(),
-                })?,
-            );
-        entry_budget::validate(&plaintext, path)?;
-        let encrypted = encrypt(&plaintext, recipients)
-            .map_err(|error| StoreError::Decryption(error.to_string()))?;
-        if encrypted.len() as u64 > MAX_ENTRY_CIPHERTEXT_BYTES_V1 {
-            return Err(StoreError::ResourceLimit);
-        }
+        let encrypted = encode_prepared_entry(path, entry, recipients)?;
         let target = self.configured_entry_path(path, identity)?;
         self.data_safety_gate()?;
         let parent_cap = self.entry_parent_cap(&target)?;
@@ -3162,93 +3438,6 @@ impl Store {
         identity: &Identity,
     ) -> Result<(), StoreError> {
         self.delete_entry_at(path, Some(identity))
-    }
-
-    /// Rewrites every entry under `entries/` to its HMAC-derived path.
-    ///
-    /// `pseudonymize_paths` must already be enabled in the vault config. Every
-    /// write resolves its target through the configured storage mode, so a
-    /// migration that flipped the flag afterwards would rewrite each entry to
-    /// its own plaintext path and then delete it — the Go command lost the
-    /// whole vault exactly that way (#1088). The caller enables the flag and
-    /// reopens the store before calling this.
-    ///
-    /// A file name only identifies an entry while paths are still plaintext, so
-    /// the logical path is read out of the ciphertext. Entries already living
-    /// under their derived path are left alone: hashing a derived name a second
-    /// time would orphan them. The plaintext-named file is removed only after
-    /// the rewritten target is confirmed on disk.
-    /// The whole migration runs in **one** [`Store::with_write_lock`]
-    /// transaction (review fix-2 N3): the plaintext-named ciphertext is read,
-    /// the derived path is written, the result is verified and the old file is
-    /// removed without releasing the lock, so no writer can publish between the
-    /// read and the unlink or re-create the old name between the write and the
-    /// verification.
-    pub fn migrate_pseudonymize(
-        &self,
-        identity: &Identity,
-    ) -> Result<PseudonymizeSummary, StoreError> {
-        if !self.config.pseudonymize_paths {
-            return Err(StoreError::Config(
-                "pseudonymize_paths must be enabled before migrating".into(),
-            ));
-        }
-        self.with_write_lock(|store| store.migrate_pseudonymize_locked(identity))
-    }
-
-    fn migrate_pseudonymize_locked(
-        &self,
-        identity: &Identity,
-    ) -> Result<PseudonymizeSummary, StoreError> {
-        let mut migrated = 0usize;
-        let mut scanned = 0usize;
-        let read_batch = read_admission::Batch::default();
-        for candidate in self.entry_candidates()? {
-            // The Go command walks `entries/` only; legacy root-level entries
-            // are out of scope for this migration.
-            if !candidate.fresh {
-                continue;
-            }
-            if candidate.relative.extension().and_then(|v| v.to_str()) != Some("age") {
-                continue;
-            }
-            scanned += 1;
-            let entry = self.read_candidate_with_budget(&candidate, identity, Some(&read_batch))?;
-            let plain = if entry.path.is_empty() {
-                candidate.logical.clone()
-            } else {
-                entry.path.clone()
-            };
-            let target = self.configured_entry_path(&plain, identity)?;
-            if target == candidate.path {
-                continue;
-            }
-            let now = utc_now_string(&target)?;
-            // `*_locked`: this transaction already holds the vault lock.
-            self.write_entry_at_locked(&plain, &entry, identity, &now, true, None)?;
-            if !self.entry_exists(&plain, identity)? {
-                return Err(StoreError::Entry {
-                    path: plain,
-                    detail: format!(
-                        "pseudonymized file {} missing after write",
-                        target.display()
-                    ),
-                });
-            }
-            #[cfg(unix)]
-            {
-                rooted::remove(&self.root_cap, &candidate.relative, &candidate.path)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::remove_file(&candidate.path).map_err(|source| StoreError::Write {
-                    path: candidate.path.clone(),
-                    source,
-                })?;
-            }
-            migrated += 1;
-        }
-        Ok(PseudonymizeSummary { scanned, migrated })
     }
 
     /// Reports whether the configured identity-derived entry exists.
@@ -3468,23 +3657,39 @@ impl Store {
         Ok(result)
     }
 
-    /// Rebuilds the manifest from regular fresh-layout entry files.
+    /// Rebuilds the manifest from regular fresh-layout entry files. This is
+    /// unlocked local maintenance: pseudonymized filenames require reading
+    /// their embedded logical names. MCP search must never invoke it.
     pub fn rebuild_manifest(&self, identity: &Identity) -> Result<Manifest, StoreError> {
         self.with_write_lock(|store| store.rebuild_manifest_locked(identity))
     }
 
-    /// The manifest consistency block of Go's `Vault.Open`: a missing
+    /// The plain-layout manifest consistency block of Go's `Vault.Open`: a missing
     /// `manifest.age`, one older than the configured generation counter, or one
     /// that does not list every `.age` file under `entries/` (typically after
     /// a git pull or rsync) is rebuilt from the entries on disk. Every failure
     /// is ignored, as in Go (`_ = RebuildManifest(...)`).
     pub fn reconcile_manifest_on_open(&self, identity: &Identity) {
+        // Only explicit maintenance may recover logical names from entry
+        // plaintext. A missing or incomplete opaque catalog stays unavailable.
+        if self.config.pseudonymize_paths {
+            return;
+        }
+        let rebuild = || {
+            let _ = self.with_write_lock(|store| {
+                store.rebuild_manifest_with_budget(
+                    identity,
+                    &read_admission::Batch::default(),
+                    false,
+                )
+            });
+        };
         let missing = matches!(
             fs::metadata(self.root.join(MANIFEST_FILE)),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         );
         if missing {
-            let _ = self.rebuild_manifest(identity);
+            rebuild();
             return;
         }
         let generation = self.config.manifest_generation;
@@ -3494,11 +3699,11 @@ impl Store {
             return;
         };
         if generation > 0 && manifest.generation < i64::try_from(generation).unwrap_or(i64::MAX) {
-            let _ = self.rebuild_manifest(identity);
+            rebuild();
             return;
         }
         if self.has_out_of_band_entries(&manifest, identity) == Some(true) {
-            let _ = self.rebuild_manifest(identity);
+            rebuild();
         }
     }
 
@@ -3518,15 +3723,20 @@ impl Store {
         )
     }
 
-    /// Rebuilds the manifest while the caller already holds `with_write_lock`.
+    /// Explicit maintenance rebuild under `with_write_lock`. May decrypt entries.
     pub fn rebuild_manifest_locked(&self, identity: &Identity) -> Result<Manifest, StoreError> {
-        self.rebuild_manifest_with_budget(identity, &read_admission::Batch::default())
+        self.rebuild_manifest_with_budget(
+            identity,
+            &read_admission::Batch::default(),
+            self.config.pseudonymize_paths,
+        )
     }
 
     fn rebuild_manifest_with_budget(
         &self,
         identity: &Identity,
         batch: &read_admission::Batch,
+        recover_names: bool,
     ) -> Result<Manifest, StoreError> {
         let mut manifest = Manifest {
             version: 1,
@@ -3541,13 +3751,31 @@ impl Store {
             if !candidate.fresh {
                 continue;
             }
-            let (digest, size, metadata) = self.hash_file(
-                &candidate.relative,
-                MAX_ENTRY_CIPHERTEXT_BYTES_V1,
-                Some(batch),
-            )?;
+            let (logical, digest, size, metadata) = if recover_names {
+                let _lease = read_admission::acquire()?;
+                let (mut raw, metadata) = self.read_candidate_file(&candidate, Some(batch))?;
+                let digest = sha256_hex(&raw);
+                let size = raw.len() as u64;
+                // Hash and decode the very same snapshot. A valid encrypted
+                // entry placed at someone else's HMAC must not seed a catalog.
+                let Entry { path, .. } =
+                    Self::decode_candidate(&candidate, identity, Some(batch), &mut raw)?;
+                if self.configured_entry_path(&path, identity)? != candidate.path {
+                    return Err(StoreError::Config(
+                        "pseudonymized entry does not match its logical name".into(),
+                    ));
+                }
+                (path, digest, size, metadata)
+            } else {
+                let (digest, size, metadata) = self.hash_file(
+                    &candidate.relative,
+                    MAX_ENTRY_CIPHERTEXT_BYTES_V1,
+                    Some(batch),
+                )?;
+                (candidate.logical, digest, size, metadata)
+            };
             manifest.entries.insert(
-                candidate.logical.clone(),
+                logical,
                 ManifestEntry {
                     sha256: digest,
                     size: size as i64,
@@ -3560,7 +3788,6 @@ impl Store {
                     )?,
                 },
             );
-            let _ = metadata;
         }
         self.write_manifest(&manifest, identity)
     }
@@ -3638,6 +3865,16 @@ impl Store {
         manifest: &Manifest,
         identity: &Identity,
     ) -> Result<Manifest, StoreError> {
+        let (manifest, ciphertext) = self.prepare_manifest(manifest, identity)?;
+        publication::replace(&self.root.join(MANIFEST_FILE), &ciphertext, &self.root_cap)?;
+        Ok(manifest)
+    }
+
+    fn prepare_manifest(
+        &self,
+        manifest: &Manifest,
+        identity: &Identity,
+    ) -> Result<(Manifest, Vec<u8>), StoreError> {
         if manifest.entries.len() > MAX_VAULT_ENTRY_COUNT {
             return Err(StoreError::Config(
                 "manifest entry count exceeds limit".into(),
@@ -3660,9 +3897,30 @@ impl Store {
                 limit: MAX_FILE_BYTES,
             });
         }
-        publication::replace(&self.root.join(MANIFEST_FILE), &ciphertext, &self.root_cap)?;
-        Ok(manifest)
+        Ok((manifest, ciphertext))
     }
+}
+
+fn encode_prepared_entry(
+    path: &str,
+    entry: &Entry,
+    recipients: &[symvault_crypto::Recipient],
+) -> Result<Vec<u8>, StoreError> {
+    validate_entry_values(entry)?;
+    let plaintext =
+        Zeroizing::new(
+            serde_json::to_vec(entry).map_err(|error| StoreError::Entry {
+                path: path.to_owned(),
+                detail: error.to_string(),
+            })?,
+        );
+    entry_budget::validate(&plaintext, path)?;
+    let encrypted = encrypt(&plaintext, recipients)
+        .map_err(|error| StoreError::Decryption(error.to_string()))?;
+    if encrypted.len() as u64 > MAX_ENTRY_CIPHERTEXT_BYTES_V1 {
+        return Err(StoreError::ResourceLimit);
+    }
+    Ok(encrypted)
 }
 
 #[cfg(any(not(unix), test))]

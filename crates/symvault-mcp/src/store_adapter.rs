@@ -520,6 +520,23 @@ impl StoreReadOnlyAdapter {
 }
 
 impl ReadOnlyStore for StoreReadOnlyAdapter {
+    fn bulk_entry_paths(&self) -> Result<Vec<String>, String> {
+        self.store
+            .scoped_search_paths(&self.identity)
+            .map_err(store_error)
+    }
+
+    fn bulk_entry_versions(
+        &self,
+        allowed_paths: &[String],
+    ) -> Result<Vec<(String, symvault_core::gate::VersionToken)>, String> {
+        self.store
+            .scoped_search_versions(&self.identity, |path| {
+                crate::call::scope_allows(allowed_paths, path)
+            })
+            .map_err(store_error)
+    }
+
     /// The ungated metadata surfaces never build a plaintext projection: the
     /// store classifies and drops the values and returns the value-free view
     /// (§5.10).
@@ -3501,7 +3518,7 @@ impl ToolCallRuntime for StoreReadOnlyRuntime {
         // here: no handler ran, so no value was read and no canary could be
         // observed (`canary: unknown`).
         let approval = match self.plan_adapter_call(name, arguments) {
-            Err(PlanStop::Tool(result)) => {
+            Err(PlanStop::Tool(result) | PlanStop::SearchDiscovery(result)) => {
                 self.observe_anomaly(
                     name,
                     arguments,

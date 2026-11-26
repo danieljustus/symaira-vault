@@ -165,7 +165,7 @@ fn mask_temp_suffix(text: &str) -> String {
     out
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Observed {
     code: Option<i32>,
     stdout: String,
@@ -973,6 +973,10 @@ fn not_initialized_shapes_match_go_for_every_runnable_command() {
     let mut failures = Vec::new();
     let mut still_open = BTreeSet::new();
     let mut shapes: BTreeMap<String, usize> = BTreeMap::new();
+    // ADR 0056: an invitation filename can itself be the credential. Pin only
+    // the missing p.json row; compare all other observation fields as usual.
+    const HARNESS_DIVERGENCES: &[&str] = &["device join: missing file"];
+    let mut used = BTreeSet::new();
     for (label, args, files) in &cases {
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         let go_box = Sandbox::new(files);
@@ -993,7 +997,17 @@ fn not_initialized_shapes_match_go_for_every_runnable_command() {
                 &run_rust(&argv, rust_box.path(), &rust_box.home(), None),
                 &[rust_box.path()],
             );
-            if rust == go {
+            if HARNESS_DIVERGENCES.contains(&label.as_str()) {
+                let mut expected = go.clone();
+                let line = "Error: read pairing file: open p.json: no such file or directory\n";
+                assert_eq!(go.stderr.matches(line).count(), 2, "{label}");
+                expected.stderr = go.stderr.replace(
+                    line,
+                    "Error: read pairing file: no such file or directory\n",
+                );
+                assert_eq!(rust, expected, "{label}");
+                used.insert(label.as_str());
+            } else if rust == go {
                 assert!(
                     !open.contains_key(label.as_str()),
                     "{label} matches Go now: remove it from OPEN"
@@ -1011,6 +1025,7 @@ fn not_initialized_shapes_match_go_for_every_runnable_command() {
     if oracle.replaying() {
         let expected: BTreeSet<String> = open.keys().map(|s| (*s).to_owned()).collect();
         assert_eq!(still_open, expected);
+        assert_eq!(used, HARNESS_DIVERGENCES.iter().copied().collect());
         assert_eq!(oracle.calls(), cases.len());
     }
     // The corpus must contain the shape the item is about.

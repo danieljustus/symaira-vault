@@ -663,12 +663,15 @@ fn pull_preserves_configured_askpass_and_suppresses_terminal_prompt() {
 }
 
 #[test]
-fn push_replays_go_askpass_environment_projection() {
+fn push_excludes_caller_askpass_but_keeps_go_transport_result() {
     if std::env::var_os("GIT_IO_ASKPASS_CHILD").is_none() {
         let status = Command::new(std::env::current_exe().expect("current test executable"))
             .env("GIT_IO_ASKPASS_CHILD", "1")
             .env("GIT_ASKPASS", "/bin/false")
-            .args(["--exact", "push_replays_go_askpass_environment_projection"])
+            .args([
+                "--exact",
+                "push_excludes_caller_askpass_but_keeps_go_transport_result",
+            ])
             .status()
             .expect("rerun askpass projection in isolated environment");
         assert!(status.success(), "askpass child exited with {status}");
@@ -694,10 +697,13 @@ fn push_replays_go_askpass_environment_projection() {
     let observed = fs::read_to_string(marker).expect("askpass environment marker");
     assert_push_projection(&result, &contract.expected);
     assert_eq!(contract.expected["error_class"], "other");
+    // ADR 0056: keep the frozen Go observation and the rest of its transport
+    // contract. Rust intentionally strips the caller's askpass override.
     assert_eq!(
         contract.expected["observed"].as_str().unwrap(),
-        observed.trim()
+        "askpass=inherited\nterminal_prompt=0"
     );
+    assert_eq!(observed.trim(), "askpass=\nterminal_prompt=0");
 }
 
 #[test]
