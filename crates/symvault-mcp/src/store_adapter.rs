@@ -365,64 +365,6 @@ impl StoreReadOnlyAdapter {
         self.store.read_session(&self.identity)
     }
 
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "legacy adapter reference helper; gated runtime uses the released variant"
-    )]
-    fn ref_at_path(
-        reader: &symvault_store::ReadSession<'_>,
-        reference: &str,
-        expected_path: &str,
-    ) -> Result<String, String> {
-        if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
-            let candidate_path = &reference[..index];
-            let candidate_field = &reference[index + 1..];
-            let candidate = match reader.get(candidate_path) {
-                Ok(entry) => Some(entry),
-                Err(error) if error.is_resource_failure() => return Err(store_error(error)),
-                Err(_) => None,
-            };
-            if let Some(entry) = candidate
-                && let Some(value) = entry.data.get(candidate_field)
-            {
-                if candidate_path != expected_path {
-                    return Err("secret ref target changed during resolution".into());
-                }
-                if candidate_field.is_empty() {
-                    return Ok(format_go_secret_map(&entry.data));
-                }
-                return Ok(format_go_secret_value(value.expose_secret()));
-            }
-        }
-        if reference != expected_path {
-            return Err("secret ref target changed during resolution".into());
-        }
-        let entry = reader.get(reference).map_err(store_error)?;
-        Ok(format_go_secret_map(&entry.data))
-    }
-
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "legacy adapter reference lookup; internal compatibility port"
-    )]
-    fn ref_path(
-        reader: &symvault_store::ReadSession<'_>,
-        reference: &str,
-    ) -> Result<String, String> {
-        if let Some(index) = reference.rfind('.').filter(|index| *index > 0) {
-            let candidate_path = &reference[..index];
-            let candidate_field = &reference[index + 1..];
-            match reader.get(candidate_path) {
-                Ok(entry) if entry.data.contains_key(candidate_field) => {
-                    return Ok(candidate_path.to_owned());
-                }
-                Err(error) if error.is_resource_failure() => return Err(store_error(error)),
-                _ => {}
-            }
-        }
-        Ok(reference.to_owned())
-    }
-
     /// The entry one approved call bound, released through one bounded read
     /// session (design §5.6, §5.10): the fail-closed `released` row is
     /// recorded before anything is decrypted (§6.5), and the read charges the
@@ -573,9 +515,18 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             .collect()
     }
 
+    /// Raw full-entry reads are not part of the shipped adapter (int7 M-2).
+    /// The trait keeps them for fixture stores; the production implementation
+    /// refuses and uses the value-free metadata/released paths instead.
+    #[cfg(not(test))]
+    fn list(&self) -> Result<Vec<ReadOnlyEntry>, String> {
+        Err("raw value listing is disabled; use metadata or an approved release".to_owned())
+    }
+
+    #[cfg(test)]
     #[allow(
         clippy::disallowed_methods,
-        reason = "legacy read port used in fixtures and bounded metadata adapters"
+        reason = "legacy read port used only in fixture tests; gated runtime requires release"
     )]
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String> {
         let reader = self.store.read_session(&self.identity);
@@ -591,9 +542,15 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             .collect()
     }
 
+    #[cfg(not(test))]
+    fn get(&self, _path: &str) -> Result<Option<ReadOnlyEntry>, String> {
+        Err("raw value read is disabled; use metadata or an approved release".to_owned())
+    }
+
+    #[cfg(test)]
     #[allow(
         clippy::disallowed_methods,
-        reason = "legacy read port used in fixtures; gated runtime requires release"
+        reason = "legacy read port used only in fixture tests; gated runtime requires release"
     )]
     fn get(&self, path: &str) -> Result<Option<ReadOnlyEntry>, String> {
         #[cfg(test)]
@@ -605,9 +562,12 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
         }
     }
 
+    /// Canary classification in the shipped runtime uses the released entry
+    /// (§5.4). The raw lookup below exists only for fixture tests.
+    #[cfg(test)]
     #[allow(
         clippy::disallowed_methods,
-        reason = "classify canaries behind the runtime gate rather than disclose fields"
+        reason = "classify canaries only in fixture tests; runtime uses the released entry"
     )]
     fn is_canary(&self, path: &str) -> bool {
         // Not `get`: this lookup is not a tool read and must not be counted as one.
@@ -657,21 +617,6 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             }
         }
         Ok(entries)
-    }
-
-    fn resolve_secret_ref_at_path(
-        &self,
-        reference: &str,
-        expected_path: &str,
-    ) -> Result<String, String> {
-        Self::ref_at_path(
-            &self.store.read_session(&self.identity),
-            reference,
-            expected_path,
-        )
-    }
-    fn resolve_secret_ref_path(&self, reference: &str) -> Result<String, String> {
-        Self::ref_path(&self.store.read_session(&self.identity), reference)
     }
 
     fn delete_entry(&self, path: &str) -> Result<(), String> {
@@ -8032,6 +7977,36 @@ mod generate_totp_audit_tests {
         assert_eq!(
             generate_totp_audit(Err(&denied)),
             Some(("generate_totp".into(), false))
+        );
+    }
+
+    /// Structural guard for the S11a inventory: a new full-entry read in the
+    /// shipped adapter must come with an explicit reviewed reason, and the two
+    /// removed raw reference helpers must not return.
+    #[test]
+    fn shipped_adapter_exposes_no_raw_full_entry_reads() {
+        let source = include_str!("store_adapter.rs");
+        let start = source
+            .find("impl ReadOnlyStore for StoreReadOnlyAdapter")
+            .expect("adapter impl");
+        // Only the adapter impl, not trait defaults defined later in the file.
+        let end = source[start..].find("\n}\n").expect("end of impl") + start;
+        let body = &source[start..end];
+        for removed in ["fn ref_at_path(", "fn ref_path("] {
+            assert!(!body.contains(removed), "raw helper returned: {removed}");
+        }
+        for (method, expected) in [
+            ("fn list(&self)", 2),
+            ("fn get(&self", 2),
+            ("fn is_canary(&self", 1),
+        ] {
+            let count = body.matches(method).count();
+            assert_eq!(count, expected, "{method}: unexpected number of ports");
+        }
+        assert!(
+            body.contains("raw value read is disabled")
+                && body.contains("raw value listing is disabled"),
+            "production raw reads must fail closed"
         );
     }
 }

@@ -7,7 +7,6 @@ crates/symvault-cli/src/access_commands.rs	run_totp	generate one code after a ve
 crates/symvault-cli/src/config_secret_migration.rs	env_identity_without_healing	resolve an env-supplied identity without healing or entry reads
 crates/symvault-cli/src/config_secret_migration.rs	existing_field_value	internal migration collision comparison; do not print the value
 crates/symvault-cli/src/config_secret_migration.rs	field_value	compare a migration field value in memory; no output sink
-crates/symvault-cli/src/config_secret_migration.rs	inspect_g2	compare G2 collision targets without running migration or output
 crates/symvault-cli/src/config_secret_migration.rs	resolve_reference	read a config reference only from the gated CLI config sink
 crates/symvault-cli/src/doctor_commands.rs	check_recipients_recovery	decrypt only fresh synthetic diagnostic ciphertext
 crates/symvault-cli/src/edit_commands.rs	edit	load the one approved entry for the selected editor
@@ -54,13 +53,11 @@ crates/symvault-ffi/src/value.rs	read_value_json_at	F23 unwraps the scalar only 
 crates/symvault-ffi/src/vault.rs	verify_manifest	authenticates manifest ciphertext and returns a boolean, never plaintext
 crates/symvault-mcp/src/broker_egress.rs	forward	unwrap only the broker credential verified by the per-request authorization
 crates/symvault-mcp/src/store_adapter.rs	format_go_secret_map	format a map already obtained through the approved release path
-crates/symvault-mcp/src/store_adapter.rs	get	legacy read port used in fixtures; gated runtime requires release
-crates/symvault-mcp/src/store_adapter.rs	is_canary	classify canaries behind the runtime gate rather than disclose fields
-crates/symvault-mcp/src/store_adapter.rs	list	legacy read port used in fixtures and bounded metadata adapters
+crates/symvault-mcp/src/store_adapter.rs	get	legacy read port used only in fixture tests; gated runtime requires release
+crates/symvault-mcp/src/store_adapter.rs	is_canary	classify canaries only in fixture tests; runtime uses the released entry
+crates/symvault-mcp/src/store_adapter.rs	list	legacy read port used only in fixture tests; gated runtime requires release
 crates/symvault-mcp/src/store_adapter.rs	project	project already-released entry into the tool response
-crates/symvault-mcp/src/store_adapter.rs	ref_at_path	legacy adapter reference helper; gated runtime uses the released variant
 crates/symvault-mcp/src/store_adapter.rs	ref_at_path_released	materialize a field from the manifest-bound runtime release only
-crates/symvault-mcp/src/store_adapter.rs	ref_path	legacy adapter reference lookup; internal compatibility port
 crates/symvault-mcp/src/store_adapter.rs	set_field	merge the caller write and never return existing values
 crates/symvault-store/src/grant_key.rs	load_or_create_file_key	owner of encrypted local grant-key custody, never entry output
 crates/symvault-store/src/lib.rs	build	construct the encrypted search index inside its storage owner
