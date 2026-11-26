@@ -1892,6 +1892,90 @@ fn s5_path_only_search(
 const S6_FIND_VALUE_SCOPE: &[&str] = &["find", "find-url"];
 
 /// The native result for one `find` case, or `None` when the case is not one.
+/// int8 I3 (commit 649bed70): default archives now carry a non-secret layout
+/// marker so a restored pseudonymized vault keeps its logical names. Doctor
+/// therefore reports `vault.layout.metadata`, one extra check, and the frozen
+/// Go recording cannot contain it. Project that single documented difference
+/// with liveness assertions instead of editing testdata.
+fn doctor_layout_projection(
+    case: &Case,
+    exit: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Option<Vec<String>> {
+    if case.id.split('.').next() != Some("doctor") {
+        return None;
+    }
+    let mut problems = Vec::new();
+    if exit != case.exit {
+        problems.push(format!("{}: exit want {} got {exit}", case.id, case.exit));
+    }
+    // The text/quiet recordings carry the doctor report on stderr; the JSON
+    // recording carries it on stdout.
+    let is_json = case.id.ends_with(".json");
+    let recorded = if is_json {
+        expected_harness_stdout(case)
+    } else {
+        expected_harness_stderr(case)
+    };
+    let text = String::from_utf8(recorded).expect("doctor recording is UTF-8");
+    let projected = if is_json {
+        const ANCHOR: &str = "    {\n      \"id\": \"vault.manifest.intact\"";
+        const ROW: &str = "    {\n      \"id\": \"vault.layout.metadata\",\n      \"name\": \"Entry layout metadata\",\n      \"status\": \"ok\",\n      \"message\": \"no pseudonymized layout marker\",\n      \"fixable\": false\n    },\n";
+        assert_eq!(
+            text.matches(ANCHOR).count(),
+            1,
+            "{}: doctor JSON anchor",
+            case.id
+        );
+        assert_eq!(
+            text.matches("\"ok\": 30,").count(),
+            1,
+            "{}: score anchor",
+            case.id
+        );
+        text.replace(ANCHOR, &format!("{ROW}{ANCHOR}"))
+            .replace("\"ok\": 30,", "\"ok\": 31,")
+            .replace("\"total\": 39", "\"total\": 40")
+    } else {
+        const ANCHOR: &str = " ⚠  Entry manifest integrity";
+        const ROW: &str =
+            " ✓  Entry layout metadata                    no pseudonymized layout marker\n";
+        assert_eq!(
+            text.matches(ANCHOR).count(),
+            1,
+            "{}: doctor text anchor",
+            case.id
+        );
+        assert_eq!(
+            text.matches("Score: 30/39 OK").count(),
+            1,
+            "{}: score anchor",
+            case.id
+        );
+        text.replace(ANCHOR, &format!("{ROW}{ANCHOR}"))
+            .replace("Score: 30/39 OK", "Score: 31/40 OK")
+    };
+    if is_json {
+        compare("stdout", projected.as_bytes(), stdout, &mut problems);
+        compare(
+            "stderr",
+            &expected_harness_stderr(case),
+            stderr,
+            &mut problems,
+        );
+    } else {
+        compare(
+            "stdout",
+            &expected_harness_stdout(case),
+            stdout,
+            &mut problems,
+        );
+        compare("stderr", projected.as_bytes(), stderr, &mut problems);
+    }
+    Some(problems)
+}
+
 fn s6_find_value_scope(
     sandbox: &Sandbox,
     case: &Case,
@@ -2078,6 +2162,14 @@ fn run_case(binary: &Path, seeds: &BTreeMap<&str, &Seed>, case: &Case) -> Vec<St
     // match; the gated value scope reproduces the recording.
     if let Some(mut projection) = s6_find_value_scope(&sandbox, case, output.exit, &stdout, &stderr)
     {
+        problems.append(&mut projection);
+        return problems;
+    }
+    // int8 I3 (commit 649bed70) adds one value-free doctor check for the
+    // restore-layout marker; the frozen Go recording cannot contain it.
+    // Project only that one known difference, with liveness assertions,
+    // instead of editing testdata.
+    if let Some(mut projection) = doctor_layout_projection(case, output.exit, &stdout, &stderr) {
         problems.append(&mut projection);
         return problems;
     }
