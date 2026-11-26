@@ -675,7 +675,9 @@ impl ApprovalScope {
             Self::None => Ok(Vec::new()),
             Self::Single(path) => Ok(vec![path.clone()]),
             Self::Candidates(paths) => Ok(paths.clone()),
-            Self::AllEntries => store.list(identity).map_err(|_| GateError::InvalidManifest),
+            Self::AllEntries => store
+                .bulk_paths(identity)
+                .map_err(|_| GateError::InvalidManifest),
         }
     }
 }
@@ -995,7 +997,12 @@ impl<'a> VaultApproval<'a> {
         let paths = request.scope.paths(self.store, self.identity)?;
         for path in &paths {
             // Ciphertext only: nothing is decrypted before the approval.
-            match self.store.ciphertext(path, self.identity) {
+            let ciphertext = if matches!(request.scope, ApprovalScope::AllEntries) {
+                self.store.bulk_ciphertext(path, self.identity)
+            } else {
+                self.store.ciphertext(path, self.identity)
+            };
+            match ciphertext {
                 Ok(Some(bytes)) => {
                     manifest.expect_bytes(path.as_str(), &bytes);
                 }
@@ -1069,7 +1076,11 @@ impl ManifestSource for VaultSource<'_> {
     fn ciphertext(&mut self, path: &str) -> Option<Vec<u8>> {
         let store = self.store?;
         let identity = self.identity?;
-        store.ciphertext(path, identity).ok().flatten()
+        if matches!(self.scope, ApprovalScope::AllEntries) {
+            store.bulk_ciphertext(path, identity).ok().flatten()
+        } else {
+            store.ciphertext(path, identity).ok().flatten()
+        }
     }
 
     fn subject(&mut self, label: &str) -> Option<Vec<u8>> {

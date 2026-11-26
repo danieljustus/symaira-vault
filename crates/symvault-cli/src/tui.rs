@@ -987,6 +987,7 @@ mod tests {
             entry
                 .data
                 .insert("username".into(), Value::String("public-user".into()));
+            entry.secret_metadata.secret_type = "navigation-type-canary".into();
             entry.metadata.tags = vec![if path.starts_with("alpha") {
                 "work".into()
             } else {
@@ -1304,6 +1305,7 @@ mod tests {
         assert!(!output.contains("decrypt-failure-canary"));
         assert!(!output.contains("public-user"));
         assert!(!output.contains("work"));
+        assert!(!output.contains("navigation-type-canary"));
         assert!(m.values.is_none());
         assert!(clipboard.values.lock().unwrap().is_empty());
         // The runtime audit log lives below the test vault, not user state.
@@ -1321,11 +1323,18 @@ mod tests {
         let approval = VaultApproval::new(root.path(), &store, &id);
         let clipboard = Arc::new(TestClipboard::default());
         let mut m = Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
+        let read_counts = symvault_store::test_hooks::take_entry_read_counts;
+        let _ = read_counts();
         m.key(key('t'));
         for c in "work".chars() {
             m.key(key(c));
         }
         m.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            read_counts(),
+            (0, 0),
+            "disabled tag input must not read entries"
+        );
         assert_eq!(m.filtered, ["alpha/login", "beta/api"]);
         assert!(m.status.contains("Tag filtering is unavailable"));
         assert_navigation_does_not_release(&m, &clipboard);
@@ -1339,15 +1348,22 @@ mod tests {
         let approval = VaultApproval::new(root.path(), &store, &id);
         let clipboard = Arc::new(TestClipboard::default());
         let mut m = Model::new(&store, &id, &approval, clipboard.clone(), Duration::ZERO).unwrap();
-        for (sort, label) in [
-            (1, "name↓"),
-            (2, "updated↑"),
-            (3, "updated↓"),
-            (0, "name↑"),
-            (1, "name↓"),
-            (2, "updated↑"),
+        let read_counts = symvault_store::test_hooks::take_entry_read_counts;
+        let _ = read_counts();
+        for (sort, label, metadata_decrypts) in [
+            (1, "name↓", 1),
+            (2, "updated↑", 3),
+            (3, "updated↓", 1),
+            (0, "name↑", 1),
+            (1, "name↓", 1),
+            (2, "updated↑", 1),
         ] {
             m.key(key('s'));
+            assert_eq!(
+                read_counts(),
+                (0, metadata_decrypts),
+                "{label}: only selected detail and uncached timestamps may be projected"
+            );
             assert_eq!(m.sort, sort);
             assert!(screen(&m).contains(label));
             assert_navigation_does_not_release(&m, &clipboard);

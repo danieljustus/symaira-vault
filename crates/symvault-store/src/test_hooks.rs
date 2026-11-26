@@ -11,7 +11,31 @@
 //! their `dev-dependencies` and never in a production build (see
 //! `data_safety::test_support_pre_marked`).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+thread_local! {
+    static FULL_READS: Cell<usize> = const { Cell::new(0) };
+    static DECRYPTS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn note_full_read() {
+    FULL_READS.with(|count| count.set(count.get() + 1));
+}
+
+pub(crate) fn note_decrypt() {
+    DECRYPTS.with(|count| count.set(count.get() + 1));
+}
+
+/// Returns and resets this thread's raw-read and entry-decrypt attempt counts.
+#[doc(hidden)]
+#[must_use]
+pub fn take_entry_read_counts() -> (usize, usize) {
+    (
+        FULL_READS.with(|count| count.replace(0)),
+        DECRYPTS.with(|count| count.replace(0)),
+    )
+}
 use std::sync::{Arc, Mutex, MutexGuard};
 
 type Hook = dyn Fn(usize, &str) + Send + Sync;

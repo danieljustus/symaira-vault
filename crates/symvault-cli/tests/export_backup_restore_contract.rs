@@ -1271,6 +1271,21 @@ mod replay {
         })
     }
 
+    // ADR 0056: following either link would write plaintext to a different
+    // path. The native refusal must leave the entire recorded pre-state intact.
+    pub const EXPORT_SYMLINK_REFUSALS: &[(&str, &str, &str)] = &[
+        (
+            "export-output-through-symlink",
+            "link.json",
+            "work/real.json",
+        ),
+        (
+            "export-output-dangling-symlink",
+            "dangling.json",
+            "work/created-by-export.json",
+        ),
+    ];
+
     pub fn replay_case(
         binary: &str,
         seeds: &BTreeMap<String, Vec<FileSpec>>,
@@ -1291,6 +1306,36 @@ mod replay {
         sandbox.materialize(&case.pre);
         write_gate_off(&sandbox.root.join("vault"));
         let (before_nodes, before_raw) = sandbox.snapshot(None);
+        if let Some((_, path, go_destination)) = EXPORT_SYMLINK_REFUSALS
+            .iter()
+            .find(|(id, _, _)| *id == case.id)
+        {
+            assert_eq!(case.steps.len(), 1);
+            assert_eq!(case.steps[0].argv.last().map(String::as_str), Some(*path));
+            assert_eq!(case.results[0].exit, 0);
+            assert!(case.tree.iter().any(|node| node.path == *go_destination));
+            let diagnostic = format!("Error: create output file: {path} is not a regular file\n");
+            let expected = format!("{}{diagnostic}{diagnostic}", case.results[0].stderr);
+            match sandbox.run_step(binary, case, &case.steps[0]) {
+                Ok(actual)
+                    if actual.exit == 1
+                        && actual.stdout.is_empty()
+                        && actual.stderr == expected => {}
+                Ok(actual) => note(format!(
+                    "expected exact symlink refusal: got exit {}, stdout {:?}, stderr {:?}",
+                    actual.exit, actual.stdout, actual.stderr
+                )),
+                Err(error) => note(format!("symlink refusal: {error}")),
+            }
+            let (after_nodes, _) = sandbox.snapshot(Some(&before_raw));
+            let (tree, removed) = delta(&before_nodes, &after_nodes);
+            if !tree.is_empty() || !removed.is_empty() {
+                note(format!(
+                    "refused symlink export changed the tree: {tree:?}, removed {removed:?}"
+                ));
+            }
+            return found;
+        }
         // Destinations a restore step must leave byte-identical: a refused archive
         // (review S17-C1) and any restore that failed, because the contract is
         // all-or-nothing. The steps after such a step that read that destination
@@ -1688,6 +1733,12 @@ fn export_backup_restore_match_frozen_go_oracle() {
     }
     if only.is_none() {
         assert_eq!(executed, CASE_COUNT, "every recorded case must execute");
+        for (id, _, _) in replay::EXPORT_SYMLINK_REFUSALS {
+            assert_eq!(
+                fixture.cases.iter().filter(|case| case.id == *id).count(),
+                1
+            );
+        }
         // The allow-list projection must actually have dropped recorded
         // members, otherwise it silences a real archive difference.
         assert!(

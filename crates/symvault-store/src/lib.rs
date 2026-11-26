@@ -705,17 +705,22 @@ impl ReadSession<'_> {
         self.batch.consume_decoded(bytes)
     }
 
-    /// Re-enumerates a bulk release's scope before returning its paths. Every
+    /// Enumerates ciphertext targets without decoding any entries.
+    pub fn bulk_paths(&self) -> Result<Vec<String>, StoreError> {
+        self.store.bulk_paths(self.identity)
+    }
+
+    /// Re-enumerates a bulk release's scope before returning its targets. Every
     /// subsequent value read must still compare its own token via `release`.
     ///
     /// # Errors
     /// Returns [`StoreError::ApprovedEntryChanged`] when the path set no longer
-    /// matches the manifest, or the failure of [`Self::list`].
+    /// matches the manifest, or the failure of [`Self::bulk_paths`].
     pub fn approved_scope(
         &self,
         call: &symvault_core::gate::ApprovedCall,
     ) -> Result<Vec<String>, StoreError> {
-        let paths = self.list()?;
+        let paths = self.bulk_paths()?;
         let actual: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
         let expected: BTreeSet<&str> = call.targets().iter().map(|target| target.path()).collect();
         if actual != expected {
@@ -725,16 +730,20 @@ impl ReadSession<'_> {
     }
 
     pub fn get(&self, path: &str) -> Result<Entry, StoreError> {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::note_full_read();
         self.batch.consume(0)?;
         self.store
             .get_with_budget(path, self.identity, Some(&self.batch))
     }
 
     /// The value-free metadata of one entry, under the same read allowance
-    /// (design §5.10). Listing surfaces use this instead of decrypting a full
-    /// entry only to count its fields.
+    /// (design §5.10). The store may decrypt internally to project the view.
     pub fn metadata(&self, path: &str) -> Result<MetadataView, StoreError> {
-        let entry = self.get(path)?;
+        self.batch.consume(0)?;
+        let entry = self
+            .store
+            .get_with_budget(path, self.identity, Some(&self.batch))?;
         Ok(metadata_view_of(entry, path))
     }
 
@@ -1167,8 +1176,85 @@ impl Store {
         Ok(paths.into_iter().collect())
     }
 
+    /// Lists targets for a whole-vault approval without decrypting entries.
+    /// Pseudonymized names are recovered only after release; the manifest uses
+    /// vault-relative ciphertext locations instead. Ordinary vaults keep their
+    /// logical paths and fresh-over-legacy precedence.
+    pub fn bulk_paths(&self, identity: &Identity) -> Result<Vec<String>, StoreError> {
+        if !self.config.pseudonymize_paths {
+            return self.list(identity);
+        }
+        let candidates = self.entry_candidates()?;
+        let fresh: BTreeSet<&Path> = candidates
+            .iter()
+            .filter(|c| c.fresh)
+            .map(|c| c.relative.as_path())
+            .collect();
+        let mut path_bytes = 0;
+        let mut paths = BTreeSet::new();
+        for candidate in &candidates {
+            if !candidate.fresh
+                && fresh.contains(
+                    self.candidates_for(&candidate.logical, identity)?[0]
+                        .relative
+                        .as_path(),
+                )
+            {
+                continue;
+            }
+            let path = candidate
+                .relative
+                .to_str()
+                .ok_or_else(|| StoreError::UnsafePath(candidate.relative.display().to_string()))?
+                .replace(std::path::MAIN_SEPARATOR, "/");
+            read_admission::add_path_bytes(&mut path_bytes, &path)?;
+            paths.insert(path);
+        }
+        Ok(paths.into_iter().collect())
+    }
+
+    /// Reads a bulk manifest target as ciphertext only.
+    pub fn bulk_ciphertext(
+        &self,
+        path: &str,
+        identity: &Identity,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if !self.config.pseudonymize_paths {
+            return self.ciphertext(path, identity);
+        }
+        let candidate = self.bulk_candidate(path)?;
+        let batch = read_admission::Batch::default();
+        match self.read_candidate_bytes(&candidate, Some(&batch)) {
+            Err(StoreError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    fn bulk_candidate(&self, path: &str) -> Result<Candidate, StoreError> {
+        let relative = PathBuf::from(path);
+        let fresh = relative.starts_with(ENTRIES_DIR);
+        let logical = path.strip_prefix("entries/").unwrap_or(path);
+        let logical = logical
+            .strip_suffix(ENTRY_EXTENSION)
+            .ok_or_else(|| StoreError::InvalidEntryPath(path.to_owned()))?;
+        validate_entry_path(logical)?;
+        if !is_entry_path(&relative) || relative.is_absolute() {
+            return Err(StoreError::InvalidEntryPath(path.to_owned()));
+        }
+        Ok(Candidate {
+            path: self.root.join(&relative),
+            relative,
+            logical: logical.to_owned(),
+            fresh,
+        })
+    }
+
     /// Decrypts and parses one entry. This method never writes or migrates files.
     pub fn get(&self, path: &str, identity: &Identity) -> Result<Entry, StoreError> {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::note_full_read();
         self.get_with_budget(path, identity, Some(&read_admission::Batch::default()))
     }
 
@@ -1262,15 +1348,49 @@ impl Store {
         identity: &Identity,
         batch: &read_admission::Batch,
     ) -> Result<Entry, StoreError> {
+        use symvault_core::gate::GateOperation;
         let approved = call
             .version_of(path)
             .ok_or_else(|| StoreError::ApprovedEntryChanged(path.to_owned()))?;
-        self.read_entry_snapshot(path, identity, batch, Some(approved))
-            .map(|(_token, entry)| entry)
-            .map_err(|error| match error {
-                StoreError::EntryNotFound(_) => StoreError::ApprovedEntryChanged(path.to_owned()),
-                other => other,
-            })
+        let bulk = matches!(
+            call.operation(),
+            GateOperation::Export | GateOperation::SearchValues
+        );
+        let result = if bulk && self.config.pseudonymize_paths {
+            let candidate = self.bulk_candidate(path)?;
+            self.read_candidate_snapshot(&candidate, identity, Some(batch), Some(approved))
+                .and_then(|(_, mut entry)| {
+                    if !candidate.fresh && entry.path.is_empty() {
+                        entry.path.clone_from(&candidate.logical);
+                    }
+                    validate_entry_path(&entry.path)?;
+                    if !self
+                        .candidates_for(&entry.path, identity)?
+                        .iter()
+                        .any(|expected| expected.relative == candidate.relative)
+                    {
+                        return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
+                    }
+                    Ok(entry)
+                })
+        } else {
+            self.read_entry_snapshot(path, identity, batch, Some(approved))
+                .map(|(_, mut entry)| {
+                    if bulk {
+                        path.clone_into(&mut entry.path);
+                    }
+                    entry
+                })
+        };
+        result.map_err(|error| match error {
+            StoreError::EntryNotFound(_) | StoreError::ApprovedEntryChanged(_) => {
+                StoreError::ApprovedEntryChanged(path.to_owned())
+            }
+            StoreError::Read { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                StoreError::ApprovedEntryChanged(path.to_owned())
+            }
+            other => other,
+        })
     }
 
     /// One entry read: the version token of the ciphertext snapshot and the
@@ -1290,32 +1410,7 @@ impl Store {
         validate_entry_path(path)?;
         for candidate in self.candidates_for(path, identity)? {
             if self.regular_exists_path(&candidate.path)? {
-                let _lease = read_admission::acquire()?;
-                batch.consume(0)?;
-                let mut raw = self.read_candidate_bytes(&candidate, Some(batch))?;
-                let token = VersionToken::from_ciphertext(&raw);
-                if expected.is_some_and(|expected| expected != token) {
-                    raw.zeroize();
-                    return Err(StoreError::ApprovedEntryChanged(path.to_owned()));
-                }
-                let decrypted =
-                    symvault_crypto::decrypt_bounded(&raw, identity, MAX_ENTRY_PLAINTEXT_BYTES_V1);
-                raw.zeroize();
-                let mut plaintext = match decrypted {
-                    Ok(plaintext) => plaintext,
-                    Err(error) if error.class() == symvault_crypto::FailureClass::SizeLimit => {
-                        return Err(StoreError::Limit {
-                            path: candidate.path.clone(),
-                            limit: MAX_ENTRY_PLAINTEXT_BYTES_V1,
-                        });
-                    }
-                    Err(error) => return Err(StoreError::Decryption(error.to_string())),
-                };
-                let result =
-                    entry_budget::validate_with_batch(&plaintext, &candidate.logical, Some(batch))
-                        .and_then(|()| decode_entry_plaintext(&plaintext, &candidate.logical));
-                plaintext.zeroize();
-                return result.map(|entry| (token, entry));
+                return self.read_candidate_snapshot(&candidate, identity, Some(batch), expected);
             }
         }
         Err(StoreError::EntryNotFound(path.to_owned()))
@@ -1646,6 +1741,24 @@ impl Store {
         Ok(result)
     }
 
+    fn read_candidate_snapshot(
+        &self,
+        candidate: &Candidate,
+        identity: &Identity,
+        batch: Option<&read_admission::Batch>,
+        expected: Option<VersionToken>,
+    ) -> Result<(VersionToken, Entry), StoreError> {
+        let _lease = read_admission::acquire()?;
+        let mut raw = self.read_candidate_bytes(candidate, batch)?;
+        let token = VersionToken::from_ciphertext(&raw);
+        if expected.is_some_and(|expected| expected != token) {
+            raw.zeroize();
+            return Err(StoreError::ApprovedEntryChanged(candidate.logical.clone()));
+        }
+        let entry = Self::decode_candidate(candidate, identity, batch, &mut raw)?;
+        Ok((token, entry))
+    }
+
     fn read_candidate_with_budget(
         &self,
         candidate: &Candidate,
@@ -1653,12 +1766,20 @@ impl Store {
         batch: Option<&read_admission::Batch>,
     ) -> Result<Entry, StoreError> {
         let _lease = read_admission::acquire()?;
-        if let Some(batch) = batch {
-            batch.consume(0)?;
-        }
         let mut raw = self.read_candidate_bytes(candidate, batch)?;
+        Self::decode_candidate(candidate, identity, batch, &mut raw)
+    }
+
+    fn decode_candidate(
+        candidate: &Candidate,
+        identity: &Identity,
+        batch: Option<&read_admission::Batch>,
+        raw: &mut Vec<u8>,
+    ) -> Result<Entry, StoreError> {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::note_decrypt();
         let decrypted =
-            symvault_crypto::decrypt_bounded(&raw, identity, MAX_ENTRY_PLAINTEXT_BYTES_V1);
+            symvault_crypto::decrypt_bounded(raw, identity, MAX_ENTRY_PLAINTEXT_BYTES_V1);
         raw.zeroize();
         let mut plaintext = match decrypted {
             Ok(plaintext) => plaintext,

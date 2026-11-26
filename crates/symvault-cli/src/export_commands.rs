@@ -150,7 +150,7 @@ where
         .map_err(|error| format!("open vault: {error}"))?;
     let reader = store.read_session(&identity);
     let paths = reader
-        .list()
+        .bulk_paths()
         .map_err(|error| format!("list entries: {error}"))?;
     if paths.is_empty() {
         return Ok(ExportResult {
@@ -170,7 +170,7 @@ where
     for path in paths {
         match reader.release(&approved, &path) {
             Ok(entry) if read_error.is_none() => entries.push(ExportEntry {
-                path,
+                path: entry.path,
                 data: entry
                     .data
                     .into_iter()
@@ -185,9 +185,11 @@ where
                 };
                 let diagnostic =
                     format!("{prefix}read entry {path}: cannot read entry {path}: {error}");
-                if error.is_resource_failure()
-                    || matches!(error, symvault_store::StoreError::ApprovedEntryChanged(_))
-                {
+                if !matches!(
+                    error,
+                    symvault_store::StoreError::Decryption(_)
+                        | symvault_store::StoreError::Entry { .. }
+                ) {
                     return Err(diagnostic);
                 }
                 // An unchanged corrupt entry preserves Go's empty-file result,
@@ -197,10 +199,22 @@ where
         }
     }
     if let Some(error) = read_error {
-        open_output(options.output.as_deref())?;
+        if let Some(path) = options.output.as_deref() {
+            let result = sensitive_output_options().create_new(true).open(path);
+            if let Err(error) = result
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(open_error(path, &error));
+            }
+        }
         return Err(error);
     }
-    let mut sink = open_output(options.output.as_deref())?;
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let sink = options
+        .output
+        .as_deref()
+        .map(OutputFile::open)
+        .transpose()?;
     if options.format == ExportFormat::Csv {
         for entry in &entries {
             if has_attachment(&entry.data) {
@@ -216,9 +230,11 @@ where
     // fail-closed `released` row goes in here, so a refused row writes nothing
     // to stdout or to the output file (design §6.5).
     release(&store, &identity, &approved)?;
-    sink.write_all(&output)
-        .and_then(|()| sink.flush())
-        .map_err(|error| format!("export entries: {error}"))?;
+    if let Some(sink) = sink {
+        sink.write(&output)?;
+    } else {
+        write_export(&mut io::stdout().lock(), &output)?;
+    }
     if let Err(error) = audit(vault, entries.len()) {
         eprintln!("Warning: audit log write failed: {error}");
     }
@@ -235,38 +251,144 @@ fn has_attachment(data: &BTreeMap<String, serde_json::Value>) -> bool {
     })
 }
 
-/// `fsutil.CreateSensitiveOutput`: stdout for no path, otherwise
-/// `OpenFile(O_CREATE|O_WRONLY|O_TRUNC, 0600)`. The mode only applies to a file
-/// created here (and is subject to the umask); an existing file keeps its mode.
-fn open_output(path: Option<&Path>) -> Result<Box<dyn Write>, String> {
-    let Some(path) = path else {
-        return Ok(Box::new(io::stdout()));
-    };
+fn sensitive_output_options() -> OpenOptions {
     let mut options = OpenOptions::new();
+    options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(path)
-        .map(|file| Box::new(file) as Box<dyn Write>)
-        .map_err(|error| {
-            format!(
-                "create output file: open {}: {}",
-                path.display(),
-                symvault_sync::archive::go_reason(&error)
-            )
+}
+
+fn open_error(path: &Path, error: &io::Error) -> String {
+    let reason = crate::config::go_errno_text(error)
+        .map_or_else(|| symvault_sync::archive::go_reason(error), str::to_owned);
+    format!("create output file: open {}: {reason}", path.display())
+}
+
+fn write_export(sink: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
+    sink.write_all(bytes)
+        .and_then(|()| sink.flush())
+        .map_err(|error| format!("export entries: {error}"))
+}
+
+/// A private staging file replaces an existing writable regular destination
+/// only after the complete export has been written successfully. Opening the
+/// existing file as a permission check never truncates or follows a symlink.
+struct OutputFile<'a> {
+    path: &'a Path,
+    temp: tempfile::NamedTempFile,
+    previous: Option<std::fs::Metadata>,
+}
+
+impl<'a> OutputFile<'a> {
+    fn open(path: &'a Path) -> Result<Self, String> {
+        let previous = match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => {
+                let file = sensitive_output_options()
+                    .open(path)
+                    .map_err(|e| open_error(path, &e))?;
+                let opened = file.metadata().map_err(|e| open_error(path, &e))?;
+                check_same_destination(path, &metadata, &opened)?;
+                Some(opened)
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(format!(
+                    "create output file: open {}: is a directory",
+                    path.display()
+                ));
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "create output file: {} is not a regular file",
+                    path.display()
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(open_error(path, &e)),
+        };
+        let directory = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let temp = tempfile::NamedTempFile::new_in(directory).map_err(|e| open_error(path, &e))?;
+        Ok(Self {
+            path,
+            temp,
+            previous,
         })
+    }
+
+    fn write(mut self, bytes: &[u8]) -> Result<(), String> {
+        write_export(&mut self.temp, bytes)?;
+        if let Some(previous) = self.previous {
+            let current = self
+                .path
+                .symlink_metadata()
+                .map_err(|e| open_error(self.path, &e))?;
+            check_same_destination(self.path, &previous, &current)?;
+            self.temp
+                .as_file()
+                .set_permissions(previous.permissions())
+                .map_err(|e| open_error(self.path, &e))?;
+            self.temp.persist(self.path)
+        } else {
+            self.temp.persist_noclobber(self.path)
+        }
+        .map_err(|e| open_error(self.path, &e.error))?;
+        Ok(())
+    }
+}
+
+fn check_same_destination(
+    path: &Path,
+    previous: &std::fs::Metadata,
+    current: &std::fs::Metadata,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        previous.dev() == current.dev() && previous.ino() == current.ino()
+    };
+    #[cfg(not(unix))]
+    let same = previous.created().ok() == current.created().ok();
+    if !current.is_file() || !same {
+        return Err(format!(
+            "create output file: {} changed during export",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_replaced_output_destination_survives_failed_export() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("export.json");
+        let moved = root.path().join("previous.json");
+        std::fs::write(&path, b"previous destination").unwrap();
+        let sink = OutputFile::open(&path).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"replacement destination").unwrap();
+        assert!(sink.write(b"approved export").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement destination");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"previous destination");
+
+        std::fs::remove_file(&path).unwrap();
+        let sink = OutputFile::open(&path).unwrap();
+        std::fs::write(&path, b"new destination").unwrap();
+        assert!(sink.write(b"approved export").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new destination");
+    }
 
     fn entries() -> Vec<ExportEntry> {
         vec![ExportEntry {

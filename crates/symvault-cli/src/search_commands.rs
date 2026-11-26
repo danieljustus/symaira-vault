@@ -72,9 +72,6 @@ pub fn find(
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| format!("cannot open vault: {error}"))?;
     let reader = store.read_session(identity);
-    let paths = reader
-        .list()
-        .map_err(|error| format!("cannot list entries: {error}"))?;
 
     let normalized_url = url_filter
         .filter(|value| !value.is_empty())
@@ -92,6 +89,9 @@ pub fn find(
 
     let needle = go_to_lower(query);
     if scope == SearchScope::Paths {
+        let paths = reader
+            .list()
+            .map_err(|error| format!("cannot list entries: {error}"))?;
         return Ok(path_and_name_matches(&reader, &paths, &needle));
     }
 
@@ -176,10 +176,11 @@ where
 {
     let mut path_matches = BTreeSet::new();
     let mut field_matches = Vec::new();
-    for path in paths {
+    for target in paths {
         // Even a path-only hit in the values scope belongs to this approved
         // batch. Refuse any changed member rather than skipping its token.
-        let entry = read(path).map_err(|error| format!("search entry {path}: {error}"))?;
+        let entry = read(target).map_err(|error| format!("search entry {target}: {error}"))?;
+        let path = &entry.path;
         if host.is_none() && go_to_lower(path).contains(needle) {
             path_matches.insert(path.clone());
             continue;
