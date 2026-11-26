@@ -216,7 +216,7 @@ tui	Esc#3	test:cli/src/tui::required_navigation_escape_discards_tag_input_withou
 tui	Enter#3	test:cli/src/tui::required_navigation_discards_tag_input_without_reading_tags,cli/src/tui::required_navigation_escape_discards_tag_input_without_reading_tags
 broker	broker_egress::ca_pem	exempt:Broker construction, lifecycle, public CA or template/entry names only.
 broker	broker_egress::credential_paths	exempt:Broker construction, lifecycle, public CA or template/entry names only.
-broker	broker_egress::fetch	test:mcp/egress_broker::egress_without_approval_does_not_contact_upstream_or_expose_a_canary
+broker	broker_egress::fetch	test:mcp/egress_broker::egress_without_approval_does_not_contact_upstream_or_expose_a_canary,cli/src/broker_commands::a_replaced_entry_is_not_decrypted_after_broker_approval
 broker	broker_egress::forward	test:mcp/egress_broker::egress_without_approval_does_not_contact_upstream_or_expose_a_canary
 broker	broker_egress::is_stopping	exempt:Broker construction, lifecycle, public CA or template/entry names only.
 broker	broker_egress::message	exempt:Broker construction, lifecycle, public CA or template/entry names only.
@@ -227,7 +227,7 @@ broker	broker_egress::with_dns_server	exempt:Broker construction, lifecycle, pub
 broker	broker_egress::with_running	test:cli/s6_cli_gate::broker_refuses_before_its_listener_exists
 broker	broker_egress::write_response	test:mcp/egress_broker::egress_without_approval_does_not_contact_upstream_or_expose_a_canary
 backup-export	backup_commands::allows	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
-backup-export	backup_commands::backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
+backup-export	backup_commands::backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores,cli/s17_backup_optin::a_default_restore_keeps_the_pseudonymized_layout
 backup-export	backup_commands::binding	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
 backup-export	backup_commands::config_secret_keys	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
 backup-export	backup_commands::decision	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
@@ -246,6 +246,7 @@ backup-export	backup_commands::restore_with	test:cli/s17_backup_optin::probe_13_
 backup-export	backup_commands::run	test:cli/s17_backup_optin::an_opt_in_backup_of_a_required_vault_is_refused_headless
 backup-export	backup_commands::snapshot	test:cli/s17_backup_optin::an_opt_in_backup_of_a_required_vault_is_refused_headless
 backup-export	backup_commands::warnings	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
+backup-export	backup_commands::with_pseudonymize_layout	test:cli/s17_backup_optin::a_default_restore_keeps_the_pseudonymized_layout
 backup-export	backup_commands::write_private_file	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
 backup-export	backup_commands::yaml_single_quoted	exempt:Archive plan, restore decision, or caller-owned bytes; no independent vault value read.
 backup-export	backup_writer::backup	test:cli/s17_backup_optin::probe_13_the_default_archive_carries_only_vault_data_and_restores
@@ -285,7 +286,7 @@ backup-export	export_commands::render	exempt:Serializes supplied data or writes 
 backup-export	export_commands::run_export	test:cli/s5_cli_gate::a_required_vault_refuses_export_without_creating_the_output_file
 config	config::canonical_config_text	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
 config	config::format_go_path_error	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
-config	config::get	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value
+config	config::get	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value,cli/src/config_secret_migration::a_replaced_config_reference_entry_is_not_released
 config	config::go_config_cause	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
 config	config::go_errno_text	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
 config	config::go_load_config_error	exempt:Configuration parsing, key names, status or writes; only get can display credential values.

@@ -77,6 +77,10 @@ const CONFIG_FILE: &str = "config.yaml";
 const IDENTITY_FILE: &str = "identity.age";
 const RECIPIENTS_FILE: &str = "recipients.txt";
 const MANIFEST_FILE: &str = "manifest.age";
+/// Non-secret layout metadata carried by default backups. Only the boolean
+/// flag is stored; no path, ciphertext or value is included (int7 I-3).
+pub const LAYOUT_METADATA_FILE: &str = ".symvault-layout";
+const LAYOUT_PSEUDONYMIZED: &str = "pseudonymize_paths: true\n";
 const ENTRY_EXTENSION: &str = ".age";
 const LOCK_FILE: &str = ".lock";
 
@@ -143,6 +147,17 @@ pub fn is_recipients_path(relative: &Path) -> bool {
 #[must_use]
 pub fn is_enumerated_content(relative: &Path) -> bool {
     is_entry_path(relative) || is_recipients_path(relative)
+}
+
+/// Reads the non-secret layout flag carried in a default backup.
+///
+/// `None` means no marker (a plain-layout or pre-marker vault). The marker is
+/// written by the pseudonymize migration and restored as metadata, never from
+/// an entry or config value.
+#[must_use]
+pub fn layout_metadata_pseudonymizes(root: &Path) -> Option<bool> {
+    let bytes = fs::read(root.join(LAYOUT_METADATA_FILE)).ok()?;
+    Some(bytes.starts_with(LAYOUT_PSEUDONYMIZED.as_bytes()))
 }
 
 /// Errors returned by the read-only store.

@@ -9,9 +9,10 @@ use symvault_core::config::Config;
 use symvault_crypto::{Identity, parse_recipient, recipient_string};
 
 use crate::{
-    CONFIG_FILE, MANIFEST_FILE, Manifest, ManifestEntry, PseudonymizeSummary, Store, StoreError,
-    atomic_create, encode_prepared_entry, go_zero_time, infer_classification, metadata,
-    publication, read_admission, reencrypt_journal, sha256_hex, system_time_string, utc_now_string,
+    CONFIG_FILE, LAYOUT_METADATA_FILE, LAYOUT_PSEUDONYMIZED, MANIFEST_FILE, Manifest,
+    ManifestEntry, PseudonymizeSummary, Store, StoreError, atomic_create, encode_prepared_entry,
+    go_zero_time, infer_classification, metadata, publication, read_admission, reencrypt_journal,
+    sha256_hex, system_time_string, utc_now_string,
 };
 
 struct Rewrite {
@@ -212,6 +213,13 @@ impl Store {
         if migrate_legacy {
             publication::replace(&legacy_marker, &[], &self.root_cap)?;
         }
+        // The layout flag is also non-secret metadata in the default archive,
+        // so a restore can rebuild the config that names logical entries.
+        publication::replace(
+            &self.root.join(LAYOUT_METADATA_FILE),
+            LAYOUT_PSEUDONYMIZED.as_bytes(),
+            &self.root_cap,
+        )?;
         if let Some(bytes) = config_bytes {
             publication::replace(&self.root.join(CONFIG_FILE), &bytes, &self.root_cap)?;
         }

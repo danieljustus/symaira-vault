@@ -628,3 +628,96 @@ fn restore_with_config_alone_leaves_the_token_store_alone() {
         stderr_of(&restore)
     );
 }
+
+/// Int7 I-3: a default archive must carry the non-secret layout flag, so a
+/// restored pseudonymized vault still resolves logical entry names.
+#[test]
+fn a_default_restore_keeps_the_pseudonymized_layout() {
+    let fixture = fixture();
+    // The standard fixture includes a fake `.age` file in quarantine; the
+    // pseudonymize migration must not be asked to parse that decoy.
+    fs::remove_dir_all(fixture.vault.join(".quarantine")).expect("remove decoy");
+    let migrate = fixture.run(&["migrate", "pseudonymize", "--yes=true"]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr_of(&migrate));
+    assert!(
+        stdout_of(&migrate).contains("Migration complete"),
+        "{}",
+        stdout_of(&migrate)
+    );
+
+    let archive = fixture.root.join("pseudo");
+    let backup = fixture.run(&["backup", archive.to_str().expect("utf8")]);
+    assert_eq!(backup.status.code(), Some(0), "{}", stderr_of(&backup));
+    let archive = fixture.root.join("pseudo.tar.gz");
+    assert!(
+        archive_members(&archive).contains(&".symvault-layout".to_owned()),
+        "the archive must carry the layout marker"
+    );
+
+    let restored = fixture.root.join("pseudo-restored");
+    let restore = fixture.run(&[
+        "restore",
+        archive.to_str().expect("utf8"),
+        "--vault",
+        restored.to_str().expect("utf8"),
+    ]);
+    assert_eq!(restore.status.code(), Some(0), "{}", stderr_of(&restore));
+    let config = fs::read_to_string(restored.join("config.yaml")).expect("restored config");
+    assert!(
+        config.contains("pseudonymize_paths: true"),
+        "restored config lost the layout flag: {config}"
+    );
+
+    let list = fixture.run_in(&restored, &["list"]);
+    assert_eq!(list.status.code(), Some(0), "{}", stderr_of(&list));
+    assert!(
+        stdout_of(&list).contains("s17/login"),
+        "restored list shows opaque names: {}",
+        stdout_of(&list)
+    );
+    let find = fixture.run_in(&restored, &["find", "s17"]);
+    assert_eq!(find.status.code(), Some(0), "{}", stderr_of(&find));
+    assert!(
+        stdout_of(&find).contains("s17/login"),
+        "logical search failed after restore: {}",
+        stdout_of(&find)
+    );
+}
+
+#[test]
+fn verify_and_doctor_reject_an_inconsistent_pseudonymized_layout() {
+    let fixture = fixture();
+    fs::remove_dir_all(fixture.vault.join(".quarantine")).expect("remove decoy");
+    let migrate = fixture.run(&["migrate", "pseudonymize", "--yes=true"]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr_of(&migrate));
+    // Simulate the old restore: the physical layout is pseudonymized but the
+    // config does not carry the flag.
+    fs::write(
+        fixture.vault.join("config.yaml"),
+        "vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+    )
+    .expect("config without layout flag");
+
+    let verify = fixture.run(&["verify"]);
+    assert_ne!(
+        verify.status.code(),
+        Some(0),
+        "verify must fail: {}",
+        stdout_of(&verify)
+    );
+    assert!(
+        stderr_of(&verify).contains("pseudonymized layout"),
+        "{}",
+        stderr_of(&verify)
+    );
+
+    let doctor = fixture.run(&[
+        "doctor",
+        "--no-network",
+        "--only",
+        "vault.layout.metadata",
+        "--json",
+    ]);
+    let report: serde_json::Value = serde_json::from_str(&stdout_of(&doctor)).expect("doctor json");
+    assert_eq!(report["results"][0]["status"], "fail", "{report}");
+}

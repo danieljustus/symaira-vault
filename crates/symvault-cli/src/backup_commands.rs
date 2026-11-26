@@ -793,9 +793,47 @@ fn finish_restore(
     }
     fs::metadata(&config)
         .map_err(|_| "restore failed: missing required file: config.yaml".to_owned())?;
+    // A default archive excludes config.yaml. Its non-secret layout marker is
+    // the only place that records a pseudonymized namespace; without the flag
+    // the restored vault would list HMAC names as logical paths (int7 I-3).
+    if symvault_store::layout_metadata_pseudonymizes(root) == Some(true) {
+        let bytes = fs::read(&config)
+            .map_err(|error| format!("restore failed: read config.yaml: {error}"))?;
+        let flagged = symvault_core::config::Config::load_from_bytes(&bytes)
+            .is_ok_and(|parsed| parsed.vault.is_some_and(|vault| vault.pseudonymize_paths));
+        if !flagged {
+            let restored = with_pseudonymize_layout(&bytes);
+            write_private_file(&config, &restored)
+                .map_err(|error| format!("restore failed: write config.yaml: {error}"))?;
+        }
+    }
     fs::metadata(root.join("entries"))
         .map_err(|_| "restore failed: missing entries directory".to_owned())?;
     Ok(outcome.skipped)
+}
+
+/// Adds `vault.pseudonymize_paths: true` to a restored config without dropping
+/// the other sections. A minimal restore config gets a `vault:` mapping; an
+/// archived one gets a line in its existing mapping.
+pub fn with_pseudonymize_layout(bytes: &[u8]) -> Vec<u8> {
+    const FLAG: &str = "  pseudonymize_paths: true\n";
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if let Some(index) = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("vault:"))
+    {
+        if lines[index].trim_end().ends_with("{}") {
+            lines[index] = "vault:";
+        }
+        lines.insert(index + 1, FLAG.trim_end_matches('\n'));
+    } else {
+        lines.insert(0, "vault:");
+        lines.insert(1, FLAG.trim_end_matches('\n'));
+    }
+    let mut output = lines.join("\n");
+    output.push('\n');
+    output.into_bytes()
 }
 
 /// A YAML single-quoted scalar, which needs no escaping beyond `'` doubling.

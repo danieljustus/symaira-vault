@@ -286,6 +286,11 @@ const ALL_CHECKS: &[CheckDef] = &[
         run: check_kdf_modern,
     },
     CheckDef {
+        id: "vault.layout.metadata",
+        tags: &[],
+        run: check_layout_metadata,
+    },
+    CheckDef {
         id: "vault.manifest.intact",
         tags: &[],
         run: check_manifest_intact,
@@ -3751,6 +3756,48 @@ fn check_audit_keyring_orphans(_vault_dir: &Path, _opts: &DoctorOptions) -> Doct
     }
 }
 
+fn check_layout_metadata(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    const ID: &str = "vault.layout.metadata";
+    const NAME: &str = "Entry layout metadata";
+    let Some(true) = symvault_store::layout_metadata_pseudonymizes(vault_dir) else {
+        return DoctorResult::new(
+            ID,
+            NAME,
+            Status::Ok,
+            "no pseudonymized layout marker",
+            false,
+        );
+    };
+    let config = fs::read(vault_dir.join("config.yaml"))
+        .ok()
+        .and_then(|bytes| {
+            Config::load_from_bytes(&bytes)
+                .ok()
+                .and_then(|parsed| parsed.vault)
+                .map(|vault| vault.pseudonymize_paths)
+        });
+    if config == Some(true) {
+        DoctorResult::new(
+            ID,
+            NAME,
+            Status::Ok,
+            "layout flag matches the marker",
+            false,
+        )
+    } else {
+        DoctorResult::new(
+            ID,
+            NAME,
+            Status::Fail,
+            "pseudonymized layout without vault.pseudonymize_paths: logical names are unavailable",
+            false,
+        )
+        .with_hint(
+            "set vault.pseudonymize_paths: true in config.yaml, then re-run `symvault doctor`",
+        )
+    }
+}
+
 fn check_manifest_intact(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     const ID: &str = "vault.manifest.intact";
     const NAME: &str = "Entry manifest integrity";
@@ -4099,6 +4146,7 @@ mod tests {
                 "vault.search_index.persistence",
                 "crypto.scrypt.benchmark",
                 "crypto.kdf.modern",
+                "vault.layout.metadata",
                 "vault.manifest.intact",
                 "auth.passphrase.rotation",
                 "tooling.autotype.backend",

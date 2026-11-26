@@ -267,6 +267,7 @@ pub fn is_default_backup_member(relative: &Path) -> bool {
         return true;
     }
     matches!(text, "identity.age" | "manifest.age")
+        || text == symvault_store::LAYOUT_METADATA_FILE
         || symvault_store::is_enumerated_content(Path::new(text))
 }
 
