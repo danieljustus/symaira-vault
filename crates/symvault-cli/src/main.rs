@@ -5745,7 +5745,7 @@ fn run_migrate_pseudonymize(
         require_initialized(&vault)?;
         // Go unlocks the vault (environment-passphrase warning, passphrase
         // prompt) before it asks for the confirmation.
-        let identity = device::unlock_vault(&vault)?;
+        let identity = device::unlock_vault_for_pseudonymize(&vault)?;
         if !yes {
             eprint!("Migrate all entries to pseudonymized paths. Make a backup first (y/N): ");
             io::stderr().flush().map_err(|error| error.to_string())?;
@@ -5764,25 +5764,7 @@ fn run_migrate_pseudonymize(
             }
         }
 
-        // The flag must be on before the first rewrite. Every write resolves
-        // its target through the configured storage mode, so enabling it
-        // afterwards rewrites each entry onto its own plaintext path and then
-        // deletes it — the Go command lost the whole vault that way (#1088).
-        let config_path = vault.join("config.yaml");
-        let mut config =
-            Config::load(&config_path).map_err(|error| format!("load config: {error}"))?;
-        let section = config.vault.get_or_insert_with(Default::default);
-        if !section.pseudonymize_paths {
-            section.pseudonymize_paths = true;
-            config
-                .save_to(&config_path)
-                .map_err(|error| format!("save config: {error}"))?;
-        }
-
-        let store = symvault_store::Store::open_with_legacy_migration(&vault, &identity)
-            .map_err(|error| format!("open vault: {error}"))?;
-        let summary = store
-            .migrate_pseudonymize(&identity)
+        let summary = symvault_store::Store::migrate_pseudonymize(&vault, &identity)
             .map_err(|error| format!("migrate pseudonymize: {error}"))?;
 
         if summary.scanned == 0 {

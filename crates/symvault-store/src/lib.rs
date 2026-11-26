@@ -63,6 +63,7 @@ pub mod zero_key;
 mod entry_budget;
 mod entry_resources;
 mod file_digest;
+mod pseudonymize_migration;
 mod publication;
 mod read_admission;
 mod reencrypt_journal;
@@ -3360,20 +3361,7 @@ impl Store {
         recipients: &[symvault_crypto::Recipient],
         lock_manifest: bool,
     ) -> Result<(), StoreError> {
-        validate_entry_values(entry)?;
-        let plaintext =
-            Zeroizing::new(
-                serde_json::to_vec(entry).map_err(|error| StoreError::Entry {
-                    path: path.to_owned(),
-                    detail: error.to_string(),
-                })?,
-            );
-        entry_budget::validate(&plaintext, path)?;
-        let encrypted = encrypt(&plaintext, recipients)
-            .map_err(|error| StoreError::Decryption(error.to_string()))?;
-        if encrypted.len() as u64 > MAX_ENTRY_CIPHERTEXT_BYTES_V1 {
-            return Err(StoreError::ResourceLimit);
-        }
+        let encrypted = encode_prepared_entry(path, entry, recipients)?;
         let target = self.configured_entry_path(path, identity)?;
         self.data_safety_gate()?;
         let parent_cap = self.entry_parent_cap(&target)?;
@@ -3421,123 +3409,6 @@ impl Store {
         identity: &Identity,
     ) -> Result<(), StoreError> {
         self.delete_entry_at(path, Some(identity))
-    }
-
-    /// Rewrites every entry under `entries/` to its HMAC-derived path.
-    ///
-    /// `pseudonymize_paths` must already be enabled in the vault config. Every
-    /// write resolves its target through the configured storage mode, so a
-    /// migration that flipped the flag afterwards would rewrite each entry to
-    /// its own plaintext path and then delete it — the Go command lost the
-    /// whole vault exactly that way (#1088). The caller enables the flag and
-    /// reopens the store before calling this.
-    ///
-    /// A file name only identifies an entry while paths are still plaintext, so
-    /// the logical path is read out of the ciphertext. Entries already living
-    /// under their derived path are left alone: hashing a derived name a second
-    /// time would orphan them. The plaintext-named file is removed only after
-    /// the rewritten target is confirmed on disk.
-    /// The whole migration runs in **one** [`Store::with_write_lock`]
-    /// transaction (review fix-2 N3): the plaintext-named ciphertext is read,
-    /// the derived path is written, the result is verified and the old file is
-    /// removed without releasing the lock, so no writer can publish between the
-    /// read and the unlink or re-create the old name between the write and the
-    /// verification.
-    pub fn migrate_pseudonymize(
-        &self,
-        identity: &Identity,
-    ) -> Result<PseudonymizeSummary, StoreError> {
-        if !self.config.pseudonymize_paths {
-            return Err(StoreError::Config(
-                "pseudonymize_paths must be enabled before migrating".into(),
-            ));
-        }
-        self.with_write_lock(|store| store.migrate_pseudonymize_locked(identity))
-    }
-
-    fn migrate_pseudonymize_locked(
-        &self,
-        identity: &Identity,
-    ) -> Result<PseudonymizeSummary, StoreError> {
-        let mut migrated = 0usize;
-        let mut scanned = 0usize;
-        let read_batch = read_admission::Batch::default();
-        for candidate in self.entry_candidates()? {
-            // The Go command walks `entries/` only; legacy root-level entries
-            // are out of scope for this migration.
-            if !candidate.fresh {
-                continue;
-            }
-            if candidate.relative.extension().and_then(|v| v.to_str()) != Some("age") {
-                continue;
-            }
-            scanned += 1;
-            let entry = self.read_candidate_with_budget(&candidate, identity, Some(&read_batch))?;
-            // A physical HMAC is not a recoverable logical name. Refuse to
-            // migrate an opaque file whose embedded name does not locate it.
-            if candidate
-                .logical
-                .split_once('/')
-                .is_some_and(|(shard, hash)| {
-                    hash.len() == 64
-                        && hash.starts_with(shard)
-                        && shard.len() == 2
-                        && hash
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                })
-                && (entry.path.is_empty()
-                    || self.configured_entry_path(&entry.path, identity)? != candidate.path)
-            {
-                return Err(StoreError::Config(
-                    "cannot recover a logical name for pseudonymized entry".into(),
-                ));
-            }
-            let plain = if entry.path.is_empty() {
-                candidate.logical.clone()
-            } else {
-                entry.path.clone()
-            };
-            let target = self.configured_entry_path(&plain, identity)?;
-            if target == candidate.path {
-                continue;
-            }
-            let now = utc_now_string(&target)?;
-            // `*_locked`: this transaction already holds the vault lock.
-            self.write_entry_at_locked(&plain, &entry, identity, &now, true, None)?;
-            if !self.entry_exists(&plain, identity)? {
-                return Err(StoreError::Entry {
-                    path: plain,
-                    detail: format!(
-                        "pseudonymized file {} missing after write",
-                        target.display()
-                    ),
-                });
-            }
-            #[cfg(unix)]
-            {
-                rooted::remove(&self.root_cap, &candidate.relative, &candidate.path)?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::remove_file(&candidate.path).map_err(|source| StoreError::Write {
-                    path: candidate.path.clone(),
-                    source,
-                })?;
-            }
-            migrated += 1;
-        }
-        // Repair incomplete catalogs left by older migrations, including
-        // runs which skipped already-pseudonymized files. Leave a complete
-        // catalog untouched on a no-op migration.
-        if migrated != 0
-            || !self.load_manifest(identity).is_ok_and(|manifest| {
-                self.has_out_of_band_entries(&manifest, identity) == Some(false)
-            })
-        {
-            self.rebuild_manifest_locked(identity)?;
-        }
-        Ok(PseudonymizeSummary { scanned, migrated })
     }
 
     /// Reports whether the configured identity-derived entry exists.
@@ -3764,18 +3635,32 @@ impl Store {
         self.with_write_lock(|store| store.rebuild_manifest_locked(identity))
     }
 
-    /// The manifest consistency block of Go's `Vault.Open`: a missing
+    /// The plain-layout manifest consistency block of Go's `Vault.Open`: a missing
     /// `manifest.age`, one older than the configured generation counter, or one
     /// that does not list every `.age` file under `entries/` (typically after
     /// a git pull or rsync) is rebuilt from the entries on disk. Every failure
     /// is ignored, as in Go (`_ = RebuildManifest(...)`).
     pub fn reconcile_manifest_on_open(&self, identity: &Identity) {
+        // Only explicit maintenance may recover logical names from entry
+        // plaintext. A missing or incomplete opaque catalog stays unavailable.
+        if self.config.pseudonymize_paths {
+            return;
+        }
+        let rebuild = || {
+            let _ = self.with_write_lock(|store| {
+                store.rebuild_manifest_with_budget(
+                    identity,
+                    &read_admission::Batch::default(),
+                    false,
+                )
+            });
+        };
         let missing = matches!(
             fs::metadata(self.root.join(MANIFEST_FILE)),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         );
         if missing {
-            let _ = self.rebuild_manifest(identity);
+            rebuild();
             return;
         }
         let generation = self.config.manifest_generation;
@@ -3785,11 +3670,11 @@ impl Store {
             return;
         };
         if generation > 0 && manifest.generation < i64::try_from(generation).unwrap_or(i64::MAX) {
-            let _ = self.rebuild_manifest(identity);
+            rebuild();
             return;
         }
         if self.has_out_of_band_entries(&manifest, identity) == Some(true) {
-            let _ = self.rebuild_manifest(identity);
+            rebuild();
         }
     }
 
@@ -3809,15 +3694,20 @@ impl Store {
         )
     }
 
-    /// Rebuilds the manifest while the caller already holds `with_write_lock`.
+    /// Explicit maintenance rebuild under `with_write_lock`. May decrypt entries.
     pub fn rebuild_manifest_locked(&self, identity: &Identity) -> Result<Manifest, StoreError> {
-        self.rebuild_manifest_with_budget(identity, &read_admission::Batch::default())
+        self.rebuild_manifest_with_budget(
+            identity,
+            &read_admission::Batch::default(),
+            self.config.pseudonymize_paths,
+        )
     }
 
     fn rebuild_manifest_with_budget(
         &self,
         identity: &Identity,
         batch: &read_admission::Batch,
+        recover_names: bool,
     ) -> Result<Manifest, StoreError> {
         let mut manifest = Manifest {
             version: 1,
@@ -3832,7 +3722,7 @@ impl Store {
             if !candidate.fresh {
                 continue;
             }
-            let (logical, digest, size, metadata) = if self.config.pseudonymize_paths {
+            let (logical, digest, size, metadata) = if recover_names {
                 let _lease = read_admission::acquire()?;
                 let (mut raw, metadata) = self.read_candidate_file(&candidate, Some(batch))?;
                 let digest = sha256_hex(&raw);
@@ -3946,6 +3836,16 @@ impl Store {
         manifest: &Manifest,
         identity: &Identity,
     ) -> Result<Manifest, StoreError> {
+        let (manifest, ciphertext) = self.prepare_manifest(manifest, identity)?;
+        publication::replace(&self.root.join(MANIFEST_FILE), &ciphertext, &self.root_cap)?;
+        Ok(manifest)
+    }
+
+    fn prepare_manifest(
+        &self,
+        manifest: &Manifest,
+        identity: &Identity,
+    ) -> Result<(Manifest, Vec<u8>), StoreError> {
         if manifest.entries.len() > MAX_VAULT_ENTRY_COUNT {
             return Err(StoreError::Config(
                 "manifest entry count exceeds limit".into(),
@@ -3968,9 +3868,30 @@ impl Store {
                 limit: MAX_FILE_BYTES,
             });
         }
-        publication::replace(&self.root.join(MANIFEST_FILE), &ciphertext, &self.root_cap)?;
-        Ok(manifest)
+        Ok((manifest, ciphertext))
     }
+}
+
+fn encode_prepared_entry(
+    path: &str,
+    entry: &Entry,
+    recipients: &[symvault_crypto::Recipient],
+) -> Result<Vec<u8>, StoreError> {
+    validate_entry_values(entry)?;
+    let plaintext =
+        Zeroizing::new(
+            serde_json::to_vec(entry).map_err(|error| StoreError::Entry {
+                path: path.to_owned(),
+                detail: error.to_string(),
+            })?,
+        );
+    entry_budget::validate(&plaintext, path)?;
+    let encrypted = encrypt(&plaintext, recipients)
+        .map_err(|error| StoreError::Decryption(error.to_string()))?;
+    if encrypted.len() as u64 > MAX_ENTRY_CIPHERTEXT_BYTES_V1 {
+        return Err(StoreError::ResourceLimit);
+    }
+    Ok(encrypted)
 }
 
 #[cfg(any(not(unix), test))]

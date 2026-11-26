@@ -905,7 +905,7 @@ pub(crate) enum PlanStop {
 
 fn search_discovery_refusal(name: &str) -> PlanStop {
     PlanStop::SearchDiscovery(ToolCallResult::error(format!(
-        "{name} refused: could not discover in-scope entries (search_discovery_failed)"
+        "{name} refused: could not discover in-scope entries; to repair the name catalog, run symvault verify --rebuild locally (search_discovery_failed)"
     )))
 }
 

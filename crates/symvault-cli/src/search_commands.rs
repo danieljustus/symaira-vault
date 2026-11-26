@@ -95,6 +95,12 @@ pub fn find(
         return Ok(path_and_name_matches(&reader, &paths, &needle));
     }
 
+    // Check opaque catalog coverage without decrypting entries or prompting.
+    // Ordinary unlock and journal recovery deliberately cannot repair it.
+    if store.config().pseudonymize_paths && store.scoped_search_paths(identity).is_err() {
+        return Err("value search refused: run symvault verify --rebuild locally to repair the name catalog (search_discovery_failed)".into());
+    }
+
     // Bind every entry before reading a value. The URL and query filters both
     // consume the same approved snapshot; no new entry may join the batch.
     let approval = VaultApproval::new(root, &store, identity);
@@ -551,6 +557,39 @@ mod tests {
             Vec::new()
         );
         std::fs::remove_dir_all(root.path()).expect("cleanup");
+    }
+
+    #[test]
+    fn opening_a_missing_catalog_then_searching_values_does_not_decrypt_entries() {
+        use symvault_store::test_hooks::take_entry_read_counts;
+
+        let (root, identity) = fixture_vault();
+        let config_path = root.path().join("config.yaml");
+        let mut config = symvault_core::config::Config::load(&config_path).unwrap();
+        config
+            .vault
+            .get_or_insert_with(Default::default)
+            .pseudonymize_paths = true;
+        config.save_to(&config_path).unwrap();
+        // Remove the fixture's plaintext entries before writing the opaque one.
+        std::fs::remove_dir_all(root.path().join("entries")).unwrap();
+        std::fs::create_dir(root.path().join("entries")).unwrap();
+        let store = Store::open(root.path(), &identity).unwrap();
+        store
+            .write_new_entry("opaque", &Entry::default(), &identity)
+            .unwrap();
+        std::fs::remove_file(root.path().join("manifest.age")).unwrap();
+
+        let _ = take_entry_read_counts();
+        crate::device::open_unlocked_vault(root.path(), &identity).unwrap();
+        let outcome = find(root.path(), &identity, "opaque", None, SearchScope::Values);
+        assert_eq!(
+            take_entry_read_counts().1,
+            0,
+            "incidental open and planning"
+        );
+        assert!(outcome.unwrap_err().contains("symvault verify --rebuild"));
+        assert!(!root.path().join("manifest.age").exists());
     }
 
     #[test]

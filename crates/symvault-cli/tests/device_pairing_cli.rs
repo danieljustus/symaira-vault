@@ -165,9 +165,18 @@ fn assert_catalog_maintenance_preserves_mcp_search(args: &[&str], remove_catalog
     assert!(!vault.path.join("entries/in/scope.age").exists());
     if remove_catalog {
         fs::remove_file(vault.path.join("manifest.age")).unwrap();
+        let search = vault.run(&["find", "--scope", "values", "catalog-probe"]);
+        assert!(!search.status.success(), "{search:?}");
+        assert!(String::from_utf8_lossy(&search.stderr).contains("symvault verify --rebuild"));
+        assert!(!vault.path.join("manifest.age").exists());
     }
     let output = vault.run(args);
     assert!(output.status.success(), "{args:?}: {output:?}");
+    if remove_catalog {
+        let search = vault.run(&["find", "--scope", "values", "catalog-probe"]);
+        assert!(search.status.success(), "{search:?}");
+        assert!(String::from_utf8_lossy(&search.stdout).contains("in/scope"));
+    }
     let manifest = store.load_manifest(&vault.identity).unwrap();
     assert_eq!(
         manifest
@@ -220,8 +229,78 @@ fn verify_rebuild_preserves_the_pseudonymized_mcp_search_catalog() {
 }
 
 #[test]
-fn unlocked_open_rebuilds_a_missing_pseudonymized_mcp_search_catalog() {
-    assert_catalog_maintenance_preserves_mcp_search(&["list"], true);
+fn missing_catalog_refuses_cli_search_until_explicit_rebuild() {
+    assert_catalog_maintenance_preserves_mcp_search(&["verify", "--rebuild"], true);
+}
+
+#[test]
+fn pseudonymize_migrates_a_plain_logical_name_that_looks_opaque() {
+    let vault = TestVault::new("migration-shape");
+    let logical = format!("ab/ab{}", "c".repeat(62));
+    let store = symvault_store::Store::open(&vault.path, &vault.identity).unwrap();
+    store
+        .write_new_entry(&logical, &symvault_store::Entry::default(), &vault.identity)
+        .unwrap();
+    let plain = store
+        .configured_entry_path(&logical, &vault.identity)
+        .unwrap();
+    let result = vault.run(&["migrate", "pseudonymize", "--yes"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(!plain.exists());
+    let store = symvault_store::Store::open(&vault.path, &vault.identity).unwrap();
+    assert_eq!(store.get(&logical, &vault.identity).unwrap().path, logical);
+    assert_eq!(
+        store.scoped_search_paths(&vault.identity).unwrap(),
+        [logical]
+    );
+}
+
+#[test]
+fn pseudonymize_rejects_mismatched_opaque_file_before_changing_vault() {
+    let vault = TestVault::new("migration-mismatch");
+    let store = symvault_store::Store::open(&vault.path, &vault.identity).unwrap();
+    let plain = ".first";
+    store
+        .write_new_entry(plain, &symvault_store::Entry::default(), &vault.identity)
+        .unwrap();
+    let plain = store.configured_entry_path(plain, &vault.identity).unwrap();
+    let wrong = symvault_crypto::pseudonymize_path(&vault.identity, "different-name");
+    let misplaced = vault
+        .path
+        .join("entries")
+        .join(&wrong[..2])
+        .join(format!("{wrong}.age"));
+    fs::create_dir_all(misplaced.parent().unwrap()).unwrap();
+    let recipient = parse_recipient(&recipient_string(&vault.identity)).unwrap();
+    fs::write(
+        &misplaced,
+        encrypt(br#"{"path":"embedded-name","data":{}}"#, &[recipient]).unwrap(),
+    )
+    .unwrap();
+    let tracked = [
+        vault.path.join("config.yaml"),
+        vault.path.join("manifest.age"),
+        plain,
+        misplaced,
+    ];
+    let before = tracked.each_ref().map(|path| fs::read(path).unwrap());
+    let result = vault.run(&["migrate", "pseudonymize", "--yes"]);
+    assert!(!result.status.success(), "{result:?}");
+    let unchanged =
+        std::array::from_fn(|i| fs::read(&tracked[i]).is_ok_and(|after| after == before[i]));
+    assert_eq!(
+        unchanged, [true; 4],
+        "config, catalog, plain and opaque source"
+    );
+    let moved = symvault_crypto::pseudonymize_path(&vault.identity, ".first");
+    assert!(
+        !vault
+            .path
+            .join("entries")
+            .join(&moved[..2])
+            .join(format!("{moved}.age"))
+            .exists()
+    );
 }
 
 #[test]

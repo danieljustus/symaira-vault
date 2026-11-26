@@ -2095,7 +2095,7 @@ fn assert_search_discovery_fails(case: &str) {
         assert_eq!(
             text_of(&response),
             format!(
-                "{tool} refused: could not discover in-scope entries (search_discovery_failed)"
+                "{tool} refused: could not discover in-scope entries; to repair the name catalog, run symvault verify --rebuild locally (search_discovery_failed)"
             )
         );
     }

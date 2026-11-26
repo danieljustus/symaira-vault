@@ -120,7 +120,7 @@ pub(crate) fn open_unlocked_vault(vault: &Path, identity: &Identity) -> Result<(
     store
         .migrate_legacy()
         .map_err(|error| format!("migrate legacy entries: {error}"))?;
-    // Go's `Open` rebuilds a missing, stale or incomplete manifest on every open.
+    // Preserve Go's hash-only reconciliation for plaintext-layout catalogs.
     store.reconcile_manifest_on_open(identity);
     Ok(())
 }
@@ -151,6 +151,22 @@ fn unlock_vault_with_mode(
     vault: &Path,
     runtime: &crate::RuntimeSession,
     interactive: bool,
+) -> Result<Identity, String> {
+    unlock_vault_with_post_open(vault, runtime, interactive, open_unlocked_vault)
+}
+
+/// Obtain the identity without touching entries, the catalog or a pending
+/// journal before pseudonymize migration has validated its inputs.
+pub(crate) fn unlock_vault_for_pseudonymize(vault: &Path) -> Result<Identity, String> {
+    let runtime = crate::runtime_session_manager();
+    unlock_vault_with_post_open(vault, &runtime, true, |_, _| Ok(()))
+}
+
+fn unlock_vault_with_post_open(
+    vault: &Path,
+    runtime: &crate::RuntimeSession,
+    interactive: bool,
+    open: fn(&Path, &Identity) -> Result<(), String>,
 ) -> Result<Identity, String> {
     let vault_string = vault
         .to_str()
@@ -188,7 +204,7 @@ fn unlock_vault_with_mode(
         && let Ok(text) = std::str::from_utf8(&cached)
         && let Ok(identity) = parse_identity(text.trim())
     {
-        open_unlocked_vault(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
+        open(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
         return Ok(identity);
     }
 
@@ -225,8 +241,7 @@ fn unlock_vault_with_mode(
                     go_missing_file_error(vault, "config.yaml")
                 ));
             }
-            open_unlocked_vault(vault, &identity)
-                .map_err(|error| format!("open vault: {error}"))?;
+            open(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
             save_unlocked_session(runtime, vault_string, &config, &cached, &identity)?;
             return Ok(identity);
         }
@@ -248,7 +263,7 @@ fn unlock_vault_with_mode(
             go_missing_file_error(vault, "config.yaml")
         ));
     }
-    open_unlocked_vault(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
+    open(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
     if !input::env_passphrase_selected(&config_bytes) {
         save_unlocked_session(
             runtime,

@@ -1253,6 +1253,142 @@ fn load_policy_engine(root: &Path) -> Result<Option<Engine>, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn http_cold_handler_recovers_pending_journal_without_entry_decryption() {
+        use std::io::Read;
+        use std::net::TcpStream;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use symvault_mcp::http::{
+            HttpServerOptions, HttpShutdown, LocalApprovalApi, OAuthConsentDecision,
+        };
+        use symvault_store::{Entry, Store, sha256_hex, test_hooks::take_entry_read_counts};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("entries")).unwrap();
+        fs::write(
+            root.join("config.yaml"),
+            "vault:\n  pseudonymize_paths: true\n",
+        )
+        .unwrap();
+        fs::write(root.join("identity.age"), b"fixture presence").unwrap();
+        symvault_store::data_safety::test_support_pre_marked(&root);
+        let identity = symvault_crypto::generate_identity();
+        let store = Store::open(&root, &identity).unwrap();
+        store
+            .write_new_entry("account", &Entry::default(), &identity)
+            .unwrap();
+        let target = store.configured_entry_path("account", &identity).unwrap();
+        let journal = root.join(".reencrypt.journal");
+        fs::write(
+            &journal,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [{"path": target, "digest": sha256_hex(&fs::read(&target).unwrap())}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let registry = root.join("mcp-tokens.json");
+        let token_record = |id: &str, allowed_tools: [&str; 1]| {
+            serde_json::json!({
+                "id": id, "hash": sha256_hex(id.as_bytes()), "prefix": "test",
+                "allowed_tools": allowed_tools, "agent_name": "default",
+                "created_at": "2026-01-01T00:00:00Z"
+            })
+        };
+        fs::write(
+            &registry,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 2, "tokens": {
+                    "denied": token_record("denied", ["list_entries"]),
+                    "allowed": token_record("allowed", ["*"])
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = HttpShutdown::default();
+        let server_shutdown = shutdown.clone();
+        let builds = AtomicUsize::new(0);
+        let decrypts = AtomicUsize::new(0);
+        let keyring = symvault_core::session::MemoryKeyring::new();
+        let identity_text = symvault_crypto::identity_string(&identity);
+        let profile = AgentProfile {
+            tier: Some("standard".into()),
+            can_read_values: true,
+            expose_value_tools: true,
+            allowed_paths: vec!["account".into()],
+            ..AgentProfile::default()
+        };
+        std::thread::scope(|scope| {
+            let factory = |agent: &str| {
+                let _ = take_entry_read_counts();
+                let handler = build_handler_for_contract_test(
+                    &root,
+                    agent,
+                    &profile,
+                    identity_from_secret(&identity_text).unwrap(),
+                    &keyring,
+                    "http",
+                    "passphrase",
+                    &(false, "memory".into(), false, String::new()),
+                );
+                decrypts.store(take_entry_read_counts().1, Ordering::SeqCst);
+                builds.fetch_add(1, Ordering::SeqCst);
+                handler
+            };
+            let server = scope.spawn(move || {
+                symvault_mcp::http::serve_with_oauth_and_approval_options_until(
+                    listener,
+                    registry,
+                    factory,
+                    "default",
+                    |_, _| OAuthConsentDecision::Denied,
+                    None,
+                    LocalApprovalApi::new(Arc::default(), b"test-only".to_vec()),
+                    HttpServerOptions::default(),
+                    Some(server_shutdown),
+                )
+            });
+            let request = |token: &str, body: &str| -> io::Result<String> {
+                let mut stream = TcpStream::connect(address)?;
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                write!(
+                    stream,
+                    "POST /mcp HTTP/1.1\r\nHost: {address}\r\nOrigin: http://127.0.0.1\r\nAuthorization: Bearer {token}\r\nX-Symaira-Agent: default\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+                let mut response = String::new();
+                stream.read_to_string(&mut response)?;
+                Ok(response)
+            };
+            let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"cold-recovery-test","version":"1"}}}"#;
+            let search = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"account"}}}"#;
+            let denied_init = request("denied", initialize);
+            let denied = request("denied", search);
+            let allowed_init = request("allowed", initialize);
+            let allowed = request("allowed", search);
+            shutdown.cancel().unwrap();
+            server.join().unwrap().unwrap();
+            for initialized in [denied_init, allowed_init] {
+                let initialized = initialized.unwrap();
+                assert!(initialized.contains("serverInfo"), "{initialized}");
+            }
+            let denied = denied.unwrap();
+            assert!(denied.contains("token_scope"), "{denied}");
+            assert_eq!(builds.load(Ordering::SeqCst), 1);
+            assert_eq!(decrypts.load(Ordering::SeqCst), 0, "cold handler recovery");
+            let allowed = allowed.unwrap();
+            assert!(allowed.contains("search_discovery_failed"), "{allowed}");
+            assert!(allowed.contains("symvault verify --rebuild"), "{allowed}");
+            assert!(!journal.exists());
+            assert!(!root.join("manifest.age").exists());
+        });
+    }
+
     /// Review S19-M5: the TTY answer maps a failed read to `Denied`, so a
     /// vanished terminal cannot leave a flow waiting for an answer that will
     /// never come; `y` still only opens the consent page.
