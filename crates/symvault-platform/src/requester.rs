@@ -2,7 +2,7 @@
 //!
 //! The sheet's second line states who asked. Only one answer earns the verified
 //! wording: the caller's parent process carries a **Developer ID** code signature
-//! of team `M4744F3TAA` with identifier `com.symaira.desktop` (see
+//! of team `M4744F3TAA` with identifier `com.symaira` (see
 //! [`DESKTOP_REQUIREMENT`]). Everything else — an agent's shell, a script, a
 //! self-built copy, an Apple Development build of the same team, a release with
 //! a different Team ID — is named but explicitly marked unauthenticated.
@@ -25,11 +25,12 @@ use std::path::Path;
 pub use symvault_core::gate::{Requester, VERIFIED_TEAM_ID};
 
 /// The Desktop bundle identifier the gate accepts as a verified caller (D5).
-pub const DESKTOP_IDENTIFIER: &str = "com.symaira.desktop";
+pub const DESKTOP_IDENTIFIER: &str = "com.symaira";
 
 /// The full `SecRequirement` string, kept in one place so the property test and
-/// the runtime check cannot drift apart.
-pub const DESKTOP_REQUIREMENT: &str = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"M4744F3TAA\" and identifier \"com.symaira.desktop\"";
+/// the runtime check cannot drift apart. The Developer ID marker OIDs and the
+/// team OU clause are unchanged; only the bundle identifier was renamed.
+pub const DESKTOP_REQUIREMENT: &str = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"M4744F3TAA\" and identifier \"com.symaira\"";
 
 /// What the platform could establish about the caller.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -284,7 +285,7 @@ mod tests {
         assert!(identity.is_verified());
         assert_eq!(
             identity.requester().line(),
-            format!("Caller: Symaira Desktop (verified, Team ID {VERIFIED_TEAM_ID})")
+            format!("Caller: Symaira (verified, Team ID {VERIFIED_TEAM_ID})")
         );
         let seen = verifier.backend.seen.lock().unwrap().clone();
         assert_eq!(seen, vec![(4242, DESKTOP_REQUIREMENT.to_owned())]);

@@ -327,6 +327,34 @@ fn the_desktop_requirement_names_the_product_team_and_identifier() {
     );
     assert!(DESKTOP_REQUIREMENT.contains("certificate leaf[subject.OU] = \"M4744F3TAA\""));
     assert!(DESKTOP_REQUIREMENT.contains(&format!("identifier \"{DESKTOP_IDENTIFIER}\"")));
+    assert!(!DESKTOP_REQUIREMENT.contains("com.symaira.desktop"));
+}
+
+/// A build of the old desktop bundle must fail the new requirement: the bundle
+/// identifier is part of the code identity, so the renamed product cannot
+/// inherit verification from a previous `com.symaira.desktop` build.
+struct OldDesktopIdentifierBackend;
+
+impl CodeIdentityBackend for OldDesktopIdentifierBackend {
+    fn executable_path(&self, _: i32) -> Option<String> {
+        Some("/Applications/Symaira Desktop.app/Contents/MacOS/Symaira Desktop".to_owned())
+    }
+
+    fn satisfies_requirement(&self, _: i32, requirement: &str) -> bool {
+        requirement.contains("identifier \"com.symaira.desktop\"")
+    }
+}
+
+#[test]
+fn a_desktop_build_with_the_old_identifier_is_not_authenticated() {
+    let verifier = SystemRequesterVerifier::new(OldDesktopIdentifierBackend);
+    let identity = verifier.identify(1234);
+    assert!(!identity.is_verified());
+    let line = identity.requester().line();
+    assert!(
+        line.contains("not authenticated"),
+        "old identifier must not earn verified wording: {line}"
+    );
 }
 
 #[test]
@@ -340,7 +368,7 @@ fn a_signed_desktop_parent_gets_the_verified_line() {
     assert!(identity.is_verified());
     assert_eq!(
         identity.requester().line(),
-        "Caller: Symaira Desktop (verified, Team ID M4744F3TAA)"
+        "Caller: Symaira (verified, Team ID M4744F3TAA)"
     );
     assert_eq!(
         verifier.backend().requirements.lock().unwrap().as_slice(),

@@ -170,8 +170,9 @@ even with a TTY. An unavailable method refuses the requested release with
 not a fresh check of the vault passphrase; do not rely on it for that guarantee.
 
 The prompt names Symaira Vault, the entry path, the field, the operation and the
-caller. Verified Symaira Desktop callers are named as verified only when code
-signature checks pass; otherwise the sheet says `unverified process` or `agent
+caller. Verified Symaira callers are named "Symaira (verified)" only when code
+signature checks pass (Developer ID, team M4744F3TAA, bundle identifier
+`com.symaira`); otherwise the sheet says `unverified process` or `agent
 profile … via MCP (profile name, not authenticated)`. Paths and field names are
 sanitised against control and bidirectional characters and long paths are
 truncated with a digest marker.

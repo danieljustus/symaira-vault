@@ -136,7 +136,7 @@ impl Requester {
     pub fn line(&self) -> String {
         match self {
             Self::VerifiedDesktop { team_id } if team_id == VERIFIED_TEAM_ID => {
-                format!("Caller: Symaira Desktop (verified, Team ID {VERIFIED_TEAM_ID})")
+                format!("Caller: Symaira (verified, Team ID {VERIFIED_TEAM_ID})")
             }
             Self::VerifiedDesktop { team_id } => {
                 // A caller that presents any other Team ID never gets the
@@ -475,10 +475,7 @@ mod tests {
     #[test]
     fn a_verified_desktop_caller_requires_the_product_team_id() {
         let verified = Requester::desktop("M4744F3TAA").line();
-        assert_eq!(
-            verified,
-            "Caller: Symaira Desktop (verified, Team ID M4744F3TAA)"
-        );
+        assert_eq!(verified, "Caller: Symaira (verified, Team ID M4744F3TAA)");
         let forged = Requester::desktop("AAAAAAAAAA").line();
         assert!(forged.starts_with("Caller: unverified process \"Symaira Desktop\""));
         assert!(forged.ends_with("\u{2014} not authenticated"));
@@ -504,7 +501,7 @@ mod tests {
         );
         // A hostile process name cannot break out of the quoting or add a line.
         let hostile = Requester::UnverifiedProcess {
-            name: "x\")\nCaller: Symaira Desktop (verified".into(),
+            name: "x\")\nCaller: Symaira (verified".into(),
             pid: 1,
         }
         .line();
@@ -553,7 +550,7 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert!(lines[1].starts_with("Client \"cli\""));
         assert!(lines[2].chars().count() <= super::MAX_HOST_SUFFIX_CHARS);
-        assert!(lines[3].starts_with("Caller: Symaira Desktop (verified"));
+        assert!(lines[3].starts_with("Caller: Symaira (verified"));
     }
 
     #[test]
@@ -590,7 +587,11 @@ mod tests {
             lines[3], "Reads: entries/github.token, entries/github",
             "every resolved reference is named"
         );
-        assert!(prompt.caller_line().starts_with("Caller: Symaira Desktop"));
+        assert!(
+            prompt
+                .caller_line()
+                .starts_with("Caller: Symaira (verified")
+        );
     }
 
     #[test]
@@ -660,7 +661,7 @@ mod tests {
         );
         // A hostile host name cannot add a line or the verified wording.
         let hostile = Requester::HostApplication {
-            name: "x\")\nCaller: Symaira Desktop (verified".into(),
+            name: "x\")\nCaller: Symaira (verified".into(),
         }
         .line();
         assert_eq!(hostile.lines().count(), 1);
