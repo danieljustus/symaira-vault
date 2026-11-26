@@ -13,6 +13,7 @@ compile_error!(
 );
 
 pub mod approval;
+pub mod bundle_path;
 pub mod concealed_clipboard;
 pub mod desktop_commands;
 pub mod get_clipboard;
@@ -23,6 +24,10 @@ pub mod requester;
 #[cfg(feature = "approver-test-double")]
 pub mod test_doubles;
 mod text_clipboard;
+pub use bundle_path::{
+    BundlePathError, WRAPPER_BUNDLE_NAME, WRAPPER_IDENTIFIER, current_wrapper_bundle,
+    executable_path, wrapper_bundle_for_executable,
+};
 pub use concealed_clipboard::{
     ConcealedPasteboard, PasteboardBackend, PasteboardClear, PasteboardWrite,
     native_concealed_pasteboard,
