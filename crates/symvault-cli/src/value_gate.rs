@@ -1167,6 +1167,63 @@ impl FileSubjectApproval {
     pub fn with_gate(gate: ValueGate) -> Self {
         Self { gate }
     }
+
+    /// A `config_reveal` whose manifest binds one referenced vault entry as
+    /// well as the config bytes (int7 I-2). The gate re-hashes both before the
+    /// prompt and the store releases only the bound ciphertext afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`GateError`] for a refusal, exactly as [`Self::authorize`].
+    pub fn authorize_reference(
+        &self,
+        request: &ApprovalRequest,
+        store: &Store,
+        identity: &Identity,
+        entry_path: &str,
+    ) -> Result<ApprovedCall, GateError> {
+        let mut manifest = Manifest::new(request.operation);
+        for subject in &request.subjects {
+            manifest.bind_subject(&subject.label, subject.kind, &subject.bytes);
+        }
+        for (label, bytes) in &request.statements {
+            manifest.bind_statement(label.as_str(), bytes);
+        }
+        match store.ciphertext(entry_path, identity) {
+            Ok(Some(bytes)) => {
+                manifest.expect_bytes(entry_path, &bytes);
+            }
+            _ => {
+                manifest.expect_absent(entry_path);
+            }
+        }
+        let mut source = VaultSource {
+            store: Some(store),
+            identity: Some(identity),
+            scope: ApprovalScope::Single(entry_path.to_owned()),
+            subjects: request
+                .subjects
+                .iter()
+                .map(|subject| (subject.label.clone(), subject.path.clone()))
+                .collect(),
+        };
+        let requester = symvault_platform::requester::parent_requester().requester();
+        let mut gate_request =
+            GateRequest::new(request.operation, &manifest, &requester, &mut source);
+        if let Some(path) = request.path.as_deref() {
+            gate_request = gate_request.path(path);
+        }
+        if let Some(field) = request.field.as_deref() {
+            gate_request = gate_request.field(field);
+        }
+        if let Some(reason) = request.reason.as_deref() {
+            gate_request = gate_request.reason(reason);
+        }
+        for note in &request.notes {
+            gate_request = gate_request.note(note);
+        }
+        self.gate.require(gate_request)
+    }
 }
 
 impl ValueApproval for FileSubjectApproval {

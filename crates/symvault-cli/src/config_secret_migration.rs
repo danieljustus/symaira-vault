@@ -1662,6 +1662,7 @@ pub(crate) fn resolve_reference(
     vault: &Path,
     reference: &str,
     prepared: Option<Result<VaultSession, ResolveError>>,
+    approval: Option<&symvault_core::gate::ApprovedCall>,
 ) -> Result<Zeroizing<String>, ResolveError> {
     let parsed = config_secrets::ConfigSecretRef::parse(reference)
         .map_err(|error| ResolveError::Unresolved(format!("{REFERENCE_UNRESOLVED}: {error}")))?;
@@ -1682,9 +1683,14 @@ pub(crate) fn resolve_reference(
             VaultSession { store, identity }
         }
     };
-    let entry = store
-        .get(&parsed.path, &identity)
-        .map_err(|error| unresolved(format!("{}: {error}", parsed.path)))?;
+    let entry = match approval {
+        // The manifest bound this exact entry at grant time. `release`
+        // re-hashes it before decrypting, so a replacement is `entry_changed`
+        // with no plaintext (int7 I-2; the MCP twin at store_adapter.rs:4189).
+        Some(call) => store.release(call, &parsed.path, &identity),
+        None => store.get(&parsed.path, &identity),
+    }
+    .map_err(|error| unresolved(format!("{}: {error}", parsed.path)))?;
     let value = entry
         .data
         .get(&parsed.field)
@@ -1949,6 +1955,101 @@ pub(crate) fn reveal_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value_gate::FileSubjectApproval;
+    use serde_json::json;
+    use symvault_store::{Entry, EntryData};
+
+    const REF: &str = "symvault://_config/perplexity/api_key#credential";
+    const ENTRY: &str = "_config/perplexity/api_key";
+
+    fn reveal_fixture() -> (tempfile::TempDir, symvault_crypto::Identity, Store) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bytes = b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n";
+        fs::write(root.path().join(CONFIG_FILE), bytes).expect("config");
+        fs::write(root.path().join("identity.age"), b"test layout marker").expect("identity");
+        fs::create_dir(root.path().join("entries")).expect("entries");
+        let identity = symvault_crypto::generate_identity();
+        let store = Store::open(
+            symvault_store::data_safety::test_support_pre_marked(root.path()),
+            &identity,
+        )
+        .expect("store");
+        store
+            .write_entry(
+                ENTRY,
+                &Entry {
+                    data: EntryData::from([("credential".to_owned(), json!("i2-approved-canary"))]),
+                    ..Entry::default()
+                },
+                &identity,
+            )
+            .expect("write entry");
+        (root, identity, store)
+    }
+
+    fn reveal_call(
+        root: &std::path::Path,
+        store: &Store,
+        identity: &symvault_crypto::Identity,
+    ) -> symvault_core::gate::ApprovedCall {
+        let request = reveal_request(
+            "config.yaml",
+            &root.join(CONFIG_FILE),
+            b"vault: {}\n".to_vec(),
+        );
+        FileSubjectApproval::for_store(root, store, identity)
+            .authorize_reference(&request, store, identity, ENTRY)
+            .expect("bound approval")
+    }
+
+    #[test]
+    fn an_approved_config_reference_releases_the_bound_entry() {
+        let (root, identity, store) = reveal_fixture();
+        let call = reveal_call(root.path(), &store, &identity);
+        let prepared = Some(Ok(VaultSession { store, identity }));
+        let value = match resolve_reference(root.path(), REF, prepared, Some(&call)) {
+            Ok(value) => value,
+            Err(ResolveError::Locked(message) | ResolveError::Unresolved(message)) => {
+                panic!("unchanged approved reference did not resolve: {message}")
+            }
+        };
+        assert_eq!(value.as_str(), "i2-approved-canary");
+    }
+
+    #[test]
+    fn a_replaced_config_reference_entry_is_not_released() {
+        let (root, identity, store) = reveal_fixture();
+        let call = reveal_call(root.path(), &store, &identity);
+        store
+            .write_entry(
+                ENTRY,
+                &Entry {
+                    data: EntryData::from([(
+                        "credential".to_owned(),
+                        json!("i2-replacement-canary"),
+                    )]),
+                    ..Entry::default()
+                },
+                &identity,
+            )
+            .expect("replace entry after approval");
+        let prepared = Some(Ok(VaultSession { store, identity }));
+        let error = match resolve_reference(root.path(), REF, prepared, Some(&call)) {
+            Ok(_) => panic!("a swapped entry must not be released"),
+            Err(error) => error,
+        };
+        let ResolveError::Unresolved(message) = error else {
+            panic!("expected an unresolved (no output) refusal");
+        };
+        assert!(
+            message.contains("entry_changed"),
+            "the refusal must name entry_changed: {message}"
+        );
+        assert!(
+            !message.contains("i2-replacement-canary") && !message.contains("i2-approved-canary"),
+            "a canary leaked into the refusal: {message}"
+        );
+    }
 
     #[test]
     fn inspection_describes_without_values() {

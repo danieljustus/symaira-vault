@@ -245,30 +245,55 @@ pub fn get(
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        // On Linux a reference isn't a file-only release. Pin its actual
-        // store and identity before asking, and never retry identity selection
-        // after approval (even if the vault became unlocked in the meantime).
-        let prepared =
-            (reference && cfg!(target_os = "linux")).then(|| prepare_reference_session(vault));
-        let approval = match &prepared {
-            Some(Ok(session)) => {
+        // A reference resolves another object than the config file: bind the
+        // referenced entry's ciphertext in the same manifest before asking, so
+        // the later read is a `Store::release` and a swap is `entry_changed`
+        // (int7 I-2). Non-reference reveals stay file-only.
+        let prepared = reference.then(|| prepare_reference_session(vault));
+        let reference_path = reference.then(|| {
+            symvault_core::config_secrets::ConfigSecretRef::parse(&value).map(|parsed| parsed.path)
+        });
+        let bound = match (&prepared, &reference_path) {
+            (Some(Ok(session)), Some(Ok(path)))
+                if session
+                    .store
+                    .ciphertext(path, &session.identity)
+                    .ok()
+                    .flatten()
+                    .is_some() =>
+            {
+                Some((session, path))
+            }
+            _ => None,
+        };
+        let approval = match bound {
+            Some((session, _)) => {
                 FileSubjectApproval::for_store(vault, &session.store, &session.identity)
             }
-            _ => FileSubjectApproval::new(vault),
+            None => FileSubjectApproval::new(vault),
         };
         let label = path.to_string_lossy();
         let request = reveal_request(&label, path, bytes);
-        let call = approval
-            .authorize(&request)
-            .map_err(|error| ConfigFailure::Gate(gate_failure(vault, error)))?;
+        let call = match bound {
+            Some((session, entry_path)) => approval.authorize_reference(
+                &request,
+                &session.store,
+                &session.identity,
+                entry_path,
+            ),
+            None => approval.authorize(&request),
+        }
+        .map_err(|error| ConfigFailure::Gate(gate_failure(vault, error)))?;
         // Fail closed before the scalar reaches stdout (design §6.5).
         record_release(vault, &approval, &call).map_err(ConfigFailure::Gate)?;
+        drop(approval);
         if reference {
-            let resolved =
-                resolve_reference(vault, &value, prepared).map_err(|error| match error {
+            let resolved = resolve_reference(vault, &value, prepared, Some(&call)).map_err(
+                |error| match error {
                     ResolveError::Locked(message) => ConfigFailure::Locked(message),
                     ResolveError::Unresolved(message) => ConfigFailure::Reference(message),
-                })?;
+                },
+            )?;
             return write_scalar(&resolved, key, output);
         }
     }
