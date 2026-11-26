@@ -1252,7 +1252,13 @@ struct HarnessDivergence {
     stderr: &'static str,
 }
 
+const SAFE_PAIRING_READ_STDERR: &str = "Error: read pairing file: no such file or directory\nError: read pairing file: no such file or directory\n";
 const HARNESS_DIVERGENCES: &[HarnessDivergence] = &[
+    HarnessDivergence {
+        case: "join_pairing_file_missing_file",
+        reason: "ADR 0056: the invitation filename can itself be the credential",
+        stderr: SAFE_PAIRING_READ_STDERR,
+    },
     HarnessDivergence {
         case: "join_pairing_file_equals_token",
         reason: PAIRING_DIVERGENCE_REASON,
@@ -1383,19 +1389,27 @@ fn pairing_file_shapes_reach_the_invitation_file() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The table is scoped to invitation mismatch shapes: every entry must still be
-/// a frozen Go case that prints both credential values, and it must not grow to
-/// cover the missing-file shape (that diagnostic is Go-identical again).
+/// The table covers only invitation mismatch and unreadable-path shapes.
 #[test]
-fn harness_divergences_are_exactly_the_invitation_mismatch_shapes() {
+fn harness_divergences_are_exactly_the_invitation_diagnostics() {
     let fixture = fixture();
-    assert_eq!(HARNESS_DIVERGENCES.len(), 6);
+    assert_eq!(HARNESS_DIVERGENCES.len(), 7);
     for divergence in HARNESS_DIVERGENCES {
         let case = fixture
             .argv_shapes
             .iter()
             .find(|case| case.name == divergence.case)
             .unwrap_or_else(|| panic!("divergence {} is not a recorded shape", divergence.case));
+        assert_ne!(case.observation.stderr, divergence.stderr);
+        if divergence.case == "join_pairing_file_missing_file" {
+            assert!(
+                case.observation
+                    .stderr
+                    .contains("open missing.json: no such file or directory")
+            );
+            assert_eq!(divergence.stderr, SAFE_PAIRING_READ_STDERR);
+            continue;
+        }
         assert!(
             case.observation.stderr.contains("\"ZZZZ\"")
                 && case.observation.stderr.contains("\"ABCD1234\""),
@@ -1403,15 +1417,8 @@ fn harness_divergences_are_exactly_the_invitation_mismatch_shapes() {
             divergence.case,
             case.observation.stderr
         );
-        assert_ne!(case.observation.stderr, divergence.stderr);
         assert!(!divergence.stderr.contains("ZZZZ") && !divergence.stderr.contains("ABCD1234"));
     }
-    let missing = fixture
-        .argv_shapes
-        .iter()
-        .find(|case| case.name == "join_pairing_file_missing_file")
-        .expect("the missing-file shape stays in the corpus");
-    assert!(harness_divergence(&missing.name).is_none());
 }
 
 #[test]

@@ -26,7 +26,11 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 fn join(root: &Path, args: &[&str], input: Option<fs::File>) -> Output {
+    let home = root.parent().unwrap();
     Command::new(env!("CARGO_BIN_EXE_symvault"))
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home)
         .env("CI", "1")
         .env("SYMVAULT_TEST_KEYRING", "memory")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -116,6 +120,90 @@ fn invitation(root: &Path) -> std::path::PathBuf {
     )
     .unwrap();
     invitation
+}
+
+#[test]
+fn unreadable_token_named_invitation_does_not_disclose_either_token() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("vault");
+    let head = required_git_vault(&root);
+    let invitation = fixture.path().join(format!("{TOKEN}.json"));
+    let before = files(&root);
+    for reason in ["no such file or directory", "is a directory"] {
+        let result = join(
+            &root,
+            &["--pairing-file", invitation.to_str().unwrap(), OTHER],
+            None,
+        );
+        assert!(!result.status.success());
+        assert_no_token(&result.stdout);
+        assert_no_token(&result.stderr);
+        assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
+        assert_eq!(files(&root), before);
+        if !invitation.exists() {
+            fs::create_dir(&invitation).unwrap();
+        }
+    }
+}
+
+#[test]
+fn git_join_refuses_before_cloning_even_with_a_legacy_tracked_invitation() {
+    let fixture = tempfile::tempdir().unwrap();
+    let remote = fixture.path().join("remote");
+    required_git_vault(&remote);
+    let pairing = remote.join(".symvault/pairing");
+    fs::create_dir_all(&pairing).unwrap();
+    invitation(&pairing);
+    git(&remote, &["add", "--", ".symvault/pairing"]);
+    git(
+        &remote,
+        &[
+            "-c",
+            "user.name=Join Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Legacy invitation fixture",
+        ],
+    );
+    let vault = fixture.path().join("vault");
+    let stdin = fixture.path().join("stdin");
+    fs::write(&stdin, b"joining-device-fixture-passphrase\n").unwrap();
+    let head = git(&remote, &["rev-parse", "HEAD"]);
+    let before = files(&remote);
+    let result = join(
+        &vault,
+        &[remote.to_str().unwrap(), TOKEN],
+        Some(fs::File::open(&stdin).unwrap()),
+    );
+    assert_no_token(&result.stdout);
+    assert_no_token(&result.stderr);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("Git pairing cannot deliver a join response; use --pairing-file"));
+    assert!(!stderr.contains("Join Successful"));
+    assert!(!vault.exists());
+    assert_eq!(git(&remote, &["rev-parse", "HEAD"]), head);
+    assert_eq!(files(&remote), before);
+}
+
+#[test]
+fn git_join_does_not_echo_an_initialized_token_named_vault() {
+    let fixture = tempfile::tempdir().unwrap();
+    let vault = fixture.path().join(TOKEN);
+    let head = required_git_vault(&vault);
+    fs::write(vault.join("identity.age"), b"fixture marker").unwrap();
+    let before = files(&vault);
+    let result = join(&vault, &["unused-local-remote", TOKEN], None);
+    assert!(!result.status.success());
+    assert_no_token(&result.stdout);
+    assert_no_token(&result.stderr);
+    assert_eq!(git(&vault, &["rev-parse", "HEAD"]), head);
+    assert_eq!(files(&vault), before);
 }
 
 #[test]

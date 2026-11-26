@@ -1093,8 +1093,6 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
 
     crate::value_gate::record_manifest_release(vault, &approval, &call)?;
 
-    auto_commit_and_push(vault, &format!("Pairing token {token}"));
-
     if !quiet {
         let fp = fingerprint(&public_key);
         let pairing_rel = Path::new(".symvault")
@@ -1104,10 +1102,8 @@ pub(super) fn pair(vault: &Path, quiet: bool) -> Result<(), String> {
         println!("Token: {token}\n");
         println!("This device's public key: {public_key}");
         println!("Key fingerprint:          {fp} (SHA-256)");
-        print!("\nOn the joining device, run:\n");
-        println!("  symvault device join <remote-url> {token}\n");
         println!(
-            "Without a git remote, share {} by any channel and run:",
+            "\nShare {} with the joining device and run:",
             pairing_rel.display()
         );
         println!("  symvault device join --pairing-file <path-to-token.json> {token}\n");
@@ -1140,25 +1136,7 @@ pub(super) fn join(
     pairing_file: Option<PathBuf>,
     quiet: bool,
 ) -> Result<(), String> {
-    let (token, pairing_pf, is_file_transport) = if let Some(ref pf_path) = pairing_file {
-        if args.len() != 1 {
-            return Err("with --pairing-file, pass only the pairing token: 'device join --pairing-file <path> <token>'".to_owned());
-        }
-        let token = args[0].trim().to_owned();
-        validate_pairing_token(&token).map_err(|e| format!("invalid pairing token: {e}"))?;
-        // The path is supplied by the caller and is not a credential: Go's
-        // `os.ReadFile` diagnostic is restored for mapped I/O errors. Only the
-        // path and the errno wording are formatted here, never file contents or
-        // the pairing token; unmapped failures keep a generic line.
-        let pf_data = std::fs::read(pf_path).map_err(|error| {
-            crate::config::go_path_error(pf_path, &error, true)
-                .map(|path_error| format!("read pairing file: {path_error}"))
-                .unwrap_or_else(|| "read pairing file: could not read pairing file".to_owned())
-        })?;
-        let pf = parse_pairing_file(&pf_data).map_err(|_| "invalid pairing file".to_owned())?;
-        check_pairing_invitation(&pf, &token)?;
-        (token, pf, true)
-    } else {
+    let Some(pf_path) = pairing_file else {
         if args.len() != 2 {
             return Err(format!(
                 "accepts between 1 and 2 arg(s), received {} — either '<remote-url> <token>' or '--pairing-file <path> <token>'",
@@ -1166,77 +1144,41 @@ pub(super) fn join(
             ));
         }
         let remote_url = args[0].trim();
-        let token = args[1].trim().to_owned();
-        validate_pairing_token(&token).map_err(|e| format!("invalid pairing token: {e}"))?;
-
-        if is_initialized(vault) {
-            return Err(format!(
-                "vault already initialized at {}. Use a different --vault or remove the existing vault first",
-                vault.display()
-            ));
+        let token = args[1].trim();
+        validate_pairing_token(token).map_err(|e| format!("invalid pairing token: {e}"))?;
+        if vault.to_string_lossy().contains(token) {
+            return Err("the pairing token must not be part of the vault path".into());
         }
-
-        use symvault_sync::remote_url::{mask_password, userinfo_refusal};
-        if let Some(error) = userinfo_refusal(remote_url) {
-            return Err(error.replace(&token, "[redacted]"));
+        check_join_target(vault)?;
+        if let Some(error) = symvault_sync::remote_url::userinfo_refusal(remote_url) {
+            return Err(error.replace(token, "[redacted]"));
         }
-        if remote_url.contains(&token) || vault.to_string_lossy().contains(&token) {
-            return Err(
-                "the pairing token must not be part of the remote URL or vault path".into(),
-            );
+        if remote_url.contains(token) {
+            return Err("the pairing token must not be part of the remote URL".into());
         }
-        eprintln!("Cloning vault from {} ...", mask_password(remote_url));
-        safeio::create_dir_all(vault).map_err(|e| format!("create vault dir: {e}"))?;
-        // Git may include caller-supplied remote data in its diagnostics.
-        // Do not inherit its output or echo captured transport errors.
-        let status = std::process::Command::new("git")
-            .env_remove("SYMVAULT_PASSPHRASE")
-            .arg("clone")
-            .arg("--")
-            .arg(remote_url)
-            .arg(vault)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    // Same text as symvault_sync's GitError::GitNotFound (ADR 0033).
-                    "clone vault: git is required but was not found in PATH; install git and retry"
-                        .to_owned()
-                } else {
-                    format!("clone vault: {e}")
-                }
-            })?;
-        if !status.success() {
-            return Err(format!("clone vault: git clone failed with {status}"));
-        }
-
-        let pairing_path = vault
-            .join(".symvault")
-            .join("pairing")
-            .join(format!("{token}.json"));
-        let pf_data = safeio::read(&pairing_path)
-            .ok()
-            .flatten()
-            .ok_or_else(|| "invalid or expired pairing token: could not read pairing file. Ensure the token is correct and the pairing device has pushed the token file".to_owned())?;
-        let pf = parse_pairing_file(&pf_data).map_err(|_| "invalid pairing file".to_owned())?;
-        check_pairing_invitation(&pf, &token)?;
-        (token, pf, false)
+        // The Git allow-list excludes all pairing runtime state, including
+        // legacy invitations. Do not clone or claim delivery through Git.
+        return Err("Git pairing cannot deliver a join response; use --pairing-file".into());
     };
-
-    if vault.to_string_lossy().contains(&token) {
+    if args.len() != 1 {
+        return Err("with --pairing-file, pass only the pairing token: 'device join --pairing-file <path> <token>'".to_owned());
+    }
+    let token = args[0].trim();
+    validate_pairing_token(token).map_err(|e| format!("invalid pairing token: {e}"))?;
+    // Invitations use token-derived filenames, potentially containing a
+    // different token from argv. Report only the I/O condition.
+    let pf_data = std::fs::read(pf_path).map_err(|error| {
+        let reason = crate::config::go_errno_text(&error).unwrap_or("could not read pairing file");
+        format!("read pairing file: {reason}")
+    })?;
+    let pairing_pf = parse_pairing_file(&pf_data).map_err(|_| "invalid pairing file".to_owned())?;
+    check_pairing_invitation(&pairing_pf, token)?;
+    if vault.to_string_lossy().contains(token) {
         return Err("the pairing token must not be part of the vault path".into());
     }
-    if is_file_transport && is_initialized(vault) {
-        return Err(format!(
-            "vault already initialized at {}. Use a different --vault or remove the existing vault first",
-            vault.display()
-        ));
-    }
+    check_join_target(vault)?;
 
-    if is_file_transport {
-        eprintln!("Pairing without git transport using the supplied pairing file");
-    }
+    eprintln!("Pairing without git transport using the supplied pairing file");
     eprintln!(
         "Pairing with device (public key: {})",
         truncate_pubkey(&pairing_pf.public_key)
@@ -1278,9 +1220,9 @@ pub(super) fn join(
 
     let device_name = name.map_or_else(
         || format!("device-{}", fingerprint(&my_pubkey)),
-        |name| name.replace(&token, "[redacted]"),
+        |name| name.replace(token, "[redacted]"),
     );
-    let digest = pairing_token_digest(&token);
+    let digest = pairing_token_digest(token);
     let joined_data = JoinResponse {
         token: digest.clone(),
         name: device_name.clone(),
@@ -1288,12 +1230,7 @@ pub(super) fn join(
         created_at: GoTime::now(),
     };
 
-    let [joined_filename, file_response_filename] = response_filenames(&digest);
-    let response_filename = if is_file_transport {
-        file_response_filename
-    } else {
-        joined_filename
-    };
+    let [_, response_filename] = response_filenames(&digest);
 
     let response_encoded =
         marshal_join_response(&joined_data).map_err(|e| format!("save joined file: {e}"))?;
@@ -1304,18 +1241,10 @@ pub(super) fn join(
     safeio::write_atomic(&response_path, &response_encoded)
         .map_err(|e| format!("save joined file: {e}"))?;
 
-    if is_file_transport {
-        println!(
-            "\nResponse artifact written to: {}\n",
-            response_path.display()
-        );
-    }
-
-    let cleanup_pairing = vault
-        .join(".symvault")
-        .join("pairing")
-        .join(format!("{token}.json"));
-    let _ = std::fs::remove_file(cleanup_pairing);
+    println!(
+        "\nResponse artifact written to: {}\n",
+        response_path.display()
+    );
 
     if let Ok(repo) = GitRepository::open(vault) {
         let _ = repo.commit(CommitOptions {
@@ -1336,14 +1265,16 @@ pub(super) fn join(
         println!("  symvault device accept <pairing-token>\n");
     }
 
-    if !is_file_transport && let Ok(repo) = GitRepository::open(vault) {
-        let res = repo.push("origin");
-        if !res.success && !res.skipped {
-            eprintln!("Warning: Could not push joined vault");
-            eprintln!("Push manually with: symvault git push");
-        }
-    }
+    Ok(())
+}
 
+fn check_join_target(vault: &Path) -> Result<(), String> {
+    if is_initialized(vault) {
+        return Err(format!(
+            "vault already initialized at {}. Use a different --vault or remove the existing vault first",
+            vault.display()
+        ));
+    }
     Ok(())
 }
 
