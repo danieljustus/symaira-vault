@@ -89,8 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on dedicated refs, separate from the vault branch. The invitation binds the
   vault branch used for checkout and delivery. Join verifies its response on
   origin; accept verifies the re-encrypted entries before claiming delivery.
-  Vault credentials are not inherited by Git subprocesses. Manual file pairing
-  remains available.
+  Vault credentials are not inherited by Git subprocesses. Reissue older Git
+  invitations on the updated issuer; manual file pairing is unaffected.
 - `symvault access status` now reports the approval method the vault's value
   gate can use. It reports `none` when approval is off and no longer advertises
   `device_password` when the configured fallback forbids it.

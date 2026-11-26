@@ -427,6 +427,11 @@ fn git_pairing_uses_the_non_default_vault_branch() {
 }
 
 #[test]
+fn authenticated_branchless_git_invitation_is_refused_by_join_and_accept() {
+    git_pairing_roundtrip(Some("branchless-invitation"));
+}
+
+#[test]
 fn git_pairing_refuses_missing_or_mismatched_vault_branch() {
     git_pairing_roundtrip(Some("missing-branch"));
     git_pairing_roundtrip(Some("branch-mismatch"));
@@ -557,6 +562,65 @@ fn git_pairing_roundtrip(hook: Option<&str>) {
         )
         .is_empty()
     );
+
+    if hook == Some("branchless-invitation") {
+        use symvault_sync::git::pairing::{ArtifactKind, PairingRemote};
+
+        let path = primary
+            .path
+            .join(format!(".symvault/pairing/{digest}-invite.json"));
+        let mut invitation: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            invitation
+                .as_object_mut()
+                .unwrap()
+                .remove("vault_branch")
+                .unwrap(),
+            "refs/heads/main"
+        );
+        let invitation = serde_json::to_vec(&invitation).unwrap();
+        fs::write(path, &invitation).unwrap();
+        git(&remote, &["update-ref", "-d", &invitation_ref]);
+        let transport = PairingRemote::configured(&primary.path, token)
+            .unwrap()
+            .unwrap();
+        transport
+            .publish(ArtifactKind::Invitation, &invitation)
+            .unwrap();
+        assert!(
+            transport
+                .receive(ArtifactKind::Invitation)
+                .unwrap()
+                .unwrap()
+                .bytes
+                == invitation
+        );
+
+        let joined = join_git(&primary, &join_dir, url, token);
+        let accepted = primary.run(&["device", "accept", token]);
+        for result in [joined, accepted] {
+            let diagnostic = String::from_utf8_lossy(&result.stderr);
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+            assert!(diagnostic.contains(
+                "Git pairing invitation is missing the vault branch; reissue the invitation"
+            ));
+            assert!(!diagnostic.contains(token));
+            assert!(
+                !diagnostic.contains("Join Successful") && !diagnostic.contains("Pairing Complete")
+            );
+        }
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), base);
+        assert!(
+            git(
+                &remote,
+                &["for-each-ref", "--format=%(refname)", &response_ref]
+            )
+            .is_empty()
+        );
+        return;
+    }
 
     #[cfg(unix)]
     if let Some(hook @ ("pre-receive" | "post-receive")) = hook {
