@@ -1830,10 +1830,10 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
 
 /// Compare only the targets G2 would still attempt. The check never runs
 /// recovery, config rewrite, lock creation or journal bookkeeping.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "compare G2 collision targets without running migration or output"
-)]
+/// Reports G2 targets that already exist. The doctor deliberately does not
+/// decrypt `_config/*` entries: comparing a guessed plaintext to a stored value
+/// would be an equality oracle for anyone who can write `config.yaml`. An
+/// existing target is reported regardless of its value (int7 M-1).
 fn inspect_g2(
     vault: &Path,
     config: &[u8],
@@ -1842,7 +1842,6 @@ fn inspect_g2(
     let identity =
         inspection_identity(vault, config).ok_or("vault locked (no promptless identity)")?;
     let store = Store::open_for_inspection(vault).map_err(|_| "cannot open the store read-only")?;
-    let session = store.read_session(&identity);
     let candidates = config_secrets::plaintext_candidates(config)
         .map_err(|_| "cannot classify G2 candidates")?;
     let mut conflicts = Vec::new();
@@ -1854,16 +1853,9 @@ fn inspect_g2(
         {
             continue;
         }
-        match session.get(&candidate.path) {
-            Ok(entry) => {
-                if field_value(&entry, candidate.field)
-                    .map(Zeroizing::new)
-                    .is_some_and(|value| value.as_str() != candidate.value.as_str())
-                {
-                    conflicts.push(candidate.key);
-                }
-            }
-            Err(StoreError::EntryNotFound(_)) => {}
+        match store.ciphertext(&candidate.path, &identity) {
+            Ok(Some(_)) => conflicts.push(candidate.key),
+            Ok(None) => {}
             Err(_) => incomplete = true,
         }
     }

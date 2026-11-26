@@ -508,6 +508,32 @@ fn s11c_collision_fixture(label: &str, target_value: &str) -> Fixture {
     fixture
 }
 
+/// The detached clearer is a spawned timer, not a user command: a migration
+/// conflict must not stop it from settling its own copy record (int7 M-5).
+#[test]
+fn the_detached_clearer_does_not_reenter_the_migration_hook() {
+    let fixture = s11c_collision_fixture("clearer-no-hook", "s11c-existing-target-value");
+    let out = fixture.run(&[
+        "access",
+        "clipboard-clear",
+        "--clearer=true",
+        "--copy-id",
+        "0000000000000000",
+        "--json",
+    ]);
+    assert_ne!(
+        out.status.code(),
+        Some(9),
+        "a conflict must not abort the clearer: {}",
+        stdout_of(&out)
+    );
+    assert!(
+        !stdout_of(&out).contains("config_secret_conflict"),
+        "{}",
+        stdout_of(&out)
+    );
+}
+
 #[test]
 fn s11c_access_distinguishes_target_collision_from_journal_hash_drift() {
     let other = "s11c-existing-target-value";
@@ -683,12 +709,19 @@ fn s11c_doctor_detects_target_collision_read_only_when_promptless() {
         assert!(!message.contains("config_secret_conflict"), "{message}");
     }
 
+    // With no equality oracle, an existing target is a conflict even when its
+    // value happens to match the config: doctor reports presence, never content.
     let identical = s11c_collision_fixture("doctor-identical", API_KEY);
     let before = snapshot(&identical.vault);
     let out = identical.run(&args);
-    let row = doctor_row(&out, other);
-    assert_eq!(row["status"], "warn", "{row}");
-    assert_eq!(out.status.code(), Some(0));
+    let row = doctor_row(&out, API_KEY);
+    assert_eq!(row["status"], "fail", "{row}");
+    assert!(
+        row["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("config_secret_conflict"))
+    );
+    assert_eq!(out.status.code(), Some(1));
     assert_eq!(snapshot(&identical.vault), before);
 }
 
