@@ -49,6 +49,19 @@ because the first version of it said less (review-s4-int M3).
   row on a best-effort basis; an audit failure cannot turn denial into approval.
   The `access` prompt stays on `/dev/tty`, not stderr.
 
+- **Linux release gate:** Run `make linux-approval-acceptance
+  LINUX_APPROVAL_BIN=/path/to/release/symvault` inside an unprivileged Linux
+  Docker container with Python 3.11+ and Git. Supply the shipping release-profile
+  CLI built without test features. The gate uses the normal `access reveal`
+  dispatcher in a disposable vault with `security.value_approval: required`.
+  It checks the real PTY prompt, a successful release and audit, exit-5 denials
+  for wrong and empty input, and `approval_unavailable` without a terminal.
+  Fixture setup uses the CI/memory guards. The interactive processes instead
+  exercise the native provider's process-memory fallback with no Secret Service
+  reachable; the guard pair would disable provider selection. Do not run with
+  host home or keyring sockets mounted. Retain the log (including the binary's
+  SHA-256) and exit status. This target is separate from default testing.
+
 - `status` and `doctor` can now say `off (unauthenticated)`: before slice HK4
   seals the gate state with a gate MAC (§4.3), an explicit `off` is honoured but
   reported as unauthenticated, and a *failed* seal resolves back to `required`.

@@ -123,6 +123,13 @@ SYMVAULT_VERSION ?= $(patsubst v%,%,$(VERSION))
 rust-cli:
 	SYMVAULT_VERSION="$(SYMVAULT_VERSION)" $(CARGO) build --release --locked -p symvault-cli --bin symvault
 
+# Release gate: run only inside an unprivileged Linux Docker container.
+# Point at the actual release-profile binary; this target never builds a double.
+LINUX_APPROVAL_BIN ?= $(RUST_RELEASE_BINARY)
+.PHONY: linux-approval-acceptance
+linux-approval-acceptance:
+	python3 -I -B scripts/rust-port/linux_approval_acceptance.py "$(LINUX_APPROVAL_BIN)"
+
 # Generate shell completions
 completions: rust-cli
 	@mkdir -p completions
