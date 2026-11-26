@@ -115,6 +115,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values or writing migration files. A locked vault reports that the check was deferred.
 
 ### Security
+- The approval sheet names a caller "Symaira Desktop (verified)" only for a
+  Developer ID signed build of team M4744F3TAA. Apple Development builds of
+  the same team, which the previous requirement also accepted, are now shown
+  as not authenticated.
 - Linux `passphrase_tty` value approval now verifies each typed answer by
   decrypting the selected vault's identity and matching its public key to the
   active identity used for release. An empty or incorrect answer or mismatched
