@@ -903,10 +903,20 @@ pub(crate) enum PlanStop {
     Internal(String),
 }
 
-fn search_discovery_refusal(name: &str) -> PlanStop {
-    PlanStop::SearchDiscovery(ToolCallResult::error(format!(
-        "{name} refused: could not discover in-scope entries; to repair the name catalog, run symvault verify --rebuild locally (search_discovery_failed)"
-    )))
+fn search_discovery_refusal(name: &str, error: &str) -> PlanStop {
+    // A concurrent writer changing an entry during discovery is transient,
+    // not a broken name catalog: suggesting `verify --rebuild` is misleading
+    // and can send the agent into a repair that will not settle the race.
+    let message = if error.contains("entry_changed:") {
+        format!(
+            "{name} refused: a concurrent writer changed an entry while discovering the search scope; retry the call (entry_changed)"
+        )
+    } else {
+        format!(
+            "{name} refused: could not discover in-scope entries; to repair the name catalog, run symvault verify --rebuild locally (search_discovery_failed)"
+        )
+    };
+    PlanStop::SearchDiscovery(ToolCallResult::error(message))
 }
 
 fn plan_tool(message: impl Into<String>) -> PlanStop {
@@ -1225,7 +1235,7 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 let versions = self
                     .store
                     .bulk_entry_versions(&self.config.allowed_paths)
-                    .map_err(|_| search_discovery_refusal(name))?;
+                    .map_err(|error| search_discovery_refusal(name, &error))?;
                 for (entry, version) in versions {
                     manifest.expect_version(entry, version);
                 }
@@ -3204,7 +3214,9 @@ mod scope_tests {
 
 #[cfg(test)]
 mod params_duplicate_tests {
-    use super::{ArgumentsError, decode_arguments, parse_params};
+    use super::{
+        ArgumentsError, PlanStop, decode_arguments, parse_params, search_discovery_refusal,
+    };
 
     fn arguments_of(params: &str) -> serde_json::Value {
         let (_, arguments) = parse_params(Some(params)).expect("params decode");
@@ -3364,5 +3376,29 @@ mod params_duplicate_tests {
             decode_arguments(&deep(200)),
             Err(ArgumentsError::TooDeep(_))
         ));
+    }
+
+    /// int7 M-6: a concurrent writer must get "retry", never a catalog repair
+    /// hint; a genuinely broken catalog keeps the repair hint.
+    #[test]
+    fn search_discovery_distinguishes_a_concurrent_writer_from_a_broken_catalog() {
+        let PlanStop::SearchDiscovery(race) = search_discovery_refusal(
+            "find_entries",
+            "entry_changed: entry changed while approval was pending: api",
+        ) else {
+            panic!("a discovery failure is a tool refusal");
+        };
+        let race_text = race.text.clone();
+        assert!(race_text.contains("retry the call"), "{race_text}");
+        assert!(!race_text.contains("verify --rebuild"), "{race_text}");
+
+        let PlanStop::SearchDiscovery(broken) =
+            search_discovery_refusal("find_entries", "search index unavailable")
+        else {
+            panic!("a discovery failure is a tool refusal");
+        };
+        let broken_text = broken.text.clone();
+        assert!(broken_text.contains("verify --rebuild"), "{broken_text}");
+        assert!(!broken_text.contains("retry the call"), "{broken_text}");
     }
 }

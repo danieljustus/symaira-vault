@@ -101,8 +101,17 @@ pub fn find(
 
     // Check opaque catalog coverage without decrypting entries or prompting.
     // Ordinary unlock and journal recovery deliberately cannot repair it.
-    if store.config().pseudonymize_paths && store.scoped_search_paths(identity).is_err() {
-        return Err("value search refused: run symvault verify --rebuild locally to repair the name catalog (search_discovery_failed)".into());
+    if store.config().pseudonymize_paths {
+        if let Err(error) = store.scoped_search_paths(identity) {
+            // A concurrent writer is transient; a missing/corrupt catalog is
+            // the only case where `verify --rebuild` is the right advice.
+            let message = if error.to_string().contains("entry_changed:") {
+                "value search refused: a concurrent writer changed the vault during catalog discovery; retry the search (entry_changed)"
+            } else {
+                "value search refused: run symvault verify --rebuild locally to repair the name catalog (search_discovery_failed)"
+            };
+            return Err(message.into());
+        }
     }
 
     // Bind every entry before reading a value. The URL and query filters both

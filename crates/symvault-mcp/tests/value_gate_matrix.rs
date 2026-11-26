@@ -2288,7 +2288,11 @@ fn bulk_search_refuses_swapped_pseudonymized_ciphertext_before_grant() {
         assert_eq!(take_entry_read_counts(), (0, 0));
         assert_eq!(audit.count(AuditStage::Released), 0);
         assert!(is_error(&response), "{tool}: {response}");
-        assert!(text_of(&response).ends_with("(search_discovery_failed)"));
+        // int7 M-6: a swapped ciphertext is a concurrent-writer race, not a
+        // broken catalog; never recommend a repair that cannot settle it.
+        let text = text_of(&response);
+        assert!(text.ends_with("(entry_changed)"), "{text}");
+        assert!(!text.contains("verify --rebuild"), "{text}");
     }
 }
 
