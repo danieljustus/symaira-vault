@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use symvault_crypto::Identity;
-use symvault_store::Store;
+use symvault_store::{Entry, Store};
 use zeroize::{Zeroize, Zeroizing};
 
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -69,6 +69,25 @@ pub trait BrokerAuthorization: Send + Sync {
     /// or there is no approval at all.
     fn authorize_injection(&self, path: &str, ciphertext: &[u8]) -> Result<(), BrokerRefusal>;
 
+    /// Re-checks and releases one credential entry in a single step.
+    ///
+    /// `ciphertext` is the exact bytes the drift check saw. Implementations must
+    /// use the same approved version token in `Store::release`, so a replacement
+    /// between the check and the read cannot decrypt under the old approval;
+    /// the broker never performs a second raw read after checking.
+    ///
+    /// # Errors
+    ///
+    /// A refusal with the same vocabulary as [`Self::authorize_injection`], or
+    /// [`BrokerRefusal::Release`] when the bound read/decrypt failed.
+    fn release_injection(
+        &self,
+        path: &str,
+        ciphertext: &[u8],
+        store: &Store,
+        identity: &Identity,
+    ) -> Result<Entry, BrokerRefusal>;
+
     /// Records the injection that is about to happen, fail-closed: an error
     /// aborts the request without injecting anything (design §6.5).
     ///
@@ -87,6 +106,8 @@ pub enum BrokerRefusal {
     Expired,
     /// No approval covers this entry.
     Unapproved,
+    /// The bound release failed; nothing was injected.
+    Release,
 }
 
 impl BrokerRefusal {
@@ -97,6 +118,7 @@ impl BrokerRefusal {
             Self::Drift => "credential changed since approval; injection stopped",
             Self::Expired => "broker approval expired; restart the broker to approve again",
             Self::Unapproved => "no approval covers this credential",
+            Self::Release => "credential release failed; injection stopped",
         }
     }
 }
@@ -110,6 +132,16 @@ pub struct DeniedBrokerAuthorization;
 
 impl BrokerAuthorization for DeniedBrokerAuthorization {
     fn authorize_injection(&self, _: &str, _: &[u8]) -> Result<(), BrokerRefusal> {
+        Err(BrokerRefusal::Unapproved)
+    }
+
+    fn release_injection(
+        &self,
+        _: &str,
+        _: &[u8],
+        _: &Store,
+        _: &Identity,
+    ) -> Result<Entry, BrokerRefusal> {
         Err(BrokerRefusal::Unapproved)
     }
 
@@ -564,11 +596,16 @@ impl<'a> EgressBroker<'a> {
             let Ok(Some(ciphertext)) = self.store.ciphertext(&path, self.identity) else {
                 return write_error(transport, 500, "cannot load credentials for host");
             };
-            if let Err(refusal) = authorization.authorize_injection(&path, &ciphertext) {
-                return write_error(transport, 403, refusal.message());
-            }
-            let Ok(mut entry) = self.store.read_session(self.identity).get(&path) else {
-                return write_error(transport, 500, "cannot load credentials for host");
+            // The authorization re-checks and releases the approved bytes in
+            // one step: no second raw read follows the drift check (I-1).
+            let mut entry = match authorization.release_injection(
+                &path,
+                &ciphertext,
+                self.store,
+                self.identity,
+            ) {
+                Ok(entry) => entry,
+                Err(refusal) => return write_error(transport, 403, refusal.message()),
             };
             // Release site: the egress broker injects these values into the
             // upstream request for one approved host definition.

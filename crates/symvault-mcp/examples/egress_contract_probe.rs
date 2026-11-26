@@ -27,6 +27,20 @@ impl BrokerAuthorization for FixtureApproval {
         }
     }
 
+    // Fixture-only launcher: the shipped CLI releases through its ApprovedCall.
+    fn release_injection(
+        &self,
+        path: &str,
+        ciphertext: &[u8],
+        store: &symvault_store::Store,
+        identity: &symvault_crypto::Identity,
+    ) -> Result<symvault_store::Entry, BrokerRefusal> {
+        self.authorize_injection(path, ciphertext)?;
+        store
+            .get(path, identity)
+            .map_err(|_| BrokerRefusal::Release)
+    }
+
     fn record_injection(&self, _: &str) -> Result<(), String> {
         Ok(())
     }

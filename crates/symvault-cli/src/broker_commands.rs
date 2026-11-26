@@ -74,6 +74,25 @@ impl BrokerAuthorization for CliBrokerAuthorization {
         }
     }
 
+    fn release_injection(
+        &self,
+        path: &str,
+        ciphertext: &[u8],
+        store: &Store,
+        identity: &Identity,
+    ) -> Result<symvault_store::Entry, BrokerRefusal> {
+        self.authorize_injection(path, ciphertext)?;
+        // `release` compares the entry's current bytes to the version token
+        // that was approved (and just checked) before decrypting them. A swap
+        // in between therefore returns `entry_changed` with no plaintext.
+        store
+            .release(&self.call, path, identity)
+            .map_err(|error| match error {
+                symvault_store::StoreError::ApprovedEntryChanged(_) => BrokerRefusal::Drift,
+                _ => BrokerRefusal::Release,
+            })
+    }
+
     fn record_injection(&self, path: &str) -> Result<(), String> {
         crate::value_gate::record_action(&self.vault, "broker.injected", path, true, "")
     }
@@ -397,4 +416,118 @@ pub(crate) fn run(
         }
     });
     finish_ca(result, ca_directory)
+}
+
+#[cfg(test)]
+mod bound_release_tests {
+    use super::*;
+    use crate::value_gate::{ManifestApproval, PromptSpec, VaultSnapshot};
+    use serde_json::json;
+    use std::fs;
+    use symvault_core::gate::{AccessGrant, GrantSubject, access_grant};
+    use symvault_store::EntryData;
+
+    fn approved_broker(
+        root: &Path,
+        store: &Store,
+        identity: &Identity,
+        path: &str,
+    ) -> Arc<CliBrokerAuthorization> {
+        let ciphertext = store
+            .ciphertext(path, identity)
+            .expect("ciphertext")
+            .expect("entry exists");
+        let manifest = access_grant(&AccessGrant {
+            subject: GrantSubject::AgentName("egress-broker"),
+            registry: None,
+            reencrypted: &[(path, ciphertext.as_slice())],
+            statements: &[
+                ("templates", b"fixture".as_slice()),
+                ("passthrough", b"".as_slice()),
+                ("mode", b"permissive".as_slice()),
+            ],
+        })
+        .expect("manifest");
+        let mut snapshot = VaultSnapshot::entries(store, identity, vec![path.to_owned()]);
+        let call = ManifestApproval::for_store(root, store, identity)
+            .authorize(
+                &manifest,
+                &mut snapshot,
+                &PromptSpec::new().path("broker").reason("test approval"),
+            )
+            .expect("approval");
+        Arc::new(CliBrokerAuthorization {
+            vault: root.to_path_buf(),
+            call,
+            expires: Instant::now() + BROKER_APPROVAL_TTL,
+        })
+    }
+
+    fn vault() -> (tempfile::TempDir, Identity, Store) {
+        let root = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            root.path().join("config.yaml"),
+            "vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+        )
+        .expect("config");
+        fs::write(root.path().join("identity.age"), b"test layout marker").expect("identity");
+        fs::create_dir(root.path().join("entries")).expect("entries");
+        let identity = symvault_crypto::generate_identity();
+        let store = Store::open(
+            symvault_store::data_safety::test_support_pre_marked(root.path()),
+            &identity,
+        )
+        .expect("store");
+        let entry = symvault_store::Entry {
+            data: EntryData::from([("credential".to_owned(), json!("i1-original-canary"))]),
+            ..symvault_store::Entry::default()
+        };
+        store
+            .write_entry("fixture", &entry, &identity)
+            .expect("write");
+        (root, identity, store)
+    }
+
+    #[test]
+    fn a_replaced_entry_is_not_decrypted_after_broker_approval() {
+        let (root, identity, store) = vault();
+        let authorization = approved_broker(root.path(), &store, &identity, "fixture");
+        let approved = store
+            .ciphertext("fixture", &identity)
+            .expect("ciphertext")
+            .expect("entry exists");
+        authorization
+            .authorize_injection("fixture", &approved)
+            .expect("positive control: approved bytes still match");
+        let positive = authorization
+            .release_injection("fixture", &approved, &store, &identity)
+            .expect("positive control: approved release");
+        assert_eq!(
+            positive
+                .data
+                .get("credential")
+                .map(|value| value.expose_secret().to_string()),
+            Some("\"i1-original-canary\"".to_owned())
+        );
+
+        store
+            .write_entry(
+                "fixture",
+                &symvault_store::Entry {
+                    data: EntryData::from([(
+                        "credential".to_owned(),
+                        json!("i1-replacement-canary"),
+                    )]),
+                    ..symvault_store::Entry::default()
+                },
+                &identity,
+            )
+            .expect("replace after approval");
+
+        let refused = authorization.release_injection("fixture", &approved, &store, &identity);
+        assert!(
+            matches!(refused, Err(BrokerRefusal::Drift)),
+            "a swapped entry must be entry_changed, not released: {refused:?}"
+        );
+    }
 }

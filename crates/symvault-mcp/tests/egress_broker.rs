@@ -28,6 +28,22 @@ impl BrokerAuthorization for FixtureApproval {
         Ok(())
     }
 
+    // Fixture-only: these tests exercise the proxy, not the CLI approval. The
+    // shipped CLI implements this method with `Store::release` and an
+    // `ApprovedCall`, which is what the CLI-side drift regression covers.
+    fn release_injection(
+        &self,
+        path: &str,
+        ciphertext: &[u8],
+        store: &Store,
+        identity: &symvault_crypto::Identity,
+    ) -> Result<symvault_store::Entry, BrokerRefusal> {
+        self.authorize_injection(path, ciphertext)?;
+        store
+            .get(path, identity)
+            .map_err(|_| BrokerRefusal::Release)
+    }
+
     fn record_injection(&self, _: &str) -> Result<(), String> {
         Ok(())
     }
