@@ -125,7 +125,7 @@ impl<'a> PairingRemote<'a> {
                 if super::gitpolicy::deny_class(path) == Some(super::DenyClass::Config) {
                     let bytes = self.command(&["cat-file", "blob", blob], None)?;
                     super::gitpolicy::secret_bearing_config_keys(&bytes)
-                        .map_or(true, |keys| !keys.is_empty())
+                        .is_none_or(|keys| !keys.is_empty())
                 } else {
                     false
                 };
