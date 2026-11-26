@@ -1629,7 +1629,10 @@ pub(crate) fn prepare_reference_session(vault: &Path) -> Result<VaultSession, Re
     let identity = cached_identity(vault)
         .or_else(|| {
             let config = read_optional(&vault.join(CONFIG_FILE)).ok()??;
-            env_identity_without_healing(&config, || store.read_identity_envelope().ok())
+            env_identity_without_healing(&config, || {
+                crate::session_input::warn_env_passphrase_used();
+                store.read_identity_envelope().ok()
+            })
         })
         .ok_or_else(reference_locked)?;
     Ok(VaultSession { store, identity })

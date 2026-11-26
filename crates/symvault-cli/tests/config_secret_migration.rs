@@ -1124,9 +1124,15 @@ fn t_k9_list_and_get_never_print_a_value() {
         "symvault://_config/perplexity/api_key#credential\n"
     );
 
-    let reveal = fixture.run(&["config", "get", "mcp.perplexity.api_key", "--reveal"]);
+    let reveal = fixture
+        .command()
+        .env_remove("SYMVAULT_NO_ENV_WARNING")
+        .args(["config", "get", "mcp.perplexity.api_key", "--reveal"])
+        .output()
+        .expect("ordinary config reveal");
     assert_eq!(reveal.status.code(), Some(0), "{}", stderr_of(&reveal));
     assert_eq!(stdout_of(&reveal), format!("{API_KEY}\n"));
+    assert!(stderr_of(&reveal).contains("SYMVAULT_PASSPHRASE is active"));
 
     // A locked process cannot resolve a reference; that is the locked class
     // (exit 4), not a broken reference.

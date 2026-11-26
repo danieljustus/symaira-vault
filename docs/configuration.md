@@ -123,12 +123,16 @@ symvault config migrate-secrets           # key names and phases, never a value
 symvault config migrate-secrets --json
 ```
 
-A migration that needs an operator — the document was edited while the journal
-was open, or an entry the journal named already holds a different value — writes
-nothing, deletes nothing, and exits `9` with `config_migration_conflict` or
-`config_secret_conflict`. `symvault doctor` reports the same state as a
-`config_secrets` FAIL row. A locked vault simply defers the migration: the
-startup rule never raises an approval prompt on its own.
+Migration refusals that need operator action exit `9`. In `access` JSON,
+`config_migration_conflict` means journal evidence drift,
+`config_secret_conflict` means a migration target already holds a different value,
+and `config_secret_rollback_unavailable` means a needed rollback is unavailable.
+Journal drift stops migration before writes; a target collision leaves the target
+and `config.yaml` unchanged but can leave earlier journaled work in place.
+`symvault doctor` reports drift as a FAIL and checks target collisions read-only
+when an identity is available without prompting. A collision FAIL names only the
+keys. If the vault is locked, the target check is deferred with a pending warning;
+startup never raises an approval prompt on its own.
 
 Reading a secret back:
 
