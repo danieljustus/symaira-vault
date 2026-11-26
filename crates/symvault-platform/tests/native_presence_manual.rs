@@ -50,11 +50,9 @@ fn the_real_requester_check_answers_without_a_dialog() {
     let own_pid = i32::try_from(std::process::id()).expect("pid fits i32");
     // A requirement this test binary cannot satisfy must be rejected; a `true`
     // here would mean the check is not running at all.
-    assert!(!backend.satisfies_requirement(
-        own_pid,
-        "anchor apple generic and certificate leaf[subject.OU] = \"M4744F3TAA\" \
-         and identifier \"com.symaira.desktop\"",
-    ));
+    assert!(
+        !backend.satisfies_requirement(own_pid, symvault_platform::requester::DESKTOP_REQUIREMENT,)
+    );
     assert!(!backend.satisfies_requirement(-1, "identifier \"anything\""));
 }
 
