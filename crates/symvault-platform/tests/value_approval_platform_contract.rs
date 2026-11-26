@@ -320,6 +320,11 @@ impl CodeIdentityBackend for Ids {
 #[test]
 fn the_desktop_requirement_names_the_product_team_and_identifier() {
     assert!(DESKTOP_REQUIREMENT.contains("anchor apple generic"));
+    // Developer ID only: intermediate and leaf markers (HK0 step 9).
+    assert!(DESKTOP_REQUIREMENT.contains("certificate 1[field.1.2.840.113635.100.6.2.6] exists"));
+    assert!(
+        DESKTOP_REQUIREMENT.contains("certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
+    );
     assert!(DESKTOP_REQUIREMENT.contains("certificate leaf[subject.OU] = \"M4744F3TAA\""));
     assert!(DESKTOP_REQUIREMENT.contains(&format!("identifier \"{DESKTOP_IDENTIFIER}\"")));
 }

@@ -1,11 +1,18 @@
 //! Requester identification for the approval sheet (design §5.3, slice S3).
 //!
 //! The sheet's second line states who asked. Only one answer earns the verified
-//! wording: the caller's parent process carries a code signature that satisfies
-//! `anchor apple generic and certificate leaf[subject.OU] = "M4744F3TAA" and
-//! identifier "com.symaira.desktop"`. Everything else — an agent's shell, a
-//! script, a self-built copy, a release with a different Team ID — is named but
-//! explicitly marked unauthenticated.
+//! wording: the caller's parent process carries a **Developer ID** code signature
+//! of team `M4744F3TAA` with identifier `com.symaira.desktop` (see
+//! [`DESKTOP_REQUIREMENT`]). Everything else — an agent's shell, a script, a
+//! self-built copy, an Apple Development build of the same team, a release with
+//! a different Team ID — is named but explicitly marked unauthenticated.
+//!
+//! Developer ID only (decision 2026-11-26, HK0 step 9): Apple Development
+//! certificates of the team satisfied the earlier `anchor apple generic` + OU
+//! requirement, so any team member's local build would have earned the verified
+//! wording. The two marker OIDs pin the Developer ID intermediate
+//! (`1.2.840.113635.100.6.2.6`) and the Developer ID Application leaf
+//! (`1.2.840.113635.100.6.1.13`).
 //!
 //! The lookup is racy by nature: a process can exec between `getppid()` and the
 //! code check, and the pid can be reused. The design accepts that (design §5.3,
@@ -22,7 +29,7 @@ pub const DESKTOP_IDENTIFIER: &str = "com.symaira.desktop";
 
 /// The full `SecRequirement` string, kept in one place so the property test and
 /// the runtime check cannot drift apart.
-pub const DESKTOP_REQUIREMENT: &str = "anchor apple generic and certificate leaf[subject.OU] = \"M4744F3TAA\" and identifier \"com.symaira.desktop\"";
+pub const DESKTOP_REQUIREMENT: &str = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"M4744F3TAA\" and identifier \"com.symaira.desktop\"";
 
 /// What the platform could establish about the caller.
 #[derive(Clone, Debug, Eq, PartialEq)]
