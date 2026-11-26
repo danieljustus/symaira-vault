@@ -1920,6 +1920,137 @@ fn a_failing_audit_sink_at_release_time_stops_the_plaintext() {
 }
 
 #[test]
+fn bulk_value_search_does_not_decrypt_before_grant_or_outside_scope() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        for pseudonymized in [false, true] {
+            for mode in ["grant", "refuse", "deny"] {
+                let (matrix, identity) = vault_with_layout(pseudonymized);
+                let approver = Arc::new(ScriptedApprover {
+                    decision: if mode == "grant" {
+                        ApprovalDecision::Granted(ApprovalMethod::TouchId)
+                    } else {
+                        ApprovalDecision::Refused(RefusalClass::Denied)
+                    },
+                    calls: AtomicUsize::new(0),
+                    between: Some(Arc::new(move || {
+                        assert_eq!(
+                            take_entry_read_counts(),
+                            (0, 0),
+                            "{tool}/{pseudonymized}/{mode}: before grant"
+                        );
+                    })),
+                });
+                let runtime =
+                    scoped_bulk_runtime(&matrix, identity, &approver, mode, RecordingAudit::new());
+                let _ = take_entry_read_counts();
+                let response = call(&runtime, tool, json!({"query": SECRET}));
+                let counts = take_entry_read_counts();
+                assert_eq!(approver.calls(), usize::from(mode != "deny"));
+                if mode == "grant" {
+                    assert!(
+                        !is_error(&response) && response.get("error").is_none(),
+                        "{tool}: {response}"
+                    );
+                    assert!(text_of(&response).contains("github"));
+                    // The one in-scope match was found by its stored value;
+                    // this sole decrypt cannot belong to an out-of-scope entry.
+                    assert_eq!(
+                        counts,
+                        (0, 1),
+                        "{tool}/{pseudonymized}: one in-scope decrypt"
+                    );
+                } else {
+                    assert!(is_error(&response), "{tool}: {response}");
+                    assert_eq!(counts, (0, 0), "{tool}/{pseudonymized}/{mode}: denied");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bulk_value_search_rechecks_scope_changes_during_approval() {
+    use symvault_store::test_hooks::take_entry_read_counts;
+
+    for tool in ["find_entries", "search"] {
+        for pseudonymized in [false, true] {
+            for change in ["add-in-scope", "drop-in-scope", "add-out-of-scope"] {
+                let (matrix, identity) = vault_with_layout(pseudonymized);
+                let root = matrix.root.path().to_owned();
+                let key = symvault_crypto::identity_string(&identity);
+                let approver = ScriptedApprover::granting_after(Arc::new(move || {
+                    let id = symvault_crypto::parse_identity(
+                        std::str::from_utf8(key.as_bytes()).unwrap(),
+                    )
+                    .unwrap();
+                    let store = Store::open(&root, &id).unwrap();
+                    if change == "drop-in-scope" {
+                        store.delete_entry_with_identity("github", &id).unwrap();
+                        assert_eq!(take_entry_read_counts(), (0, 0));
+                        return;
+                    }
+                    let path = if change == "add-in-scope" {
+                        "github/added"
+                    } else {
+                        "other/added"
+                    };
+                    let entry = Entry {
+                        path: path.into(),
+                        data: EntryData::from([("password".into(), json!(SECRET))]),
+                        ..Entry::default()
+                    };
+                    store.write_new_entry(path, &entry, &id).unwrap();
+                    assert_eq!(take_entry_read_counts(), (0, 0));
+                }));
+                let audit = RecordingAudit::new();
+                let runtime =
+                    scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
+                let response = call(&runtime, tool, json!({"query": SECRET}));
+                assert_eq!(approver.calls(), 1);
+                if change != "add-out-of-scope" {
+                    assert!(
+                        is_error(&response),
+                        "{tool}/{pseudonymized}/{change}: {response}"
+                    );
+                    assert!(
+                        text_of(&response).contains("entry changed while approval was pending"),
+                        "{response}"
+                    );
+                    assert_eq!(take_entry_read_counts(), (0, 0));
+                    assert_eq!(audit.count(AuditStage::Released), 0);
+                } else {
+                    assert!(
+                        !is_error(&response) && response.get("error").is_none(),
+                        "{response}"
+                    );
+                    assert!(text_of(&response).contains("github"));
+                    assert!(!text_of(&response).contains("other/added"));
+                    assert_eq!(take_entry_read_counts(), (0, 1));
+                }
+            }
+        }
+    }
+}
+
+fn scoped_bulk_runtime(
+    matrix: &Matrix,
+    identity: symvault_crypto::Identity,
+    approver: &Arc<ScriptedApprover>,
+    mode: &str,
+    audit: Arc<RecordingAudit>,
+) -> Arc<StoreReadOnlyRuntime> {
+    let mut config = matrix_config(mode);
+    config.allowed_paths = vec!["github".into()];
+    Arc::new(
+        StoreReadOnlyRuntime::open_with_audit(matrix.root.path(), identity, config, None, None)
+            .expect("scoped bulk runtime")
+            .with_value_gate(matrix_gate(approver.clone(), audit)),
+    )
+}
+
+#[test]
 fn approved_mcp_value_search_on_pseudonymized_vault_binds_logical_targets() {
     for tool in ["find_entries", "search"] {
         for drift in [false, true] {

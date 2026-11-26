@@ -1205,6 +1205,49 @@ impl Store {
         Ok(paths.into_iter().collect())
     }
 
+    /// Enumerates logical names for scoped approval without opening an entry.
+    /// In a pseudonymized vault `manifest.age` provides names and integrity
+    /// metadata, not entry contents. Reconcile its names against the live
+    /// filesystem so a stale catalog never hides a newly arrived ciphertext.
+    /// Unmapped opaque names are refused, not recovered by decrypting entries.
+    pub fn scoped_search_paths(&self, identity: &Identity) -> Result<Vec<String>, StoreError> {
+        if !self.config.pseudonymize_paths {
+            return self.list(identity);
+        }
+        let candidates = self.entry_candidates()?;
+        let mut names_by_location = BTreeMap::new();
+        if candidates.iter().any(|candidate| candidate.fresh) {
+            let manifest = self.load_manifest(identity).map_err(|_| {
+                StoreError::Config("pseudonymized search requires a readable name manifest".into())
+            })?;
+            for name in manifest.entries.into_keys() {
+                validate_entry_path(&name)?;
+                let relative = self.relative_path(&self.configured_entry_path(&name, identity)?)?;
+                names_by_location.insert(relative, name);
+            }
+        }
+        let mut path_bytes = 0;
+        let mut paths = BTreeSet::new();
+        for candidate in candidates {
+            let name = if candidate.fresh {
+                names_by_location
+                    .remove(&candidate.relative)
+                    .ok_or_else(|| {
+                        StoreError::Config(
+                            "pseudonymized search found an entry outside the name manifest".into(),
+                        )
+                    })?
+            } else {
+                candidate.logical
+            };
+            if !paths.contains(&name) {
+                read_admission::add_path_bytes(&mut path_bytes, &name)?;
+                paths.insert(name);
+            }
+        }
+        Ok(paths.into_iter().collect())
+    }
+
     /// Lists targets for a whole-vault approval without decrypting entries.
     /// Pseudonymized names are recovered only after release; the manifest uses
     /// vault-relative ciphertext locations instead. Ordinary vaults keep their

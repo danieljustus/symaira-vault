@@ -46,6 +46,14 @@ struct MemoryStore {
 }
 
 impl ReadOnlyStore for MemoryStore {
+    fn bulk_entry_paths(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect())
+    }
+
     /// Gate fixture: the fake binds a stable, value-free ciphertext so a
     /// manifest can be built (design §5.6); the release ignores the call
     /// because a fake has no version to compare.

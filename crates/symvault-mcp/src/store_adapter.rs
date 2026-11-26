@@ -520,6 +520,12 @@ impl StoreReadOnlyAdapter {
 }
 
 impl ReadOnlyStore for StoreReadOnlyAdapter {
+    fn bulk_entry_paths(&self) -> Result<Vec<String>, String> {
+        self.store
+            .scoped_search_paths(&self.identity)
+            .map_err(store_error)
+    }
+
     /// The ungated metadata surfaces never build a plaintext projection: the
     /// store classifies and drops the values and returns the value-free view
     /// (§5.10).
