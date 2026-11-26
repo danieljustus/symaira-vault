@@ -153,7 +153,7 @@ fn authorize_render(
     if let (TemplateSource::File(label), Some(path)) = (source, template_file) {
         snapshot = snapshot.subject(label, path);
     }
-    let approval = ManifestApproval::new(root);
+    let approval = ManifestApproval::for_store(root, store, identity);
     let reads = format!("Reads: {}", referenced_paths.join(", "));
     let mut prompt = PromptSpec::new()
         .path(kind)

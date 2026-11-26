@@ -323,19 +323,14 @@ impl AccessError {
         Self::new(error.reason(), error.exit_status(), error.to_string())
     }
 
-    /// A config-secret migration refusal, in this group's envelope.
-    ///
-    /// A conflict keeps the documented `config_migration_conflict` code and exit
-    /// `9`; an unreadable document is `config_invalid` (exit `6`); anything else
-    /// is `migration_failed`. The exit class is the migration's own, so the
-    /// shell sees the same status the ordinary commands return.
+    /// A config-secret migration refusal, preserving its typed JSON reason and
+    /// the shell status the ordinary commands return.
     fn migration(error: &crate::config_secret_migration::MigrationError) -> Self {
-        let code = match error.code {
-            9 => symvault_core::config_secrets::MIGRATION_CONFLICT,
-            6 => "config_invalid",
-            _ => "migration_failed",
-        };
-        Self::new(code, error.code, error.message.clone())
+        Self::new(
+            error.json_code(),
+            error.exit_status(),
+            error.message.clone(),
+        )
     }
 
     /// A store failure after the approval: only a drifted ciphertext is the
@@ -478,6 +473,10 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
             return Some(ExitCode::from(error.exit));
         }
     };
+    // The intercept owns the rest of this CLI process (run_cli returns its
+    // status). Silence session diagnostics for both migration and dispatch;
+    // access reserves stderr even when an allow-listed env passphrase is used.
+    crate::session_input::set_quiet(true);
     if invocation != Invocation::Help
         && let Err(error) = crate::config_secret_migration::startup(
             globals.vault.as_deref(),

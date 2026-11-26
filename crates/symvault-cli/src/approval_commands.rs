@@ -70,7 +70,7 @@ pub(crate) fn pair(vault: &Path, host: Option<&str>, quiet: bool) -> Result<(), 
         vault,
         host,
         quiet,
-        crate::value_gate::ManifestApproval::new,
+        crate::value_gate::ManifestApproval::for_files,
         |output| print!("{output}"),
     )
 }

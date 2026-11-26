@@ -1598,11 +1598,11 @@ fn run_cli() -> ExitCode {
     session_input::set_quiet(cli.quiet);
     session_input::set_no_pipe_warning(cli._no_pipe_warning);
 
-    // Design §5.9.2: the config-secret rules run on the first command of any
-    // kind, before the command resolves its configuration and before the value
-    // gate or any approval session is asked for. A conflict is exit 9 and
-    // writes nothing; a locked vault defers the migration to the next command
-    // that can unlock without prompting.
+    // Design §5.9.2: eligible commands check config-secret migration before
+    // resolving command configuration or asking for value approval. A journal
+    // evidence conflict (exit 9) stops without writes. A G2 target conflict
+    // (also exit 9) never overwrites the target or config; earlier journaled
+    // entries may remain. A locked vault defers until promptless unlock.
     //
     // Four commands are exempt because they own the same work themselves:
     // `doctor` inspects the migration state and reports a conflict as a FAIL row
@@ -1633,7 +1633,7 @@ fn run_cli() -> ExitCode {
             config_secret_migration::startup(cli.vault.as_deref(), cli._profile.as_deref())
     {
         let _ = writeln!(io::stderr(), "Error: {}", error.message);
-        return ExitCode::from(error.code);
+        return ExitCode::from(error.exit_status());
     }
 
     match cli.command {
@@ -3371,25 +3371,17 @@ fn run_cli() -> ExitCode {
                 ConfigCommand::MigrateSecrets { .. } => unreachable!("handled by its own arm"),
             };
             let result = match operation {
-                ConfigOperation::Get { key, reveal } => {
-                    let gate_dir = path
-                        .parent()
-                        .filter(|parent| !parent.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    let approval = value_gate::FileSubjectApproval::new(gate_dir);
-                    config::get(
-                        &path,
-                        &key,
-                        if cli.json {
-                            "json"
-                        } else {
-                            cli.output.as_deref().unwrap_or("text")
-                        },
-                        cli.quiet,
-                        reveal,
-                        &approval,
-                    )
-                }
+                ConfigOperation::Get { key, reveal } => config::get(
+                    &path,
+                    &key,
+                    if cli.json {
+                        "json"
+                    } else {
+                        cli.output.as_deref().unwrap_or("text")
+                    },
+                    cli.quiet,
+                    reveal,
+                ),
                 ConfigOperation::List => config::list(&path, cli.quiet),
                 ConfigOperation::Set { key, value } => config::set(&path, &key, &value, cli.quiet),
             };

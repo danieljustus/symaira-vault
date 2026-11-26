@@ -135,7 +135,6 @@ pub struct DoctorJsonOutput<'a> {
 type CheckFn = fn(&Path, &DoctorOptions) -> DoctorResult;
 
 struct CheckDef {
-    #[allow(dead_code)]
     id: &'static str,
     tags: &'static [&'static str],
     run: CheckFn,
@@ -402,19 +401,25 @@ pub fn run_checks(vault_dir: &Path, opts: &DoctorOptions) -> Vec<DoctorResult> {
         if opts.quick && def.tags.contains(&"slow") {
             continue;
         }
+        // Filter before running a check, not just before rendering it. A
+        // config-secrets inspection must not run the separate token check,
+        // which can import a legacy token and write its registry.
+        if (!opts.only.is_empty() && !matches_any(&opts.only, def.id))
+            || matches_any(&opts.exclude, def.id)
+        {
+            continue;
+        }
         defs.push(def);
     }
 
-    let mut results: Vec<DoctorResult> =
-        defs.iter().map(|def| (def.run)(vault_dir, opts)).collect();
-
-    if !opts.only.is_empty() {
-        results.retain(|r| matches_any(&opts.only, &r.id));
-    }
-
-    if !opts.exclude.is_empty() {
-        results.retain(|r| !matches_any(&opts.exclude, &r.id));
-    }
+    let mut results: Vec<DoctorResult> = defs
+        .iter()
+        .map(|def| {
+            let result = (def.run)(vault_dir, opts);
+            debug_assert_eq!(def.id, result.id);
+            result
+        })
+        .collect();
 
     // An exposure report is silent while it has nothing to report: a clean
     // vault prints no extra line and the score keeps counting only what ran.
@@ -901,6 +906,13 @@ fn check_config_secrets(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult
         .omit_when_ok();
     }
     if inspection.is_failure() {
+        use crate::config_secret_migration::Inspection;
+        let hint = match &inspection {
+            Inspection::TargetConflict(_) => {
+                "resolve the named config-secret target collision before retrying migration; this check did not write or delete anything"
+            }
+            _ => "resolve the journal/config disagreement by hand; nothing was written or deleted",
+        };
         return DoctorResult::new(
             "config.secrets",
             "config_secrets",
@@ -908,9 +920,7 @@ fn check_config_secrets(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult
             inspection.describe(),
             false,
         )
-        .with_hint(
-            "resolve the journal/config disagreement by hand; nothing was written or deleted",
-        )
+        .with_hint(hint)
         .omit_when_ok();
     }
     let pending = !matches!(

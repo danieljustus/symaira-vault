@@ -24,6 +24,17 @@ pub(crate) fn is_quiet() -> bool {
     QUIET.load(Ordering::Relaxed)
 }
 
+/// Reports actual selection of an allow-listed environment passphrase.
+pub(crate) fn warn_env_passphrase_used() {
+    if !is_quiet()
+        && !env::var("SYMVAULT_NO_ENV_WARNING").is_ok_and(|value| !value.is_empty() && value != "0")
+    {
+        eprintln!(
+            "SYMVAULT_PASSPHRASE is active \u{2014} environment passphrases are visible in process listings and crash dumps."
+        );
+    }
+}
+
 /// `--no-pipe-warning`: Go's `cli.NoPipeWarning`, set from the root flag.
 pub(crate) fn set_no_pipe_warning(suppress: bool) {
     NO_PIPE_WARNING.store(suppress, Ordering::Relaxed);
@@ -163,14 +174,7 @@ fn unlock_passphrase_with_mode(
                 return read_passphrase("Passphrase: ")
                     .map_err(|error| format!("read passphrase: {error}"));
             }
-            if !QUIET.load(Ordering::Relaxed)
-                && !std::env::var("SYMVAULT_NO_ENV_WARNING")
-                    .is_ok_and(|value| !value.is_empty() && value != "0")
-            {
-                eprintln!(
-                    "SYMVAULT_PASSPHRASE is active \u{2014} environment passphrases are visible in process listings and crash dumps."
-                );
-            }
+            warn_env_passphrase_used();
             return Ok(pass);
         }
     }

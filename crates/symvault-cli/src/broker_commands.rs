@@ -140,7 +140,7 @@ fn authorize_broker<'a>(
     if entries.is_empty() {
         prompt = prompt.note("No credential entry exists yet: nothing is injected");
     }
-    let approval = crate::value_gate::ManifestApproval::new(root);
+    let approval = crate::value_gate::ManifestApproval::for_store(root, store, identity);
     let mut snapshot = crate::value_gate::VaultSnapshot::entries(
         store,
         identity,

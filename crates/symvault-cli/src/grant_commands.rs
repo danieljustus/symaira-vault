@@ -180,7 +180,7 @@ pub fn device_accept_grant(
         .path("recipients.txt")
         .reason("accept a joining device and share every entry with it")
         .note(name_note.as_str());
-    let approval = ManifestApproval::new(vault);
+    let approval = ManifestApproval::for_store(vault, &store, identity);
     let call = approval
         .authorize(&manifest, &mut snapshot, &prompt)
         .map_err(|error| value_gate::gate_failure(vault, error))?;
@@ -251,7 +251,7 @@ pub fn token_grant(
         .note(agent_note.as_str())
         .note(tools_note.as_str())
         .note(ttl_note.as_str());
-    let approval = ManifestApproval::new(vault);
+    let approval = ManifestApproval::for_files(vault);
     let call = approval
         .authorize(&manifest, &mut snapshot, &prompt)
         .map_err(|error| value_gate::gate_failure(vault, error))?;

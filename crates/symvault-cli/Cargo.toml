@@ -71,3 +71,6 @@ symvault-store = { path = "../symvault-store", version = "=0.0.0", features = ["
 libc = "=0.2.191"
 signal-hook = "=0.4.6"
 rustix = { version = "=1.1.6", features = ["event", "fs", "process", "termios"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "=1.1.6", features = ["pty"] }

@@ -41,32 +41,63 @@ const CONFLICT_EXIT: u8 = 9;
 /// Exit code of a configuration that cannot be read or parsed.
 const CONFIG_EXIT: u8 = 6;
 
-/// A migration refusal with the exit code it reports.
+#[derive(Clone, Copy, Debug)]
+enum MigrationReason {
+    EvidenceConflict,
+    TargetConflict,
+    RollbackUnavailable,
+    InvalidConfig,
+    Failed,
+}
+
+/// A migration refusal; the reason determines both the shell and JSON codes.
 #[derive(Debug)]
 pub(crate) struct MigrationError {
-    pub(crate) code: u8,
+    reason: MigrationReason,
     pub(crate) message: String,
 }
 
 impl MigrationError {
-    fn conflict(message: impl Into<String>) -> Self {
+    fn new(reason: MigrationReason, message: impl Into<String>) -> Self {
         Self {
-            code: CONFLICT_EXIT,
+            reason,
             message: message.into(),
         }
+    }
+
+    fn conflict(message: impl Into<String>) -> Self {
+        Self::new(MigrationReason::EvidenceConflict, message)
+    }
+
+    fn rollback_unavailable(message: impl Into<String>) -> Self {
+        Self::new(MigrationReason::RollbackUnavailable, message)
     }
 
     fn config(message: impl Into<String>) -> Self {
-        Self {
-            code: CONFIG_EXIT,
-            message: message.into(),
-        }
+        Self::new(MigrationReason::InvalidConfig, message)
     }
 
     fn general(message: impl Into<String>) -> Self {
-        Self {
-            code: 1,
-            message: message.into(),
+        Self::new(MigrationReason::Failed, message)
+    }
+
+    pub(crate) fn exit_status(&self) -> u8 {
+        match self.reason {
+            MigrationReason::EvidenceConflict
+            | MigrationReason::TargetConflict
+            | MigrationReason::RollbackUnavailable => CONFLICT_EXIT,
+            MigrationReason::InvalidConfig => CONFIG_EXIT,
+            MigrationReason::Failed => 1,
+        }
+    }
+
+    pub(crate) fn json_code(&self) -> &'static str {
+        match self.reason {
+            MigrationReason::EvidenceConflict => config_secrets::MIGRATION_CONFLICT,
+            MigrationReason::TargetConflict => SECRET_CONFLICT,
+            MigrationReason::RollbackUnavailable => config_secrets::ROLLBACK_UNAVAILABLE,
+            MigrationReason::InvalidConfig => "config_invalid",
+            MigrationReason::Failed => "migration_failed",
         }
     }
 }
@@ -97,8 +128,12 @@ pub(crate) enum Inspection {
     Pending(Phase),
     /// Verification finished, the plaintext copy is still on disk.
     PreMigrationCopyPresent,
-    /// The journal and the config disagree; nothing is written or deleted.
+    /// A migration evidence conflict.
     Conflict(String),
+    /// A G2 target already contains a different credential. Only keys are kept.
+    TargetConflict(Vec<String>),
+    /// G2 stays pending, but the read-only collision check could not finish.
+    G2Unchecked(Box<Inspection>, &'static str),
     /// The document cannot be classified at all — a YAML construct outside the
     /// allow-list, a mapping entry the two parsers read differently, or more
     /// than one document (review S18-F11). `doctor` fails with this reason
@@ -123,6 +158,13 @@ impl Inspection {
                 format!("{PRE_MIGRATION_FILE} present (0600)")
             }
             Self::Conflict(cause) => format!("conflict: {cause}"),
+            Self::TargetConflict(keys) => {
+                format!("conflict ({SECRET_CONFLICT}): {}", keys.join(", "))
+            }
+            Self::G2Unchecked(pending, reason) => format!(
+                "{}; G2 collision check deferred: {reason}",
+                pending.describe()
+            ),
             Self::Unclassifiable(cause) => format!("unclassifiable config: {cause}"),
             Self::HistoryPlaintext(paths) => format!(
                 "Git history still holds the pre-migration {}; rotate the migrated secrets and remove the path from history deliberately (this migration never rewrites history)",
@@ -133,7 +175,10 @@ impl Inspection {
 
     /// Whether `doctor` must fail.
     pub(crate) fn is_failure(&self) -> bool {
-        matches!(self, Self::Conflict(_) | Self::Unclassifiable(_))
+        matches!(
+            self,
+            Self::Conflict(_) | Self::TargetConflict(_) | Self::Unclassifiable(_)
+        )
     }
 }
 
@@ -274,11 +319,20 @@ pub(crate) fn run(vault: &Path) -> Result<Report, MigrationError> {
         match decision {
             Decision::Idle => return Ok(report),
             Decision::Conflict(conflict) => {
-                return Err(MigrationError::conflict(format!(
-                    "config secret migration conflict ({}): {}; nothing was written or deleted, run 'symvault doctor'",
-                    conflict.reason(),
-                    conflict_cause(conflict, journal.as_ref())
-                )));
+                let reason = match conflict {
+                    config_secrets::Conflict::RollbackUnavailable => {
+                        MigrationReason::RollbackUnavailable
+                    }
+                    _ => MigrationReason::EvidenceConflict,
+                };
+                return Err(MigrationError::new(
+                    reason,
+                    format!(
+                        "config secret migration conflict ({}): {}; nothing was written or deleted, run 'symvault doctor'",
+                        conflict.reason(),
+                        conflict_cause(conflict, journal.as_ref())
+                    ),
+                ));
             }
             Decision::RemoveTerminalJournal => {
                 if pass > 0 {
@@ -516,9 +570,9 @@ fn write_journal(vault: &Path, journal: &Journal) -> Result<(), MigrationError> 
 }
 
 /// An open vault and the identity the store was opened with.
-struct VaultSession {
-    store: Store,
-    identity: symvault_crypto::Identity,
+pub(crate) struct VaultSession {
+    pub(crate) store: Store,
+    pub(crate) identity: symvault_crypto::Identity,
 }
 
 /// Opens the vault with an identity that needs no prompt.
@@ -552,12 +606,7 @@ fn open_vault(vault: &Path) -> Result<Option<VaultSession>, MigrationError> {
 /// Deliberately no Touch ID, no TTY read and no GUI sheet: the hook runs before
 /// every command, and an upgrade must never greet the user with a dialog.
 fn promptless_identity(vault: &Path) -> Option<symvault_crypto::Identity> {
-    let vault_string = vault.to_str()?;
-    let runtime = crate::runtime_session_manager();
-    if let Ok(cached) = runtime.manager.load_identity(vault_string, false)
-        && let Ok(text) = std::str::from_utf8(&cached)
-        && let Ok(identity) = symvault_crypto::parse_identity(text.trim())
-    {
+    if let Some(identity) = cached_identity(vault) {
         return Some(identity);
     }
     let config_bytes = fs::read(vault.join(CONFIG_FILE)).ok()?;
@@ -565,6 +614,36 @@ fn promptless_identity(vault: &Path) -> Option<symvault_crypto::Identity> {
         crate::session_input::unlock_passphrase_noninteractive(&config_bytes, false).ok()?;
     let data = fs::read(vault.join("identity.age")).ok()?;
     crate::identity_error::open_identity(vault, &data, passphrase.as_bytes()).ok()
+}
+
+fn cached_identity(vault: &Path) -> Option<symvault_crypto::Identity> {
+    let runtime = crate::runtime_session_manager();
+    let cached = Zeroizing::new(runtime.manager.load_identity(vault.to_str()?, false).ok()?);
+    let text = std::str::from_utf8(&cached).ok()?;
+    symvault_crypto::parse_identity(text.trim()).ok()
+}
+
+/// No cache refresh, env-use warning or legacy identity healing from doctor.
+fn inspection_identity(vault: &Path, config: &[u8]) -> Option<symvault_crypto::Identity> {
+    cached_identity(vault).or_else(|| {
+        env_identity_without_healing(config, || fs::read(vault.join("identity.age")).ok())
+    })
+}
+
+fn env_identity_without_healing(
+    config: &[u8],
+    read_envelope: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<symvault_crypto::Identity> {
+    if !crate::session_input::env_passphrase_selected(config) {
+        return None;
+    }
+    let passphrase = Zeroizing::new(std::env::var("SYMVAULT_PASSPHRASE").ok()?);
+    let data = read_envelope()?;
+    symvault_crypto::decrypt_identity(
+        &data,
+        &symvault_crypto::SecretBytes::new(passphrase.as_bytes()),
+    )
+    .ok()
 }
 
 /// `config migrate-secrets` (design §5.9.2): run the rules now and report.
@@ -613,7 +692,7 @@ pub(crate) fn command(vault: &Path, json: bool, quiet: bool) -> Result<(), (u8, 
             ));
         }
     }
-    let report = run(vault).map_err(|error| (error.code, error.message))?;
+    let report = run(vault).map_err(|error| (error.exit_status(), error.message))?;
     if quiet {
         return Ok(());
     }
@@ -873,10 +952,13 @@ fn create_entries(
 
 /// The documented refusal for an entry that already holds another value.
 fn conflict_for(candidate: &config_secrets::Candidate) -> MigrationError {
-    MigrationError::conflict(format!(
-        "config secret conflict ({SECRET_CONFLICT}): {} already holds a different value for {}; nothing was overwritten",
-        candidate.key, candidate.path
-    ))
+    MigrationError::new(
+        MigrationReason::TargetConflict,
+        format!(
+            "config secret conflict ({SECRET_CONFLICT}): {} already holds a different value for {}; nothing was overwritten",
+            candidate.key, candidate.path
+        ),
+    )
 }
 
 /// Records one key in the journal and persists it before the caller acts.
@@ -908,16 +990,20 @@ fn existing_field_value(
     field: &str,
 ) -> Result<Option<String>, StoreError> {
     match store.get(path, identity) {
-        Ok(entry) => Ok(entry
-            .data
-            .get(field)
-            .map(|value| match value.expose_secret() {
-                serde_json::Value::String(text) => text.clone(),
-                other => other.to_string(),
-            })),
+        Ok(entry) => Ok(field_value(&entry, field)),
         Err(StoreError::EntryNotFound(_)) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn field_value(entry: &Entry, field: &str) -> Option<String> {
+    entry
+        .data
+        .get(field)
+        .map(|value| match value.expose_secret() {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
 }
 
 /// G3: keep the plaintext copy, rewrite every value to its reference, rename.
@@ -1278,7 +1364,7 @@ fn rollback(
         artifact_state(&copy_path, PRE_MIGRATION_FILE)?,
         Artifact::Absent
     ) {
-        return Err(MigrationError::conflict(format!(
+        return Err(MigrationError::rollback_unavailable(format!(
             "config secret rollback unavailable ({}): {} is missing and {} was rewritten; entries are kept",
             config_secrets::ROLLBACK_UNAVAILABLE,
             PRE_MIGRATION_FILE,
@@ -1290,13 +1376,13 @@ fn rollback(
             MigrationError::general(format!("cannot read {PRE_MIGRATION_FILE}: {error}"))
         })?
         .ok_or_else(|| {
-            MigrationError::conflict(format!(
+            MigrationError::rollback_unavailable(format!(
                 "config secret rollback unavailable ({}): {} is missing and {} was rewritten; entries are kept",
                 config_secrets::ROLLBACK_UNAVAILABLE, PRE_MIGRATION_FILE, CONFIG_FILE
             ))
         })?;
     if config_secrets::sha256_hex(&copy) != journal.old_hash {
-        return Err(MigrationError::conflict(format!(
+        return Err(MigrationError::rollback_unavailable(format!(
             "config secret rollback unavailable ({}): {PRE_MIGRATION_FILE} is not the document the journal recorded; nothing was written or deleted",
             config_secrets::ROLLBACK_UNAVAILABLE
         )));
@@ -1309,7 +1395,7 @@ fn rollback(
         .flatten()
         .unwrap_or_default();
     if config_secrets::sha256_hex(&restored) != journal.old_hash {
-        return Err(MigrationError::conflict(format!(
+        return Err(MigrationError::rollback_unavailable(format!(
             "config secret rollback unavailable ({}): the restored document does not match the journal",
             config_secrets::ROLLBACK_UNAVAILABLE
         )));
@@ -1340,13 +1426,10 @@ fn rollback(
     crash_point(vault, "after_rolled_back_phase");
     // The restore is verified; the journal has served its purpose.
     remove_file(&vault.join(JOURNAL_FILE))?;
-    Err(MigrationError {
-        code: 1,
-        message: format!(
-            "config secret migration failed and was rolled back: {}",
-            cause.message
-        ),
-    })
+    Err(MigrationError::general(format!(
+        "config secret migration failed and was rolled back: {}",
+        cause.message
+    )))
 }
 
 /// G6: the pre-push scan and one further resolve, then delete the copy and
@@ -1529,6 +1612,32 @@ pub(crate) enum ResolveError {
     Unresolved(String),
 }
 
+fn reference_locked() -> ResolveError {
+    ResolveError::Locked(
+        "vault locked: run 'symvault unlock' first or enable Touch ID with 'symvault auth set touchid'".to_owned(),
+    )
+}
+
+/// Pins the session identity and store for Linux terminal approval without
+/// reading any entry or triggering open-time recovery before approval.
+pub(crate) fn prepare_reference_session(vault: &Path) -> Result<VaultSession, ResolveError> {
+    let store = Store::open_for_inspection(vault).map_err(|error| {
+        ResolveError::Unresolved(format!(
+            "{REFERENCE_UNRESOLVED}: cannot open the vault: {error}"
+        ))
+    })?;
+    let identity = cached_identity(vault)
+        .or_else(|| {
+            let config = read_optional(&vault.join(CONFIG_FILE)).ok()??;
+            env_identity_without_healing(&config, || {
+                crate::session_input::warn_env_passphrase_used();
+                store.read_identity_envelope().ok()
+            })
+        })
+        .ok_or_else(reference_locked)?;
+    Ok(VaultSession { store, identity })
+}
+
 /// Resolves one `symvault://` reference against the vault.
 ///
 /// The value is returned only to the caller that already holds an approval; an
@@ -1536,18 +1645,27 @@ pub(crate) enum ResolveError {
 pub(crate) fn resolve_reference(
     vault: &Path,
     reference: &str,
+    prepared: Option<Result<VaultSession, ResolveError>>,
 ) -> Result<Zeroizing<String>, ResolveError> {
     let parsed = config_secrets::ConfigSecretRef::parse(reference)
         .map_err(|error| ResolveError::Unresolved(format!("{REFERENCE_UNRESOLVED}: {error}")))?;
     let unresolved =
         |detail: String| ResolveError::Unresolved(format!("{REFERENCE_UNRESOLVED}: {detail}"));
-    let identity = promptless_identity(vault).ok_or_else(|| {
-        ResolveError::Locked(
-            "vault locked: run 'symvault unlock' first or enable Touch ID with 'symvault auth set touchid'".to_owned(),
-        )
-    })?;
-    let store = Store::open_with_legacy_migration(vault, &identity)
-        .map_err(|error| unresolved(format!("cannot open the vault: {error}")))?;
+    let VaultSession { store, identity } = match prepared.transpose()? {
+        Some(session) => {
+            session
+                .store
+                .recover_and_migrate_legacy(&session.identity)
+                .map_err(|error| unresolved(format!("cannot open the vault: {error}")))?;
+            session
+        }
+        None => {
+            let identity = promptless_identity(vault).ok_or_else(reference_locked)?;
+            let store = Store::open_with_legacy_migration(vault, &identity)
+                .map_err(|error| unresolved(format!("cannot open the vault: {error}")))?;
+            VaultSession { store, identity }
+        }
+    };
     let entry = store
         .get(&parsed.path, &identity)
         .map_err(|error| unresolved(format!("{}: {error}", parsed.path)))?;
@@ -1609,16 +1727,16 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
             Ok(Artifact::Absent) => false,
             Err(error) => return Inspection::Conflict(error.message),
         };
-    let inspection = match config_secrets::decide(config_secrets::State {
+    let decision = config_secrets::decide(config_secrets::State {
         journal: journal.as_ref(),
         config_hash: Some(&hash),
         plaintext_present: !keys.is_empty(),
         pre_migration_present,
-        // `doctor` never opens the vault to prove the references resolve; the
-        // evidence check is the startup hook's, and a `complete` journal is
-        // reported as a leftover rather than as a failure here.
+        // Terminal reference verification belongs to the startup hook. Only
+        // pending G2 candidates get a promptless read-only check here.
         terminal_evidence_ok: true,
-    }) {
+    });
+    let inspection = match decision {
         Decision::Idle | Decision::RemoveTerminalJournal => {
             if pre_migration_present {
                 Inspection::PreMigrationCopyPresent
@@ -1668,6 +1786,13 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
     {
         return Inspection::Conflict(format!("{}: {cause}", config_secrets::MIGRATION_CONFLICT));
     }
+    if matches!(decision, Decision::Start | Decision::ResumeFromG2) {
+        return match inspect_g2(vault, &config, journal.as_ref()) {
+            Ok(keys) if keys.is_empty() => inspection,
+            Ok(keys) => Inspection::TargetConflict(keys),
+            Err(reason) => Inspection::G2Unchecked(Box::new(inspection), reason),
+        };
+    }
     // A settled migration can still leave the old plaintext in the vault's Git
     // history (review S18-I3); that is a warning with remediation, not a
     // failure, and the migration never rewrites history itself.
@@ -1679,6 +1804,47 @@ pub(crate) fn inspect(vault: &Path) -> Inspection {
         return Inspection::HistoryPlaintext(paths);
     }
     inspection
+}
+
+/// Compare only the targets G2 would still attempt. The check never runs
+/// recovery, config rewrite, lock creation or journal bookkeeping.
+fn inspect_g2(
+    vault: &Path,
+    config: &[u8],
+    journal: Option<&Journal>,
+) -> Result<Vec<String>, &'static str> {
+    let identity =
+        inspection_identity(vault, config).ok_or("vault locked (no promptless identity)")?;
+    let store = Store::open_for_inspection(vault).map_err(|_| "cannot open the store read-only")?;
+    let session = store.read_session(&identity);
+    let candidates = config_secrets::plaintext_candidates(config)
+        .map_err(|_| "cannot classify G2 candidates")?;
+    let mut conflicts = Vec::new();
+    let mut incomplete = false;
+    for candidate in candidates {
+        if journal
+            .and_then(|journal| journal.entry_for(&candidate.key))
+            .is_some_and(|entry| entry.created && entry.path == candidate.path)
+        {
+            continue;
+        }
+        match session.get(&candidate.path) {
+            Ok(entry) => {
+                if field_value(&entry, candidate.field)
+                    .map(Zeroizing::new)
+                    .is_some_and(|value| value.as_str() != candidate.value.as_str())
+                {
+                    conflicts.push(candidate.key);
+                }
+            }
+            Err(StoreError::EntryNotFound(_)) => {}
+            Err(_) => incomplete = true,
+        }
+    }
+    if conflicts.is_empty() && incomplete {
+        return Err("cannot inspect one or more G2 targets read-only");
+    }
+    Ok(conflicts)
 }
 
 /// The S18 paths a vault's Git history still contains, when it is a repository.
@@ -1807,13 +1973,13 @@ mod tests {
             let error = requirement
                 .resolve(unreadable(), PRE_MIGRATION_FILE)
                 .expect_err("an unreadable source must fail closed");
-            assert_eq!(error.code, CONFLICT_EXIT);
+            assert_eq!(error.exit_status(), CONFLICT_EXIT);
             assert!(error.message.contains("cannot read"), "{}", error.message);
         }
         let error = PlaintextSource::Required
             .resolve(missing(), PRE_MIGRATION_FILE)
             .expect_err("a missing source is not evidence");
-        assert_eq!(error.code, CONFLICT_EXIT);
+        assert_eq!(error.exit_status(), CONFLICT_EXIT);
         assert!(
             error.message.contains("config_migration_conflict"),
             "{}",

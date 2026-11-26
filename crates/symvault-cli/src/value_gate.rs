@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use sha2::{Digest, Sha256};
 use symvault_core::config::{ApprovalFallback, Config, ValueApproval as ValueApprovalSetting};
 pub use symvault_core::gate::GrantSubject;
 use symvault_core::gate::{
@@ -297,20 +298,32 @@ impl GateApprover for UnavailableApprover {
 /// the normal CLI keeps it on stderr, the hidden `access` group talks to the
 /// terminal only, so its stderr stays empty (ADR 0045 row 2a).
 #[derive(Debug)]
-pub struct PassphraseTtyApprover {
+struct PassphraseTtyApprover {
+    authority: TtyAuthority,
     channel: PromptChannel,
     /// `/dev/tty` in production. A test supplies its own file so the channel can
     /// be exercised on a host that has no terminal to type into.
     terminal: PathBuf,
 }
 
-impl Default for PassphraseTtyApprover {
-    fn default() -> Self {
-        Self {
-            channel: PromptChannel::Stderr,
-            terminal: PathBuf::from(PROMPT_TERMINAL),
-        }
-    }
+enum TtyTarget<'a> {
+    Store(&'a Store, &'a Identity),
+    Files(&'a Path),
+}
+
+#[derive(Debug)]
+enum TtyAuthority {
+    // Retain the Store's root handle and only the public key of the active
+    // identity; no private identity is retained here.
+    Store {
+        store: Box<Store>,
+        recipient: String,
+    },
+    // No active identity: pin the envelope beside the selected files before
+    // the prompt and require the same ciphertext after reading the answer.
+    Files {
+        envelope: PathBuf,
+    },
 }
 
 /// The controlling terminal a `passphrase_tty` prompt asks on (design D7).
@@ -337,33 +350,27 @@ pub enum PromptChannel {
 }
 
 impl PassphraseTtyApprover {
-    /// The normal CLI method: prose on process stderr.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The `access` method: prose on `/dev/tty`, stderr left untouched.
-    #[must_use]
-    pub fn on_tty() -> Self {
+    fn new(target: TtyTarget<'_>, channel: PromptChannel) -> Self {
         Self {
-            channel: PromptChannel::Tty,
+            authority: match target {
+                TtyTarget::Store(store, identity) => TtyAuthority::Store {
+                    store: Box::new(store.clone()),
+                    recipient: symvault_crypto::recipient_string(identity),
+                },
+                TtyTarget::Files(vault) => TtyAuthority::Files {
+                    envelope: vault.join("identity.age"),
+                },
+            },
+            channel,
             terminal: PathBuf::from(PROMPT_TERMINAL),
         }
     }
 
     /// The `access` channel against a caller-supplied terminal file.
-    ///
-    /// A CI host has no `/dev/tty` to prompt on, and reaching a real one would
-    /// block the suite on an attended host, so the channel test drives the same
-    /// open-then-converse path against a plain file. Production is always
-    /// [`PROMPT_TERMINAL`].
     #[cfg(test)]
-    fn on_tty_at(terminal: impl Into<PathBuf>) -> Self {
-        Self {
-            channel: PromptChannel::Tty,
-            terminal: terminal.into(),
-        }
+    fn on_tty_at(mut self, terminal: PathBuf) -> Self {
+        self.terminal = terminal;
+        self
     }
 
     /// Whether a controlling terminal can be opened.
@@ -395,17 +402,52 @@ impl PassphraseTtyApprover {
         prompt: &PromptText,
         read: impl FnOnce() -> Zeroizing<String>,
     ) -> ApprovalDecision {
+        let file_pin = match &self.authority {
+            TtyAuthority::Store { .. } => None,
+            TtyAuthority::Files { envelope } => {
+                read_file_only_envelope(envelope).map(Sha256::digest)
+            }
+        };
+        let verify = |answer: &str| {
+            // Authenticate freshly without refreshing a cache or healing an
+            // identity. Authenticating some other envelope is not approval.
+            let ciphertext = match &self.authority {
+                TtyAuthority::Store { store, .. } => store.read_identity_envelope().ok(),
+                TtyAuthority::Files { envelope } => file_pin.and_then(|pin| {
+                    read_file_only_envelope(envelope).filter(|bytes| Sha256::digest(bytes) == pin)
+                }),
+            };
+            let Some(ciphertext) = ciphertext else {
+                return false;
+            };
+            symvault_crypto::decrypt_identity(
+                &ciphertext,
+                &symvault_crypto::SecretBytes::new(answer.as_bytes()),
+            )
+            .is_ok_and(|identity| match &self.authority {
+                TtyAuthority::Store { recipient, .. } => {
+                    symvault_crypto::recipient_string(&identity) == *recipient
+                }
+                TtyAuthority::Files { .. } => true,
+            })
+        };
         match self.channel {
-            PromptChannel::Stderr => converse(prompt, &mut std::io::stderr(), read),
+            PromptChannel::Stderr => converse(prompt, &mut std::io::stderr(), read, verify),
             // No prose elsewhere: a prompt that cannot be shown is an
             // unavailable method, not a quiet fallback onto stderr, which the
             // `access` contract does not allow.
             PromptChannel::Tty => match open_prompt_terminal(&self.terminal) {
-                Ok(mut terminal) => converse(prompt, &mut terminal, read),
+                Ok(mut terminal) => converse(prompt, &mut terminal, read, verify),
                 Err(_) => ApprovalDecision::Refused(RefusalClass::Unavailable),
             },
         }
     }
+}
+
+fn read_file_only_envelope(path: &Path) -> Option<Vec<u8>> {
+    symvault_sync::safeio::read_bounded(path, symvault_store::MAX_FILE_BYTES)
+        .ok()
+        .flatten()
 }
 
 /// Opens the terminal for a prompt: read and write, no fallback.
@@ -441,14 +483,13 @@ impl GateApprover for PassphraseTtyApprover {
 
 /// The `passphrase_tty` conversation on an explicit prompt sink.
 ///
-/// Split out of [`PassphraseTtyApprover::approve`] so the Linux path can be
-/// driven without a terminal: the prose goes to `sink` and nowhere else, an
-/// empty (or unreadable) answer is a denial, and every other answer is the
-/// granted `passphrase_tty` method.
+/// Driven without a terminal in tests: the prose goes only to `sink`, and an
+/// empty, unreadable, or unverified answer is a denial.
 fn converse(
     prompt: &PromptText,
     sink: &mut dyn Write,
     read: impl FnOnce() -> Zeroizing<String>,
+    verify: impl FnOnce(&str) -> bool,
 ) -> ApprovalDecision {
     // One write for both lines: `eprintln!` twice is the same bytes on a
     // terminal, and a sink that cannot take them is a refusal, never a silent
@@ -461,7 +502,8 @@ fn converse(
     {
         return ApprovalDecision::Refused(RefusalClass::Unavailable);
     }
-    if read().is_empty() {
+    let answer = read();
+    if answer.is_empty() || !verify(&answer) {
         return ApprovalDecision::Refused(RefusalClass::Denied);
     }
     ApprovalDecision::Granted(symvault_core::gate::ApprovalMethod::PassphraseTty)
@@ -502,15 +544,13 @@ pub fn availability() -> (ApprovalAvailability, Option<&'static str>) {
             (availability, None)
         }
         GatePlatform::Linux => {
-            let approver = PassphraseTtyApprover::new();
-            let availability = GateApprover::availability(&approver);
-            if matches!(availability, ApprovalAvailability::Unavailable) {
+            if !PassphraseTtyApprover::tty_available() {
                 return (
                     ApprovalAvailability::Unavailable,
                     Some("passphrase_tty needs a controlling terminal"),
                 );
             }
-            (availability, None)
+            (ApprovalAvailability::PassphraseTty, None)
         }
         GatePlatform::Other => (
             ApprovalAvailability::Unavailable,
@@ -524,20 +564,13 @@ pub fn availability() -> (ApprovalAvailability, Option<&'static str>) {
 /// A test or CI process, a non-`Aqua` macOS session and every platform without
 /// LocalAuthentication get [`UnavailableApprover`], so constructing or using the
 /// gate can never raise a system sheet from an automated run.
-#[must_use]
-pub fn approver() -> Arc<dyn GateApprover> {
-    approver_for(PromptChannel::Stderr)
-}
-
-/// [`approver`] with the prompt prose on `channel`.
-///
-/// The method, the §5.3 predicates and the availability answer are identical;
-/// only the hidden `access` group asks for [`PromptChannel::Tty`], so on Linux
+/// On both prompt channels Linux binds the fresh passphrase check to `target`.
+/// Only the hidden `access` group asks for [`PromptChannel::Tty`], so on Linux
 /// the `passphrase_tty` prose goes to `/dev/tty` instead of process stderr and a
 /// refusal leaves exactly one JSON document on stdout with an empty stderr
 /// (ADR 0045 row 2a, review-s7fix-s8 B). macOS keeps its native sheet on both
 /// channels, and every other platform stays unavailable.
-fn approver_for(channel: PromptChannel) -> Arc<dyn GateApprover> {
+fn approver_for(target: TtyTarget<'_>, channel: PromptChannel) -> Arc<dyn GateApprover> {
     let (availability, _reason) = availability();
     if matches!(availability, ApprovalAvailability::Unavailable) {
         return Arc::new(UnavailableApprover);
@@ -546,10 +579,7 @@ fn approver_for(channel: PromptChannel) -> Arc<dyn GateApprover> {
         // The macOS sheet is the same on both channels: `access` reserves
         // nothing on stdout or stderr there either.
         GatePlatform::MacOs => symvault_platform::native_gate_approver(),
-        GatePlatform::Linux => match channel {
-            PromptChannel::Stderr => Arc::new(PassphraseTtyApprover::new()),
-            PromptChannel::Tty => Arc::new(PassphraseTtyApprover::on_tty()),
-        },
+        GatePlatform::Linux => Arc::new(PassphraseTtyApprover::new(target, channel)),
         GatePlatform::Other => Arc::new(UnavailableApprover),
     }
 }
@@ -601,14 +631,9 @@ pub fn passphrase_env_present() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// Builds the gate for one vault with the production seams.
-///
-/// Slice S4 lands this seam and the `doctor`/`status` surfaces; the value
-/// commands that call it are S5, S7 and S8, so it is unused in this build.
-#[must_use]
-#[allow(dead_code)] // wired by S5 (CLI values), S7 (MCP) and S8 (`access`)
-pub fn build_gate(vault: &Path) -> ValueGate {
-    assemble_gate(vault, approver())
+/// Builds the ordinary CLI gate with the production seams.
+fn build_gate(vault: &Path, target: TtyTarget<'_>) -> ValueGate {
+    assemble_gate(vault, approver_for(target, PromptChannel::Stderr))
 }
 
 /// The one construction shared by every gate path: the vault's resolved state,
@@ -640,8 +665,16 @@ fn assemble_gate_with(
 /// `passphrase_tty` prose moves to `/dev/tty`, so a refusal leaves exactly one
 /// JSON document on stdout and an empty stderr (ADR 0045 row 2a,
 /// review-s7fix-s8 B).
-fn build_access_gate(vault: &Path, timeout: Option<Duration>) -> ValueGate {
-    let gate = assemble_gate(vault, approver_for(PromptChannel::Tty));
+fn build_access_gate(
+    vault: &Path,
+    store: &Store,
+    identity: &Identity,
+    timeout: Option<Duration>,
+) -> ValueGate {
+    let gate = assemble_gate(
+        vault,
+        approver_for(TtyTarget::Store(store, identity), PromptChannel::Tty),
+    );
     match timeout {
         Some(timeout) => gate.with_timeout(timeout),
         None => gate,
@@ -938,7 +971,7 @@ impl<'a> VaultApproval<'a> {
         Self {
             store,
             identity,
-            gate: build_gate(vault),
+            gate: build_gate(vault, TtyTarget::Store(store, identity)),
         }
     }
 
@@ -960,7 +993,7 @@ impl<'a> VaultApproval<'a> {
         Self {
             store,
             identity,
-            gate: build_access_gate(vault, timeout),
+            gate: build_access_gate(vault, store, identity, timeout),
         }
     }
 
@@ -1092,7 +1125,14 @@ impl FileSubjectApproval {
     #[must_use]
     pub fn new(vault: &Path) -> Self {
         Self {
-            gate: build_gate(vault),
+            gate: build_gate(vault, TtyTarget::Files(vault)),
+        }
+    }
+
+    /// A file manifest whose reference is resolved with this store identity.
+    pub fn for_store(vault: &Path, store: &Store, identity: &Identity) -> Self {
+        Self {
+            gate: build_gate(vault, TtyTarget::Store(store, identity)),
         }
     }
 
@@ -1207,11 +1247,18 @@ pub struct ManifestApproval {
 }
 
 impl ManifestApproval {
-    /// The gate of `vault` with the production approver, audit sink and limiter.
+    /// A manifest whose operation uses this store identity.
     #[must_use]
-    pub fn new(vault: &Path) -> Self {
+    pub fn for_store(vault: &Path, store: &Store, identity: &Identity) -> Self {
         Self {
-            gate: build_gate(vault),
+            gate: build_gate(vault, TtyTarget::Store(store, identity)),
+        }
+    }
+
+    /// A manifest over files/statements with no active store identity.
+    pub fn for_files(vault: &Path) -> Self {
+        Self {
+            gate: build_gate(vault, TtyTarget::Files(vault)),
         }
     }
 
@@ -1321,9 +1368,8 @@ fn presence_only_policy() -> EffectiveGate {
 
 /// The approver an OAuth grant may use: the macOS OS dialog, or nothing.
 ///
-/// [`approver`] would hand Linux the `passphrase_tty` method and every
-/// non-macOS platform an unavailable one; the grant accepts only the first of
-/// those three outcomes, so the platform is decided here instead.
+/// Unlike [`approver_for`], this never hands Linux the `passphrase_tty` method;
+/// the grant accepts only the macOS outcome.
 fn presence_approver() -> Arc<dyn GateApprover> {
     presence_approver_for(GatePlatform::current(), crate::is_test_or_ci())
 }
@@ -1499,7 +1545,7 @@ pub fn authorize_access_grant(
     if let Some(reason) = reason {
         prompt = prompt.reason(reason);
     }
-    let approval = ManifestApproval::new(vault);
+    let approval = ManifestApproval::for_store(vault, store, identity);
     let call = approval.authorize(&manifest, &mut snapshot, &prompt)?;
     Ok((approval, call))
 }
@@ -1640,9 +1686,9 @@ pub fn record_action(
 mod tests {
     use super::{
         ApprovalRequest, AuditSink, FileSubjectApproval, LimiterFile, PassphraseTtyApprover,
-        UnavailableApprover, ValueApproval, VaultApproval, approver, availability, effective_gate,
-        holds_entries, passphrase_env_present, presence_approver_for, presence_only_policy,
-        refusal_message,
+        PromptChannel, TtyTarget, UnavailableApprover, ValueApproval, VaultApproval, approver_for,
+        availability, effective_gate, holds_entries, passphrase_env_present, presence_approver_for,
+        presence_only_policy, refusal_message,
     };
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1735,7 +1781,11 @@ mod tests {
         assert_eq!(availability, ApprovalAvailability::Unavailable);
         assert_eq!(reason, Some("test or CI process"));
         assert_eq!(
-            approver().availability(),
+            approver_for(
+                TtyTarget::Files(std::path::Path::new("unused-in-ci")),
+                PromptChannel::Stderr,
+            )
+            .availability(),
             ApprovalAvailability::Unavailable,
             "an automated run must never reach a real sheet"
         );
@@ -1743,7 +1793,9 @@ mod tests {
 
     #[test]
     fn the_passphrase_tty_method_reports_itself_by_the_controlling_terminal() {
-        let approver = PassphraseTtyApprover::new();
+        let (_dir, vault) = test_vault();
+        let target = TtyTarget::Files(&vault);
+        let approver = PassphraseTtyApprover::new(target, PromptChannel::Stderr);
         let availability = GateApprover::availability(&approver);
         if PassphraseTtyApprover::tty_available() {
             assert_eq!(availability, ApprovalAvailability::PassphraseTty);
@@ -1753,7 +1805,10 @@ mod tests {
         // The `access` channel answers the same availability question: it is
         // about a terminal to ask on, not about where the prose goes.
         assert_eq!(
-            GateApprover::availability(&PassphraseTtyApprover::on_tty()),
+            GateApprover::availability(&PassphraseTtyApprover::new(
+                TtyTarget::Files(&vault),
+                PromptChannel::Tty,
+            )),
             availability
         );
     }
@@ -1770,6 +1825,61 @@ mod tests {
         .field("password")
         .compose()
         .expect("prompt")
+    }
+
+    const TTY_FIXTURE_PASSPHRASE: &str = "s11c-fixture-passphrase";
+
+    fn write_tty_fixture_identity(vault: &std::path::Path) -> Identity {
+        use symvault_crypto::{
+            Argon2idParams, SecretBytes, encrypt_identity_argon2id, generate_identity,
+        };
+        let identity = generate_identity();
+        let envelope = encrypt_identity_argon2id(
+            &identity,
+            &SecretBytes::new(TTY_FIXTURE_PASSPHRASE.as_bytes()),
+            Argon2idParams::default(),
+        )
+        .expect("encrypted fixture identity");
+        std::fs::write(vault.join("identity.age"), envelope).expect("identity fixture");
+        identity
+    }
+
+    #[test]
+    fn tty_conversation_rejects_wrong_and_empty_passphrases() {
+        let (_dir, vault) = test_vault();
+        write_tty_fixture_identity(&vault);
+        let terminal = vault.join("tty");
+        std::fs::write(&terminal, b"").expect("terminal file");
+        let approver = PassphraseTtyApprover::new(TtyTarget::Files(&vault), PromptChannel::Tty)
+            .on_tty_at(terminal);
+        let denied = ApprovalDecision::Refused(RefusalClass::Denied);
+        for (answer, expected) in [
+            ("", denied),
+            ("not-the-fixture-passphrase", denied),
+            (
+                TTY_FIXTURE_PASSPHRASE,
+                ApprovalDecision::Granted(symvault_core::gate::ApprovalMethod::PassphraseTty),
+            ),
+        ] {
+            let result = approver.ask_with(&reveal_prompt(), || Zeroizing::new(answer.to_owned()));
+            assert_eq!(result, expected);
+        }
+        let result = approver.ask_with(&reveal_prompt(), || {
+            write_tty_fixture_identity(&vault);
+            Zeroizing::new(TTY_FIXTURE_PASSPHRASE.to_owned())
+        });
+        assert_eq!(
+            result, denied,
+            "file-only envelope changed during the prompt"
+        );
+        // Empty input must deny even if the verifier would accept any answer.
+        let result = super::converse(
+            &reveal_prompt(),
+            &mut Vec::new(),
+            || Zeroizing::new(String::new()),
+            |_| panic!("empty input must not reach the verifier"),
+        );
+        assert_eq!(result, denied);
     }
 
     /// Env marker that turns each prompt-channel case into its own child.
@@ -1810,8 +1920,10 @@ mod tests {
                 let dir = tempfile::tempdir().expect("temp dir");
                 let terminal = dir.path().join("tty");
                 std::fs::write(&terminal, b"").expect("terminal file");
-                let decision = PassphraseTtyApprover::on_tty_at(&terminal)
-                    .ask_with(&prompt, || Zeroizing::new(String::new()));
+                let decision =
+                    PassphraseTtyApprover::new(TtyTarget::Files(dir.path()), PromptChannel::Tty)
+                        .on_tty_at(terminal.clone())
+                        .ask_with(&prompt, || Zeroizing::new(String::new()));
                 assert_eq!(decision, denied, "an empty answer is a denial");
                 assert_eq!(
                     std::fs::read_to_string(&terminal).expect("prompt prose"),
@@ -1819,8 +1931,10 @@ mod tests {
                     "the access prompt must be written to the terminal, once"
                 );
             } else {
-                let decision = PassphraseTtyApprover::new()
-                    .ask_with(&prompt, || Zeroizing::new(String::new()));
+                let (_dir, vault) = test_vault();
+                let decision =
+                    PassphraseTtyApprover::new(TtyTarget::Files(&vault), PromptChannel::Stderr)
+                        .ask_with(&prompt, || Zeroizing::new(String::new()));
                 assert_eq!(decision, denied, "an empty answer is a denial");
             }
             return;
@@ -1872,7 +1986,9 @@ mod tests {
                 super::open_prompt_terminal(std::path::Path::new(super::PROMPT_TERMINAL)).is_err(),
                 "the child still has a controlling terminal"
             );
-            let decision = PassphraseTtyApprover::on_tty().ask(&reveal_prompt());
+            let (_dir, vault) = test_vault();
+            let decision = PassphraseTtyApprover::new(TtyTarget::Files(&vault), PromptChannel::Tty)
+                .ask(&reveal_prompt());
             assert_eq!(
                 decision,
                 ApprovalDecision::Refused(RefusalClass::Unavailable),
@@ -1906,131 +2022,8 @@ mod tests {
         assert_eq!(GateError::ApprovalUnavailable.exit_status(), 5);
     }
 
-    /// Env marker that turns the PTY case into its own child.
     #[cfg(target_os = "linux")]
-    const PTY_CHILD: &str = "SYMVAULT_ACCESS_PTY_CHILD";
-
-    /// The `access` prompt on a **real** controlling terminal (native Linux).
-    ///
-    /// The child runs a full `required` gate over `PassphraseTtyApprover::on_tty`
-    /// inside a pty allocated by `script(1)`, gets one empty answer, and must
-    /// come back with `approval_denied` (exit 5). The parent then checks the two
-    /// channels the contract is about: the headline and caller line appear in
-    /// the terminal stream, and the child's stderr file is **empty** — the
-    /// B-1 regression is that this prose used to land on stderr
-    /// (review-s7fix-s8 B, ADR 0045 row 2a).
-    ///
-    /// `#[ignore]`: this needs an attended/native Linux host with util-linux
-    /// `script(1)` (`-e` returns the child's exit code), which macOS does not
-    /// have; the macOS CI suite cannot exercise it. Run it with
-    /// `cargo nextest run -p symvault-cli -E 'test(the_denied_prompt_over_a_real_terminal_keeps_stderr_empty)' --run-ignored ignored`
-    /// on Linux. It is hermetic: a throw-away temp vault, no keyring, no
-    /// approval sheet — the approver is injected, so `CI=1` /
-    /// `SYMVAULT_TEST_KEYRING=memory` stay set and nothing but the pty is
-    /// touched.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "attended/native Linux: needs a real /dev/tty via util-linux script(1)"]
-    fn the_denied_prompt_over_a_real_terminal_keeps_stderr_empty() {
-        const NAME: &str = "the_denied_prompt_over_a_real_terminal_keeps_stderr_empty";
-
-        fn quote(word: &str) -> String {
-            format!("'{}'", word.replace('\'', "'\\''"))
-        }
-
-        if std::env::var_os(PTY_CHILD).is_some() {
-            let (_dir, vault) = test_vault();
-            // An absent gate key resolves to `off` on Linux, so the fixture
-            // states the gate it needs.
-            std::fs::write(
-                vault.join("config.yaml"),
-                "security:\n  value_approval: required\n",
-            )
-            .expect("config");
-            let gate = ValueGate::new(
-                effective_gate(&vault),
-                Arc::new(PassphraseTtyApprover::on_tty()),
-                Arc::new(NoAudit),
-                Arc::new(MemoryApprovalState::new()),
-            );
-            let mut manifest = Manifest::new(GateOperation::Reveal);
-            manifest.expect_bytes("entries/github.age", b"ciphertext");
-            let requester = symvault_core::gate::Requester::AgentProfile {
-                name: "hermes".into(),
-            };
-            let mut source = Vault {
-                entries: [("entries/github.age".to_owned(), b"ciphertext".to_vec())].into(),
-            };
-            let error = gate
-                .require(
-                    symvault_core::gate::GateRequest::new(
-                        GateOperation::Reveal,
-                        &manifest,
-                        &requester,
-                        &mut source,
-                    )
-                    .path("entries/github.age")
-                    .field("password"),
-                )
-                .expect_err("an empty answer on a real terminal is a denial");
-            assert_eq!(error, GateError::ApprovalDenied, "{error}");
-            assert_eq!(error.reason(), "approval_denied");
-            assert_eq!(error.exit_status(), 5);
-            return;
-        }
-
-        use std::io::Write as _;
-        use std::process::Stdio;
-
-        let exe = std::env::current_exe().expect("test binary");
-        let dir = tempfile::tempdir().expect("temp dir");
-        let stderr_path = dir.path().join("stderr");
-        let command = format!(
-            "{} {} 2>{}",
-            quote(&exe.display().to_string()),
-            NAME,
-            quote(&stderr_path.display().to_string())
-        );
-        let mut child = std::process::Command::new("script")
-            .args(["-q", "-e", "-c", command.as_str(), "/dev/null"])
-            .env(PTY_CHILD, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn script(1)");
-        let mut stdin = child.stdin.take().expect("pty stdin");
-        // The answer arrives after the prompt: an empty line is the denial the
-        // finding is about. Keeping the pipe open lets `script` keep copying.
-        std::thread::sleep(Duration::from_millis(400));
-        stdin.write_all(b"\n").expect("empty answer");
-        stdin.flush().expect("flush the answer");
-        let output = child.wait_with_output().expect("wait for script(1)");
-        drop(stdin);
-
-        let terminal = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "the pty child failed; terminal: {terminal:?}; script stderr: {:?}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // The prose reached the terminal: both lines, the same bytes the two
-        // `eprintln!` calls used to put on stderr.
-        assert!(
-            terminal.contains("Symaira Vault"),
-            "the prompt headline never reached the terminal: {terminal:?}"
-        );
-        assert!(
-            terminal.contains("entries/github.age"),
-            "the caller line never reached the terminal: {terminal:?}"
-        );
-        let stderr = std::fs::read_to_string(&stderr_path).expect("stderr file");
-        assert!(
-            stderr.is_empty(),
-            "the prompt reached the process stderr on a real terminal: {stderr:?}"
-        );
-    }
+    mod tty_pty_tests;
 
     #[test]
     fn an_absent_config_is_required_here_and_an_explicit_off_is_unauthenticated() {
