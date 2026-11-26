@@ -54,6 +54,16 @@ allows it (the macOS default). With only device-owner authentication and
 and the value command refuses. Linux's native `passphrase_tty` still does not
 count for Desktop.
 
+### Exact copy recovery (S9b status extension)
+
+`access status --json` adds the top-level `features` list, containing
+`"clipboard_recovery_token"` when both `access copy` and
+`access clipboard-clear` accept the recovery selector (ADR 0048, row 12).
+`schema_version` remains `1`; the six capability booleans, text status and
+policy-effective `approval` are unchanged. A missing list or missing entry
+means the client must not send `--recovery-token`. The feature reports CLI
+protocol support, not current approval or pasteboard availability.
+
 ### Divergences from the Go oracle
 
 None. `access` is a new group: no Go command, endpoint or output exists for

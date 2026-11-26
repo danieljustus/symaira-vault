@@ -396,6 +396,9 @@ pub struct AccessStatusJson {
     pub hardening_state: String,
     /// The value commands this binary implements (design §7.4 D1).
     pub capabilities: CapabilitiesJson,
+    /// Optional protocol extensions beyond the base value verbs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<&'static str>,
     /// The keychain block.
     pub keychain: KeychainStatusJson,
 }
@@ -417,6 +420,7 @@ impl AccessStatusJson {
             idle_lock: IDLE_LOCK_NONE.to_owned(),
             hardening_state: hardening_state.into(),
             capabilities,
+            features: Vec::new(),
             keychain,
         }
     }

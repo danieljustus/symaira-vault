@@ -33,7 +33,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use symvault_platform::concealed_clipboard::{
     ConcealedPasteboard, PasteboardClear, PasteboardWrite,
 };
@@ -68,11 +69,36 @@ const RETAIN_CLEARED_SECONDS: i64 = 60 * 60;
 
 const LEDGER_SCHEMA: u32 = 1;
 
+/// Hash of the caller's validated, random 128-bit attempt token. The token is
+/// a selector only; it never participates in the pasteboard ownership proof.
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryTokenHash([u8; 32]);
+
+impl std::fmt::Debug for RecoveryTokenHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecoveryTokenHash([redacted])")
+    }
+}
+
+impl RecoveryTokenHash {
+    /// Parse exactly 32 lowercase ASCII hex characters and hash their encoding.
+    pub fn parse(value: &str) -> Option<Self> {
+        (value.len() == 32
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| Self(Sha256::digest(value.as_bytes()).into()))
+    }
+}
+
 /// One concealed write this vault made and has not finished clearing.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CopyRecord {
     /// Opaque id the caller uses to re-check or clear this copy.
     pub copy_id: String,
+    /// Only the SHA-256 hash is persisted, never the recovery token itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_token_hash: Option<RecoveryTokenHash>,
     /// The pasteboard change count immediately after the write.
     ///
     /// `None` is a pending record saved before publication. Recovery requires
@@ -112,6 +138,7 @@ impl CopyRecord {
     ) -> Self {
         Self {
             copy_id,
+            recovery_token_hash: None,
             change_count: None,
             proof_key: None,
             expires_at,
@@ -138,6 +165,7 @@ impl CopyRecord {
     ) -> Self {
         Self {
             copy_id,
+            recovery_token_hash: None,
             change_count,
             proof_key: Some(TEST_PROOF_KEY),
             expires_at,
@@ -195,6 +223,16 @@ impl CopyLedger {
     #[must_use]
     pub fn find(&self, copy_id: &str) -> Option<&CopyRecord> {
         self.records.iter().find(|record| record.copy_id == copy_id)
+    }
+
+    /// Resolves an exact recovery selector, including a retained settled copy.
+    #[must_use]
+    pub fn find_recovery(&self, hash: RecoveryTokenHash) -> Option<&CopyRecord> {
+        self.records.iter().find(|record| {
+            record
+                .recovery_token_hash
+                .is_some_and(|stored| bool::from(stored.0.ct_eq(&hash.0)))
+        })
     }
 
     /// The most recent record, which is the only one that can still own the
@@ -255,6 +293,9 @@ pub trait LedgerStore: Send + Sync {
     /// The ledger of `vault`; a missing, unreadable or foreign document is the
     /// empty ledger.
     fn load(&self, vault: &Path) -> CopyLedger;
+    /// Unlike a best-effort lookup, exact recovery must distinguish a missing
+    /// ledger from an unreadable one: the latter cannot prove absence or disuse.
+    fn load_for_recovery(&self, vault: &Path) -> Result<CopyLedger, String>;
     /// Replaces the ledger atomically.
     ///
     /// # Errors
@@ -276,13 +317,23 @@ impl LedgerStore for FileLedger {
     /// clear that does not happen is re-attempted by the next copy, and no
     /// record can clear a pasteboard it did not write.
     fn load(&self, vault: &Path) -> CopyLedger {
-        let Ok(bytes) = fs::read(vault.join(LEDGER_FILE)) else {
-            return CopyLedger::default();
+        self.load_for_recovery(vault).unwrap_or_default()
+    }
+
+    fn load_for_recovery(&self, vault: &Path) -> Result<CopyLedger, String> {
+        let bytes = match fs::read(vault.join(LEDGER_FILE)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CopyLedger::default());
+            }
+            Err(error) => return Err(format!("read the copy ledger: {error}")),
         };
-        match serde_json::from_slice::<CopyLedger>(&bytes) {
-            Ok(ledger) if ledger.schema_version == LEDGER_SCHEMA => ledger,
-            _ => CopyLedger::default(),
+        let ledger = serde_json::from_slice::<CopyLedger>(&bytes)
+            .map_err(|_| "invalid copy ledger".to_owned())?;
+        if ledger.schema_version != LEDGER_SCHEMA {
+            return Err("unsupported copy ledger version".to_owned());
         }
+        Ok(ledger)
     }
 
     fn save(&self, vault: &Path, ledger: &CopyLedger) -> Result<(), String> {

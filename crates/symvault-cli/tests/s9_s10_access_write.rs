@@ -442,6 +442,161 @@ fn clipboard_clear_refuses_an_unknown_or_malformed_copy_id() {
 }
 
 #[test]
+fn recovery_token_not_found_never_falls_back_to_a_retained_copy() {
+    let fixture = fixture(false);
+    let ledger_path = fixture.vault.join(".runtime-access.clipboard.json");
+    // Already settled so even an erroneous fallback cannot touch a pasteboard.
+    let ledger = r#"{"schema_version":1,"records":[{"copy_id":"0011223344556677","expires_at":9999999999,"path":"s9/login","field":"password","cleared":true}]}"#;
+    fs::write(&ledger_path, ledger).expect("synthetic copy ledger");
+    let token = "0123456789abcdef0123456789abcdef";
+    let output = fixture.run(
+        &[
+            "access",
+            "clipboard-clear",
+            "--recovery-token",
+            token,
+            "--json",
+        ],
+        None,
+    );
+    assert_refusal("unknown recovery token", &output, "copy_not_found", 2);
+    assert!(!stdout_of(&output).contains(token));
+    assert_eq!(fs::read_to_string(&ledger_path).expect("ledger"), ledger);
+
+    fs::write(&ledger_path, "corrupt ledger").expect("corrupt ledger fixture");
+    let unavailable = fixture.run(
+        &[
+            "access",
+            "clipboard-clear",
+            "--recovery-token",
+            token,
+            "--json",
+        ],
+        None,
+    );
+    assert_refusal(
+        "cannot prove a match or its absence",
+        &unavailable,
+        "write_failed",
+        1,
+    );
+    assert_eq!(
+        fs::read_to_string(ledger_path).expect("ledger"),
+        "corrupt ledger"
+    );
+}
+
+#[test]
+fn recovery_token_returns_the_selected_result_without_unlock_or_approval() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = fixture(false);
+    let token = "0123456789abcdef0123456789abcdef";
+    let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    let ledger_path = fixture.vault.join(".runtime-access.clipboard.json");
+    let copy_id = "0011223344556677";
+    for cleared in [true, false] {
+        let ledger = serde_json::json!({"schema_version":1,"records":[
+            {"copy_id":copy_id,"recovery_token_hash":hash,"expires_at":9_999_999_999_i64,
+                "path":"s9/login","field":"password","cleared":cleared},
+            {"copy_id":"8877665544332211","expires_at":9_999_999_999_i64,
+                "path":"s9/login","field":"password","cleared":!cleared}
+        ]})
+        .to_string();
+        fs::write(&ledger_path, &ledger).expect("synthetic copy ledger");
+        // Settled records let the real binary exercise exact dispatch and the
+        // output contract without using a pasteboard. CI has no approval UI.
+        let result = fixture
+            .command()
+            .env_remove("SYMVAULT_PASSPHRASE")
+            .args([
+                "access",
+                "clipboard-clear",
+                "--recovery-token",
+                token,
+                "--json",
+            ])
+            .output()
+            .expect("run locked clipboard-clear");
+        assert_eq!(result.status.code(), Some(i32::from(!cleared)));
+        assert!(result.stderr.is_empty());
+        let mut expected =
+            serde_json::json!({"schema_version":1,"copy_id":copy_id,"cleared":cleared});
+        if !cleared {
+            expected["code"] = serde_json::json!("clipboard_not_ours");
+        }
+        assert_eq!(json_of(&result), expected);
+        assert_eq!(fs::read_to_string(&ledger_path).expect("ledger"), ledger);
+    }
+}
+
+#[test]
+fn recovery_token_validation_and_conflicts_are_value_free() {
+    let fixture = fixture(false);
+    let version = token_of(&fixture, LOGIN);
+    for malformed in [
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+        "0123456789abcdef0123456789abcdeg",
+        "--version",
+        "--help",
+    ] {
+        for args in [
+            vec![
+                "access",
+                "clipboard-clear",
+                "--recovery-token",
+                malformed,
+                "--json",
+            ],
+            vec![
+                "access",
+                "copy",
+                LOGIN,
+                "--field",
+                "password",
+                "--expect-version",
+                &version,
+                "--recovery-token",
+                malformed,
+                "--json",
+            ],
+        ] {
+            let output = fixture.run(&args, None);
+            assert_refusal("malformed recovery token", &output, "invalid_value", 2);
+            assert!(!stdout_of(&output).contains(malformed));
+        }
+    }
+
+    let token = "0123456789abcdef0123456789abcdef";
+    for conflict in [
+        vec!["--copy-id", "0011223344556677"],
+        vec!["--clearer"],
+        vec!["--clearer=false"],
+    ] {
+        let mut args = vec![
+            "access",
+            "clipboard-clear",
+            "--recovery-token",
+            token,
+            "--json",
+        ];
+        args.extend(conflict);
+        let output = fixture.run(&args, None);
+        assert_refusal("conflicting clear selectors", &output, "invalid_value", 9);
+        assert!(
+            json_of(&output)["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("cannot be combined")
+        );
+        assert!(!stdout_of(&output).contains(token));
+    }
+    assert!(!fixture.ledger_exists());
+}
+
+#[test]
 fn set_writes_one_field_with_a_verified_receipt_and_no_approval() {
     // A `required` gate must not block a write: nothing is released (design
     // §6.7 lists no approval for `set`).

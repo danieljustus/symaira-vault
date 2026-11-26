@@ -1550,6 +1550,13 @@ fn run_cli() -> ExitCode {
     // verified backup; the store refuses to proceed without this guard.
     symvault_sync::data_safety::install();
     let args: Vec<OsString> = std::env::args_os().collect();
+    // The hidden `access` group (§6, §10.1 S8) owns its argv and its JSON
+    // refusals, including flag-shaped values. Intercept it before the frozen
+    // Go handlers so a malformed value such as `--version` is not interpreted
+    // as a root flag. The group remains absent from help/completion/man pages.
+    if let Some(code) = access_commands::intercept(&args) {
+        return code;
+    }
     if let Some(index) = completion_protocol::request_index(&args) {
         // Go's hidden `__complete` command runs the root PersistentPreRunE too.
         if let Some(refusal) = agent_gate::complete_preflight() {
@@ -1573,15 +1580,6 @@ fn run_cli() -> ExitCode {
                 ExitCode::from(1)
             }
         };
-    }
-
-    // The hidden `access` group (§6, §10.1 S8) is not part of the clap tree: it
-    // parses its own arguments so every refusal is the §6.6 JSON envelope on
-    // stdout with an empty stderr, and the frozen help/completion/man artifacts
-    // keep naming no `access` command. Intercepted before cobra emulation, which
-    // would otherwise report "unknown command".
-    if let Some(code) = access_commands::intercept(&args) {
-        return code;
     }
 
     if let Some(code) = cobra_usage::check(&args, Cli::command()) {

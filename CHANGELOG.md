@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds. Existing device identities upgrade in place, with no deletion until
   a replacement has been verified. Passcode-capable identity protection is an
   explicit, weaker option.
+- A caller can persist a fresh, random `--recovery-token` before `access copy`,
+  then run `access clipboard-clear --recovery-token TOKEN --json` if it loses
+  the copy receipt. Recovery selects only that copy and still requires the
+  concealed item, keyed digest and change-count proof. It works without unlock
+  or approval and never falls back to the latest copy. The private ledger stores
+  only the token's hash. `access status --json` advertises the protocol in
+  `features` as `clipboard_recovery_token`, with schema version `1` unchanged.
 - `symvault access status --json` reports a `capabilities` object —
   `{"fields","reveal","copy","totp","set","create"}`, one boolean per
   capability, all six always present — so the Desktop app (design §7.4 D1) can
