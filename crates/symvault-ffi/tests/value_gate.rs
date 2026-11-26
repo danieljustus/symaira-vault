@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use symvault_core::gate::{ApprovalAvailability, ApprovalMethod, RefusalClass};
 use symvault_ffi::abi::{self, SvBuf};
 use symvault_ffi::value::testing::{
-    DeadlineApprover, Hold, ScriptedGateApprover, ScriptedHost, reset,
+    DeadlineApprover, Hold, RecordingAudit, ScriptedGateApprover, ScriptedHost, clear_audit,
+    install_audit, reset,
 };
 use symvault_ffi::value::{FFI_APPROVAL_TIMEOUT, read_value_json_with};
 
@@ -29,11 +30,14 @@ use symvault_ffi::value::{FFI_APPROVAL_TIMEOUT, read_value_json_with};
 mod common;
 
 const ENTRY: &str = "entries/github.token";
-const SECRET: &str = "***";
-const OTHER_FIELD: &str = "alice";
+const SECRET: &str = "ffi-pw-canary-7f3a91";
+const OTHER_FIELD: &str = "ffi-user-canary-2b8c04";
+const OTP_CANARY: &str = "KZ5TWY3DPEHPK3";
+const NESTED_CANARY: &str = "ffi-nested-canary-4c6a73";
+const ALL_CANARIES: [&str; 4] = [SECRET, OTHER_FIELD, OTP_CANARY, NESTED_CANARY];
 const ENTRY_JSON: &str = concat!(
-    r#"{"data":{"username":"alice","password":"***","#,
-    r#""otp":{"type":"totp","secret":"S3CRETSEED"},"nested":{"a":"b"}}}"#
+    r#"{"data":{"username":"ffi-user-canary-2b8c04","password": "ffi-pw-canary-7f3a91","#,
+    r#""otp":{"type":"totp","secret":"KZ5TWY3DPEHPK3"},"nested":{"a":"ffi-nested-canary-4c6a73"}}}"#
 );
 
 /// The process-wide single-flight flag, the limiter and the host slot are
@@ -175,7 +179,7 @@ fn metadata_is_value_free_and_names_the_allow_listed_keys_only() {
         ]
     );
     // Nothing that was written into the entry leaks into the projection.
-    for forbidden in [SECRET, OTHER_FIELD, "S3CRETSEED", "\"b\""] {
+    for forbidden in ALL_CANARIES {
         assert!(
             !text.contains(forbidden),
             "the metadata projection carried {forbidden:?}: {text}"
@@ -263,12 +267,84 @@ fn an_approval_returns_exactly_the_one_approved_field() {
     assert_eq!(document["version"], fixture.version);
     assert_eq!(document["approval"], "biometry");
     let text = document.to_string();
-    for forbidden in [OTHER_FIELD, "S3CRETSEED"] {
+    for forbidden in [OTHER_FIELD, OTP_CANARY, NESTED_CANARY] {
         assert!(
             !text.contains(forbidden),
             "one approval released {forbidden:?} as well: {text}"
         );
     }
+}
+
+#[test]
+fn stored_field_canaries_are_not_the_mask() {
+    let distinct: std::collections::BTreeSet<&str> = ALL_CANARIES.into_iter().collect();
+    assert_eq!(distinct.len(), 4, "every stored field needs its own canary");
+    for canary in distinct {
+        assert_ne!(canary, "***", "a mask is not a canary: {canary}");
+        assert!(ENTRY_JSON.contains(canary), "stored field lost {canary}");
+    }
+}
+
+#[test]
+fn a_denial_writes_no_canary_to_buffer_error_or_audit_channel() {
+    let _serial = serial();
+    let fixture = fixture();
+    // Positive control: the approved path really handles the unique canary.
+    let approver = ScriptedGateApprover::granting(ApprovalMethod::TouchId, 1);
+    let document = read(
+        &ScriptedHost::foreground(approver),
+        &fixture,
+        "password",
+        FFI_APPROVAL_TIMEOUT,
+    )
+    .expect("approved read");
+    assert_eq!(document["value"], SECRET);
+    let approved = document.to_string();
+    for canary in [OTHER_FIELD, OTP_CANARY, NESTED_CANARY] {
+        assert!(!approved.contains(canary), "approved read leaked {canary}");
+    }
+
+    let audit = RecordingAudit::new();
+    install_audit(Arc::clone(&audit) as Arc<dyn symvault_core::gate::GateAudit>);
+    symvault_ffi::value::testing::install(ScriptedHost::foreground(
+        ScriptedGateApprover::refusing(RefusalClass::Denied, 1),
+    ));
+    let mut out = empty();
+    let mut err = empty();
+    // SAFETY: every pointer/length pair borrows a live slice for the call.
+    let status = unsafe {
+        abi::symvault_read_value_json(
+            fixture.dir.as_ptr(),
+            fixture.dir.len(),
+            ENTRY.as_ptr(),
+            ENTRY.len(),
+            b"password".as_ptr(),
+            8,
+            fixture.version.as_ptr(),
+            fixture.version.len(),
+            fixture.identity.as_ptr(),
+            fixture.identity.len(),
+            &mut out,
+            &mut err,
+        )
+    };
+    assert_eq!(status, 1);
+    assert!(out.ptr.is_null(), "a refusal writes no success document");
+    let error = String::from_utf8_lossy(&take(err)).into_owned();
+    let rows = audit.rows().join("\n");
+    assert!(
+        rows.contains("Denied"),
+        "the denial must be audited: {rows}"
+    );
+    for canary in ALL_CANARIES {
+        assert!(
+            !error.contains(canary),
+            "error buffer leaked {canary}: {error}"
+        );
+        assert!(!rows.contains(canary), "audit row leaked {canary}: {rows}");
+    }
+    clear_audit();
+    symvault_ffi::value::testing::clear();
 }
 
 #[test]
@@ -302,7 +378,14 @@ fn a_denial_releases_nothing() {
     assert_eq!(error.code().as_str(), "approval_denied");
     let document: serde_json::Value = serde_json::from_str(&error.to_json()).expect("error JSON");
     assert!(document.get("value").is_none());
-    assert!(!error.to_json().contains(SECRET));
+    let refusal = error.to_json();
+    for canary in ALL_CANARIES {
+        assert!(
+            !refusal.contains(canary),
+            "refusal leaked {canary}: {refusal}"
+        );
+        assert!(!error.reason().contains(canary), "reason leaked {canary}");
+    }
     assert_eq!(approver.calls(), 1);
 }
 
@@ -723,7 +806,7 @@ fn a_short_seed_still_yields_a_code_and_never_the_seed() {
     let value = document["value"].as_str().expect("value");
     assert_eq!(value.len(), 6, "{value}");
     assert!(value.chars().all(|c| c.is_ascii_digit()), "{value}");
-    assert!(!document.to_string().contains("S3CRETSEED"));
+    assert!(!document.to_string().contains(OTP_CANARY));
     assert_eq!(approver.calls(), 1);
 }
 

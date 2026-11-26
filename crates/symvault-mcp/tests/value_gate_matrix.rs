@@ -36,6 +36,21 @@ use symvault_store::{Entry, EntryData, Store};
 use tempfile::TempDir;
 
 const SECRET: &str = "matrix-secret-value";
+const HONEY: &str = "canary-honey-value";
+const USER: &str = "matrix-user";
+const FIXTURE_TOKEN: &str = "fixture-api-token";
+const PERPLEXITY_TOKEN: &str = "perplexity-api-token";
+const CARD: &str = "4111111111111111";
+const TOTP_SEED: &str = "JBSWY3DPEHPK3PXP";
+const ALL_CANARIES: [&str; 7] = [
+    SECRET,
+    HONEY,
+    USER,
+    FIXTURE_TOKEN,
+    PERPLEXITY_TOKEN,
+    CARD,
+    TOTP_SEED,
+];
 
 // ---------------------------------------------------------------------------
 // Doubles
@@ -160,6 +175,10 @@ impl RecordingAudit {
             .filter(|row| row.ends_with(stage.as_str()))
             .count()
     }
+
+    fn rows_text(&self) -> String {
+        self.rows.lock().expect("audit rows").join("\n")
+    }
 }
 
 impl GateAudit for RecordingAudit {
@@ -178,15 +197,37 @@ impl GateAudit for RecordingAudit {
     }
 }
 
-/// A clipboard that records nothing and always succeeds.
-struct FakeClipboard;
+/// A clipboard that records every write and clear, so a denial-time side
+/// effect cannot disappear unobserved.
+#[derive(Default)]
+struct RecordingClipboard {
+    calls: Mutex<Vec<String>>,
+}
 
-impl Clipboard for FakeClipboard {
-    fn set(&self, _: &[u8]) -> Result<(), PlatformError> {
+impl RecordingClipboard {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("clipboard log").clone()
+    }
+}
+
+impl Clipboard for RecordingClipboard {
+    fn set(&self, text: &[u8]) -> Result<(), PlatformError> {
+        self.calls
+            .lock()
+            .expect("clipboard log")
+            .push(format!("set:{}", String::from_utf8_lossy(text)));
         Ok(())
     }
 
     fn clear(&self) -> Result<(), PlatformError> {
+        self.calls
+            .lock()
+            .expect("clipboard log")
+            .push("clear".to_owned());
         Ok(())
     }
 }
@@ -203,10 +244,7 @@ impl RecordingAutotype {
         })
     }
 
-    /// The autotype tool refuses under a value gate before anything is typed,
-    /// so no matrix test reads the log; the accessor stays for the denial
-    /// assertions that follow the T-M1 dispatch coverage.
-    #[allow(dead_code)]
+    /// The denial matrix requires this log to be empty for every gated tool.
     fn typed(&self) -> Vec<String> {
         self.typed.lock().expect("autotype log").clone()
     }
@@ -321,10 +359,7 @@ fn vault_with_layout(pseudonymized: bool) -> (Matrix, symvault_crypto::Identity)
             "github",
             &entry(
                 "github",
-                &[
-                    ("username", json!("matrix-user")),
-                    ("password", json!(SECRET)),
-                ],
+                &[("username", json!(USER)), ("password", json!(SECRET))],
                 false,
             ),
             &identity,
@@ -333,11 +368,7 @@ fn vault_with_layout(pseudonymized: bool) -> (Matrix, symvault_crypto::Identity)
     store
         .write_new_entry(
             "honey/pot",
-            &entry(
-                "honey/pot",
-                &[("password", json!("canary-honey-value"))],
-                true,
-            ),
+            &entry("honey/pot", &[("password", json!(HONEY))], true),
             &identity,
         )
         .expect("seed canary");
@@ -348,7 +379,7 @@ fn vault_with_layout(pseudonymized: bool) -> (Matrix, symvault_crypto::Identity)
                 "totp",
                 &[(
                     "totp",
-                    json!({"secret": "JBSWY3DPEHPK3PXP", "algorithm": "SHA1", "digits": 6, "period": 30}),
+                    json!({"secret": TOTP_SEED, "algorithm": "SHA1", "digits": 6, "period": 30}),
                 )],
                 false,
             ),
@@ -358,7 +389,7 @@ fn vault_with_layout(pseudonymized: bool) -> (Matrix, symvault_crypto::Identity)
     let mut payment = entry(
         "payments/visa",
         &[
-            ("card_number", json!("4111111111111111")),
+            ("card_number", json!(CARD)),
             ("expiry_month", json!("12")),
             ("expiry_year", json!("30")),
             ("cvc", json!("123")),
@@ -374,7 +405,7 @@ fn vault_with_layout(pseudonymized: bool) -> (Matrix, symvault_crypto::Identity)
             "api-fixture",
             &entry(
                 "api-fixture",
-                &[("credential", json!("fixture-api-token"))],
+                &[("credential", json!(FIXTURE_TOKEN))],
                 false,
             ),
             &identity,
@@ -385,7 +416,7 @@ fn vault_with_layout(pseudonymized: bool) -> (Matrix, symvault_crypto::Identity)
             "perplexity",
             &entry(
                 "perplexity",
-                &[("credential", json!("perplexity-api-token"))],
+                &[("credential", json!(PERPLEXITY_TOKEN))],
                 false,
             ),
             &identity,
@@ -488,6 +519,35 @@ fn matrix_config(approval_mode: &str) -> ReadOnlyRuntimeConfig {
 /// Builds a runtime over the seeded vault with the given gate installed. The
 /// autotype and executor doubles come back so a test can inspect what the
 /// handlers actually did.
+fn matrix_runtime_parts(
+    matrix: &Matrix,
+    identity: symvault_crypto::Identity,
+    gate: Arc<ValueGate>,
+    approval_mode: &str,
+) -> (
+    StoreReadOnlyRuntime,
+    Arc<RecordingExecutor>,
+    Arc<RecordingAutotype>,
+    Arc<RecordingClipboard>,
+) {
+    let executor = RecordingExecutor::new();
+    let autotype = RecordingAutotype::new();
+    let clipboard = RecordingClipboard::new();
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
+        matrix.root.path(),
+        identity,
+        matrix_config(approval_mode),
+        None,
+        Some(Arc::clone(&matrix.audit)),
+    )
+    .expect("matrix runtime")
+    .with_value_gate(gate)
+    .with_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>)
+    .with_autotype(Arc::clone(&autotype) as Arc<dyn Autotype>)
+    .with_command_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+    (runtime, executor, autotype, clipboard)
+}
+
 fn matrix_runtime(
     matrix: &Matrix,
     identity: symvault_crypto::Identity,
@@ -498,20 +558,8 @@ fn matrix_runtime(
     Arc<RecordingExecutor>,
     Arc<RecordingAutotype>,
 ) {
-    let executor = RecordingExecutor::new();
-    let autotype = RecordingAutotype::new();
-    let runtime = StoreReadOnlyRuntime::open_with_audit(
-        matrix.root.path(),
-        identity,
-        matrix_config(approval_mode),
-        None,
-        Some(Arc::clone(&matrix.audit)),
-    )
-    .expect("matrix runtime")
-    .with_value_gate(gate)
-    .with_clipboard(Arc::new(FakeClipboard))
-    .with_autotype(Arc::clone(&autotype) as Arc<dyn Autotype>)
-    .with_command_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
+    let (runtime, executor, autotype, _clipboard) =
+        matrix_runtime_parts(matrix, identity, gate, approval_mode);
     (runtime, executor, autotype)
 }
 
@@ -538,7 +586,7 @@ fn matrix_runtime_with_policy(
     )
     .expect("matrix runtime")
     .with_value_gate(gate)
-    .with_clipboard(Arc::new(FakeClipboard))
+    .with_clipboard(Arc::new(RecordingClipboard::default()))
     .with_autotype(Arc::clone(&autotype) as Arc<dyn Autotype>)
     .with_command_executor(Arc::clone(&executor) as Arc<dyn CommandExecutor>);
     (runtime, executor, autotype)
@@ -797,7 +845,7 @@ fn tm1_every_gated_tool_prompts_once_per_call_and_never_remembers() {
         // deny profile is intentionally not involved.
         let (denied_matrix, denied_identity) = vault();
         let denied_audit = RecordingAudit::new();
-        let (denied, denied_executor, _denied_autotype) = matrix_runtime(
+        let (denied, denied_executor, denied_autotype, denied_clipboard) = matrix_runtime_parts(
             &denied_matrix,
             denied_identity,
             matrix_gate(Arc::new(NeverAvailable), denied_audit.clone()),
@@ -813,19 +861,36 @@ fn tm1_every_gated_tool_prompts_once_per_call_and_never_remembers() {
         assert!(is_error(&refusal), "{}: {refusal}", case.tool);
         assert_eq!(denied_audit.count(AuditStage::Released), 0, "{}", case.tool);
         assert!(denied_executor.environments().is_empty(), "{}", case.tool);
+        assert!(
+            denied_clipboard.calls().is_empty(),
+            "{}: clipboard touched on refusal: {:?}",
+            case.tool,
+            denied_clipboard.calls()
+        );
+        assert!(
+            denied_autotype.typed().is_empty(),
+            "{}: autotype called on refusal: {:?}",
+            case.tool,
+            denied_autotype.typed()
+        );
         let rendered = refusal.to_string();
-        for value in [
-            SECRET,
-            "canary-honey-value",
-            "matrix-user",
-            "fixture-api-token",
-            "perplexity-api-token",
-            "4111111111111111",
-            "JBSWY3DPEHPK3PXP",
-        ] {
+        let persisted_audit =
+            std::fs::read_to_string(&denied_matrix.audit_path).expect("denied tool audit log");
+        let gate_audit = denied_audit.rows_text();
+        for value in ALL_CANARIES {
             assert!(
                 !rendered.contains(value),
                 "{}: value leaked on refusal",
+                case.tool
+            );
+            assert!(
+                !persisted_audit.contains(value),
+                "{}: persisted audit leaked {value}",
+                case.tool
+            );
+            assert!(
+                !gate_audit.contains(value),
+                "{}: gate audit row leaked {value}",
                 case.tool
             );
         }
@@ -1136,7 +1201,7 @@ fn tm3_metadata_surfaces_never_carry_field_values() {
             "{tool} leaked a field value"
         );
         assert!(
-            !response.to_string().contains("matrix-user"),
+            !response.to_string().contains(USER),
             "{tool} leaked a non-secret field value"
         );
     }
@@ -1732,7 +1797,7 @@ fn the_canary_is_evaluated_only_after_the_approval() {
     let runtime = Arc::new(runtime);
     let denied = call(&runtime, "get_entry_value", json!({"path": "honey/pot"}));
     assert!(is_error(&denied), "{denied}");
-    assert!(!denied.to_string().contains("canary-honey-value"));
+    assert!(!denied.to_string().contains(HONEY));
     assert!(
         !tool_audit_actions(&matrix)
             .iter()
@@ -1818,7 +1883,7 @@ fn approval_busy_and_the_limiter_bound_the_prompt_rate() {
         )
         .expect("busy runtime")
         .with_value_gate(file_gate(matrix.root.path(), blocking))
-        .with_clipboard(Arc::new(FakeClipboard)),
+        .with_clipboard(Arc::new(RecordingClipboard::default())),
     );
     let worker_runtime = Arc::clone(&runtime);
     let worker = std::thread::spawn(move || {
@@ -2387,7 +2452,7 @@ fn version_token_drift_between_approval_and_release_is_refused() {
                     &Entry {
                         path: "github".into(),
                         data: EntryData::from([
-                            ("username".into(), json!("matrix-user")),
+                            ("username".into(), json!(USER)),
                             ("password".into(), json!("rewritten-value")),
                         ]),
                         ..Entry::default()
@@ -2460,7 +2525,7 @@ fn template_drift_between_approval_and_send_is_refused() {
         "template drift must be a subject refusal: {}",
         text_of(&response)
     );
-    assert!(!text_of(&response).contains("fixture-api-token"));
+    assert!(!text_of(&response).contains(FIXTURE_TOKEN));
     assert_eq!(approver.calls(), 1);
 }
 
@@ -2535,7 +2600,7 @@ fn api_credential_drift_between_approval_and_send_is_refused() {
         !response.to_string().contains("rewritten-api-token"),
         "the drifted credential was used anyway"
     );
-    assert!(!response.to_string().contains("fixture-api-token"));
+    assert!(!response.to_string().contains(FIXTURE_TOKEN));
     assert_eq!(approver.calls(), 1);
 }
 
@@ -2577,7 +2642,7 @@ fn perplexity_config_drift_between_approval_and_send_is_refused() {
         "config drift must be a subject refusal: {}",
         text_of(&response)
     );
-    assert!(!text_of(&response).contains("perplexity-api-token"));
+    assert!(!text_of(&response).contains(PERPLEXITY_TOKEN));
     assert_eq!(approver.calls(), 1);
 }
 
@@ -2645,7 +2710,7 @@ fn perplexity_credential_drift_between_approval_and_send_is_refused() {
         !response.to_string().contains("rewritten-perplexity-token"),
         "the drifted credential was used anyway"
     );
-    assert!(!response.to_string().contains("perplexity-api-token"));
+    assert!(!response.to_string().contains(PERPLEXITY_TOKEN));
     assert_eq!(approver.calls(), 1);
 }
 

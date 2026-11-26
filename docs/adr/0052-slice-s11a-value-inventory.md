@@ -56,6 +56,15 @@ every configured path and requires the exact `disallowed_methods` diagnostic
 for each, plus a passing `Store::release` control; the driver refuses a config
 whose path set differs from the probed set.
 
+Denial canaries must be unique non-mask values for every stored field. The FFI
+suite checks the success document, the error document, the error reason, the C
+buffers and the gate's audit rows (observed through a scripted sink); the MCP
+suite checks the refusal, the persisted tool/audit log, the gate rows, and
+recording clipboard/autotype doubles that must have no calls on denial. Both
+keep approved-path controls that show the same canaries really are released,
+and mutation probes inject a canary into an audit double to prove the scans
+fail when a channel carries one.
+
 ## Limits and maintenance
 
 This detects registration and selected declaration drift, not arbitrary data

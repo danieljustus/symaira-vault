@@ -139,6 +139,20 @@ fn host() -> Arc<dyn ExecutionHost> {
     }
 }
 
+/// The audit sink of a gated read. Production always uses [`SilentAudit`];
+/// only the approver test double can replace it to observe denial rows.
+static AUDIT: Mutex<Option<Arc<dyn GateAudit>>> = Mutex::new(None);
+
+fn audit_sink() -> Arc<dyn GateAudit> {
+    let guard = AUDIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match guard.as_ref() {
+        Some(audit) => Arc::clone(audit),
+        None => Arc::new(SilentAudit),
+    }
+}
+
 /// Scripted hosts and approvers for the regression tests (design §10.1 row S6b).
 ///
 /// Behind `approver-test-double`, exactly like `symvault-platform`'s doubles: a
@@ -153,11 +167,11 @@ pub mod testing {
     use std::time::Duration;
 
     use symvault_core::gate::{
-        ApprovalAvailability, ApprovalDecision, ApprovalMethod, GateApprover, PromptText,
-        RefusalClass,
+        ApprovalAvailability, ApprovalDecision, ApprovalMethod, GateApprover, GateAudit,
+        GateAuditRow, GateError, PromptText, RefusalClass,
     };
 
-    use super::{ExecutionHost, HOST, LIMITER};
+    use super::{AUDIT, ExecutionHost, HOST, LIMITER};
 
     /// The string the release probes grep for (design §8.2 items 2/4).
     pub const MARKER: &str = "approver-test-double-marker";
@@ -409,10 +423,56 @@ pub mod testing {
         *guard = None;
     }
 
-    /// Clears the process limiter state and any scripted host, so a test starts
-    /// from the state a fresh process has.
+    /// Install a sink that records the gate's audit rows for one test.
+    pub fn install_audit(audit: Arc<dyn GateAudit>) {
+        let mut guard = AUDIT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(audit);
+    }
+
+    /// Remove a scripted audit sink.
+    pub fn clear_audit() {
+        let mut guard = AUDIT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    /// A value-free view of the rows a gated call wrote, for canary scans.
+    #[derive(Default)]
+    pub struct RecordingAudit {
+        rows: Mutex<Vec<String>>,
+    }
+
+    impl RecordingAudit {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        pub fn rows(&self) -> Vec<String> {
+            self.rows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl GateAudit for RecordingAudit {
+        fn append(&self, row: GateAuditRow<'_>) -> Result<(), GateError> {
+            self.rows
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(format!("{row:?}"));
+            Ok(())
+        }
+    }
+
+    /// Clears the process limiter state, scripted host and audit sink, so a
+    /// test starts from the state a fresh process has.
     pub fn reset() {
         clear();
+        clear_audit();
         let mut limiter = LIMITER
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -985,7 +1045,7 @@ pub fn read_value_json_at(
     let gate = ValueGate::new(
         effective_gate(std::path::Path::new(vault_dir)),
         host.approver(),
-        Arc::new(SilentAudit),
+        audit_sink(),
         limiter(),
     )
     .with_timeout(timeout);
