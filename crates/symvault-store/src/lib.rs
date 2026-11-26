@@ -690,6 +690,15 @@ pub struct ReadSession<'a> {
     batch: read_admission::Batch,
 }
 
+/// The manifest key has the same representation at hashing and release.
+/// `SearchValues` alone does not identify a layout: MCP binds logical paths
+/// for its per-agent scope, while CLI bulk operations bind `bulk_paths`.
+#[derive(Clone, Copy)]
+enum ReleaseTarget<'a> {
+    Logical(&'a str),
+    Bulk(&'a str),
+}
+
 impl ReadSession<'_> {
     pub fn list(&self) -> Result<Vec<String>, StoreError> {
         self.batch.consume(0)?;
@@ -763,8 +772,28 @@ impl ReadSession<'_> {
         path: &str,
     ) -> Result<Entry, StoreError> {
         self.batch.consume(0)?;
-        self.store
-            .release_with_batch(call, path, self.identity, &self.batch)
+        self.store.release_with_batch(
+            call,
+            ReleaseTarget::Logical(path),
+            self.identity,
+            &self.batch,
+        )
+    }
+
+    /// Releases a target from [`Self::bulk_paths`], bound by
+    /// [`Store::bulk_ciphertext`]. Callers with a logical path use [`Self::release`].
+    pub fn release_bulk(
+        &self,
+        call: &symvault_core::gate::ApprovedCall,
+        locator: &str,
+    ) -> Result<Entry, StoreError> {
+        self.batch.consume(0)?;
+        self.store.release_with_batch(
+            call,
+            ReleaseTarget::Bulk(locator),
+            self.identity,
+            &self.batch,
+        )
     }
 }
 
@@ -1330,7 +1359,7 @@ impl Store {
         identity: &Identity,
     ) -> Result<Entry, StoreError> {
         let batch = read_admission::Batch::default();
-        self.release_with_batch(call, path, identity, &batch)
+        self.release_with_batch(call, ReleaseTarget::Logical(path), identity, &batch)
     }
 
     /// [`Store::release`] under a caller-owned read allowance: one tool call
@@ -1341,21 +1370,21 @@ impl Store {
     ///
     /// Those of [`Store::release`], plus [`StoreError::ResourceLimit`] when the
     /// shared allowance is exhausted before this read.
-    pub(crate) fn release_with_batch(
+    fn release_with_batch(
         &self,
         call: &symvault_core::gate::ApprovedCall,
-        path: &str,
+        target: ReleaseTarget<'_>,
         identity: &Identity,
         batch: &read_admission::Batch,
     ) -> Result<Entry, StoreError> {
-        use symvault_core::gate::GateOperation;
+        let (path, bulk) = match target {
+            ReleaseTarget::Logical(path) => (path, false),
+            ReleaseTarget::Bulk(locator) => (locator, true),
+        };
         let approved = call
             .version_of(path)
             .ok_or_else(|| StoreError::ApprovedEntryChanged(path.to_owned()))?;
-        let bulk = matches!(
-            call.operation(),
-            GateOperation::Export | GateOperation::SearchValues
-        );
+
         let result = if bulk && self.config.pseudonymize_paths {
             let candidate = self.bulk_candidate(path)?;
             self.read_candidate_snapshot(&candidate, identity, Some(batch), Some(approved))

@@ -111,7 +111,7 @@ pub fn find(
         .approved_scope(&call)
         .map_err(|error| error.to_string())?;
     let matches = value_matches(
-        |path| reader.release(&call, path),
+        |path| reader.release_bulk(&call, path),
         &paths,
         &needle,
         normalized_url.as_deref(),

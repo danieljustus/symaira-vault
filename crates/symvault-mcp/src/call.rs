@@ -1180,8 +1180,9 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
                 if required_string(arguments, "query").is_err() {
                     return Ok(None);
                 }
-                // The ungated listing gives the candidate paths without
-                // decrypting; the ciphertext of each one enters the manifest.
+                // Agent path scopes use logical paths from the metadata view
+                // (which can decrypt internally on a pseudonymized vault).
+                // Bind each selected logical path to its ciphertext snapshot.
                 let mut paths = self
                     .store
                     .list_metadata()

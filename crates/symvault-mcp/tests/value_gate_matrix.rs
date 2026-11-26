@@ -286,10 +286,14 @@ struct Matrix {
 /// The identity comes back separately: a runtime consumes it by value, and a
 /// drift hook re-parses its own copy from the identity string.
 fn vault() -> (Matrix, symvault_crypto::Identity) {
+    vault_with_layout(false)
+}
+
+fn vault_with_layout(pseudonymized: bool) -> (Matrix, symvault_crypto::Identity) {
     let root = tempfile::tempdir().expect("matrix vault");
     std::fs::write(
         root.path().join("config.yaml"),
-        "vault:\n  format_version: 2\nsecurity:\n  value_approval: required\nauthMethod: passphrase\n",
+        format!("vault:\n  format_version: 2\n  pseudonymize_paths: {pseudonymized}\nsecurity:\n  value_approval: required\nauthMethod: passphrase\n"),
     )
     .expect("vault config");
     std::fs::write(root.path().join("identity.age"), b"matrix identity marker")
@@ -1913,6 +1917,73 @@ fn a_failing_audit_sink_at_release_time_stops_the_plaintext() {
     );
     assert!(!response.to_string().contains(SECRET));
     assert_eq!(approver.calls(), 1, "the person did approve");
+}
+
+#[test]
+fn approved_mcp_value_search_on_pseudonymized_vault_binds_logical_targets() {
+    for tool in ["find_entries", "search"] {
+        for drift in [false, true] {
+            let (matrix, identity) = vault_with_layout(true);
+            assert!(!matrix.root.path().join("entries/github.age").exists());
+            let approver = if drift {
+                let root = matrix.root.path().to_owned();
+                let key = symvault_crypto::identity_string(&identity);
+                ScriptedApprover::granting_after(Arc::new(move || {
+                    let id = symvault_crypto::parse_identity(
+                        std::str::from_utf8(key.as_bytes()).unwrap(),
+                    )
+                    .unwrap();
+                    let store = Store::open(&root, &id).unwrap();
+                    store.delete_entry_with_identity("github", &id).unwrap();
+                    store
+                        .write_new_entry(
+                            "github",
+                            &Entry {
+                                path: "github".into(),
+                                data: EntryData::from([(
+                                    "password".into(),
+                                    json!("replacement-canary"),
+                                )]),
+                                ..Entry::default()
+                            },
+                            &id,
+                        )
+                        .unwrap();
+                }))
+            } else {
+                ScriptedApprover::granting()
+            };
+            let (runtime, _, _) = matrix_runtime(
+                &matrix,
+                identity,
+                matrix_gate(approver.clone(), RecordingAudit::new()),
+                "none",
+            );
+            // Match the secret value, not the path. The public search contract
+            // returns the matching entry (and find_entries names the field).
+            let response = call(&Arc::new(runtime), tool, json!({"query": SECRET}));
+            let text = text_of(&response);
+            assert_eq!(approver.calls(), 1);
+            assert!(!response.to_string().contains("replacement-canary"));
+            if drift {
+                assert!(is_error(&response), "{tool}: {response}");
+                assert!(
+                    text.contains("entry changed while approval was pending"),
+                    "{tool}: {response}"
+                );
+                assert!(!text.contains("github"));
+            } else {
+                assert!(
+                    !is_error(&response) && response.get("error").is_none(),
+                    "{tool}: {response}"
+                );
+                assert!(text.contains("github"), "{tool}: {response}");
+                if tool == "find_entries" {
+                    assert!(text.contains("password"), "{tool}: {response}");
+                }
+            }
+        }
+    }
 }
 
 /// Version-token drift: an entry rewritten while the prompt is open is

@@ -168,7 +168,7 @@ where
     let mut entries = Vec::with_capacity(paths.len());
     let mut read_error = None;
     for path in paths {
-        match reader.release(&approved, &path) {
+        match reader.release_bulk(&approved, &path) {
             Ok(entry) if read_error.is_none() => entries.push(ExportEntry {
                 path: entry.path,
                 data: entry
