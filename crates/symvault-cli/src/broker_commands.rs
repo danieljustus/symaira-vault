@@ -85,6 +85,7 @@ impl BrokerAuthorization for CliBrokerAuthorization {
         // `release` compares the entry's current bytes to the version token
         // that was approved (and just checked) before decrypting them. A swap
         // in between returns `entry_changed` with no plaintext.
+        #[cfg(test)]
         crate::release_fault_tests::before_read();
         store
             .release(&self.call, path, identity)
