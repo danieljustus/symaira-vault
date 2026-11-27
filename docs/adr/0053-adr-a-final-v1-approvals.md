@@ -45,6 +45,15 @@ remain pinned and are projected in replay tests where Rust behaviour is stricter
 | [0049](0049-slice-s19-oauth-grant-approval.md) | Accepted | Persisted, MAC-bound flow; OS-dialog-only `oauth_grant`; no `Approved` consent variant, no TTY/browser passphrase route; exact redirect and challenge binding; grant lineage on refresh tokens |
 | [0050](0050-slice-s6b-ffi-abi-v2.md) | Accepted | ABI v2 with 18 exports, core-owned presence evaluation inside F23, thread/application-state checks, single flight, compiled 60-second deadline with `invalidate()`, silent iOS audit sink, in-memory iOS limiter, generated TOTP code per call |
 
+The s20 requester decision is part of this accepted set: only a Developer ID
+build of team M4744F3TAA signed as `com.symaira` (iOS `com.symaira.ios`) is
+named "Symaira (verified)" in an approval prompt. Per Daniel's decision of
+2026-11-26 and PB-2026-09-09 revision 11, the former `com.symaira.desktop`
+identifier and Apple Development signatures of the same team are intentionally
+not authenticated, with no fallback. Installed old-identifier builds therefore
+appear unverified until they are replaced by Symaira-signed builds; this is an
+accepted compatibility break, not an omission in the requirement.
+
 The audit vocabulary is closed by `GateOperation::ALL` and
 `GateOperation::audit_action`: `approval.<op>.requested|granted|denied` and
 `<op>.released`. All audit rows of one operation share a `req_id`: CLI rows

@@ -176,7 +176,10 @@ The prompt names Symaira Vault, the entry path, the field, the operation and the
 caller. Verified Symaira callers are named "Symaira (verified)" only when code
 signature checks pass (Developer ID, team M4744F3TAA, bundle identifier
 `com.symaira`); otherwise the sheet says `unverified process` or `agent
-profile … via MCP (profile name, not authenticated)`. Paths and field names are
+profile … via MCP (profile name, not authenticated)`. Builds still signed as
+`com.symaira.desktop` and Apple Development builds of the same team are
+therefore shown as not authenticated (PB-2026-09-09 revision 11); there is no
+fallback to the former identifier. Paths and field names are
 sanitised against control and bidirectional characters and long paths are
 truncated with a digest marker.
 

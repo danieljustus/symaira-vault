@@ -60,6 +60,14 @@
   in-flight slot and a compiled 60-second deadline. The merged S6c app calls
   F23 through an approval service with per-field reveal/copy; device evidence
   is still pending.
+- Per PB-2026-09-09 revision 11 (the unified product is named Symaira), a
+  caller is named "Symaira (verified)" only for a Developer ID build of team
+  M4744F3TAA signed with bundle identifier `com.symaira` (`com.symaira.ios` on
+  iOS). Builds still signed as `com.symaira.desktop` and Apple Development
+  builds of the same team are deliberately shown as not authenticated. This is
+  an intentional breaking change for installed old-identifier builds: update to
+  a Symaira-signed build to regain verified-caller prompts; there is no
+  compatibility fallback.
 
 ### Security
 
