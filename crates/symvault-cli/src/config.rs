@@ -284,9 +284,10 @@ pub fn get(
             None => approval.authorize(&request),
         }
         .map_err(|error| ConfigFailure::Gate(gate_failure(vault, error)))?;
-        // Fail closed before the scalar reaches stdout (design §6.5).
-        record_release(vault, &approval, &call).map_err(ConfigFailure::Gate)?;
-        drop(approval);
+        // Fail closed before the scalar reaches stdout (design §6.5). For a
+        // reference the row belongs after a successful resolve: a `Locked` or
+        // `Unresolved` result grants but releases nothing (int8 re-review
+        // I2-R), so it must not be audited as a release.
         if reference {
             let resolved = resolve_reference(vault, &value, prepared, Some(&call)).map_err(
                 |error| match error {
@@ -294,8 +295,12 @@ pub fn get(
                     ResolveError::Unresolved(message) => ConfigFailure::Reference(message),
                 },
             )?;
+            record_release(vault, &approval, &call).map_err(ConfigFailure::Gate)?;
+            drop(approval);
             return write_scalar(&resolved, key, output);
         }
+        record_release(vault, &approval, &call).map_err(ConfigFailure::Gate)?;
+        drop(approval);
     }
     write_scalar(&value, key, output)
 }

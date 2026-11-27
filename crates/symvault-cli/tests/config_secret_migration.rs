@@ -1202,6 +1202,34 @@ fn t_k9_list_and_get_never_print_a_value() {
     );
 }
 
+/// int8 re-review I2-R: a failed `config_reveal` resolve must not leave a
+/// `released` audit row. The grant happened, but no value reached the caller.
+#[test]
+fn i2r_a_failed_config_reference_resolve_writes_no_released_audit_row() {
+    let fixture = Fixture::with_plaintext_secrets("i2r-audit");
+    fixture.gate_off();
+    let migrate = fixture.run(&["list"]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr_of(&migrate));
+    // A second command records/clears the terminal migration journal; editing
+    // under a pending journal would be a conflict, not a reference failure.
+    let settle = fixture.run(&["config", "list"]);
+    assert_eq!(settle.status.code(), Some(0), "{}", stderr_of(&settle));
+    fixture.write_config(&fixture.config_text().replace(
+        "_config/perplexity/api_key#credential",
+        "_config/perplexity/missing#credential",
+    ));
+    let refused = fixture.run(&["config", "get", "mcp.perplexity.api_key", "--reveal"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr_of(&refused));
+    assert!(refused.stdout.is_empty(), "{}", stdout_of(&refused));
+    let audit = fs::read_to_string(fixture.vault.join("audit-symvault.log")).unwrap_or_default();
+    for row in audit.lines() {
+        assert!(
+            !row.contains(".released\""),
+            "a failed resolve must not be audited as released: {row}"
+        );
+    }
+}
+
 /// T-K9: a `symvault://` reference is a value read wherever it sits. A hand edit
 /// that places one under a key the classifier does not call secret-bearing must
 /// not resolve without the same `config_reveal` approval — otherwise renaming the

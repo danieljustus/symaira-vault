@@ -84,11 +84,24 @@ impl BrokerAuthorization for CliBrokerAuthorization {
         self.authorize_injection(path, ciphertext)?;
         // `release` compares the entry's current bytes to the version token
         // that was approved (and just checked) before decrypting them. A swap
-        // in between therefore returns `entry_changed` with no plaintext.
+        // in between returns `entry_changed` with no plaintext.
+        crate::release_fault_tests::before_read();
         store
             .release(&self.call, path, identity)
             .map_err(|error| match error {
-                symvault_store::StoreError::ApprovedEntryChanged(_) => BrokerRefusal::Drift,
+                symvault_store::StoreError::ApprovedEntryChanged(_) => {
+                    // The re-check above saw approved bytes; this later read did
+                    // not. Record the narrowed race itself, not just a generic
+                    // release error (int8 re-review I1-R).
+                    let _ = crate::value_gate::record_action(
+                        &self.vault,
+                        "broker.drift",
+                        path,
+                        false,
+                        "credential changed between approval check and release",
+                    );
+                    BrokerRefusal::Drift
+                }
                 _ => BrokerRefusal::Release,
             })
     }
@@ -528,6 +541,46 @@ mod bound_release_tests {
         assert!(
             matches!(refused, Err(BrokerRefusal::Drift)),
             "a swapped entry must be entry_changed, not released: {refused:?}"
+        );
+    }
+
+    /// int8 re-review I1-R: the narrow race between the approval re-check and
+    /// the bound release must be refused *and* audited as `broker.drift`.
+    #[test]
+    fn a_release_race_writes_a_broker_drift_audit_row() {
+        let (root, identity, store) = vault();
+        let authorization = approved_broker(root.path(), &store, &identity, "fixture");
+        let approved = store
+            .ciphertext("fixture", &identity)
+            .expect("ciphertext")
+            .expect("entry exists");
+        let other = symvault_store::Entry {
+            data: EntryData::from([("credential".to_owned(), json!("i1-race-replacement"))]),
+            ..symvault_store::Entry::default()
+        };
+        store
+            .write_entry("replacement", &other, &identity)
+            .expect("write replacement");
+        let replacement = store
+            .ciphertext("replacement", &identity)
+            .expect("replacement ciphertext")
+            .expect("replacement exists");
+        let target = store
+            .configured_entry_path("fixture", &identity)
+            .expect("target path");
+        crate::release_fault_tests::arm(move || {
+            fs::write(&target, &replacement).expect("swap between check and release");
+        });
+
+        let refused = authorization.release_injection("fixture", &approved, &store, &identity);
+        assert!(
+            matches!(refused, Err(BrokerRefusal::Drift)),
+            "a post-check swap must be drift: {refused:?}"
+        );
+        let audit = fs::read_to_string(root.path().join("audit-symvault.log")).unwrap_or_default();
+        assert!(
+            audit.lines().any(|row| row.contains("broker.drift")),
+            "the post-check race must be audited: {audit}"
         );
     }
 }
