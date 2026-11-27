@@ -721,3 +721,133 @@ fn verify_and_doctor_reject_an_inconsistent_pseudonymized_layout() {
     let report: serde_json::Value = serde_json::from_str(&stdout_of(&doctor)).expect("doctor json");
     assert_eq!(report["results"][0]["status"], "fail", "{report}");
 }
+
+fn identity_of(vault: &Path) -> Identity {
+    let encrypted = fs::read(vault.join("identity.age")).expect("identity.age");
+    decrypt_identity(&encrypted, &SecretBytes::new(PASSPHRASE.as_bytes()))
+        .expect("decrypt identity")
+}
+
+/// Builds a physical pseudonymized layout with the flag in config.yaml but
+/// without the marker, exactly the state a pre-int8 binary left behind.
+fn pre_int8_pseudonymized_fixture() -> Fixture {
+    let fixture = fixture();
+    fs::remove_dir_all(fixture.vault.join(".quarantine")).expect("remove decoy");
+    let migrate = fixture.run(&["migrate", "pseudonymize", "--yes=true"]);
+    assert_eq!(migrate.status.code(), Some(0), "{}", stderr_of(&migrate));
+    fs::remove_file(fixture.vault.join(".symvault-layout")).expect("remove marker");
+    assert!(!fixture.vault.join(".symvault-layout").exists());
+    fixture
+}
+
+/// int8 re-review I3-R: an authenticated open of a vault pseudonymized before
+/// int8 must publish the marker, so its next default backup restores logical
+/// names instead of opaque HMAC filenames.
+#[test]
+fn pre_int8_pseudonymized_vault_publishes_marker_on_open_and_restores_names() {
+    let fixture = pre_int8_pseudonymized_fixture();
+    let identity = identity_of(&fixture.vault);
+    let store = Store::open(&fixture.vault, &identity).expect("authenticated open");
+    drop(store);
+    assert!(
+        fixture.vault.join(".symvault-layout").exists(),
+        "open did not publish the layout marker"
+    );
+
+    let archive = fixture.root.join("pre-int8");
+    let backup = fixture.run(&["backup", archive.to_str().expect("utf8")]);
+    assert_eq!(backup.status.code(), Some(0), "{}", stderr_of(&backup));
+    let archive = fixture.root.join("pre-int8.tar.gz");
+    assert!(
+        archive_members(&archive).contains(&".symvault-layout".to_owned()),
+        "the backup must carry the published marker"
+    );
+
+    let restored = fixture.root.join("pre-int8-restored");
+    let restore = fixture.run(&[
+        "restore",
+        archive.to_str().expect("utf8"),
+        "--vault",
+        restored.to_str().expect("utf8"),
+    ]);
+    assert_eq!(restore.status.code(), Some(0), "{}", stderr_of(&restore));
+    let list = fixture.run_in(&restored, &["list"]);
+    assert_eq!(list.status.code(), Some(0), "{}", stderr_of(&list));
+    assert!(
+        stdout_of(&list).contains("s17/login"),
+        "restored list shows opaque names: {}",
+        stdout_of(&list)
+    );
+    let find = fixture.run_in(&restored, &["find", "s17"]);
+    assert_eq!(find.status.code(), Some(0), "{}", stderr_of(&find));
+    assert!(
+        stdout_of(&find).contains("s17/login"),
+        "logical search failed after restore: {}",
+        stdout_of(&find)
+    );
+}
+
+/// int8 re-review I3-R: a legacy archive with opaque entry names and no layout
+/// metadata must refuse to restore with a recovery hint, not write a vault
+/// whose filenames are mistaken for logical names.
+#[test]
+fn legacy_archive_without_layout_metadata_fails_closed() {
+    let fixture = pre_int8_pseudonymized_fixture();
+    let archive = fixture.root.join("legacy-pseudo");
+    let backup = fixture.run(&["backup", archive.to_str().expect("utf8")]);
+    assert_eq!(backup.status.code(), Some(0), "{}", stderr_of(&backup));
+    let archive = fixture.root.join("legacy-pseudo.tar.gz");
+    assert!(
+        !archive_members(&archive).contains(&".symvault-layout".to_owned()),
+        "the fixture archive must lack the marker"
+    );
+
+    let restored = fixture.root.join("legacy-restored");
+    let restore = fixture.run(&[
+        "restore",
+        archive.to_str().expect("utf8"),
+        "--vault",
+        restored.to_str().expect("utf8"),
+    ]);
+    assert_ne!(restore.status.code(), Some(0), "{}", stdout_of(&restore));
+    let error = format!("{}{}", stdout_of(&restore), stderr_of(&restore));
+    assert!(
+        error.contains("pseudonymized") && error.contains("layout"),
+        "the refusal must name the missing layout metadata: {error}"
+    );
+    assert!(
+        !restored.join("entries").exists(),
+        "the refusal must write no entries: {}",
+        restored.display()
+    );
+}
+
+/// int8 re-review I3-R: doctor and verify must flag the same physical shape
+/// when neither config nor marker records the layout.
+#[test]
+fn unmarked_pseudonymized_store_is_flagged_by_doctor_and_verify() {
+    let fixture = pre_int8_pseudonymized_fixture();
+    fs::write(
+        fixture.vault.join("config.yaml"),
+        "vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+    )
+    .expect("config without layout flag");
+
+    let verify = fixture.run(&["verify"]);
+    assert_ne!(verify.status.code(), Some(0), "{}", stdout_of(&verify));
+    assert!(
+        stderr_of(&verify).contains("pseudonymized layout"),
+        "{}",
+        stderr_of(&verify)
+    );
+
+    let doctor = fixture.run(&[
+        "doctor",
+        "--no-network",
+        "--only",
+        "vault.layout.metadata",
+        "--json",
+    ]);
+    let report: serde_json::Value = serde_json::from_str(&stdout_of(&doctor)).expect("doctor json");
+    assert_eq!(report["results"][0]["status"], "fail", "{report}");
+}

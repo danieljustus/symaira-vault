@@ -160,6 +160,138 @@ pub fn layout_metadata_pseudonymizes(root: &Path) -> Option<bool> {
     Some(bytes.starts_with(LAYOUT_PSEUDONYMIZED.as_bytes()))
 }
 
+/// Whether one vault-relative entry path has the exact physical shape produced
+/// by `configured_entry_path` when `pseudonymize_paths` is enabled:
+/// `entries/<2 lowercase hex chars>/<64 lowercase hex chars>.age`.
+///
+/// This is a *suspicion* signal, not an authoritative layout flag. It is used
+/// to refuse an unmarked restore and to make health checks flag a store whose
+/// metadata cannot explain its filenames. A plain-layout vault could only
+/// match by deliberately choosing the same HMAC-shaped logical path; in that
+/// case the refusal names the recovery path (`--with-config`, whose config is
+/// authoritative) instead of silently changing the layout.
+#[must_use]
+pub fn pseudonymized_entry_shape(relative: &Path) -> bool {
+    fn lowercase_hex(value: &str, len: usize) -> bool {
+        value.len() == len
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+    let Ok(rest) = relative.strip_prefix(Path::new(ENTRIES_DIR)) else {
+        return false;
+    };
+    let Some(parent) = rest.parent() else {
+        return false;
+    };
+    if parent.components().count() != 1 {
+        return false;
+    }
+    let Some(prefix) = parent.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    if !lowercase_hex(prefix, 2) {
+        return false;
+    }
+    let Some(name) = rest.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(ENTRY_EXTENSION) else {
+        return false;
+    };
+    lowercase_hex(stem, 64)
+}
+
+/// Whether any entry in `root/entries` has the pseudonymized physical shape.
+/// Symlinks are skipped and the walk is bounded by the store's entry limit.
+///
+/// # Errors
+/// Returns [`StoreError::Read`] when the entries directory cannot be walked.
+pub fn store_looks_pseudonymized(root: &Path) -> Result<bool, StoreError> {
+    let entries = root.join(ENTRIES_DIR);
+    let directories = match fs::read_dir(&entries) {
+        Ok(directories) => directories,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(StoreError::Read {
+                path: entries,
+                source,
+            });
+        }
+    };
+    let mut inspected = 0usize;
+    for directory in directories {
+        let directory = directory.map_err(|source| StoreError::Read {
+            path: entries.clone(),
+            source,
+        })?;
+        let file_type = directory.file_type().map_err(|source| StoreError::Read {
+            path: directory.path(),
+            source,
+        })?;
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let prefix = directory.file_name();
+        let Some(prefix) = prefix.to_str() else {
+            continue;
+        };
+        if prefix.len() != 2
+            || !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            continue;
+        }
+        for file in fs::read_dir(directory.path()).map_err(|source| StoreError::Read {
+            path: directory.path(),
+            source,
+        })? {
+            let file = file.map_err(|source| StoreError::Read {
+                path: directory.path(),
+                source,
+            })?;
+            if file
+                .file_type()
+                .map_err(|source| StoreError::Read {
+                    path: file.path(),
+                    source,
+                })?
+                .is_symlink()
+            {
+                continue;
+            }
+            let relative = Path::new(ENTRIES_DIR).join(prefix).join(file.file_name());
+            if pseudonymized_entry_shape(&relative) {
+                return Ok(true);
+            }
+            inspected += 1;
+            if inspected >= MAX_VAULT_ENTRY_COUNT {
+                break;
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Atomically publishes the non-secret layout marker when `root` is known to
+/// be pseudonymized. Idempotent; a symlink at the marker path is refused by
+/// the shared publication policy.
+///
+/// # Errors
+/// Returns [`StoreError`] if the marker cannot be published safely.
+pub fn publish_layout_metadata(root: &Path) -> Result<(), StoreError> {
+    if layout_metadata_pseudonymizes(root) == Some(true) {
+        return Ok(());
+    }
+    let root_cap = ensure_directory(root)?;
+    publication::replace(
+        &root.join(LAYOUT_METADATA_FILE),
+        LAYOUT_PSEUDONYMIZED.as_bytes(),
+        &root_cap,
+    )
+}
+
 /// Errors returned by the read-only store.
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -854,6 +986,7 @@ impl Store {
     /// Opens an existing vault and completes any pending re-encryption journal.
     pub fn open(root: impl AsRef<Path>, identity: &Identity) -> Result<Self, StoreError> {
         let store = Self::open_with_root_acquisition(root, |_: &Path| {}, false)?;
+        store.publish_layout_metadata_for_open()?;
         reencrypt_journal::recover_if_present(&store, identity)?;
         Ok(store)
     }
@@ -874,6 +1007,7 @@ impl Store {
     /// [`Store::open`].
     pub fn open_lenient(root: impl AsRef<Path>, identity: &Identity) -> Result<Self, StoreError> {
         let store = Self::open_with_root_acquisition(root, |_: &Path| {}, true)?;
+        store.publish_layout_metadata_for_open()?;
         reencrypt_journal::recover_if_present(&store, identity)?;
         Ok(store)
     }
@@ -896,6 +1030,7 @@ impl Store {
     pub fn recover_and_migrate_legacy(&self, identity: &Identity) -> Result<(), StoreError> {
         reencrypt_journal::recover_if_present(self, identity)?;
         self.migrate_legacy()?;
+        self.publish_layout_metadata_for_open()?;
         Ok(())
     }
 
@@ -1093,6 +1228,24 @@ impl Store {
             return Ok(());
         }
         data_safety::ensure_marker(&self.root)
+    }
+
+    /// Repairs the pre-int8 state of a pseudonymized vault: the flag lived in
+    /// `config.yaml` but no `.symvault-layout` marker was published, so a
+    /// default backup could not tell restore how to resolve logical names.
+    /// Called only on identity-bearing opens; idempotent and atomic.
+    fn publish_layout_metadata_for_open(&self) -> Result<(), StoreError> {
+        if !self.config.pseudonymize_paths
+            || layout_metadata_pseudonymizes(&self.root) == Some(true)
+        {
+            return Ok(());
+        }
+        self.data_safety_gate()?;
+        publication::replace(
+            &self.root.join(LAYOUT_METADATA_FILE),
+            LAYOUT_PSEUDONYMIZED.as_bytes(),
+            &self.root_cap,
+        )
     }
 
     fn acquire_write_lock(&self) -> Result<fs::File, StoreError> {

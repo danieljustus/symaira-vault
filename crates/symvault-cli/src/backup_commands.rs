@@ -712,6 +712,7 @@ pub fn restore_backup_with_hook(
     if !rejected.is_empty() {
         return Err(refusal_report(&rejected));
     }
+    refuse_unmarked_pseudonymized_archive(&members, &options)?;
     if !members
         .iter()
         .any(|member| member.path == "identity.age" && !member.directory)
@@ -768,6 +769,36 @@ fn restore_members(
     finish_restore(lock.root(), root, outcome)
 }
 
+/// Refuses a legacy archive whose opaque entry names cannot be explained by
+/// layout metadata. Structural detection is deliberately conservative: it is
+/// only a refusal, never a layout rewrite. `--with-config` is the recovery path
+/// because the archived config is authoritative when it is explicitly asked
+/// for; `finish_restore` still validates that config against the files.
+fn refuse_unmarked_pseudonymized_archive(
+    members: &[symvault_sync::archive::ScannedMember],
+    options: &RestoreOptions,
+) -> Result<(), String> {
+    if members
+        .iter()
+        .any(|member| member.path == symvault_store::LAYOUT_METADATA_FILE)
+        || options.allows("config.yaml")
+    {
+        return Ok(());
+    }
+    if members
+        .iter()
+        .any(|member| symvault_store::pseudonymized_entry_shape(Path::new(&member.path)))
+    {
+        return Err(format!(
+            "restore failed: archive has pseudonymized entry names but no {} marker; \
+             open the original vault once with this version to publish the marker and back it up again, \
+             or restore with --with-config to supply the authoritative config",
+            symvault_store::LAYOUT_METADATA_FILE
+        ));
+    }
+    Ok(())
+}
+
 /// The checks every restore makes once its members are written.
 ///
 /// Design §5.9.1: the default archive carries no `config.yaml`, so restore
@@ -793,19 +824,35 @@ fn finish_restore(
     }
     fs::metadata(&config)
         .map_err(|_| "restore failed: missing required file: config.yaml".to_owned())?;
+    let config_bytes =
+        fs::read(&config).map_err(|error| format!("restore failed: read config.yaml: {error}"))?;
+    let flagged = symvault_core::config::Config::load_from_bytes(&config_bytes)
+        .is_ok_and(|parsed| parsed.vault.is_some_and(|vault| vault.pseudonymize_paths));
+    let marked = symvault_store::layout_metadata_pseudonymizes(root) == Some(true);
     // A default archive excludes config.yaml. Its non-secret layout marker is
     // the only place that records a pseudonymized namespace; without the flag
     // the restored vault would list HMAC names as logical paths (int7 I-3).
-    if symvault_store::layout_metadata_pseudonymizes(root) == Some(true) {
-        let bytes = fs::read(&config)
-            .map_err(|error| format!("restore failed: read config.yaml: {error}"))?;
-        let flagged = symvault_core::config::Config::load_from_bytes(&bytes)
-            .is_ok_and(|parsed| parsed.vault.is_some_and(|vault| vault.pseudonymize_paths));
-        if !flagged {
-            let restored = with_pseudonymize_layout(&bytes);
-            write_private_file(&config, &restored)
-                .map_err(|error| format!("restore failed: write config.yaml: {error}"))?;
-        }
+    if marked && !flagged {
+        let restored = with_pseudonymize_layout(&config_bytes);
+        write_private_file(&config, &restored)
+            .map_err(|error| format!("restore failed: write config.yaml: {error}"))?;
+    }
+    // The reverse repair is a write path too: an archived config that names
+    // opaque paths gets a marker so later backups carry the layout.
+    if flagged && !marked {
+        symvault_store::publish_layout_metadata(root)
+            .map_err(|error| format!("restore failed: publish layout metadata: {error}"))?;
+    }
+    if !flagged
+        && !marked
+        && symvault_store::store_looks_pseudonymized(root)
+            .map_err(|error| format!("restore failed: inspect entry layout: {error}"))?
+    {
+        return Err(format!(
+            "restore failed: pseudonymized entry names without layout metadata; \
+             restore with --with-config or use a backup that carries {}",
+            symvault_store::LAYOUT_METADATA_FILE
+        ));
     }
     fs::metadata(root.join("entries"))
         .map_err(|_| "restore failed: missing entries directory".to_owned())?;

@@ -15,9 +15,11 @@ pub fn verify(
 ) -> Result<(), String> {
     let store = symvault_store::Store::open_with_legacy_migration(root, identity)
         .map_err(|error| error.to_string())?;
-    if symvault_store::layout_metadata_pseudonymizes(root) == Some(true)
-        && !store.config().pseudonymize_paths
-    {
+    let marked = symvault_store::layout_metadata_pseudonymizes(root) == Some(true);
+    let flagged = store.config().pseudonymize_paths;
+    let looks_pseudonymized = symvault_store::store_looks_pseudonymized(root)
+        .map_err(|error| format!("inspect entry layout: {error}"))?;
+    if (marked && !flagged) || (!marked && !flagged && looks_pseudonymized) {
         return Err(
             "pseudonymized layout without vault.pseudonymize_paths; set the flag before verify or rebuild"
                 .to_owned(),

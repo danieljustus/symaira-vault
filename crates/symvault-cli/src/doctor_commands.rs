@@ -3759,15 +3759,7 @@ fn check_audit_keyring_orphans(_vault_dir: &Path, _opts: &DoctorOptions) -> Doct
 fn check_layout_metadata(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     const ID: &str = "vault.layout.metadata";
     const NAME: &str = "Entry layout metadata";
-    let Some(true) = symvault_store::layout_metadata_pseudonymizes(vault_dir) else {
-        return DoctorResult::new(
-            ID,
-            NAME,
-            Status::Ok,
-            "no pseudonymized layout marker",
-            false,
-        );
-    };
+    let marker = symvault_store::layout_metadata_pseudonymizes(vault_dir);
     let config = fs::read(vault_dir.join("config.yaml"))
         .ok()
         .and_then(|bytes| {
@@ -3776,25 +3768,65 @@ fn check_layout_metadata(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResul
                 .and_then(|parsed| parsed.vault)
                 .map(|vault| vault.pseudonymize_paths)
         });
+    if marker == Some(true) {
+        return if config == Some(true) {
+            DoctorResult::new(
+                ID,
+                NAME,
+                Status::Ok,
+                "layout flag matches the marker",
+                false,
+            )
+        } else {
+            DoctorResult::new(
+                ID,
+                NAME,
+                Status::Fail,
+                "pseudonymized layout without vault.pseudonymize_paths: logical names are unavailable",
+                false,
+            )
+            .with_hint(
+                "set vault.pseudonymize_paths: true in config.yaml, then re-run `symvault doctor`",
+            )
+        };
+    }
+    // Pre-int8 vaults had the config flag but no marker. An authenticated open
+    // repairs that; until then, report it instead of claiming a healthy store.
     if config == Some(true) {
-        DoctorResult::new(
+        return DoctorResult::new(
             ID,
             NAME,
-            Status::Ok,
-            "layout flag matches the marker",
+            Status::Warn,
+            "vault.pseudonymize_paths is set but .symvault-layout is missing",
             false,
         )
-    } else {
-        DoctorResult::new(
+        .with_hint("open or unlock the vault once to publish the layout marker");
+    }
+    match symvault_store::store_looks_pseudonymized(vault_dir) {
+        Ok(true) => DoctorResult::new(
             ID,
             NAME,
             Status::Fail,
-            "pseudonymized layout without vault.pseudonymize_paths: logical names are unavailable",
+            "pseudonymized-looking entry names without layout metadata: logical names are unavailable",
             false,
         )
         .with_hint(
-            "set vault.pseudonymize_paths: true in config.yaml, then re-run `symvault doctor`",
-        )
+            "restore from a backup with .symvault-layout, or restore with --with-config to supply the authoritative config",
+        ),
+        Ok(false) => DoctorResult::new(
+            ID,
+            NAME,
+            Status::Ok,
+            "no pseudonymized layout marker",
+            false,
+        ),
+        Err(error) => DoctorResult::new(
+            ID,
+            NAME,
+            Status::Warn,
+            format!("cannot inspect entry layout: {error}"),
+            false,
+        ),
     }
 }
 
