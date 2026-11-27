@@ -209,9 +209,14 @@ pub fn pseudonymized_entry_shape(relative: &Path) -> bool {
 /// Returns [`StoreError::Read`] when the entries directory cannot be walked.
 pub fn store_looks_pseudonymized(root: &Path) -> Result<bool, StoreError> {
     let entries = root.join(ENTRIES_DIR);
+    // A plain-layout vault may have no entries directory, or a frozen fixture
+    // may place a file there. Neither is a pseudonymized layout: do not turn
+    // an unrelated restore error into a layout-inspection error.
+    if !fs::metadata(&entries).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(false);
+    }
     let directories = match fs::read_dir(&entries) {
         Ok(directories) => directories,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(source) => {
             return Err(StoreError::Read {
                 path: entries,

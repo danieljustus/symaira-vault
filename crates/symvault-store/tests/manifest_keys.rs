@@ -163,6 +163,21 @@ fn public_manifest_keys_match_go_production_fixture() {
                 .filter(|name| name != ".symvault-rust")
                 .collect();
             files.sort();
+            // Declared difference (int8 re-review I3-R): an authenticated open
+            // repairs a pre-marker pseudonymized vault by atomically publishing
+            // `.symvault-layout`. Project that one file when the vector's
+            // config names the pseudonymized layout; the Go recording cannot
+            // contain it. Assert liveness so an obsolete exception cannot hide
+            // a lost publication or a marker on a plain-layout vault.
+            let published = files
+                .iter()
+                .any(|name| name == symvault_store::LAYOUT_METADATA_FILE);
+            assert_eq!(
+                published, vector.pseudonymize,
+                "{} pseudo={} step={step}: marker publication",
+                vector.name, vector.pseudonymize
+            );
+            files.retain(|name| name != symvault_store::LAYOUT_METADATA_FILE);
             actual["files"] = json!(files);
             assert_eq!(
                 actual, expected,
