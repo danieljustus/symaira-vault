@@ -1281,7 +1281,208 @@ fn cutover_persists_a_real_hk4_mac_and_counter() {
             state.verify(&key, &mac, gate.counter),
             "the canonical §4.3 MAC must verify: {kind:?}"
         );
+        let counter_ref = ItemRef::new(
+            dir.path(),
+            if kind == VaultKind::Agent {
+                ItemClass::AgentGateCounter
+            } else {
+                ItemClass::GateCounter
+            },
+        );
+        let dp_counter = backend
+            .read(&counter_ref, symvault_hk::KeychainContext::none())
+            .unwrap();
+        assert_eq!(
+            gate.counter,
+            u64::from_be_bytes(dp_counter.as_slice().try_into().unwrap()),
+            "the config counter must be the authoritative DP counter: {kind:?}"
+        );
     }
+}
+
+fn agent_engine(
+    backend: FakeKeychain,
+    fault: Option<Arc<dyn StepFault>>,
+) -> MigrationEngine<FakeKeychain> {
+    let mut built = MigrationEngine::new(backend.clone())
+        .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend.clone())))
+        .with_prompt(Arc::new(NoPrompt))
+        .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(backend)));
+    if let Some(fault) = fault {
+        built = built.with_fault(fault);
+    }
+    built
+}
+
+fn agent_input(dir: &std::path::Path) -> MigrationInput {
+    MigrationInput {
+        vault: dir.to_path_buf(),
+        kind: VaultKind::Agent,
+        helper_registered: false,
+        user_passphrase: Some(Zeroizing::new(PASSPHRASE.to_vec())),
+    }
+}
+
+#[test]
+fn a_kill_between_the_dp_counter_and_the_config_write_reseals_on_resume() {
+    use symvault_core::config::{Config, ValueApproval};
+    use symvault_core::gate::{GateMacKey, GateState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed_identity(dir.path(), PASSPHRASE);
+    let fault = Arc::new(StopAt {
+        step: "cutover-counter",
+        fired: AtomicBool::new(false),
+    });
+    let err = agent_engine(backend.clone(), Some(fault.clone()))
+        .run(agent_input(dir.path()))
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FaultInjected);
+    assert!(fault.fired.load(Ordering::Relaxed));
+
+    let counter_ref = ItemRef::new(dir.path(), ItemClass::AgentGateCounter);
+    let dp_bytes = backend
+        .read(&counter_ref, symvault_hk::KeychainContext::none())
+        .expect("the authoritative counter is written first");
+    let dp_counter = u64::from_be_bytes(dp_bytes.as_slice().try_into().unwrap());
+    let written = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap_or_default();
+    assert!(
+        !written.contains("mac:"),
+        "the config must not carry a MAC ahead of the counter: {written}"
+    );
+    assert_eq!(
+        read_state(dir.path()).unwrap().unwrap().state,
+        MigrationState::Cutover
+    );
+
+    let report = agent_engine(backend.clone(), None)
+        .run(agent_input(dir.path()))
+        .unwrap();
+    assert_eq!(report.state, MigrationState::Complete);
+    let config = Config::load(dir.path().join("config.yaml")).unwrap();
+    let gate = config
+        .security
+        .and_then(|security| security.gate.clone())
+        .expect("resume re-sealed");
+    let resumed_bytes = backend
+        .read(&counter_ref, symvault_hk::KeychainContext::none())
+        .unwrap();
+    let resumed_counter = u64::from_be_bytes(resumed_bytes.as_slice().try_into().unwrap());
+    assert!(
+        resumed_counter > dp_counter,
+        "resume must advance the authoritative counter: {resumed_counter}"
+    );
+    assert_eq!(gate.counter, resumed_counter);
+    let dp_counter = resumed_counter;
+    let key_bytes = backend
+        .read(
+            &ItemRef::new(dir.path(), ItemClass::AgentGateKey),
+            symvault_hk::KeychainContext::none(),
+        )
+        .unwrap();
+    let key = GateMacKey::new(key_bytes.to_vec()).unwrap();
+    let state = GateState {
+        vault_id: symvault_hk::vault_id(dir.path()),
+        value_approval: Some(ValueApproval::Off),
+        approval_fallback: Some(symvault_core::config::ApprovalFallback::DevicePassword),
+        counter: dp_counter,
+    };
+    assert!(state.verify(&key, gate.mac.as_deref().unwrap(), dp_counter));
+}
+
+#[test]
+fn a_counter_mismatch_on_resume_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed_identity(dir.path(), PASSPHRASE);
+    let stop = Arc::new(StopAt {
+        step: "B6",
+        fired: AtomicBool::new(false),
+    });
+    agent_engine(backend.clone(), Some(stop.clone()))
+        .run(agent_input(dir.path()))
+        .unwrap_err();
+    assert!(stop.fired.load(Ordering::Relaxed));
+    // Crash left the record at cutover and a stale writer put the config one
+    // counter ahead of the DP item. Resume must notice more than a missing MAC.
+    let config_path = dir.path().join("config.yaml");
+    std::fs::write(
+        &config_path,
+        "# stale writer left a counter ahead of the DP item\nsecurity:\n  gate:\n    counter: 2\n",
+    )
+    .unwrap();
+
+    agent_engine(backend.clone(), None)
+        .run(agent_input(dir.path()))
+        .unwrap();
+    let dp_bytes = backend
+        .read(
+            &ItemRef::new(dir.path(), ItemClass::AgentGateCounter),
+            symvault_hk::KeychainContext::none(),
+        )
+        .unwrap();
+    let resumed_counter = u64::from_be_bytes(dp_bytes.as_slice().try_into().unwrap());
+    let restored = std::fs::read_to_string(&config_path).unwrap();
+    let config_counter = symvault_core::config::Config::load(&config_path)
+        .unwrap()
+        .security
+        .and_then(|security| security.gate.clone())
+        .expect("gate config")
+        .counter;
+    assert_eq!(
+        config_counter, resumed_counter,
+        "the mismatched config counter must be repaired on resume: {restored}"
+    );
+    assert!(resumed_counter > 2);
+}
+
+#[test]
+fn an_exhausted_dp_counter_is_an_error_not_a_wraparound() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed_identity(dir.path(), PASSPHRASE);
+    let stop = Arc::new(StopAt {
+        step: "B6",
+        fired: AtomicBool::new(false),
+    });
+    agent_engine(backend.clone(), Some(stop.clone()))
+        .run(agent_input(dir.path()))
+        .unwrap_err();
+    assert!(stop.fired.load(Ordering::Relaxed));
+    // B6 is after the target writes; corrupt the authoritative counter only
+    // once the cutover state is recorded.
+    backend.seed(
+        &ItemRef::new(dir.path(), ItemClass::AgentGateCounter),
+        &u64::MAX.to_be_bytes(),
+    );
+    let err = agent_engine(backend.clone(), None)
+        .run(agent_input(dir.path()))
+        .unwrap_err();
+    assert_eq!(err.code(), Code::GateStateInvalid);
+    let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap_or_default();
+    assert!(!config.contains("mac:"), "no seal at a wrapped counter");
+}
+
+#[test]
+fn an_unreadable_dp_counter_is_not_treated_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed_identity(dir.path(), PASSPHRASE);
+    backend.inject(Fault::Read(
+        ItemRef::new(dir.path(), ItemClass::AgentGateCounter).account,
+    ));
+    let err = agent_engine(backend.clone(), None)
+        .run(agent_input(dir.path()))
+        .unwrap_err();
+    assert_ne!(err.code(), Code::FaultInjected);
+    let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap_or_default();
+    assert!(
+        !config.contains("mac:"),
+        "no seal after a counter read failure"
+    );
 }
 
 struct OnceLegacy {

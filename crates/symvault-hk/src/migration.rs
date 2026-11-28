@@ -1036,6 +1036,31 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         self.cached_identity(vault, kind)
     }
 
+    /// Reads the authoritative DP counter. A missing item means 0 (fresh
+    /// vault); any real read failure or malformed value is an error, never a
+    /// silent 0 that would reuse a counter (N-4).
+    fn dp_gate_counter(&self, vault: &Path, kind: VaultKind) -> HkResult<u64> {
+        let counter_class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateCounter
+        } else {
+            ItemClass::GateCounter
+        };
+        match self
+            .backend
+            .read(&ItemRef::new(vault, counter_class), KeychainContext::none())
+        {
+            Ok(bytes) => {
+                let array: [u8; 8] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| HkError::new(Code::GateStateInvalid))?;
+                Ok(u64::from_be_bytes(array))
+            }
+            Err(error) if error.code() == Code::Locked => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Canonical §4.3 state for the cutover: the next counter is one past
     /// the larger of the DP counter and the config counter (HK4 join note).
     fn gate_state(
@@ -1043,25 +1068,17 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         vault: &Path,
         kind: VaultKind,
     ) -> HkResult<symvault_core::gate::GateState> {
-        let counter_class = if kind == VaultKind::Agent {
-            ItemClass::AgentGateCounter
-        } else {
-            ItemClass::GateCounter
-        };
-        let dp_counter = self
-            .backend
-            .read(&ItemRef::new(vault, counter_class), KeychainContext::none())
-            .ok()
-            .and_then(|bytes| {
-                let array: [u8; 8] = bytes.as_slice().try_into().ok()?;
-                Some(u64::from_be_bytes(array))
-            })
-            .unwrap_or(0);
+        let dp_counter = self.dp_gate_counter(vault, kind)?;
         let path = vault.join("config.yaml");
-        let config_counter = Config::load(&path)
-            .ok()
-            .and_then(|config| config.security.and_then(|security| security.gate))
-            .map_or(0, |gate| gate.counter);
+        let config_counter = if path.exists() {
+            Config::load(&path)
+                .map_err(|_| HkError::new(Code::Io))?
+                .security
+                .and_then(|security| security.gate)
+                .map_or(0, |gate| gate.counter)
+        } else {
+            0
+        };
         Ok(symvault_core::gate::GateState {
             vault_id: crate::store::vault_id(vault),
             value_approval: Some(if kind == VaultKind::Agent {
@@ -1070,14 +1087,70 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
                 ValueApproval::Required
             }),
             approval_fallback: Some(ApprovalFallback::DevicePassword),
-            counter: dp_counter.max(config_counter).saturating_add(1),
+            counter: dp_counter
+                .max(config_counter)
+                .checked_add(1)
+                .ok_or_else(|| HkError::new(Code::GateStateInvalid))?,
         })
     }
 
-    /// Persists the sealed state in config and the DP counter item. Called
-    /// after the `cutover` state write, so a crash in between re-seals on
-    /// resume (§4.4.4 P6).
+    /// Whether the persisted config seal agrees with the authoritative DP
+    /// counter and its key. A MAC alone is not enough: a crash between the two
+    /// writes leaves a valid-looking seal at a stale counter (N-4).
+    fn seal_is_current(&self, vault: &Path, kind: VaultKind, gate: &GateConfig) -> bool {
+        use symvault_core::gate::{GateMacKey, GateState};
+
+        let key_class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateKey
+        } else {
+            ItemClass::GateKey
+        };
+        let Ok(key_bytes) = self
+            .backend
+            .read(&ItemRef::new(vault, key_class), KeychainContext::none())
+        else {
+            return false;
+        };
+        let Some(key) = GateMacKey::new(key_bytes.to_vec()) else {
+            return false;
+        };
+        let Ok(dp_counter) = self.dp_gate_counter(vault, kind) else {
+            return false;
+        };
+        if dp_counter != gate.counter {
+            return false;
+        }
+        let Some(mac) = gate.mac.as_deref() else {
+            return false;
+        };
+        let state = GateState {
+            vault_id: crate::store::vault_id(vault),
+            value_approval: Some(if kind == VaultKind::Agent {
+                ValueApproval::Off
+            } else {
+                ValueApproval::Required
+            }),
+            approval_fallback: Some(ApprovalFallback::DevicePassword),
+            counter: gate.counter,
+        };
+        state.verify(&key, mac, dp_counter)
+    }
+
+    /// Persists the sealed state. The authoritative DP counter moves first,
+    /// then a fault boundary, then config.yaml (fix4's write order). A kill
+    /// between them leaves no MAC in the file, so resume re-seals instead of
+    /// carrying a valid-looking seal at a stale counter (N-4).
     fn persist_seal(&self, vault: &Path, kind: VaultKind, sealed: &SealedCutover) -> HkResult<()> {
+        let counter_class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateCounter
+        } else {
+            ItemClass::GateCounter
+        };
+        self.backend.write(
+            &ItemRef::new(vault, counter_class),
+            &sealed.counter.to_be_bytes(),
+        )?;
+        self.fault.after("cutover-counter")?;
         let path = vault.join("config.yaml");
         let mut config = Config::load(&path).unwrap_or_default();
         let security = config.security.get_or_insert_with(SecurityConfig::default);
@@ -1095,15 +1168,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             mac: Some(sealed.mac.clone()),
         });
         config.save_to(&path).map_err(|_| HkError::new(Code::Io))?;
-        let counter_class = if kind == VaultKind::Agent {
-            ItemClass::AgentGateCounter
-        } else {
-            ItemClass::GateCounter
-        };
-        self.backend.write(
-            &ItemRef::new(vault, counter_class),
-            &sealed.counter.to_be_bytes(),
-        )
+        Ok(())
     }
 
     fn seal_cutover(&self, vault: &Path, kind: VaultKind) -> HkResult<()> {
@@ -1193,15 +1258,16 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         // P1/B1 also ends any open session before a legacy read or repair.
         self.sessions.end_open_sessions(&input.vault);
 
-        // Crash between the cutover state write and the MAC write: resume
-        // re-seals with the current counter instead of replaying counter 0.
+        // Crash between the cutover state write and either persisted value:
+        // re-seal unless the config seal still matches the DP counter, key
+        // and canonical state. A present-but-stale MAC is not sufficient (N-4).
         if state.state == MigrationState::Cutover {
             let path = input.vault.join("config.yaml");
-            let sealed = Config::load(&path)
+            let current = Config::load(&path)
                 .ok()
                 .and_then(|config| config.security.and_then(|security| security.gate))
-                .is_some_and(|gate| gate.mac.is_some());
-            if !sealed {
+                .is_some_and(|gate| self.seal_is_current(&input.vault, input.kind, &gate));
+            if !current {
                 self.seal_cutover(&input.vault, input.kind)?;
             }
         }
