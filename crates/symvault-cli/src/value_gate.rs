@@ -625,7 +625,7 @@ fn gate_material_with(
     // After HK3 cutover the DP items are the only custody on macOS. The
     // runtime keyring is legacy-only and must not verify or seal (N-5).
     #[cfg(target_os = "macos")]
-    if dp_authoritative(vault) {
+    if symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain) {
         return symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain);
     }
     let Some(keyring) = keyring else {

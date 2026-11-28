@@ -457,7 +457,7 @@ fn gate_material_with(
     keyring: Option<&dyn Keyring>,
 ) -> (Option<GateMacKey>, Option<u64>) {
     #[cfg(target_os = "macos")]
-    if dp_authoritative(vault) {
+    if symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain) {
         return symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain);
     }
     let Some(keyring) = keyring else {
