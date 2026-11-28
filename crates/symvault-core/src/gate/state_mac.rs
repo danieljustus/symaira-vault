@@ -305,6 +305,13 @@ fn from_hex(value: &str) -> Option<Vec<u8>> {
 
 /// HMAC used by both sealing and verification; constant-time tag comparison
 /// is performed with `subtle`'s `ConstantTimeEq`.
+///
+/// M9 (accepted): `K_gate` is also the OAuth MAC key. The OAuth domains
+/// (`oauth-pending-v1`, `oauth-approval-v1`, u64-prefixed parts) and this
+/// state's domain (`symvault-gate-state-v1`, u32-prefixed parts) are distinct,
+/// so no cross-protocol collision is known. Deriving a per-purpose HKDF subkey
+/// would change the frozen HK4 golden vector, which is a frozen contract; it
+/// is deferred rather than silently broken here.
 fn mac(key: &GateMacKey, state: &GateState) -> Option<[u8; 32]> {
     key.gate_state_mac(&state.canonical_bytes())
 }
@@ -494,6 +501,39 @@ mod tests {
             RequestId::generate().expect("request id"),
             SystemTime::now(),
         )
+    }
+
+    #[test]
+    fn adversarial_wire_inputs_are_rejected_or_bound_to_the_exact_bytes() {
+        let base = state();
+        let canonical = base.canonical_hex();
+        assert!(GateState::from_canonical_hex(&canonical).is_some());
+        assert!(GateState::from_canonical_hex(&format!("{canonical}00")).is_none());
+        assert!(GateState::from_canonical_hex("zz").is_none());
+        let wrong_domain = GateState::from_canonical_hex(&canonical.replacen(
+            "0000001673796d7661756c742d676174652d73746174652d7631",
+            "0000001673796d7661756c742d676174652d73746174652d7632",
+            1,
+        ));
+        assert!(wrong_domain.is_none());
+        let mut adversarial_id = GateState {
+            vault_id: "0123456789abcdef:../../etc/passwd".to_owned(),
+            ..state()
+        };
+        let mac = approved_mac_for_test(&adversarial_id, &key());
+        // A free-form id is safe only because it is length-prefixed and
+        // authenticated; changing it must break the MAC.
+        adversarial_id.vault_id.push('x');
+        assert!(!adversarial_id.verify(&key(), &mac, 7));
+        let lowercase = base.seal(&key());
+        assert!(base.verify(&key(), &lowercase.to_ascii_uppercase(), 7));
+        assert!(!base.verify(&key(), &format!("{lowercase}00"), 7));
+    }
+
+    fn approved_mac_for_test(state: &GateState, key: &GateMacKey) -> String {
+        ApprovedGateState::for_cutover(state.clone(), key)
+            .seal()
+            .to_owned()
     }
 
     #[test]

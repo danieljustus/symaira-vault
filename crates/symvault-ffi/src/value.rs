@@ -1153,6 +1153,34 @@ mod tests {
     use super::{FfiError, FfiErrorCode};
 
     #[test]
+    fn a_sealed_off_config_still_resolves_to_required_in_the_ffi() {
+        let dir = tempfile::tempdir().expect("vault");
+        let vault = dir.path();
+        let key =
+            symvault_core::gate::GateMacKey::new(b"ffi-gate-key-material".to_vec()).expect("key");
+        let state = symvault_core::gate::GateState {
+            vault_id: symvault_core::gate::vault_id(vault),
+            value_approval: Some(symvault_core::config::ValueApproval::Off),
+            approval_fallback: None,
+            counter: 3,
+        };
+        let mac = symvault_core::gate::ApprovedGateState::for_cutover(state, &key)
+            .seal()
+            .to_owned();
+        std::fs::write(
+            vault.join("config.yaml"),
+            format!(
+                "security:\n  value_approval: off\n  gate:\n    counter: 3\n    mac: \"{mac}\"\n"
+            ),
+        )
+        .expect("config");
+        // Design §7.5.5 step 7: even a valid off seal is ignored by the FFI;
+        // there is no `SealCheck::Unavailable` passthrough here (I2).
+        let gate = super::effective_gate(vault);
+        assert_eq!(gate.state(), symvault_core::gate::ValueGateState::Required);
+    }
+
+    #[test]
     fn every_code_has_a_distinct_snake_case_name() {
         let codes = [
             FfiErrorCode::InvalidThread,
