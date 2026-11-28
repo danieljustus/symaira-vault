@@ -622,6 +622,12 @@ fn gate_material_with(
     vault: &Path,
     keyring: Option<&dyn Keyring>,
 ) -> (Option<GateMacKey>, Option<u64>) {
+    // After HK3 cutover the DP items are the only custody on macOS. The
+    // runtime keyring is legacy-only and must not verify or seal (N-5).
+    #[cfg(target_os = "macos")]
+    if dp_authoritative(vault) {
+        return symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain);
+    }
     let Some(keyring) = keyring else {
         return (None, None);
     };
@@ -637,11 +643,17 @@ fn gate_material_with(
 /// Whether HK3's metadata record says the DP store is authoritative (§4.4.6).
 /// A malformed or unreadable record is not evidence of cutover.
 fn dp_authoritative(vault: &Path) -> bool {
-    let state = symvault_hk::read_state(vault)
-        .ok()
-        .flatten()
-        .map(|record| record.state.as_str());
-    symvault_core::gate::dp_authoritative_state(state)
+    #[cfg(target_os = "macos")]
+    return symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain);
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Linux keeps the pre-HK D7 behaviour; no DP keychain exists there.
+        let state = symvault_hk::read_state(vault)
+            .ok()
+            .flatten()
+            .map(|record| record.state.as_str());
+        symvault_core::gate::dp_authoritative_state(state)
+    }
 }
 
 /// Authenticity of one vault's configured gate state (design §4.3).

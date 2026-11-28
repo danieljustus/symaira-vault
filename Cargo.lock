@@ -4166,6 +4166,7 @@ dependencies = [
  "symvault-core",
  "symvault-crypto",
  "symvault-gojson",
+ "symvault-hk",
  "symvault-platform",
  "symvault-store",
  "symvault-sync",

@@ -32,6 +32,8 @@ tokio = { version = "=1.54.1", features = ["rt", "time"] }
 # Go 1.26 selects Unicode 15 tables; ICU 2.3 normalizes newer codepoints differently.
 unicode-normalization = "=0.1.22"
 symvault-core = { path = "../symvault-core", version = "=0.0.0" }
+# One DP gate-key custody for CLI, MCP and helper (HK2b N-5/N-6).
+symvault-hk = { path = "../symvault-hk", version = "=0.0.0" }
 symvault-crypto = { path = "../symvault-crypto", version = "=0.0.0" }
 symvault-store = { path = "../symvault-store", version = "=0.0.0" }
 symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }

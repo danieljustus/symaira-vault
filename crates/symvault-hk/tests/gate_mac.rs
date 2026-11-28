@@ -7,8 +7,8 @@ use symvault_core::{
     gate::{ApprovedGateState, GateMacKey, GatePlatform, GateState, SealCheck, seal_verdict},
 };
 use symvault_hk::{
-    FakeClock, FakeKeychain, HkGateMac, ItemClass, ItemRef, Request, Response, TestCrypto,
-    install_agent_gate_material, install_gate_material,
+    FakeClock, FakeKeychain, HkGateMac, ItemClass, ItemRef, KeychainBackend, Request, Response,
+    TestCrypto, install_agent_gate_material, install_gate_material,
     protocol::{GateMacVerifier, HelperService, PresencePrompt},
     vault_id,
 };
@@ -408,5 +408,52 @@ fn an_absent_mac_is_required_on_macos_but_a_valid_off_is_honoured() {
     assert_eq!(
         seal_verdict(&off, None, Some(&key), Some(4), GatePlatform::Linux),
         SealCheck::Verified
+    );
+}
+
+#[test]
+fn dp_items_are_the_only_custody_after_cutover() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = dir.path();
+    let backend = FakeKeychain::new();
+    // A hand-written state file claiming `complete` cannot grant authority.
+    std::fs::write(
+        vault.join(".hk-migration.json"),
+        r#"{"schema_version":3,"state":"complete","vault_kind":"main"}"#,
+    )
+    .expect("bookkeeping");
+    assert!(!symvault_hk::dp_authoritative(vault, &backend));
+
+    install_gate_material(&backend, vault, KEY, 4).expect("DP material");
+    assert!(symvault_hk::dp_authoritative(vault, &backend));
+    let (key, counter) = symvault_hk::gate_material_from_dp(vault, &backend);
+    key.expect("DP key material");
+    assert_eq!(counter, Some(4));
+
+    // The helper's verifier and the pure CLI/MCP verdict read the same pair.
+    let helper = HkGateMac::new(backend);
+    let canonical = state(vault, 4).canonical_hex();
+    let mac = seal_for_test(
+        &state(vault, 4),
+        &GateMacKey::new(KEY.to_vec()).expect("key"),
+    );
+    assert!(helper.check(vault, &canonical, &mac).expect("check"));
+
+    // Removing one item revokes authority and the material read. The state
+    // file still says `complete`, proving it is advisory only.
+    let backend = FakeKeychain::new();
+    backend
+        .write(&ItemRef::new(vault, ItemClass::GateKey), KEY)
+        .expect("key only");
+    assert!(!symvault_hk::dp_authoritative(vault, &backend));
+    assert!(
+        symvault_hk::gate_material_from_dp(vault, &backend)
+            .0
+            .is_some()
+    );
+    assert!(
+        symvault_hk::gate_material_from_dp(vault, &backend)
+            .1
+            .is_none()
     );
 }

@@ -105,6 +105,61 @@ impl<B: KeychainBackend> GateMacVerifier for HkGateMac<B> {
     }
 }
 
+/// True when both presence-free DP gate items exist for the vault (main or
+/// agent class). This is the authority signal for HK4's `off` verdict: the
+/// state file is bookkeeping and can never grant authority by itself (N-6).
+#[must_use]
+pub fn dp_authoritative_from_presence(key: bool, counter: bool) -> bool {
+    key && counter
+}
+
+/// Reads item existence from the DP backend only; no runtime keyring and no
+/// state-file fallback (decision 2).
+#[must_use]
+pub fn dp_authoritative<B: KeychainBackend>(vault: &Path, backend: &B) -> bool {
+    let main = (
+        ItemRef::new(vault, ItemClass::GateKey),
+        ItemRef::new(vault, ItemClass::GateCounter),
+    );
+    let agent = (
+        ItemRef::new(vault, ItemClass::AgentGateKey),
+        ItemRef::new(vault, ItemClass::AgentGateCounter),
+    );
+    [main, agent].iter().any(|(key, counter)| {
+        dp_authoritative_from_presence(
+            backend.exists(key).unwrap_or(false),
+            backend.exists(counter).unwrap_or(false),
+        )
+    })
+}
+
+/// Reads K_gate and the counter from the DP items, never the legacy runtime
+/// keyring (decision 2). `None` means the material is absent or unreadable.
+#[must_use]
+pub fn gate_material_from_dp<B: KeychainBackend>(
+    vault: &Path,
+    backend: &B,
+) -> (Option<GateMacKey>, Option<u64>) {
+    let agent = read_state(vault)
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.vault_kind == VaultKind::Agent);
+    let (key_class, counter_class) = if agent {
+        (ItemClass::AgentGateKey, ItemClass::AgentGateCounter)
+    } else {
+        (ItemClass::GateKey, ItemClass::GateCounter)
+    };
+    let key = backend
+        .read(&ItemRef::new(vault, key_class), KeychainContext::none())
+        .ok()
+        .and_then(|bytes| GateMacKey::new(bytes.to_vec()));
+    let counter = backend
+        .read(&ItemRef::new(vault, counter_class), KeychainContext::none())
+        .ok()
+        .and_then(|bytes| decode_counter(&bytes));
+    (key, counter)
+}
+
 /// Writes gate material for disposable backends and the HK3 cutover seam.
 /// Never returns the key; `gate-counter` is an eight-byte big-endian integer.
 pub fn install_gate_material<B: KeychainBackend>(

@@ -37,10 +37,11 @@ use symvault_core::config::Config;
 use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalStateStore, AuditStage, EffectiveGate,
     GateApprover, GateAudit, GateAuditRow, GateError, GateMacKey, GateOperation, GatePlatform,
-    GateState, HK_MIGRATION_STATE_FILE, LimiterState, PromptText, RefusalClass, SealCheck,
-    ValueGate, dp_authoritative_state, production_seal_verdict, seal_verdict as core_seal_verdict,
-    vault_id,
+    GateState, LimiterState, PromptText, RefusalClass, SealCheck, ValueGate,
+    production_seal_verdict, seal_verdict as core_seal_verdict, vault_id,
 };
+#[cfg(not(target_os = "macos"))]
+use symvault_core::gate::{HK_MIGRATION_STATE_FILE, dp_authoritative_state};
 use symvault_core::session::{Keyring, gate_counter_item, gate_key_item};
 use symvault_platform::{FallbackKeyring, OsKeyring};
 
@@ -455,6 +456,10 @@ fn gate_material_with(
     vault: &Path,
     keyring: Option<&dyn Keyring>,
 ) -> (Option<GateMacKey>, Option<u64>) {
+    #[cfg(target_os = "macos")]
+    if dp_authoritative(vault) {
+        return symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain);
+    }
     let Some(keyring) = keyring else {
         return (None, None);
     };
@@ -478,16 +483,21 @@ fn gate_material_with(
 
 /// Whether HK3's metadata record says the DP store is authoritative (§4.4.6).
 fn dp_authoritative(vault: &Path) -> bool {
-    let state = std::fs::read_to_string(vault.join(HK_MIGRATION_STATE_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|record| {
-            record
-                .get("state")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        });
-    dp_authoritative_state(state.as_deref())
+    #[cfg(target_os = "macos")]
+    return symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let state = std::fs::read_to_string(vault.join(HK_MIGRATION_STATE_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|record| {
+                record
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        dp_authoritative_state(state.as_deref())
+    }
 }
 
 /// The shipped MCP verdict (design §4.3, T-HK10): an explicit `off` needs a
