@@ -39,5 +39,10 @@ block2 = "=0.6.2"
 [dev-dependencies]
 tempfile = "=3.27.0"
 
+[features]
+default = []
+# Debug/test inspection seams; never enabled by a release build.
+test-support = []
+
 [lints]
 workspace = true

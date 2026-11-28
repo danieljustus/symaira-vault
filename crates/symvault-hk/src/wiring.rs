@@ -55,6 +55,15 @@ pub fn state_under_lock(vault: &Path) -> HkResult<Option<StateRecord>> {
     read_state(vault)
 }
 
+/// Decision F: non-blocking variant for the two-process `.lock` race test.
+#[cfg(debug_assertions)]
+pub fn try_state_under_lock(vault: &Path) -> HkResult<Option<StateRecord>> {
+    let Some(_lock) = crate::rotation::FileLock::try_acquire(&vault.join(VAULT_LOCK))? else {
+        return Err(HkError::new(Code::RotationInProgress));
+    };
+    read_state(vault)
+}
+
 /// An undecidable/currently-owned rotation overrides the state record for the
 /// decision, but never replaces the record itself: `doctor` and the repair
 /// verbs must still see the real migration state (§4.2.10d, §4.4.6).

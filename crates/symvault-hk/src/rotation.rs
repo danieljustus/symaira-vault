@@ -346,7 +346,7 @@ impl FileLock {
         }
     }
 
-    fn try_acquire(path: &Path) -> HkResult<Option<Self>> {
+    pub(crate) fn try_acquire(path: &Path) -> HkResult<Option<Self>> {
         let file = open_lock_file(path)?;
         match flock(file.as_fd(), FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => Ok(Some(Self { file })),
@@ -379,6 +379,16 @@ impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = flock(self.file.as_fd(), FlockOperation::Unlock);
     }
+}
+
+/// Decision F: hold the real `.lock` from a second process. The marker file
+/// lets the parent observe that the child owns the lock before racing.
+#[cfg(debug_assertions)]
+pub fn debug_hold_vault_lock(vault: &Path, marker: &Path, hold: Duration) -> HkResult<()> {
+    let _lock = FileLock::acquire(&vault.join(VAULT_LOCK))?;
+    std::fs::write(marker, b"held").map_err(|_| HkError::new(Code::Io))?;
+    std::thread::sleep(hold);
+    Ok(())
 }
 
 /// Reads a journal. A malformed journal is C11 for recovery.

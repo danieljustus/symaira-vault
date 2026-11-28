@@ -59,6 +59,8 @@ pub use release_gate::{
     BundlePathCheck, FixedBundleCheck, SystemBundlePath, assert_ready_with, doctor_findings,
     doctor_findings_with, real_bundle_for,
 };
+#[cfg(debug_assertions)]
+pub use rotation::debug_hold_vault_lock;
 pub use rotation::{
     AgeCrypto, FaultHook, IdentityCrypto, Journal, Phase, RecoveryOutcome, RotationEngine,
     RotationInput, RotationReport, SlotMode, TestCrypto, mark_postcheck_failed, read_journal,
@@ -88,6 +90,8 @@ pub use store::{
     WRAP_KEY_LEN,
     vault_id,
 };
+#[cfg(debug_assertions)]
+pub use wiring::try_state_under_lock;
 pub use wiring::{
     PreflightMode, PreflightPolicy, RecoveringStatePolicy, StartupPreflight, preflight,
     product_preflight, product_preflight_with, refusal, state_under_lock,

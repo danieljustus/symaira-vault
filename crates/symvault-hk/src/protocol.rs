@@ -709,7 +709,7 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                 } else {
                     let key = self
                         .sessions
-                        .gate_key_for(&vault)
+                        .gate_key_for_verification(&vault)
                         .ok_or_else(|| HkError::new(Code::Locked))?;
                     self.gate
                         .check_with_key(&vault, &state, &mac, key.as_slice())?

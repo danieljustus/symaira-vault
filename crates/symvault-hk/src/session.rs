@@ -273,11 +273,7 @@ impl SessionTable {
         Ok(false)
     }
 
-    /// Gate key currently held for one vault. Hidden inspection seam for the
-    /// zeroisation regression test; production callers do not read it.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn gate_key_for(&self, vault: &Path) -> Option<Zeroizing<Vec<u8>>> {
+    pub(crate) fn gate_key_for_verification(&self, vault: &Path) -> Option<Zeroizing<Vec<u8>>> {
         let key = Self::key(vault);
         let mut entries = self.entries.lock().expect("session mutex");
         self.prune(&mut entries);
@@ -285,6 +281,16 @@ impl SessionTable {
             .get(&key)
             .and_then(|entry| entry.gate_key.as_ref())
             .map(|value| Zeroizing::new(value.to_vec()))
+    }
+
+    /// Gate key currently held for one vault. Hidden inspection seam for the
+    /// zeroisation regression test; production callers use the crate-private
+    /// verification accessor above.
+    #[doc(hidden)]
+    #[cfg(any(test, debug_assertions, feature = "test-support"))]
+    #[must_use]
+    pub fn gate_key_for(&self, vault: &Path) -> Option<Zeroizing<Vec<u8>>> {
+        Self::gate_key_for_verification(self, vault)
     }
 
     /// Reports status, pruning an expired session first.
