@@ -3,7 +3,7 @@
 # run the candidate-bound hygiene, framework-link and packaging guards.
 # Usage: EVIDENCE_DIR=... CARGO_TARGET_DIR=... bash scripts/rust-port/release-check.sh
 set -euo pipefail
-cargo_bin=${CARGO:-cargo}
+read -r -a cargo_cmd <<< "${CARGO:-cargo}"
 target=${CARGO_TARGET_DIR:?CARGO_TARGET_DIR required}
 evidence=${EVIDENCE_DIR:?EVIDENCE_DIR required}
 mkdir -p "$evidence"
@@ -11,10 +11,10 @@ unstripped="$evidence/release-unstripped-symvault"
 stripped="$target/release/symvault"
 
 printf 'building unstripped release copy\n'
-CARGO_PROFILE_RELEASE_STRIP=none "$cargo_bin" build --locked --release -p symvault-cli --bin symvault
+CARGO_PROFILE_RELEASE_STRIP=none "${cargo_cmd[@]}" build --locked --release -p symvault-cli --bin symvault
 cp "$stripped" "$unstripped"
 printf 'building shipped stripped release binary\n'
-"$cargo_bin" build --locked --release -p symvault-cli --bin symvault
+"${cargo_cmd[@]}" build --locked --release -p symvault-cli --bin symvault
 
 bash scripts/rust-port/release-hygiene-check.sh "$stripped" "$unstripped" \
   "$evidence/release-hygiene.txt"
