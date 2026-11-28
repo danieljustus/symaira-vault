@@ -423,10 +423,29 @@ fn set_inner(
     let source = std::str::from_utf8(&bytes)
         .map_err(|error| format!("cannot load config: invalid UTF-8: {error}"))?;
 
+    // A downgrade is the only path that may write a gate MAC (design §4.3).
+    // The OS approval precedes every keychain read and every file write.
+    let current = Config::load_from_bytes(&bytes).ok();
+    if current
+        .as_ref()
+        .and_then(|config| config.security.as_ref())
+        .is_some_and(|security| {
+            security.value_approval() == Some(symvault_core::config::ValueApproval::Off)
+                && security
+                    .gate()
+                    .and_then(|gate| gate.mac.as_deref())
+                    .is_none()
+        })
+    {
+        // I4: an unsealed `off` in the file is a hand edit. Do not show a
+        // sheet for an unrelated change and then bless that edit.
+        return Err(
+            "cannot seal an unauthenticated state: the configured off has no gate MAC".into(),
+        );
+    }
     // Every change of a gate-policy key advances the counter and drops any
     // stale MAC, including a tightening (C1, design §4.3). Only a weakening
     // needs an OS approval; the counter bump itself never does.
-    let current = Config::load_from_bytes(&bytes).ok();
     let policy_change = current
         .as_ref()
         .and_then(|config| gate_policy_change(config, key, value));
@@ -528,6 +547,43 @@ fn set_inner(
             approval_fallback: security.and_then(|s| s.approval_fallback()),
             counter: *counter,
         };
+        // I4: seal only the approved transition. Every other gate field must
+        // equal the previously verified state, and an existing `off` must have
+        // a valid MAC. An effective-off gate still produces an `ApprovedCall`
+        // without a sheet (§5.1), but it cannot bless a planted field.
+        let prior = current.as_ref().and_then(|config| config.security.as_ref());
+        let prior_value = prior.and_then(|security| security.value_approval());
+        let prior_fallback = prior.and_then(|security| security.approval_fallback());
+        if prior_value == Some(symvault_core::config::ValueApproval::Off) {
+            let prior_counter = prior
+                .and_then(|security| security.gate())
+                .map_or(0, |gate| gate.counter);
+            let prior_mac = prior
+                .and_then(|security| security.gate())
+                .and_then(|gate| gate.mac.as_deref());
+            let prior_state = GateState {
+                vault_id: vault_id(vault),
+                value_approval: prior_value,
+                approval_fallback: prior_fallback,
+                counter: prior_counter,
+            };
+            if !prior_mac.is_some_and(|mac| prior_state.verify(gate_key, mac, prior_counter)) {
+                return Err(
+                    "cannot seal an unauthenticated state: the previous off was not verified"
+                        .into(),
+                );
+            }
+        }
+        let other_field_changed = if key == "security.value_approval" {
+            state.approval_fallback != prior_fallback
+        } else {
+            state.value_approval != prior_value
+        };
+        if other_field_changed {
+            return Err(
+                "cannot seal an unapproved gate field: only the approved key may change".into(),
+            );
+        }
         let sealed = ApprovedGateState::after_approval(call, state, gate_key)
             .ok_or_else(|| "the approval does not permit this gate state".to_owned())?;
         document
@@ -539,7 +595,7 @@ fn set_inner(
         document
             .try_set_path(
                 "security.gate.mac",
-                yaml_edit::ScalarValue::double_quoted(sealed.seal(gate_key)),
+                yaml_edit::ScalarValue::double_quoted(sealed.seal()),
             )
             .map_err(|error| format!("cannot set security.gate.mac: {error}"))?;
         sealed_counter = Some(sealed.counter());
@@ -1595,9 +1651,9 @@ mod hk4_tests {
     use symvault_core::{
         config::ValueApproval,
         gate::{
-            ApprovalAvailability, ApprovalDecision, ApprovalMethod, EffectiveGate, GateApprover,
-            GatePlatform, GateState, MemoryApprovalState, PromptText, SealCheck, ValueGate,
-            vault_id,
+            ApprovalAvailability, ApprovalDecision, ApprovalMethod, ApprovedGateState,
+            EffectiveGate, GateApprover, GateMacKey, GatePlatform, GateState, MemoryApprovalState,
+            PromptText, SealCheck, ValueGate, ValueGateState, vault_id,
         },
         session::{Keyring, MemoryKeyring, gate_key_item, load_or_create_gate_key},
     };
@@ -1655,6 +1711,14 @@ mod hk4_tests {
             reindent_two_spaces("a:\n    # note\n    b: 1\n"),
             "a:\n  # note\n  b: 1\n"
         );
+    }
+
+    fn approved_mac(state: &GateState, key: &GateMacKey) -> String {
+        // A fixture needs a MAC without an OS sheet; the cutover constructor
+        // is the trusted seam for exactly this purpose.
+        ApprovedGateState::for_cutover(state.clone(), key)
+            .seal()
+            .to_owned()
     }
 
     fn vault_with_config() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -1721,7 +1785,7 @@ mod hk4_tests {
         };
         let original = format!(
             "security:\n  value_approval: off\n  gate:\n    counter: 3\n    mac: \"{}\"\n",
-            sealed.seal(&key)
+            approved_mac(&sealed, &key)
         );
         fs::write(&config, &original).expect("sealed off config");
 
@@ -1774,10 +1838,7 @@ mod hk4_tests {
             symvault_core::gate::GatePlatform::MacOs,
             verdict,
         );
-        assert_eq!(
-            effective.state(),
-            symvault_core::gate::ValueGateState::Required
-        );
+        assert_eq!(effective.state(), ValueGateState::Required);
     }
 
     fn loaded_for_verdict(config: &std::path::Path) -> symvault_core::config::Config {
@@ -1806,7 +1867,7 @@ mod hk4_tests {
             &config,
             format!(
                 "security:\n  value_approval: off\n  approval_fallback: device_password\n  gate:\n    counter: 3\n    mac: \"{}\"\n",
-                sealed.seal(&key)
+                approved_mac(&sealed, &key)
             ),
         )
         .expect("sealed config");
@@ -1872,6 +1933,89 @@ mod hk4_tests {
                 .expect("counter item"),
             8_u64.to_be_bytes()
         );
+    }
+
+    #[test]
+    fn an_unverified_planted_off_cannot_be_laundered_by_an_unrelated_approval() {
+        let (dir, config) = vault_with_config();
+        let keyring = MemoryKeyring::new();
+        let canonical = crate::oauth_approval::canonical_vault_string(dir.path());
+        let _key = load_or_create_gate_key(&keyring, &gate_key_item(&canonical)).expect("key");
+        keyring
+            .set(
+                &symvault_core::session::gate_counter_item(&canonical),
+                &3_u64.to_be_bytes(),
+            )
+            .expect("counter item");
+        // The file says `off`, but there is no seal. The CLI would show
+        // `required`. Approving an unrelated fallback change must not bless
+        // the planted `off` by sealing it (I4).
+        let planted = "security:\n  value_approval: off\n  approval_fallback: none\n";
+        fs::write(&config, planted).expect("planted config");
+        let error = set_inner(
+            &config,
+            "security.approval_fallback",
+            "device_password",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .expect_err("laundering must be refused");
+        assert!(
+            format!("{error:?}").contains("unauthenticated state"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read_to_string(&config).expect("config"), planted);
+    }
+
+    #[test]
+    fn a_verified_off_can_be_changed_by_an_approved_fallback_transition() {
+        let (dir, config) = vault_with_config();
+        let keyring = MemoryKeyring::new();
+        let canonical = crate::oauth_approval::canonical_vault_string(dir.path());
+        let key = load_or_create_gate_key(&keyring, &gate_key_item(&canonical)).expect("key");
+        keyring
+            .set(
+                &symvault_core::session::gate_counter_item(&canonical),
+                &3_u64.to_be_bytes(),
+            )
+            .expect("counter item");
+        let sealed = GateState {
+            vault_id: vault_id(dir.path()),
+            value_approval: Some(ValueApproval::Off),
+            approval_fallback: Some(symvault_core::config::ApprovalFallback::None),
+            counter: 3,
+        };
+        fs::write(
+            &config,
+            format!(
+                "security:\n  value_approval: off\n  approval_fallback: none\n  gate:\n    counter: 3\n    mac: \"{}\"\n",
+                approved_mac(&sealed, &key)
+            ),
+        )
+        .expect("verified off config");
+
+        set_inner(
+            &config,
+            "security.approval_fallback",
+            "device_password",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .expect("approved fallback transition");
+
+        let loaded = symvault_core::config::Config::load(&config).expect("parse");
+        let security = loaded.security.as_ref().expect("security");
+        let gate = security.gate.as_ref().expect("gate");
+        assert_eq!(gate.counter, 4);
+        let new_state = GateState {
+            vault_id: vault_id(dir.path()),
+            value_approval: Some(ValueApproval::Off),
+            approval_fallback: security.approval_fallback(),
+            counter: 4,
+        };
+        assert!(new_state.verify(&key, gate.mac.as_deref().expect("mac"), 4));
     }
 
     #[test]

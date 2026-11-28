@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use symvault_core::gate::{GateMacKey, GateState};
+use symvault_core::gate::{CanonicalGateState, GateMacKey};
 
 use crate::{
     error::{Code, HkError, HkResult},
@@ -49,7 +49,7 @@ fn decode_counter(bytes: &[u8]) -> Option<u64> {
 
 impl<B: KeychainBackend> GateMacVerifier for HkGateMac<B> {
     fn check(&self, vault: &Path, state: &str, mac: &str) -> HkResult<bool> {
-        let Some(parsed) = GateState::from_canonical_hex(state) else {
+        let Some(parsed) = CanonicalGateState::from_hex(state) else {
             return Ok(false);
         };
         let (key, counter) = self.material(vault)?;
@@ -57,10 +57,10 @@ impl<B: KeychainBackend> GateMacVerifier for HkGateMac<B> {
     }
 
     fn seal(&self, vault: &Path, state: &str) -> HkResult<String> {
-        let parsed = GateState::from_canonical_hex(state)
+        let parsed = CanonicalGateState::from_hex(state)
             .ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
         let (key, counter) = self.material(vault)?;
-        if parsed.counter != counter {
+        if parsed.state().counter != counter {
             return Err(HkError::new(Code::GateStateInvalid));
         }
         Ok(parsed.seal(&key))

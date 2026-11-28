@@ -96,9 +96,17 @@ impl GateState {
     }
 
     /// Lowercase hex MAC over [`Self::canonical_bytes`].
-    #[must_use]
-    pub fn seal(&self, key: &GateMacKey) -> String {
-        mac(key, self).map_or_else(String::new, |tag| to_hex(&tag))
+    ///
+    /// Restricted to the gate module: external callers must go through
+    /// [`ApprovedGateState`] (a gated path or the HK3 cutover) or
+    /// [`CanonicalGateState`] (the helper's canonical protocol state). HMAC
+    /// accepts any non-empty key, so the impossible failure cannot turn into
+    /// an empty MAC (M4).
+    pub(crate) fn seal(&self, key: &GateMacKey) -> String {
+        mac(key, self).map_or_else(
+            || panic!("HMAC-SHA-256 accepts a non-empty gate key"),
+            |tag| to_hex(&tag),
+        )
     }
 
     /// True only when the MAC verifies in constant time and `current_counter`
@@ -168,20 +176,58 @@ impl GateState {
     }
 }
 
-/// A gate state sealed only after an in-process `config_downgrade` or
-/// `auth_change` approval (§4.2.3). The sole constructor consumes an
-/// [`ApprovedCall`], whose constructor is private to the gate module tree.
+/// The helper protocol's canonical wire state (§4.2.3, §4.3).
+///
+/// Only a value parsed from the strict canonical hex form can seal here; a
+/// config-writing caller cannot manufacture one by building a `GateState`.
 #[derive(Clone, Debug)]
-pub struct ApprovedGateState(GateState);
+pub struct CanonicalGateState(GateState);
+
+impl CanonicalGateState {
+    /// Parses the canonical wire form; rejects anything else.
+    #[must_use]
+    pub fn from_hex(value: &str) -> Option<Self> {
+        GateState::from_canonical_hex(value).map(Self)
+    }
+
+    /// The underlying state, for field checks such as the vault id (M3).
+    #[must_use]
+    pub const fn state(&self) -> &GateState {
+        &self.0
+    }
+
+    /// The MAC returned by `gate_seal` (never empty, M4).
+    #[must_use]
+    pub fn seal(&self, key: &GateMacKey) -> String {
+        self.0.seal(key)
+    }
+
+    /// Constant-time check used by `gate_check`.
+    #[must_use]
+    pub fn verify(&self, key: &GateMacKey, supplied: &str, current_counter: u64) -> bool {
+        self.0.verify(key, supplied, current_counter)
+    }
+}
+
+/// A gate state sealed only after an in-process `config_downgrade` or
+/// `auth_change` approval (§4.2.3). The sole constructors consume an
+/// [`ApprovedCall`] or the HK3 cutover seam; the MAC is computed inside them,
+/// so the key argument cannot be ignored (I5).
+#[derive(Clone, Debug)]
+pub struct ApprovedGateState {
+    state: GateState,
+    mac: String,
+}
 
 impl ApprovedGateState {
     /// Seals `state` after one of the two gated approvals, incrementing the
-    /// counter for this write. `None` for any other approved operation.
+    /// counter for this write. `None` for any other approved operation, a
+    /// counter overflow or an impossible HMAC failure.
     #[must_use]
     pub fn after_approval(
         approved: &ApprovedCall,
         state: GateState,
-        _key: &GateMacKey,
+        key: &GateMacKey,
     ) -> Option<Self> {
         if !matches!(
             approved.operation(),
@@ -193,33 +239,42 @@ impl ApprovedGateState {
             counter: state.counter.checked_add(1)?,
             ..state
         };
-        Some(Self(state))
+        let mac = state.seal(key);
+        (!mac.is_empty()).then_some(Self { state, mac })
     }
 
-    /// The HK3 migration/bootstrap cutover seam (design §4.4 P6/B6). HK4 does
-    /// not implement migration; the cutover path owns its own authorization
-    /// and calls this to produce exactly one canonical sealed state.
+    /// The HK3 migration/bootstrap cutover seam (design §4.4 P6/B6).
+    ///
+    /// Contract for the migration caller: `state.counter` must already be the
+    /// target counter, computed as `max(keyring_counter, config.gate.counter) +
+    /// 1` (checked). This function returns the MAC for exactly that state; the
+    /// caller persists both the counter and the returned MAC in
+    /// `security.gate`, and never writes a MAC without its counter. No
+    /// `ApprovedCall` exists in the cutover path; its authorization comes from
+    /// the §4.4 state machine, whose `cutover` phase is the trust boundary.
     #[must_use]
-    pub fn for_cutover(state: GateState, _key: &GateMacKey) -> Self {
-        Self(state)
+    pub fn for_cutover(state: GateState, key: &GateMacKey) -> Self {
+        let mac = state.seal(key);
+        assert!(!mac.is_empty(), "HMAC-SHA-256 accepts a non-empty gate key");
+        Self { state, mac }
     }
 
     /// The sealed state's canonical wire form (safe to hand to the helper).
     #[must_use]
     pub fn canonical_hex(&self) -> String {
-        self.0.canonical_hex()
+        self.state.canonical_hex()
     }
 
     /// The MAC the CLI writes into `security.gate.mac`.
     #[must_use]
-    pub fn seal(&self, key: &GateMacKey) -> String {
-        self.0.seal(key)
+    pub fn seal(&self) -> &str {
+        &self.mac
     }
 
     /// The counter the CLI writes into `security.gate.counter`.
     #[must_use]
     pub const fn counter(&self) -> u64 {
-        self.0.counter
+        self.state.counter
     }
 }
 
@@ -442,6 +497,39 @@ mod tests {
     }
 
     #[test]
+    fn only_approval_bound_constructors_seal_and_a_mac_is_never_empty() {
+        let key = key();
+        let sealed = ApprovedGateState::after_approval(
+            &approved(GateOperation::ConfigDowngrade),
+            state(),
+            &key,
+        )
+        .expect("approved downgrade");
+        assert!(!sealed.seal().is_empty());
+        assert_eq!(sealed.counter(), 8);
+        // The cutover contract: the caller supplies the target counter and
+        // persists both it and the returned MAC.
+        let cutover = ApprovedGateState::for_cutover(
+            GateState {
+                counter: 9,
+                ..state()
+            },
+            &key,
+        );
+        assert_eq!(cutover.counter(), 9);
+        assert!(
+            GateState {
+                counter: 9,
+                ..state()
+            }
+            .verify(&key, cutover.seal(), 9)
+        );
+        let canonical = CanonicalGateState::from_hex(&state().canonical_hex()).expect("wire form");
+        assert_eq!(canonical.seal(&key), state().seal(&key));
+        assert!(CanonicalGateState::from_hex("off").is_none());
+    }
+
+    #[test]
     fn sealing_requires_a_gated_approval() {
         let sealed = ApprovedGateState::after_approval(
             &approved(GateOperation::ConfigDowngrade),
@@ -455,7 +543,7 @@ mod tests {
                 counter: 8,
                 ..state()
             }
-            .verify(&key(), &sealed.seal(&key()), 8)
+            .verify(&key(), sealed.seal(), 8)
         );
         assert!(
             ApprovedGateState::after_approval(&approved(GateOperation::Reveal), state(), &key())

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use symvault_core::{
     config::{ApprovalFallback, ValueApproval},
-    gate::{GateMacKey, GatePlatform, GateState, SealCheck, seal_verdict},
+    gate::{ApprovedGateState, GateMacKey, GatePlatform, GateState, SealCheck, seal_verdict},
 };
 use symvault_hk::{
     FakeClock, FakeKeychain, HkGateMac, Request, Response, TestCrypto, install_agent_gate_material,
@@ -22,6 +22,14 @@ fn state(vault: &std::path::Path, counter: u64) -> GateState {
         approval_fallback: Some(ApprovalFallback::None),
         counter,
     }
+}
+
+fn seal_for_test(state: &GateState, key: &GateMacKey) -> String {
+    // External callers seal only through an approval-bound type; the cutover
+    // constructor is the trusted seam used by this test fixture.
+    ApprovedGateState::for_cutover(state.clone(), key)
+        .seal()
+        .to_owned()
 }
 
 struct NoPrompt;
@@ -47,7 +55,7 @@ fn request(vault: &std::path::Path, mac: bool) -> Request {
         Request::GateCheck {
             vault: vault.to_string_lossy().into_owned(),
             state: encoded,
-            mac: state(vault, 4).seal(&GateMacKey::new(KEY.to_vec()).unwrap()),
+            mac: seal_for_test(&state(vault, 4), &GateMacKey::new(KEY.to_vec()).unwrap()),
         }
     } else {
         Request::GateSeal {
@@ -75,7 +83,7 @@ fn helper_seals_and_checks_a_canonical_gate_state() {
     };
     assert_eq!(
         mac,
-        state(&vault, 4).seal(&GateMacKey::new(KEY.to_vec()).unwrap())
+        seal_for_test(&state(&vault, 4), &GateMacKey::new(KEY.to_vec()).unwrap())
     );
     let checked = helper.dispatch(symvault_hk::RequestEnvelope {
         version: 1,
@@ -111,7 +119,7 @@ fn helper_refuses_noncanonical_states_and_replayed_counters() {
     });
     assert_eq!(replay.response.error_code(), Some("gate_state_invalid"));
 
-    let old_mac = state(&vault, 3).seal(&GateMacKey::new(KEY.to_vec()).unwrap());
+    let old_mac = seal_for_test(&state(&vault, 3), &GateMacKey::new(KEY.to_vec()).unwrap());
     let checked = helper.dispatch(symvault_hk::RequestEnvelope {
         version: 1,
         request: Request::GateCheck {
@@ -131,9 +139,9 @@ fn an_agent_vault_off_verifies_headlessly_without_presence_reads() {
     install_agent_gate_material(&backend, vault, KEY, 1).unwrap();
     let gate = HkGateMac::for_agent(backend.clone());
     let agent_state = state(vault, 1);
-    let mac = agent_state.seal(&GateMacKey::new(KEY.to_vec()).unwrap());
+    let mac_value = seal_for_test(&agent_state, &GateMacKey::new(KEY.to_vec()).unwrap());
     assert!(
-        gate.check(vault, &agent_state.canonical_hex(), &mac)
+        gate.check(vault, &agent_state.canonical_hex(), &mac_value)
             .unwrap()
     );
     let reads = backend.reads();
@@ -158,7 +166,7 @@ fn an_absent_mac_is_required_on_macos_but_a_valid_off_is_honoured() {
     assert_eq!(
         seal_verdict(
             &off,
-            Some(&off.seal(&key)),
+            Some(&seal_for_test(&off, &key)),
             Some(&key),
             Some(4),
             GatePlatform::MacOs
