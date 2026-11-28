@@ -27,7 +27,7 @@ pub use migration::{
     CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain, GateCutoverSeal,
     Hk2GateSeal, IdentityCanary, LegacyId, LegacyInventory, LegacyItem, LegacyKeychain,
     LegacyReader, MigrationEngine, MigrationInput, MigrationReport, NoApproval, NoFault,
-    NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS, RecipientsCanary,
+    NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS, RecipientsCanary, SealedCutover,
     SessionTerminator, StatePolicy, StepFault, StoreCanary, UnavailableGateSeal, agent_targets,
     command_decision, cutover_state, doctor_failure, doctor_failure_with_items, main_targets,
 };

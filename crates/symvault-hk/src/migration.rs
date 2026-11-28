@@ -24,9 +24,11 @@ use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use symvault_core::config::{ApprovalFallback, Config, GateConfig, SecurityConfig, ValueApproval};
+
 use crate::{
     error::{Code, HkError, HkResult},
-    protocol::{GateMacVerifier, PresencePrompt},
+    protocol::PresencePrompt,
     rotation::{AgeCrypto, IdentityCrypto},
     state::{
         MigrationState, PassphrasePresence, RotationState, StateRecord, VaultKind, read_state,
@@ -415,31 +417,8 @@ impl PassphraseSource for Zeroizing<Vec<u8>> {
     }
 }
 
-/// The narrow HK4 cutover seam. HK3 must seal the gate state at P6/B6 but
-/// must not invent MAC internals: the shipped implementation fails closed.
-/// The coordinator joins HK4 by building [`Hk2GateSeal`] over its verifier.
-pub trait GateCutoverSeal: Send + Sync {
-    /// Returns the sealed state's MAC; HK4 owns its persistence in config.
-    fn seal_cutover(
-        &self,
-        vault: &Path,
-        kind: VaultKind,
-        value_approval: &str,
-        counter: u64,
-    ) -> HkResult<String>;
-}
-
-/// Fail-closed production default until HK4 is integrated.
-pub struct UnavailableGateSeal;
-
-impl GateCutoverSeal for UnavailableGateSeal {
-    fn seal_cutover(&self, _: &Path, _: VaultKind, _: &str, _: u64) -> HkResult<String> {
-        Err(HkError::new(Code::GateSeamUnavailable))
-    }
-}
-
-/// Canonical gate state used by the HK4 adapter. The prefix keeps it distinct
-/// from the canonical config state of §4.3.
+/// Legacy test-only wire string from HK3's original seam. It is **not** a
+/// gate-state MAC input; P6/B6 uses the canonical §4.3 state instead.
 #[must_use]
 pub fn cutover_state(vault: &Path, kind: VaultKind, value_approval: &str, counter: u64) -> String {
     format!(
@@ -450,28 +429,90 @@ pub fn cutover_state(vault: &Path, kind: VaultKind, value_approval: &str, counte
     )
 }
 
-/// Bridge from HK4's injected `GateMacVerifier` to HK3's cutover seam.
-pub struct Hk2GateSeal<G: GateMacVerifier> {
-    verifier: G,
+/// The canonical §4.3 gate state sealed by the cutover, returned to HK3 so
+/// it can be persisted atomically with the cutover state record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedCutover {
+    /// `GateState::canonical_hex()` handed to the helper's `gate_check`.
+    pub canonical: String,
+    /// Lowercase hex HMAC over that canonical state.
+    pub mac: String,
+    /// Authoritative counter stored in config and the DP `gate-counter` item.
+    pub counter: u64,
 }
 
-impl<G: GateMacVerifier> Hk2GateSeal<G> {
-    /// Wraps an HK4 gate verifier.
-    pub const fn new(verifier: G) -> Self {
-        Self { verifier }
-    }
-}
-
-impl<G: GateMacVerifier> GateCutoverSeal for Hk2GateSeal<G> {
+/// The narrow HK4 cutover seam (review I-6). `can_seal` is side-effect free;
+/// `seal_cutover` produces one canonical §4.3 state and never a preflight MAC.
+pub trait GateCutoverSeal: Send + Sync {
+    fn can_seal(&self) -> bool;
     fn seal_cutover(
         &self,
         vault: &Path,
         kind: VaultKind,
-        value_approval: &str,
-        counter: u64,
-    ) -> HkResult<String> {
-        self.verifier
-            .seal(vault, &cutover_state(vault, kind, value_approval, counter))
+        state: &symvault_core::gate::GateState,
+    ) -> HkResult<SealedCutover>;
+}
+
+/// Fail-closed production default until a real gate adapter is installed.
+pub struct UnavailableGateSeal;
+
+impl GateCutoverSeal for UnavailableGateSeal {
+    fn can_seal(&self) -> bool {
+        false
+    }
+    fn seal_cutover(
+        &self,
+        _: &Path,
+        _: VaultKind,
+        _: &symvault_core::gate::GateState,
+    ) -> HkResult<SealedCutover> {
+        Err(HkError::new(Code::GateSeamUnavailable))
+    }
+}
+
+/// HK4 adapter over the DP gate key. It consumes HK4's real
+/// `ApprovedGateState::for_cutover` and returns the canonical state, MAC and
+/// counter; no HK3-specific canonical string is invented.
+pub struct Hk2GateSeal<B: KeychainBackend> {
+    backend: B,
+}
+
+impl<B: KeychainBackend> Hk2GateSeal<B> {
+    /// Wraps the presence-free keychain backend used for gate reads.
+    #[must_use]
+    pub const fn new(backend: B) -> Self {
+        Self { backend }
+    }
+}
+
+impl<B: KeychainBackend> GateCutoverSeal for Hk2GateSeal<B> {
+    fn can_seal(&self) -> bool {
+        true
+    }
+
+    fn seal_cutover(
+        &self,
+        vault: &Path,
+        kind: VaultKind,
+        state: &symvault_core::gate::GateState,
+    ) -> HkResult<SealedCutover> {
+        use symvault_core::gate::{ApprovedGateState, GateMacKey};
+        let class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateKey
+        } else {
+            ItemClass::GateKey
+        };
+        let key_bytes = self
+            .backend
+            .read(&ItemRef::new(vault, class), KeychainContext::none())?;
+        let key = GateMacKey::new(key_bytes.to_vec())
+            .ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
+        let sealed = ApprovedGateState::for_cutover(state.clone(), &key);
+        Ok(SealedCutover {
+            canonical: sealed.canonical_hex(),
+            mac: sealed.seal(&key),
+            counter: sealed.counter(),
+        })
     }
 }
 
@@ -995,6 +1036,82 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         self.cached_identity(vault, kind)
     }
 
+    /// Canonical §4.3 state for the cutover: the next counter is one past
+    /// the larger of the DP counter and the config counter (HK4 join note).
+    fn gate_state(
+        &self,
+        vault: &Path,
+        kind: VaultKind,
+    ) -> HkResult<symvault_core::gate::GateState> {
+        let counter_class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateCounter
+        } else {
+            ItemClass::GateCounter
+        };
+        let dp_counter = self
+            .backend
+            .read(&ItemRef::new(vault, counter_class), KeychainContext::none())
+            .ok()
+            .and_then(|bytes| {
+                let array: [u8; 8] = bytes.as_slice().try_into().ok()?;
+                Some(u64::from_be_bytes(array))
+            })
+            .unwrap_or(0);
+        let path = vault.join("config.yaml");
+        let config_counter = Config::load(&path)
+            .ok()
+            .and_then(|config| config.security.and_then(|security| security.gate))
+            .map_or(0, |gate| gate.counter);
+        Ok(symvault_core::gate::GateState {
+            vault_id: crate::store::vault_id(vault),
+            value_approval: Some(if kind == VaultKind::Agent {
+                ValueApproval::Off
+            } else {
+                ValueApproval::Required
+            }),
+            approval_fallback: Some(ApprovalFallback::DevicePassword),
+            counter: dp_counter.max(config_counter).saturating_add(1),
+        })
+    }
+
+    /// Persists the sealed state in config and the DP counter item. Called
+    /// after the `cutover` state write, so a crash in between re-seals on
+    /// resume (§4.4.4 P6).
+    fn persist_seal(&self, vault: &Path, kind: VaultKind, sealed: &SealedCutover) -> HkResult<()> {
+        let path = vault.join("config.yaml");
+        let mut config = Config::load(&path).unwrap_or_default();
+        let security = config.security.get_or_insert_with(SecurityConfig::default);
+        // The canonical gate state binds these two fields as well; writing
+        // them explicitly also keeps the config writer from collapsing the
+        // section to `security: {}`.
+        security.value_approval = Some(if kind == VaultKind::Agent {
+            ValueApproval::Off
+        } else {
+            ValueApproval::Required
+        });
+        security.approval_fallback = Some(ApprovalFallback::DevicePassword);
+        security.gate = Some(GateConfig {
+            counter: sealed.counter,
+            mac: Some(sealed.mac.clone()),
+        });
+        config.save_to(&path).map_err(|_| HkError::new(Code::Io))?;
+        let counter_class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateCounter
+        } else {
+            ItemClass::GateCounter
+        };
+        self.backend.write(
+            &ItemRef::new(vault, counter_class),
+            &sealed.counter.to_be_bytes(),
+        )
+    }
+
+    fn seal_cutover(&self, vault: &Path, kind: VaultKind) -> HkResult<()> {
+        let state = self.gate_state(vault, kind)?;
+        let sealed = self.gate.seal_cutover(vault, kind, &state)?;
+        self.persist_seal(vault, kind, &sealed)
+    }
+
     fn write_context(kind: VaultKind) -> KeychainContext {
         // P3.5 already obtained presence for this run; writing the cache at
         // P4/B4 reuses that decision and never asks a second time.
@@ -1017,14 +1134,10 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         if input.kind == VaultKind::Main && !input.helper_registered {
             return Err(HkError::new(Code::KeychainHardeningUnavailable));
         }
-        // P6/B6 needs HK4's seal. Fail before any write when it is absent.
-        let approval = if input.kind == VaultKind::Agent {
-            "off"
-        } else {
-            "required"
-        };
-        self.gate
-            .seal_cutover(&input.vault, input.kind, approval, 0)?;
+        // Capability probe only: no MAC, counter or filesystem write here.
+        if !self.gate.can_seal() {
+            return Err(HkError::new(Code::GateSeamUnavailable));
+        }
 
         let mut state = read_state(&input.vault)?.unwrap_or_default();
         state.vault_kind = input.kind;
@@ -1071,6 +1184,18 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         // P1/B1 also ends any open session before a legacy read or repair.
         self.sessions.end_open_sessions(&input.vault);
 
+        // Crash between the cutover state write and the MAC write: resume
+        // re-seals with the current counter instead of replaying counter 0.
+        if state.state == MigrationState::Cutover {
+            let path = input.vault.join("config.yaml");
+            let sealed = Config::load(&path)
+                .ok()
+                .and_then(|config| config.security.and_then(|security| security.gate))
+                .is_some_and(|gate| gate.mac.is_some());
+            if !sealed {
+                self.seal_cutover(&input.vault, input.kind)?;
+            }
+        }
         // After cutover the record is authoritative; only P7/P8 repair remains.
         if matches!(
             state.state,
@@ -1154,13 +1279,8 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             },
         )?;
 
-        let approval = if input.kind == VaultKind::Agent {
-            "off"
-        } else {
-            "required"
-        };
-        self.gate
-            .seal_cutover(&input.vault, input.kind, approval, state.generation)?;
+        // State first, then the gate MAC/counter (§4.4.4 P6). A crash in
+        // between is repaired by re-sealing on resume.
         state.state = MigrationState::Cutover;
         self.save(
             &input.vault,
@@ -1171,7 +1291,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
                 "P6"
             },
         )?;
-        Ok(())
+        self.seal_cutover(&input.vault, input.kind)
     }
 
     fn finish(
@@ -1722,7 +1842,15 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         if recover {
             match crate::rotation::startup(vault, &self.backend)? {
                 crate::rotation::RecoveryOutcome::Incomplete { .. } => {
-                    return Err(HkError::new(Code::RotationIncomplete));
+                    // C11: `--recover` is the typed-passphrase recovery path;
+                    // it must not report `rotation_incomplete` when a source
+                    // is available.
+                    self.repair_presence(&MigrationInput {
+                        vault: vault.to_path_buf(),
+                        kind,
+                        helper_registered: false,
+                        user_passphrase: None,
+                    })?;
                 }
                 crate::rotation::RecoveryOutcome::InProgress => {
                     return Err(HkError::new(Code::RotationInProgress));
@@ -1730,6 +1858,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
                 _ => {}
             }
         }
+        let _guard = self.lock(vault)?;
         let state =
             read_state(vault)?.ok_or_else(|| HkError::new(Code::HardeningMigrationRequired))?;
         let identity = self

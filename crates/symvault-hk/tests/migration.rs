@@ -14,10 +14,10 @@ use symvault_core::session::Keyring;
 use symvault_hk::{
     Code, CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain,
     GateCutoverSeal, IdentityCanary, IdentityCrypto, KeychainBackend, LegacyId, LegacyInventory,
-    LegacyItem, MigrationEngine, MigrationInput, MigrationState, PassphrasePresence,
-    PassphraseSource, PresencePrompt, REPAIR_OPERATIONS, RotationState, SessionTerminator,
-    StatePolicy, StateRecord, StepFault, TestCrypto, VaultKind, agent_targets, command_decision,
-    doctor_failure, doctor_failure_with_items, main_targets, read_state,
+    LegacyItem, LegacyKeychain, MigrationEngine, MigrationInput, MigrationState,
+    PassphrasePresence, PassphraseSource, PresencePrompt, REPAIR_OPERATIONS, RotationState,
+    SessionTerminator, StatePolicy, StateRecord, StepFault, TestCrypto, VaultKind, agent_targets,
+    command_decision, doctor_failure, doctor_failure_with_items, main_targets, read_state,
     store::{FakeKeychain, Fault, ItemClass, ItemRef},
 };
 use zeroize::Zeroizing;
@@ -31,15 +31,22 @@ struct TestGate {
 }
 
 impl GateCutoverSeal for TestGate {
+    fn can_seal(&self) -> bool {
+        true
+    }
+
     fn seal_cutover(
         &self,
         _: &std::path::Path,
         _: VaultKind,
-        _: &str,
-        _: u64,
-    ) -> symvault_hk::HkResult<String> {
+        state: &symvault_core::gate::GateState,
+    ) -> symvault_hk::HkResult<symvault_hk::SealedCutover> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok("test-mac".to_owned())
+        Ok(symvault_hk::SealedCutover {
+            canonical: state.canonical_hex(),
+            mac: "test-mac".to_owned(),
+            counter: state.counter,
+        })
     }
 }
 
@@ -1201,6 +1208,130 @@ fn rotation_in_progress_refuses_with_exit_five() {
     );
     assert_eq!(CommandDecision::RotationInProgress.exit_code(), 5);
     assert!(!REPAIR_OPERATIONS.contains(&"hardening forget-passphrase"));
+}
+
+#[test]
+fn cutover_persists_a_real_hk4_mac_and_counter() {
+    use symvault_core::config::{ApprovalFallback, Config, ValueApproval};
+    use symvault_core::gate::{GateMacKey, GateState};
+
+    for (kind, approval) in [
+        (VaultKind::Main, ValueApproval::Required),
+        (VaultKind::Agent, ValueApproval::Off),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeKeychain::new();
+        if kind == VaultKind::Main {
+            seed(&backend, dir.path(), Combo::L2L3L4);
+        } else {
+            seed_identity(dir.path(), PASSPHRASE);
+        }
+        let built = MigrationEngine::new(backend.clone())
+            .with_crypto(Arc::new(TestCrypto))
+            .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+            .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend.clone())))
+            .with_prompt(Arc::new(SequencePrompt {
+                grants: AtomicUsize::new(0),
+                allowed: 4,
+            }))
+            .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(backend.clone())));
+        let input = MigrationInput {
+            vault: dir.path().to_path_buf(),
+            kind,
+            helper_registered: kind == VaultKind::Main,
+            user_passphrase: Some(Zeroizing::new(PASSPHRASE.to_vec())),
+        };
+        let report = built.run(input).unwrap();
+        assert_eq!(report.state, MigrationState::Complete, "{kind:?}");
+        let config_text = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+        assert!(
+            config_text.contains("gate:"),
+            "config tail: {}",
+            &config_text[config_text.len().saturating_sub(600)..]
+        );
+        let config = Config::load(dir.path().join("config.yaml"))
+            .unwrap_or_else(|error| panic!("config load failed: {error:?}"));
+        let gate = config
+            .security
+            .as_ref()
+            .and_then(|security| security.gate.clone())
+            .expect("cutover persisted gate config");
+        let mac = gate.mac.expect("cutover persisted MAC");
+        assert_eq!(mac.len(), 64);
+        assert!(gate.counter >= 1, "no preflight seal with counter 0");
+        let class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateKey
+        } else {
+            ItemClass::GateKey
+        };
+        let key_bytes = backend
+            .read(
+                &ItemRef::new(dir.path(), class),
+                symvault_hk::KeychainContext::none(),
+            )
+            .unwrap();
+        let key = GateMacKey::new(key_bytes.to_vec()).unwrap();
+        let state = GateState {
+            vault_id: symvault_hk::vault_id(dir.path()),
+            value_approval: Some(approval),
+            approval_fallback: Some(ApprovalFallback::DevicePassword),
+            counter: gate.counter,
+        };
+        assert!(
+            state.verify(&key, &mac, gate.counter),
+            "the canonical §4.3 MAC must verify: {kind:?}"
+        );
+    }
+}
+
+struct OnceLegacy {
+    inner: FakeLegacyKeychain,
+    seen: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl LegacyKeychain for OnceLegacy {
+    fn enumerate(&self, vault: &std::path::Path) -> symvault_hk::HkResult<Vec<LegacyItem>> {
+        self.inner.enumerate(vault)
+    }
+
+    fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>> {
+        assert!(
+            self.seen.lock().unwrap().insert(item.name()),
+            "legacy item read twice: {}",
+            item.name()
+        );
+        self.inner.read(item)
+    }
+
+    fn delete(&self, item: &LegacyItem) -> bool {
+        self.inner.delete(item)
+    }
+}
+
+#[test]
+fn each_legacy_item_is_read_at_most_once_per_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let items = seed(&backend, dir.path(), Combo::AllStaleUserValid);
+    let legacy = Arc::new(OnceLegacy {
+        inner: FakeLegacyKeychain::mirroring(backend.clone()),
+        seen: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+    });
+    MigrationEngine::new(backend)
+        .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(legacy.clone())
+        .with_prompt(Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }))
+        .with_gate(Arc::new(TestGate {
+            calls: AtomicUsize::new(0),
+        }))
+        .with_approval(Arc::new(Approval(true)))
+        .with_passphrase(Arc::new(Fixed::new(PASSPHRASE)))
+        .run(main_input(dir.path(), Some(PASSPHRASE)))
+        .unwrap();
+    assert_eq!(legacy.seen.lock().unwrap().len(), items.len());
 }
 
 #[test]

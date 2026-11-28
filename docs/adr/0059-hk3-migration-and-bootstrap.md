@@ -75,3 +75,49 @@ engine but is not part of this slice.
 - HK5 must verify on the signed installed pair: real per-item prompt count for
   foreign-ACL legacy items (Befund 12), gate MAC cutover, real approval sheets,
   session termination, doctor output, and T-HK1–T-HK18.
+
+## HK3 fix-round amendments (2026-11-28, review HK3)
+
+These amendments supersede the older seam descriptions above where they
+conflict; they are still local-only and use fakes/disposable vaults.
+
+- **Legacy decoding and addresses.** L1–L3 are decoded exactly as
+  `symvault-core/src/session.rs` writes them: L3 is base64 text, L1 is JSON
+  `StoredSession`, L2 is JSON `StoredIdentity`. Test seeds use those production
+  encoders. Enumeration includes `symvault:/tmp/…` and every
+  `openpass-biometric:*` address instead of guessing one key. `FakeLegacyKeychain`
+  and the production-shaped reader count reads; one run reads each item at most
+  once, including refused sheets (I-1, I-2, HK0 Befund 12).
+- **Identity and presence.** `init` owns `identity.age`; the engine never
+  overwrites it. A wrong typed passphrase with no legacy candidate is an
+  `unsupported` error, not a fresh identity (C-1). L1 is preferred over L4/L5
+  presence per §4.4.3, a cancelled presence sheet is recorded once as a
+  resumable decline and never re-prompted, and an all-cancelled run ends
+  `needs_attention`, not `absent`. P5 is offered at most once. P7 only deletes
+  L1–L3 after cutover and the P8 conditions; `forget-passphrase` is not a §4.4.6
+  repair operation and rotation `InProgress` maps to exit 5 (C-2, C-3, I-3–I-5).
+- **Crash safety.** Each P4 target is written to a write-ahead list before the
+  write; a failed write rolls back exactly that list and resets
+  `active_slot`/`generation`. A crash between the cutover state write and the
+  gate MAC write is repaired on resume; `command_decision` and `doctor_failure`
+  still see the remaining legacy items (I-5, I-10).
+- **HK4 cutover.** P6/B6 calls `GateCutoverSeal::seal_cutover` with a canonical
+  §4.3 `GateState` (`GateState/for_cutover` semantics on the integrated branch),
+  where the next counter is `max(keyring_counter, config_counter) + 1`. The
+  returned MAC and counter are persisted with the state, and there is no
+  preflight seal with counter 0. `StoreCanary` decrypts one real manifest/entry;
+  `RecipientsCanary` is a test seam, not a production pass (I-6, I-7).
+- **Hidden CLI group.** `hardening` is intercepted only when it is the command
+  word after root flags; flag values such as `get hardening` and completions
+  are never intercepted. Parse failures echo no argv token or flag name. The
+  group runs under the vault lock with deadline, uses `HkError::exit_code()`,
+  prompts through the injected passphrase source only when needed, and reads no
+  legacy item after cutover. General CLI startup recovery and the doctor output
+  route remain HK2b wiring: call `rotation::startup`, then
+  `command_decision(read_state(vault).as_ref(), "<command>")`, and render
+  `doctor_failure`/`doctor_failure_with_items` before any product command (I-8,
+  I-9, I-11).
+- **Canary, cleanup and prompt discipline.** `MigrationInput` has a redacted
+  `Debug`; passphrase and legacy bytes are kept in `Zeroizing`; no prompt is
+  issued before P3; the vault lock file is 0600 with a deadline; P7 backs off
+  between deletion attempts (Minors).
