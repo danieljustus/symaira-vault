@@ -1607,3 +1607,60 @@ fn write_ahead_names_targets_before_the_first_write() {
     assert_eq!(record.presence_slots, 0);
     assert_eq!(record.generation, 0);
 }
+
+#[test]
+fn cutover_preserves_comments_and_unknown_config_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed_identity(dir.path(), PASSPHRASE);
+    let original = concat!(
+        "# top-level note: keep this comment\n",
+        "agents:\n",
+        "  customAgent:\n",
+        "    note: do not lose me\n",
+        "security:\n",
+        "  # policy comment\n",
+        "  value_approval: required\n",
+        "  approval_fallback: device_password\n",
+        "vaultDir: /example/placeholder\n",
+    );
+    std::fs::write(dir.path().join("config.yaml"), original).unwrap();
+
+    agent_engine(backend.clone(), None)
+        .run(agent_input(dir.path()))
+        .unwrap();
+
+    let after = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    for fragment in [
+        "# top-level note: keep this comment",
+        "# policy comment",
+        "customAgent:",
+        "note: do not lose me",
+        "vaultDir: /example/placeholder",
+    ] {
+        assert!(after.contains(fragment), "lost {fragment:?}: {after}");
+    }
+    let config = symvault_core::config::Config::load(dir.path().join("config.yaml")).unwrap();
+    let gate = config
+        .security
+        .and_then(|security| security.gate.clone())
+        .expect("gate");
+    assert!(gate.mac.is_some() && gate.counter >= 1);
+}
+
+#[test]
+fn an_unparseable_config_is_not_replaced_by_defaults_at_cutover() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed_identity(dir.path(), PASSPHRASE);
+    let path = dir.path().join("config.yaml");
+    std::fs::write(&path, "security: [this is not a mapping\n").unwrap();
+    let err = agent_engine(backend.clone(), None)
+        .run(agent_input(dir.path()))
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Io);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "security: [this is not a mapping\n"
+    );
+}

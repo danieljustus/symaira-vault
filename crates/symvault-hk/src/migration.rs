@@ -24,15 +24,15 @@ use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use symvault_core::config::{ApprovalFallback, Config, GateConfig, SecurityConfig, ValueApproval};
+use symvault_core::config::{ApprovalFallback, Config, GateConfig, ValueApproval};
 
 use crate::{
     error::{Code, HkError, HkResult},
     protocol::PresencePrompt,
     rotation::{AgeCrypto, IdentityCrypto},
     state::{
-        MigrationState, PassphrasePresence, RotationState, StateRecord, VaultKind, read_state,
-        write_state,
+        MigrationState, PassphrasePresence, RotationState, StateRecord, VaultKind, atomic_write,
+        read_state, write_state,
     },
     store::{
         Accessibility, FakeKeychain, ItemClass, ItemRef, KeychainBackend, KeychainContext,
@@ -1151,24 +1151,83 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             &sealed.counter.to_be_bytes(),
         )?;
         self.fault.after("cutover-counter")?;
+        self.write_gate_config(vault, kind, sealed)
+    }
+
+    /// Edits only `security.*` with the same format-preserving writer the
+    /// CLI's `config set` uses: comments, unknown keys and ordering survive
+    /// the cutover (N-11). A malformed config is an error, never a reason to
+    /// replace the file with defaults.
+    fn write_gate_config(
+        &self,
+        vault: &Path,
+        kind: VaultKind,
+        sealed: &SealedCutover,
+    ) -> HkResult<()> {
+        use std::str::FromStr;
+        use yaml_edit::path::YamlPath;
+
         let path = vault.join("config.yaml");
-        let mut config = Config::load(&path).unwrap_or_default();
-        let security = config.security.get_or_insert_with(SecurityConfig::default);
-        // The canonical gate state binds these two fields as well; writing
-        // them explicitly also keeps the config writer from collapsing the
-        // section to `security: {}`.
-        security.value_approval = Some(if kind == VaultKind::Agent {
-            ValueApproval::Off
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                "security: {}\n".to_owned()
+            }
+            Err(_) => return Err(HkError::new(Code::Io)),
+        };
+        Config::load_from_bytes(source.as_bytes()).map_err(|_| HkError::new(Code::Io))?;
+        let file = yaml_edit::YamlFile::from_str(&source).map_err(|_| HkError::new(Code::Io))?;
+        let document = file
+            .documents()
+            .next()
+            .ok_or_else(|| HkError::new(Code::Io))?;
+        for prefix in ["security", "security.gate"] {
+            if let Ok(node) = document.try_get_path(prefix)
+                && !node.is_mapping()
+            {
+                document
+                    .try_set_path(
+                        prefix,
+                        yaml_edit::YamlNode::Mapping(yaml_edit::Mapping::new()),
+                    )
+                    .map_err(|_| HkError::new(Code::Io))?;
+            }
+        }
+        let value = if kind == VaultKind::Agent {
+            "off"
         } else {
-            ValueApproval::Required
-        });
-        security.approval_fallback = Some(ApprovalFallback::DevicePassword);
-        security.gate = Some(GateConfig {
-            counter: sealed.counter,
-            mac: Some(sealed.mac.clone()),
-        });
-        config.save_to(&path).map_err(|_| HkError::new(Code::Io))?;
-        Ok(())
+            "required"
+        };
+        document
+            .try_set_path(
+                "security.value_approval",
+                yaml_edit::ScalarValue::parse(value),
+            )
+            .map_err(|_| HkError::new(Code::Io))?;
+        document
+            .try_set_path(
+                "security.approval_fallback",
+                yaml_edit::ScalarValue::parse("device_password"),
+            )
+            .map_err(|_| HkError::new(Code::Io))?;
+        document
+            .try_set_path(
+                "security.gate.counter",
+                yaml_edit::ScalarValue::parse(sealed.counter.to_string()),
+            )
+            .map_err(|_| HkError::new(Code::Io))?;
+        document
+            .try_set_path(
+                "security.gate.mac",
+                yaml_edit::ScalarValue::double_quoted(&sealed.mac),
+            )
+            .map_err(|_| HkError::new(Code::Io))?;
+        let mut rendered = document.to_string();
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        Config::load_from_bytes(rendered.as_bytes()).map_err(|_| HkError::new(Code::Io))?;
+        atomic_write(&path, rendered.as_bytes())
     }
 
     fn seal_cutover(&self, vault: &Path, kind: VaultKind) -> HkResult<()> {

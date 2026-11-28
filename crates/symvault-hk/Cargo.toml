@@ -21,6 +21,9 @@ subtle = "=2.6.1"
 symvault-core.workspace = true
 symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }
 symvault-crypto = { path = "../symvault-crypto", version = "=0.0.0" }
+# Format-preserving edits of security.gate at cutover (N-11); the same crate
+# the CLI's `config set` uses, so comments and unknown keys survive.
+yaml-edit = { version = "0.3.5", default-features = false }
 zeroize = { version = "=1.9.1", features = ["alloc", "derive"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
