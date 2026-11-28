@@ -9,6 +9,7 @@
 #[allow(unsafe_code)]
 pub mod cabi;
 pub mod error;
+pub mod gate_mac;
 pub mod protocol;
 pub mod rotation;
 pub mod session;
@@ -20,6 +21,7 @@ pub mod store;
 pub mod macos;
 
 pub use error::{Code, HkError, HkResult};
+pub use gate_mac::{HkGateMac, install_gate_material};
 pub use protocol::{
     NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, Request, RequestEnvelope, Response,
     ResponseEnvelope,

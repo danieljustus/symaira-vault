@@ -11,9 +11,8 @@
 use subtle::ConstantTimeEq;
 
 use super::approved::ApprovedCall;
-use super::manifest::ManifestDigest;
 use super::oauth_flow::GateMacKey;
-use super::operation::{ApprovalMethod, GateOperation, RequestId};
+use super::operation::GateOperation;
 use super::policy::{GatePlatform, SealCheck};
 use crate::config::{ApprovalFallback, ValueApproval};
 
@@ -266,6 +265,8 @@ pub fn seal_verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::manifest::ManifestDigest;
+    use super::super::operation::{ApprovalMethod, RequestId};
     use std::time::SystemTime;
 
     fn key() -> GateMacKey {

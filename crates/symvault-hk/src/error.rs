@@ -21,6 +21,8 @@ pub enum Code {
     InteractionNotAllowed,
     /// The HK4 gate MAC implementation is not part of this slice.
     GateSeamUnavailable,
+    /// A gate state that is not the canonical HK4 wire form.
+    GateStateInvalid,
     /// Rotation canary or verification failed.
     RotationFailed,
     /// Backend or filesystem failure.
@@ -36,6 +38,7 @@ impl Code {
             Self::Locked => 4,
             Self::RotationIncomplete | Self::RotationFailed | Self::Io => 1,
             Self::UnknownOperation | Self::NotOffered | Self::GateSeamUnavailable => 9,
+            Self::GateStateInvalid => 1,
             Self::InteractionNotAllowed => 5,
         }
     }
@@ -52,6 +55,7 @@ impl Code {
             Self::NotOffered => "not_offered",
             Self::InteractionNotAllowed => "interaction_not_allowed",
             Self::GateSeamUnavailable => "gate_mac_unavailable",
+            Self::GateStateInvalid => "gate_state_invalid",
             Self::RotationFailed => "rotation_failed",
             Self::Io => "io",
         }
