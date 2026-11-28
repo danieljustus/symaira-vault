@@ -1976,6 +1976,18 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         self.sessions.end_open_sessions(&input.vault);
         let mut state = read_state(&input.vault)?
             .ok_or_else(|| HkError::new(Code::HardeningMigrationRequired))?;
+        // M-G: a crash between the P6 state write and the gate MAC leaves a
+        // cutover record without a verifiable seal. Re-seal before any repair
+        // proceeds; DP remains authoritative.
+        if state.state == MigrationState::Cutover {
+            let current = Config::load(input.vault.join("config.yaml"))
+                .ok()
+                .and_then(|config| config.security.and_then(|security| security.gate))
+                .is_some_and(|gate| self.seal_is_current(&input.vault, input.kind, &gate));
+            if !current {
+                self.seal_cutover(&input.vault, input.kind)?;
+            }
+        }
         if !matches!(
             state.state,
             MigrationState::Cutover | MigrationState::Complete | MigrationState::NeedsAttention

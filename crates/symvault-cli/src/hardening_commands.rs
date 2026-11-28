@@ -285,7 +285,30 @@ fn engine() -> HkResult<MigrationEngine<symvault_hk::store::FakeKeychain>> {
     ))
 }
 
+/// HK2b startup order for this hidden command group: recovery, locked state
+/// read, then the command decision. The debug-only backend override keeps
+/// process tests away from the login keychain; release builds never read it.
+#[cfg(target_os = "macos")]
+fn recover_and_decide(invocation: &Invocation, vault: &std::path::Path) -> HkResult<()> {
+    let operation = format!("hardening {}", invocation.verb.as_str());
+    let policy = symvault_hk::PreflightPolicy::Tolerant;
+    #[cfg(debug_assertions)]
+    if std::env::var("SYMVAULT_HK2B_TEST_BACKEND").as_deref() == Ok("memory") {
+        let backend = symvault_hk::FakeKeychain::new();
+        return symvault_hk::preflight(vault, &operation, &backend, policy).map(|_| ());
+    }
+    symvault_hk::preflight(
+        vault,
+        &operation,
+        &symvault_hk::macos::SecurityKeychain,
+        policy,
+    )
+    .map(|_| ())
+}
+
 fn dispatch(invocation: &Invocation, vault: &std::path::Path) -> HkResult<ExitCode> {
+    #[cfg(target_os = "macos")]
+    recover_and_decide(invocation, vault)?;
     // The state record is pure metadata; `status` works before cutover and
     // never touches the keychain.
     if invocation.verb == Verb::Status {

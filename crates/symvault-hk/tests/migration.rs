@@ -1780,3 +1780,47 @@ fn an_unparseable_config_is_not_replaced_by_defaults_at_cutover() {
         "security: [this is not a mapping\n"
     );
 }
+
+#[test]
+fn repair_presence_reseals_a_cutover_record_without_a_gate_mac() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L2L3L4);
+    let built = MigrationEngine::new(backend.clone())
+        .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(Arc::new(DistinctLegacy::new(backend.clone())))
+        .with_prompt(Arc::new(SequencePrompt {
+            grants: AtomicUsize::new(0),
+            allowed: 4,
+        }))
+        .with_passphrase(Arc::new(Fixed::new(PASSPHRASE)))
+        .with_approval(Arc::new(Approval(true)))
+        .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(backend.clone())));
+    assert_eq!(
+        built
+            .run(main_input(dir.path(), Some(PASSPHRASE)))
+            .unwrap()
+            .state,
+        MigrationState::Complete
+    );
+
+    // A crash between the P6 state write and the config MAC write: the state
+    // says cutover, but the config carries no verifiable seal (M-G).
+    let mut record = read_state(dir.path()).unwrap().unwrap();
+    record.state = MigrationState::Cutover;
+    symvault_hk::write_state(dir.path(), &record).unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        "security:\n  value_approval: required\n  approval_fallback: none\n  gate:\n    counter: 1\n",
+    )
+    .unwrap();
+    built
+        .repair_presence(&main_input(dir.path(), Some(PASSPHRASE)))
+        .unwrap();
+    let config = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+    assert!(
+        config.contains("mac:"),
+        "cutover must be re-sealed: {config}"
+    );
+}
