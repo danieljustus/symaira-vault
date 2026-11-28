@@ -371,9 +371,7 @@ mod clock_tests {
 
     fn ticks_at_8h() -> u64 {
         // Apple Silicon: 24 MHz mach ticks, timebase 125/3 ns per tick.
-        (SESSION_TTL.as_secs() * 24_000_000)
-            .try_into()
-            .expect("u64 ticks")
+        SESSION_TTL.as_secs() * 24_000_000
     }
 
     #[test]

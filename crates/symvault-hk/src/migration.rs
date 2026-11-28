@@ -629,10 +629,10 @@ fn one_ciphertext(vault: &Path) -> Option<Vec<u8>> {
                 continue;
             }
             let relative = path.strip_prefix(vault).unwrap_or(&path);
-            if symvault_store::is_entry_path(relative) {
-                if let Ok(bytes) = fs::read(path) {
-                    return Some(bytes);
-                }
+            if symvault_store::is_entry_path(relative)
+                && let Ok(bytes) = fs::read(path)
+            {
+                return Some(bytes);
             }
         }
     }
