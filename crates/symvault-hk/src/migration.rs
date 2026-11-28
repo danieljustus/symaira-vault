@@ -137,7 +137,28 @@ pub struct DefaultInventory;
 
 impl LegacyInventory for DefaultInventory {
     fn candidates(&self, vault: &Path) -> Vec<LegacyItem> {
-        let path = vault.to_string_lossy();
+        // M-K: shipped keys use the canonical path spelling, even when the
+        // caller passed a relative path or a symlink. Enumerate both spellings
+        // so an older install that used the raw path remains visible.
+        let canonical = std::fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+        let raw = vault.to_string_lossy();
+        let canonical_text = canonical.to_string_lossy();
+        let mut items = Self::for_path(&canonical_text);
+        if canonical_text != raw {
+            for item in Self::for_path(&raw) {
+                if !items.iter().any(|existing| {
+                    existing.service == item.service && existing.account == item.account
+                }) {
+                    items.push(item);
+                }
+            }
+        }
+        items
+    }
+}
+
+impl DefaultInventory {
+    fn for_path(path: &str) -> Vec<LegacyItem> {
         let service = format!("symvault:{path}");
         let biometric = format!("symvault-biometric:{path}");
         let openpass = format!("openpass-biometric:{path}");
