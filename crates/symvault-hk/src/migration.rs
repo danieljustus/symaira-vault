@@ -985,6 +985,18 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         }
     }
 
+    /// N-3: a command decision taken before the lock is not sufficient. Every
+    /// engine entry re-reads the marker after acquiring `.lock`, so a rotator
+    /// that claimed the vault in between cannot be overwritten.
+    fn recheck_rotation(&self, vault: &Path) -> HkResult<()> {
+        let state = read_state(vault)?.unwrap_or_default();
+        match state.rotation.state {
+            RotationState::InProgress => Err(HkError::new(Code::RotationInProgress)),
+            RotationState::Incomplete => Err(HkError::new(Code::RotationIncomplete)),
+            RotationState::None | RotationState::PostcheckFailed => Ok(()),
+        }
+    }
+
     fn present(&self, vault: &Path) -> HkResult<Vec<LegacyItem>> {
         self.legacy.enumerate(vault)
     }
@@ -1286,6 +1298,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
     /// Runs P0–P8 or B0–B7, resuming from any recorded step.
     pub fn run(&self, input: MigrationInput) -> HkResult<MigrationReport> {
         let _guard = self.lock(&input.vault)?;
+        self.recheck_rotation(&input.vault)?;
         self.backend.probe()?;
         self.fault.after(if input.kind == VaultKind::Agent {
             "B0"
@@ -1959,6 +1972,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
     /// `needs_attention`; it never rewrites DP targets or identity files.
     pub fn repair_presence(&self, input: &MigrationInput) -> HkResult<MigrationReport> {
         let _guard = self.lock(&input.vault)?;
+        self.recheck_rotation(&input.vault)?;
         self.sessions.end_open_sessions(&input.vault);
         let mut state = read_state(&input.vault)?
             .ok_or_else(|| HkError::new(Code::HardeningMigrationRequired))?;
@@ -2034,6 +2048,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             }
         }
         let _guard = self.lock(vault)?;
+        self.recheck_rotation(vault)?;
         let state =
             read_state(vault)?.ok_or_else(|| HkError::new(Code::HardeningMigrationRequired))?;
         let identity = self
@@ -2052,6 +2067,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
     /// approval. Never deletes a legacy item or the identity cache.
     pub fn forget_passphrase(&self, vault: &Path) -> HkResult<()> {
         let _guard = self.lock(vault)?;
+        self.recheck_rotation(vault)?;
         let mut state = read_state(vault)?.unwrap_or_default();
         if !self.approval.approve("auth_change", "passphrase-presence") {
             return Err(HkError::new(Code::ApprovalDenied));
@@ -2070,6 +2086,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
     /// item after one `hardening_purge` approval.
     pub fn purge_legacy(&self, vault: &Path, name: &str) -> HkResult<()> {
         let _guard = self.lock(vault)?;
+        self.recheck_rotation(vault)?;
         // Purge is a repair path after cutover, never a way to strip a
         // never-migrated vault (review C-3, §4.4.6).
         let mut state =

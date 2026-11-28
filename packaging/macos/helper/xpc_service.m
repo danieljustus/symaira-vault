@@ -90,6 +90,10 @@ static void handle_peer_event(xpc_connection_t peer, xpc_object_t event) {
     if (xpc_get_type(event) == XPC_TYPE_ERROR) {
         if (event == XPC_ERROR_CONNECTION_INVALID ||
             event == XPC_ERROR_CONNECTION_INTERRUPTED) {
+            /* I-7c: a peer rejected by the code-signing requirement never
+             * sends a request, so this is the only event such a peer can
+             * produce. Log the stable label only; no vault or request data. */
+            fprintf(stderr, "helper.peer_rejected\n");
             xpc_connection_cancel(peer);
         }
     }

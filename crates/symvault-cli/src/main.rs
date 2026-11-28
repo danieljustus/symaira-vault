@@ -1534,6 +1534,11 @@ fn print_arg_count_error(accepted: &str, received: usize) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // §4.2.5: release builds of the CLI deny attach and disable core dumps
+    // before any secret can be decrypted. Debug/test builds leave the process
+    // attachable so fixtures can run under a debugger.
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    symvault_hk::macos::harden_process();
     // Earliest observable point for child-marker timing, mirroring Go's
     // SetStartTime call in main.
     startup_profile_commands::mark_process_start();

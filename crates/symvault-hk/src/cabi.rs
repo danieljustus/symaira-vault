@@ -91,7 +91,12 @@ pub extern "C" fn svk_service_new(vault_root: *const c_char) -> *mut c_void {
         prompt,
         Arc::new(crate::rotation::AgeCrypto::shipping()),
         Arc::new(SystemClock),
-    );
+    )
+    // The helper must re-run recovery and re-read the record on every request;
+    // no cached policy from process start (design §4.2.10b, N-3).
+    .with_state_policy(Arc::new(crate::wiring::RecoveringStatePolicy::new(
+        ProductionBackend::default(),
+    )));
     Box::into_raw(Box::new(service)).cast::<c_void>()
 }
 

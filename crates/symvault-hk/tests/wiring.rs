@@ -92,6 +92,50 @@ fn pre_cutover_product_commands_refuse_without_touching_a_legacy_reader() {
 }
 
 #[test]
+fn engines_recheck_the_marker_after_taking_the_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = dir.path();
+    let backend = FakeKeychain::new();
+    let mut state = complete_state();
+    state.rotation.state = RotationState::InProgress;
+    write_state(vault, &state).expect("state");
+    let engine = symvault_hk::MigrationEngine::new(backend.clone());
+    let error = engine
+        .repair_presence(&symvault_hk::MigrationInput {
+            vault: vault.to_path_buf(),
+            kind: symvault_hk::VaultKind::Main,
+            helper_registered: true,
+            user_passphrase: None,
+        })
+        .expect_err("a marker set after the command decision must stop the engine");
+    assert_eq!(error.code(), Code::RotationInProgress);
+}
+
+#[test]
+fn rotation_r0_requires_a_completed_hardening_migration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = dir.path();
+    std::fs::write(vault.join("identity.age"), b"identity").expect("identity");
+    write_state(vault, &StateRecord::default()).expect("pre-cutover state");
+    let engine = symvault_hk::RotationEngine::new(
+        FakeKeychain::new(),
+        symvault_hk::TestCrypto,
+        Arc::new(symvault_hk::FakeClock::new(0)),
+    );
+    let error = engine
+        .rotate(symvault_hk::RotationInput {
+            vault: vault.to_path_buf(),
+            identity: zeroize::Zeroizing::new(b"new-identity".to_vec()),
+            new_passphrase: zeroize::Zeroizing::new(b"a-new-passphrase".to_vec()),
+            slot_mode: symvault_hk::SlotMode::Absent,
+            old_slot: None,
+            spare_slot: None,
+        })
+        .expect_err("rotation is not a bootstrap");
+    assert_eq!(error.code(), Code::HardeningMigrationRequired);
+}
+
+#[test]
 fn a_recovering_policy_serves_status_with_a_corrupt_record() {
     let dir = tempfile::tempdir().expect("tempdir");
     let vault = dir.path();

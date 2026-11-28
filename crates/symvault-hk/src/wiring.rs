@@ -125,6 +125,13 @@ impl<B: KeychainBackend> RecoveringStatePolicy<B> {
 
 impl<B: KeychainBackend + 'static> HkStatePolicy for RecoveringStatePolicy<B> {
     fn check(&self, vault: &Path, operation: &str) -> HkResult<()> {
-        preflight(vault, operation, &self.backend, self.policy).map(|_| ())
+        // Diagnostic/repair operations are always tolerant; strictness applies
+        // only to value and session operations (M-D, M-E).
+        let effective = if tolerant(operation) {
+            PreflightPolicy::Tolerant
+        } else {
+            self.policy
+        };
+        preflight(vault, operation, &self.backend, effective).map(|_| ())
     }
 }

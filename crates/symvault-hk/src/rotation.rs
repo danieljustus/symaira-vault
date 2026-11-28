@@ -22,7 +22,8 @@ use crate::{
     error::{Code, HkError, HkResult},
     session::{Clock, SystemClock},
     state::{
-        PassphrasePresence, RotationState, StateRecord, atomic_write, read_state, write_state,
+        MigrationState, PassphrasePresence, RotationState, StateRecord, atomic_write, read_state,
+        write_state,
     },
     store::{ItemClass, ItemRef, KeychainBackend, PresenceStore},
 };
@@ -862,6 +863,11 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
             // Re-read under the locks: a concurrent state change must not be
             // overwritten by a stale R0 clone (I-5).
             let state = read_state(vault)?.unwrap_or_default();
+            // R0 preflight: rotation is not a bootstrap or a migration repair.
+            // A pre-cutover vault must finish HK3 first (N-3).
+            if state.state != MigrationState::Complete {
+                return Err(HkError::new(Code::HardeningMigrationRequired));
+            }
             if state.rotation.state != RotationState::None
                 || vault.join(JOURNAL_FILE).exists()
                 || vault.join(NEW_FILE).exists()

@@ -12,9 +12,19 @@ use zeroize::Zeroizing;
 
 use symvault_hk::{
     Code, FakeClock, FakeKeychain, Fault, FaultHook, HkError, HkResult, IdentityCrypto, Journal,
-    KeychainBackend, Phase, RecoveryOutcome, RotationEngine, RotationInput, RotationReport,
-    RotationState, SlotMode, StateRecord, TestCrypto, write_journal, write_state,
+    KeychainBackend, MigrationState, Phase, RecoveryOutcome, RotationEngine, RotationInput,
+    RotationReport, RotationState, SlotMode, StateRecord, TestCrypto, write_journal, write_state,
 };
+
+/// R0 requires a completed HK3 migration (§4.2.10c); rotation engine tests
+/// start from that authoritative state.
+fn complete_state() -> StateRecord {
+    StateRecord {
+        state: MigrationState::Complete,
+        error_codes: vec!["p8_complete".to_owned()],
+        ..StateRecord::default()
+    }
+}
 
 fn digest(bytes: &[u8]) -> String {
     symvault_core::gate::sha256_hex(bytes)
@@ -300,7 +310,7 @@ fn full_rotation_r0_to_r7_completes_in_all_slot_modes() {
                 SlotMode::Absent => symvault_hk::PassphrasePresence::Absent,
                 SlotMode::Declined => symvault_hk::PassphrasePresence::Declined,
             },
-            ..StateRecord::default()
+            ..complete_state()
         };
         write_state(dir.path(), &state).unwrap();
         let engine = RotationEngine::new(backend.clone(), TestCrypto, Arc::new(FakeClock::new(7)));
@@ -539,7 +549,7 @@ fn engine_fault_at_every_phase_recovers_to_one_decided_outcome() {
                     SlotMode::Absent => symvault_hk::PassphrasePresence::Absent,
                     SlotMode::Declined => symvault_hk::PassphrasePresence::Declined,
                 },
-                ..StateRecord::default()
+                ..complete_state()
             };
             write_state(dir.path(), &state).unwrap();
             let fired = Arc::new(Mutex::new(false));
@@ -665,7 +675,7 @@ fn engine_failures_leave_the_old_identity_and_no_journal() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeKeychain::new();
     fs::write(dir.path().join("identity.age"), b"OLD-IDENTITY").unwrap();
-    write_state(dir.path(), &StateRecord::default()).unwrap();
+    write_state(dir.path(), &complete_state()).unwrap();
     let engine = RotationEngine::new(backend.clone(), BadCrypto, Arc::new(FakeClock::new(7)));
     let result = engine.rotate(RotationInput {
         vault: dir.path().to_owned(),
