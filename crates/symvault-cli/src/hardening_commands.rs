@@ -411,7 +411,7 @@ fn dispatch_on(
     let input = MigrationInput {
         vault: vault.to_path_buf(),
         kind: invocation.kind,
-        helper_registered: false, // HK5 wires the signed helper registration
+        helper_registered: crate::hk_xpc::helper_registered(),
         user_passphrase: None,
     };
     // Hidden prompt for `migrate`/repair. The engine calls the source only

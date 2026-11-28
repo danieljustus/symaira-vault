@@ -110,6 +110,7 @@ mod hardened_rotation;
 mod hardening_commands;
 mod help_commands;
 mod history_commands;
+mod hk_xpc;
 mod identity_error;
 mod import_commands;
 mod import_review_commands;

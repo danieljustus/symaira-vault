@@ -18,6 +18,8 @@ pub mod session;
 pub mod state;
 pub mod store;
 pub mod wiring;
+#[allow(unsafe_code)]
+pub mod xpc_client;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -79,3 +81,11 @@ pub use wiring::{
     PreflightMode, PreflightPolicy, RecoveringStatePolicy, StartupPreflight, preflight,
     product_preflight, product_preflight_with, refusal, state_under_lock,
 };
+pub use xpc_client::{
+    DEFAULT_TIMEOUT, HELPER_MACH_SERVICE, HelperRegistration, XpcClient, XpcTransport, registered,
+    system_helper_registered,
+};
+#[cfg(debug_assertions)]
+pub use xpc_client::{FixedHelperRegistration, RecordingTransport};
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+pub use xpc_client::{MachTransport, SystemHelperRegistration};

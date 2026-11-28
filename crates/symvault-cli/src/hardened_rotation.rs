@@ -205,7 +205,12 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
             .to_str()
             .ok_or_else(|| "vault path is not valid UTF-8".to_owned())?
             .to_owned();
+        let end_vault = vault.to_path_buf();
         let end_sessions: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            // R1 ends every CLI and helper session for this vault (§4.2.10b).
+            // In a release build this is the typed XPC `lock` request; debug
+            // fixtures use the inert seam and never contact launchd.
+            crate::hk_xpc::lock_sessions(&end_vault);
             let runtime = crate::runtime_session_manager();
             let _ = runtime.manager.revoke(&vault_string);
         });

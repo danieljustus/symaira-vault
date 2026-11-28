@@ -88,6 +88,31 @@ impl Code {
             Self::InvalidIdentity => "invalid_identity",
         }
     }
+    /// Reverse mapping for a stable wire reason (XPC replies, MCP errors).
+    #[must_use]
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "keychain_hardening_unavailable" => Some(Self::KeychainHardeningUnavailable),
+            "rotation_in_progress" => Some(Self::RotationInProgress),
+            "rotation_incomplete" => Some(Self::RotationIncomplete),
+            "locked" => Some(Self::Locked),
+            "unknown_operation" => Some(Self::UnknownOperation),
+            "not_offered" => Some(Self::NotOffered),
+            "interaction_not_allowed" => Some(Self::InteractionNotAllowed),
+            "gate_mac_unavailable" => Some(Self::GateSeamUnavailable),
+            "hardening_migration_required" => Some(Self::HardeningMigrationRequired),
+            "legacy_items_pending" => Some(Self::LegacyItemsPending),
+            "migration_unsupported" => Some(Self::MigrationUnsupported),
+            "unexpected_prompt" => Some(Self::UnexpectedPrompt),
+            "approval_denied" => Some(Self::ApprovalDenied),
+            "fault_injected" => Some(Self::FaultInjected),
+            "gate_state_invalid" => Some(Self::GateStateInvalid),
+            "rotation_failed" => Some(Self::RotationFailed),
+            "io" => Some(Self::Io),
+            "invalid_identity" => Some(Self::InvalidIdentity),
+            _ => None,
+        }
+    }
 }
 
 /// Stable message for §4.2.6: no wrapper or no working DP probe.
