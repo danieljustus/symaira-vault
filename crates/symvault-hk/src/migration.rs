@@ -773,7 +773,10 @@ pub fn command_decision(state: Option<&StateRecord>, operation: &str) -> Command
         };
     };
     if state.rotation.state == RotationState::InProgress {
-        return if operation == "status" || operation == "lock" {
+        // A rotator owns the vault, but the diagnostic/repair surface stays
+        // reachable exactly as under C11 (I-2, §4.4.6): those verbs re-check
+        // the marker under their own lock before touching any material.
+        return if REPAIR_OPERATIONS.contains(&operation) {
             CommandDecision::Allow
         } else {
             CommandDecision::RotationInProgress

@@ -558,24 +558,35 @@ fn rollback_outcome<B: KeychainBackend>(
     Ok(RecoveryOutcome::RolledBack)
 }
 
-fn mark_incomplete(vault: &Path, phase: &str) -> HkResult<RecoveryOutcome> {
+/// N-3: every recovery state write reloads and saves under the same `.lock`
+/// the migration engines use, so a concurrent writer cannot lose the marker.
+fn write_state_under_lock(vault: &Path, mutate: impl FnOnce(&mut StateRecord)) -> HkResult<()> {
+    let Some(_lock) = FileLock::try_acquire(&vault.join(VAULT_LOCK))? else {
+        return Err(HkError::new(Code::RotationInProgress));
+    };
     let mut state = read_state(vault)?.unwrap_or_default();
-    state.rotation.state = RotationState::Incomplete;
-    state.rotation.phase = phase.to_owned();
-    write_state(vault, &state)?;
-    Ok(RecoveryOutcome::Incomplete {
-        phase: phase.to_owned(),
-    })
+    mutate(&mut state);
+    write_state(vault, &state)
+}
+
+fn mark_incomplete(vault: &Path, phase: &str) -> HkResult<RecoveryOutcome> {
+    let phase = phase.to_owned();
+    write_state_under_lock(vault, |state| {
+        state.rotation.state = RotationState::Incomplete;
+        state.rotation.phase = phase.clone();
+    })?;
+    Ok(RecoveryOutcome::Incomplete { phase })
 }
 
 /// Records an R8 postcheck failure without ever marking the rotation
 /// `incomplete`: the rotation itself is complete and repairable (§4.2.10c R8).
 pub fn mark_postcheck_failed(vault: &Path, reason: &str) -> HkResult<()> {
-    let mut state = read_state(vault)?.unwrap_or_default();
-    state.rotation.state = RotationState::PostcheckFailed;
-    state.rotation.phase = reason.chars().take(64).collect();
-    state.rotation.at = Some(stable_now(&SystemClock));
-    write_state(vault, &state)
+    let reason = reason.chars().take(64).collect::<String>();
+    write_state_under_lock(vault, |state| {
+        state.rotation.state = RotationState::PostcheckFailed;
+        state.rotation.phase = reason.clone();
+        state.rotation.at = Some(stable_now(&SystemClock));
+    })
 }
 
 fn rollback<B: KeychainBackend>(

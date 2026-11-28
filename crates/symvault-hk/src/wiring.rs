@@ -13,7 +13,7 @@ use crate::{
     migration::{CommandDecision, REPAIR_OPERATIONS, command_decision},
     protocol::HkStatePolicy,
     rotation::{RecoveryOutcome, VAULT_LOCK, startup},
-    state::{StateRecord, read_state},
+    state::{RotationState, StateRecord, read_state},
     store::KeychainBackend,
 };
 
@@ -55,14 +55,25 @@ pub fn state_under_lock(vault: &Path) -> HkResult<Option<StateRecord>> {
     read_state(vault)
 }
 
-fn recovery_refusal(outcome: &RecoveryOutcome) -> Option<HkError> {
-    match outcome {
-        RecoveryOutcome::InProgress => Some(HkError::new(Code::RotationInProgress)),
-        RecoveryOutcome::Incomplete { .. } => Some(HkError::new(Code::RotationIncomplete)),
+/// An undecidable/currently-owned rotation overrides the state record for the
+/// decision, but never replaces the record itself: `doctor` and the repair
+/// verbs must still see the real migration state (§4.2.10d, §4.4.6).
+fn state_for_recovery(recovery: &RecoveryOutcome, state: Option<StateRecord>) -> Option<StateRecord> {
+    let (marker, phase) = match recovery {
+        RecoveryOutcome::InProgress => (RotationState::InProgress, None),
+        RecoveryOutcome::Incomplete { phase } => (RotationState::Incomplete, Some(phase.as_str())),
         RecoveryOutcome::None | RecoveryOutcome::RolledBack | RecoveryOutcome::Complete { .. } => {
-            None
+            return state;
+        }
+    };
+    let mut effective = state.unwrap_or_default();
+    if effective.rotation.state != marker || phase.is_some_and(|p| effective.rotation.phase != p) {
+        effective.rotation.state = marker;
+        if let Some(phase) = phase {
+            effective.rotation.phase = phase.to_owned();
         }
     }
+    Some(effective)
 }
 
 fn tolerant(operation: &str) -> bool {
@@ -82,14 +93,15 @@ pub fn preflight<B: KeychainBackend>(
     policy: PreflightPolicy,
 ) -> HkResult<StartupPreflight> {
     let recovery = startup(vault, backend)?;
-    if let Some(error) = recovery_refusal(&recovery) {
-        return Err(error);
-    }
+    // I-2: recovery's outcome is an override for the decision, not an
+    // unconditional refusal. `doctor`, `lock`, `status` and the repair verbs
+    // stay reachable in exactly the state that needs repair (§4.2.10d C11).
     let state = match state_under_lock(vault) {
         Ok(state) => state,
         Err(_) if policy == PreflightPolicy::Tolerant && tolerant(operation) => None,
         Err(error) => return Err(error),
     };
+    let state = state_for_recovery(&recovery, state);
     let decision = command_decision(state.as_ref(), operation);
     if decision != CommandDecision::Allow {
         return Err(refusal(decision));
