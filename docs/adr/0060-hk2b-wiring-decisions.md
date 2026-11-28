@@ -86,7 +86,16 @@ acceptance, real login-keychain reads and launchd registration remain HK5.
   debug-only (N-M3).
 - **Fresh means fresh.** `setup`, `restore`, CLI `init` and FFI `init_vault`
   exempt only a target with no state record and no pre-HK files. FFI refuses
-  to overwrite an existing vault instead of marking-and-clobbering (N-I2).
+  to overwrite an existing vault instead of marking-and-clobbering (N-I2). The
+  frozen Go recordings keep their old bytes; the two re-init cases are pinned
+  as security divergences in the Rust replay helper with a dedicated test that
+  fails if Rust converges back to overwriting.
+- **Fresh-vault canary.** Writing `recipients.txt` during `init` to satisfy the
+  legacy `StoreCanary` changed the file manifest that frozen CLI and C-ABI
+  recordings compare. Fresh bootstrap instead selects `NewVaultCanary`: the
+  passphrase-derived identity has already decrypted `identity.age`; the canary
+  checks a fresh envelope and a parseable identity without a new file.
+  `hardening migrate` still uses `StoreCanary` for legacy vaults.
 - **Minor fixes:** L4/L5 legacy values stay raw bytes (N-M1); the release
   receipt is SHA-bound with `nm` on an unstripped build and `strings`/`otool`
   on the shipped binary, and `build_bundle.sh` refuses a debug CLI (N-M2);

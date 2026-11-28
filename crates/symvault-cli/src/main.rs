@@ -4409,12 +4409,10 @@ pub fn init_create_and_bootstrap(
     let identity = {
         let lock = vault_commands::lock_for_init(vault)?;
         let identity = vault_commands::initialize_locked(vault, &lock, secret)?;
-        // The HK bootstrap canary authenticates the newly created identity
-        // against the vault's recipient list (§4.4.3). Without this file a
-        // release `init` would fail with `migration_unsupported`.
-        let recipient = symvault_crypto::recipient_string(&identity);
-        std::fs::write(vault.join("recipients.txt"), recipient.as_bytes())
-            .map_err(|error| format!("save recipients: {error}"))?;
+        // No recipient file is written: Go `init` does not create one, and the
+        // frozen process recordings reject extra files. Fresh bootstrap uses
+        // `NewVaultCanary`, which authenticates the just-written identity.age
+        // after `identity_from_passphrase` decrypts it with this passphrase.
         identity
     };
     if let Err(error) = bootstrap(vault) {
@@ -8145,7 +8143,7 @@ mod hk2b_r4_init_tests {
     use symvault_crypto::SecretBytes;
     use symvault_hk::{
         AgeCrypto, BootstrapBackend, DestructiveApproval, FakeLegacyKeychain, Hk2GateSeal,
-        MigrationEngine, MigrationState, PresencePrompt, RecipientsCanary, SessionTerminator,
+        MigrationEngine, MigrationState, NewVaultCanary, PresencePrompt, SessionTerminator,
         install_gate_material, read_state, store::FakeKeychain,
     };
     use symvault_store::VaultWriteLock;
@@ -8257,7 +8255,7 @@ mod hk2b_r4_init_tests {
         let result = init_create_and_bootstrap(dir.path(), &SecretBytes::new(PASSPHRASE), |path| {
             let engine = MigrationEngine::new(backend_for_engine.clone())
                 .with_crypto(Arc::new(AgeCrypto::shipping()))
-                .with_canary(Arc::new(RecipientsCanary))
+                .with_canary(Arc::new(NewVaultCanary))
                 .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(
                     backend_for_engine.clone(),
                 )))

@@ -5,8 +5,9 @@
 use std::time::Duration;
 
 use symvault_hk::{
-    Code, FixedHelperStatus, HelperRegistration, HelperStatus, XpcClient, XpcTransport,
-    check_peer_pin, helper_status_from_lookup, require_registered,
+    AgeCrypto, Code, FixedHelperStatus, HelperRegistration, HelperStatus, IdentityCanary,
+    NewVaultCanary, XpcClient, XpcTransport, check_peer_pin, helper_status_from_lookup,
+    require_registered,
 };
 
 #[test]
@@ -99,6 +100,35 @@ impl XpcTransport for RecordingTransport {
             self.replies.lock().unwrap().remove(0),
         ))
     }
+}
+
+#[test]
+fn fresh_vault_canary_uses_only_the_new_identity_envelope() {
+    use symvault_crypto::{generate_identity, identity_string};
+
+    let dir = tempfile::tempdir().unwrap();
+    let identity = generate_identity();
+    let text = identity_string(&identity);
+    let candidate = text.as_bytes();
+    let crypto = AgeCrypto::shipping();
+    let canary = NewVaultCanary;
+
+    assert!(
+        !canary.verify(dir.path(), candidate, &crypto).unwrap(),
+        "no identity.age means there is nothing to authenticate"
+    );
+    std::fs::write(
+        dir.path().join("identity.age"),
+        b"age-encryption.org/v1\n---\n",
+    )
+    .unwrap();
+    assert!(canary.verify(dir.path(), candidate, &crypto).unwrap());
+    assert!(
+        !canary
+            .verify(dir.path(), b"not an identity", &crypto)
+            .unwrap(),
+        "a non-identity candidate must not pass"
+    );
 }
 
 #[test]

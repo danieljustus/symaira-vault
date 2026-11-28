@@ -281,6 +281,7 @@ fn wired_engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
     base: MigrationEngine<B>,
     backend: B,
     vault: &Path,
+    canary: Arc<dyn symvault_hk::IdentityCanary>,
 ) -> MigrationEngine<B> {
     use std::sync::Arc;
 
@@ -298,6 +299,7 @@ fn wired_engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
         .with_gate(Arc::new(Hk2GateSeal::new(backend)))
         .with_approval(Arc::new(crate::hk_value_gate::approval(vault)))
         .with_sessions(Arc::new(XpcSessions))
+        .with_canary(canary)
 }
 
 /// §4.4.5: a fresh release macOS install bootstraps the main vault from
@@ -306,7 +308,12 @@ fn wired_engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 pub(crate) fn bootstrap_after_init(vault: &Path, passphrase: &Zeroizing<Vec<u8>>) -> HkResult<()> {
     let helper = crate::hk_xpc::require_helper_registered()?;
-    let engine = wired_engine(engine()?, SecurityKeychain, vault);
+    let engine = wired_engine(
+        engine()?,
+        SecurityKeychain,
+        vault,
+        Arc::new(symvault_hk::NewVaultCanary),
+    );
     symvault_hk::bootstrap_after_init_with(
         vault,
         passphrase,
@@ -476,7 +483,12 @@ fn dispatch(invocation: &Invocation, vault: &std::path::Path) -> HkResult<ExitCo
     #[cfg(target_os = "macos")]
     // N-I4: the same wired engine as `init` — real presence prompt, XPC
     // session terminator, DP gate and ValueGate approval. NoPrompt is gone.
-    let built = wired_engine(engine()?, SecurityKeychain, vault);
+    let built = wired_engine(
+        engine()?,
+        SecurityKeychain,
+        vault,
+        Arc::new(symvault_hk::StoreCanary),
+    );
 
     #[cfg(target_os = "macos")]
     {

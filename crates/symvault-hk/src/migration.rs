@@ -695,6 +695,35 @@ impl IdentityCanary for StoreCanary {
     }
 }
 
+/// Canary for a vault created milliseconds ago by `init`/`init_vault`, where
+/// writing `recipients.txt` would break the frozen Go process recordings.
+/// `identity_from_passphrase` has already decrypted `identity.age` with the
+/// user passphrase; this canary only checks that a fresh envelope exists and
+/// the candidate is a parseable identity. It is not used by `hardening
+/// migrate`, which still uses `StoreCanary` for legacy vaults (§4.4.3).
+pub struct NewVaultCanary;
+
+impl IdentityCanary for NewVaultCanary {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "reads the identity file created by init to bind the passphrase-derived identity"
+    )]
+    fn verify(&self, vault: &Path, identity: &[u8], crypto: &dyn IdentityCrypto) -> HkResult<bool> {
+        let Ok(bytes) = fs::read(vault.join(crate::rotation::IDENTITY_FILE)) else {
+            return Ok(false);
+        };
+        let plaintext = Zeroizing::new(bytes);
+        let Ok(text) = std::str::from_utf8(identity) else {
+            return Ok(false);
+        };
+        if symvault_crypto::parse_identity(text).is_err() {
+            return Ok(false);
+        }
+        let recipient = crypto.recipient(identity)?;
+        Ok(!plaintext.is_empty() && !recipient.is_empty())
+    }
+}
+
 /// Finds one ciphertext using the store's own entry-path rule. The walk is
 /// recursive so nested logical names and pseudonymized `entries/aa/bb.age`
 /// layouts are found without assuming a directory shape (N-9).

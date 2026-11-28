@@ -38,6 +38,25 @@ fn replays_every_recorded_case_through_the_c_abi() {
     );
 }
 
+/// N-I2: the two frozen re-init cases must keep failing with the exact
+/// fail-closed text. If a future change makes Rust overwrite again, the
+/// divergence machinery turns that convergence back into a test failure.
+#[test]
+fn init_vault_refusal_divergence_is_exercised() {
+    let fixture = load_fixture();
+    let ids = [
+        "InitVault/reinit-existing-overwrites",
+        "InitVault/reinit-then-old-passphrase-fails",
+    ];
+    let known = known_divergence_ids();
+    for id in ids {
+        assert!(known.iter().any(|entry| entry == id), "{id} is not pinned");
+    }
+    let (counts, failures) = replay_matching(&fixture, |id| ids.contains(&id));
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(counts.get("InitVault").copied(), Some(ids.len()));
+}
+
 #[test]
 fn fixture_provenance_is_complete() {
     let fixture = load_fixture();

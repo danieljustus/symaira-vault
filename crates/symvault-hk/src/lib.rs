@@ -47,11 +47,11 @@ pub use legacy_adapter::{LegacyBackend, SecurityLegacyKeychain};
 pub use migration::{
     ApprovalValues, CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain,
     GateCutoverSeal, Hk2GateSeal, IdentityCanary, LegacyId, LegacyInventory, LegacyItem,
-    LegacyKeychain, LegacyReader, MigrationEngine, MigrationInput, MigrationReport, NoApproval,
-    NoFault, NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS, RecipientsCanary,
-    SealedCutover, SessionTerminator, StatePolicy, StepFault, StoreCanary, UnavailableGateSeal,
-    ValueGateApproval, agent_targets, command_decision, cutover_state, doctor_failure,
-    doctor_failure_with_items, main_targets, set_auth_change_values,
+    LegacyKeychain, LegacyReader, MigrationEngine, MigrationInput, MigrationReport, NewVaultCanary,
+    NoApproval, NoFault, NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS,
+    RecipientsCanary, SealedCutover, SessionTerminator, StatePolicy, StepFault, StoreCanary,
+    UnavailableGateSeal, ValueGateApproval, agent_targets, command_decision, cutover_state,
+    doctor_failure, doctor_failure_with_items, main_targets, set_auth_change_values,
 };
 pub use protocol::{
     GateMacVerifier, HelperService, NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, PresencePrompt,

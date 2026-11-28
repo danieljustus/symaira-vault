@@ -191,13 +191,7 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
     .map_err(|error| format!("save identity with argon2id: {error}"))?;
     atomic_write(&Path::new(dir).join("identity.age"), &sealed, 0o600)
         .map_err(|error| format!("save identity with argon2id: {}", errno_text(&error)))?;
-    let recipient = symvault_crypto::recipient_string(&identity);
-    atomic_write(
-        &Path::new(dir).join("recipients.txt"),
-        recipient.as_bytes(),
-        0o600,
-    )
-    .map_err(|error| format!("save recipients: {}", errno_text(&error)))?;
+    // No recipients.txt: the frozen C-ABI replay pins the Go file manifest.
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     bootstrap_fresh_release_vault(Path::new(dir), passphrase)?;
     symvault_store::data_safety::mark_created(Path::new(dir))
@@ -214,8 +208,8 @@ fn bootstrap_fresh_release_vault(dir: &Path, passphrase: &[u8]) -> R<()> {
 
     use symvault_hk::{
         AgeCrypto, BootstrapBackend, Hk2GateSeal, MacOsPresencePrompt, MachTransport,
-        MigrationEngine, NoApproval, SessionTerminator, SystemHelperRegistration, XpcClient,
-        bootstrap_after_init_with, macos::SecurityKeychain, require_registered,
+        MigrationEngine, NewVaultCanary, NoApproval, SessionTerminator, SystemHelperRegistration,
+        XpcClient, bootstrap_after_init_with, macos::SecurityKeychain, require_registered,
     };
 
     struct XpcSessions;
@@ -233,7 +227,8 @@ fn bootstrap_fresh_release_vault(dir: &Path, passphrase: &[u8]) -> R<()> {
         .with_prompt(Arc::new(MacOsPresencePrompt::default()))
         .with_gate(Arc::new(Hk2GateSeal::new(backend)))
         .with_approval(Arc::new(NoApproval))
-        .with_sessions(Arc::new(XpcSessions));
+        .with_sessions(Arc::new(XpcSessions))
+        .with_canary(Arc::new(NewVaultCanary));
     bootstrap_after_init_with(
         dir,
         &zeroize::Zeroizing::new(passphrase.to_vec()),
