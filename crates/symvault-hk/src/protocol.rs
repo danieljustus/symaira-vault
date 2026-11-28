@@ -90,7 +90,7 @@ fn validate_vault_path(text: &str) -> HkResult<PathBuf> {
 }
 
 /// Exactly the seven operations offered by protocol v1 (§4.2.3).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     /// Session and rotation status. Never prompts.
@@ -111,6 +111,19 @@ pub enum Request {
     GateSeal { vault: String, state: String },
     /// Destroys the session. Served while the rotation marker is set.
     Lock { vault: String },
+}
+
+/// Redacted Debug: a `store_identity` request carries the private age key as
+/// hex, so neither `{:?}` nor a failing `assert_eq!` may print it (N-12).
+impl fmt::Debug for Request {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Request")
+            .field("op", &self.op())
+            .field("vault", &self.vault())
+            .field("secret", &"<redacted>")
+            .finish()
+    }
 }
 
 impl Request {
@@ -655,13 +668,20 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                     idle_lock: status.idle_lock.to_owned(),
                 })
             }
-            Request::StoreIdentity { vault: _, identity } => {
+            Request::StoreIdentity {
+                vault: _,
+                mut identity,
+            } => {
                 // I-8: no prompt here; only `begin_unlock` prompts.
-                let bytes = unhex(&identity)?;
-                validate_identity(&bytes)?;
-                self.store
-                    .store_identity(&vault, &bytes, KeychainContext::helper_only())?;
-                Ok(Response::StoreIdentity { stored: true })
+                let outcome = (|| {
+                    let bytes = unhex(&identity)?;
+                    validate_identity(&bytes)?;
+                    self.store
+                        .store_identity(&vault, &bytes, KeychainContext::helper_only())?;
+                    Ok(Response::StoreIdentity { stored: true })
+                })();
+                identity.zeroize();
+                outcome
             }
             Request::Identity { .. } => {
                 let identity = self.sessions.identity(&vault)?;

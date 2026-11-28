@@ -288,6 +288,31 @@ fn begin_unlock_identity_and_lock_use_the_session_only() {
 }
 
 #[test]
+fn identity_hex_never_appears_in_request_debug() {
+    let canary = "4147452d5345435245542d4b45592d312d43414e415259";
+    let request = Request::StoreIdentity {
+        vault: "/vault".to_owned(),
+        identity: canary.to_owned(),
+    };
+    let printed = format!("{request:?}");
+    assert!(!printed.contains(canary), "request Debug leaked: {printed}");
+    assert!(printed.contains("<redacted>"));
+    let envelope = RequestEnvelope {
+        version: 1,
+        request,
+    };
+    let printed = format!("{envelope:?}");
+    assert!(
+        !printed.contains(canary),
+        "envelope Debug leaked: {printed}"
+    );
+    for sample in Request::all() {
+        let printed = format!("{sample:?}");
+        assert!(!printed.contains("AGE-SECRET"), "{printed}");
+    }
+}
+
+#[test]
 fn gate_operations_roundtrip_but_the_mac_implementation_is_hk4_seamed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_string_lossy().into_owned();
