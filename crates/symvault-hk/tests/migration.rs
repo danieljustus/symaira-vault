@@ -15,9 +15,9 @@ use symvault_hk::{
     Code, CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain,
     GateCutoverSeal, IdentityCanary, IdentityCrypto, KeychainBackend, LegacyId, LegacyInventory,
     LegacyItem, MigrationEngine, MigrationInput, MigrationState, PassphrasePresence,
-    PassphraseSource, PresencePrompt, RotationState, SessionTerminator, StatePolicy, StateRecord,
-    StepFault, TestCrypto, VaultKind, agent_targets, command_decision, doctor_failure,
-    main_targets, read_state,
+    PassphraseSource, PresencePrompt, REPAIR_OPERATIONS, RotationState, SessionTerminator,
+    StatePolicy, StateRecord, StepFault, TestCrypto, VaultKind, agent_targets, command_decision,
+    doctor_failure, doctor_failure_with_items, main_targets, read_state,
     store::{FakeKeychain, Fault, ItemClass, ItemRef},
 };
 use zeroize::Zeroizing;
@@ -349,8 +349,12 @@ fn stale_l4_with_valid_l2_and_declined_user_ends_needs_attention() {
         .unwrap();
     assert_eq!(run.state, MigrationState::NeedsAttention);
     assert_eq!(run.passphrase_presence, PassphrasePresence::Declined);
-    assert_eq!(run.legacy_pending.len(), 1);
-    assert!(run.legacy_pending[0].contains("L4:"));
+    assert!(
+        run.legacy_pending.iter().any(|name| name.contains("L4:")),
+        "an unverified copy leaves every L-item pending: {:?}",
+        run.legacy_pending
+    );
+    assert!(run.legacy_pending.iter().any(|name| name.contains("L1:")));
     // L4/L5 are never deleted before presence is migrated or absent.
     let l4 = legacy_items(dir.path())
         .into_iter()
@@ -1024,4 +1028,206 @@ fn enumeration_overrides_an_empty_pending_list() {
     .unwrap();
     assert_eq!(second.state, MigrationState::NeedsAttention);
     assert!(second.legacy_pending.contains(&reappeared.name()));
+}
+
+struct SequencePrompt {
+    grants: AtomicUsize,
+    allowed: usize,
+}
+
+impl PresencePrompt for SequencePrompt {
+    fn grant(&self, _: &str) -> bool {
+        self.grants.fetch_add(1, Ordering::Relaxed) < self.allowed
+    }
+}
+
+#[test]
+fn cancelled_presence_sheet_is_declined_once_and_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L1L2L3);
+    let prompt = Arc::new(SequencePrompt {
+        grants: AtomicUsize::new(0),
+        allowed: 0,
+    });
+    let run = engine(backend.clone(), prompt.clone(), Some(PASSPHRASE))
+        .run(main_input(dir.path(), Some(PASSPHRASE)))
+        .unwrap();
+    assert_eq!(run.passphrase_presence, PassphrasePresence::Declined);
+    assert_eq!(run.state, MigrationState::NeedsAttention);
+    assert_eq!(
+        prompt.grants.load(Ordering::Relaxed),
+        1,
+        "no re-prompt loop"
+    );
+    for item in legacy_items(dir.path())
+        .into_iter()
+        .filter(|item| matches!(item.id, LegacyId::L1 | LegacyId::L2 | LegacyId::L3))
+    {
+        assert!(backend.exists(&item.item_ref()).unwrap(), "{}", item.name());
+    }
+}
+
+#[test]
+fn presence_is_requested_once_at_p35_and_once_at_p5() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L4);
+    let prompt = Arc::new(SequencePrompt {
+        grants: AtomicUsize::new(0),
+        allowed: 2,
+    });
+    let run = engine(backend.clone(), prompt.clone(), None)
+        .run(main_input(dir.path(), None))
+        .unwrap();
+    assert_eq!(run.state, MigrationState::Complete);
+    assert_eq!(prompt.grants.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn cutover_without_p8_blocks_commands_and_doctor_sees_legacy_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L1L2L3);
+    let fault = Arc::new(StopAt {
+        step: "P6",
+        fired: AtomicBool::new(false),
+    });
+    let first = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        None,
+    )
+    .with_fault(fault)
+    .run(main_input(dir.path(), None));
+    assert_eq!(first.unwrap_err().code(), Code::FaultInjected);
+    let record = read_state(dir.path()).unwrap().unwrap();
+    assert_eq!(record.state, MigrationState::Cutover);
+    assert_eq!(
+        command_decision(Some(&record), "get"),
+        CommandDecision::LegacyItemsPending
+    );
+    let remaining: Vec<String> = legacy_items(dir.path())
+        .iter()
+        .filter(|item| backend.exists(&item.item_ref()).unwrap())
+        .map(|item| item.name())
+        .collect();
+    assert!(
+        doctor_failure_with_items(Some(&record), &remaining)
+            .unwrap()
+            .contains("FAIL")
+    );
+    let done = engine(
+        backend,
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        None,
+    )
+    .run(main_input(dir.path(), None))
+    .unwrap();
+    assert_eq!(done.state, MigrationState::Complete);
+    assert_eq!(
+        command_decision(read_state(dir.path()).unwrap().as_ref(), "get"),
+        CommandDecision::Allow
+    );
+}
+
+#[test]
+fn purge_requires_cutover_approval_and_rechecks_p8() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let seeded = seed(&backend, dir.path(), Combo::L2L3);
+    let l2 = seeded
+        .iter()
+        .find(|item| item.id == LegacyId::L2)
+        .unwrap()
+        .clone();
+    let built = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        Some(PASSPHRASE),
+    );
+    assert_eq!(
+        built
+            .purge_legacy(dir.path(), &l2.name())
+            .unwrap_err()
+            .code(),
+        Code::HardeningMigrationRequired
+    );
+    assert!(backend.exists(&l2.item_ref()).unwrap());
+    let done = built.run(main_input(dir.path(), Some(PASSPHRASE))).unwrap();
+    assert_eq!(done.state, MigrationState::Complete);
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let backend2 = FakeKeychain::new();
+    seed(&backend2, dir2.path(), Combo::StaleL4);
+    let stuck = engine(backend2.clone(), Arc::new(NoPrompt), None)
+        .run(main_input(dir2.path(), None))
+        .unwrap();
+    assert_eq!(stuck.state, MigrationState::NeedsAttention);
+    let l4 = legacy_items(dir2.path())
+        .into_iter()
+        .find(|item| item.id == LegacyId::L4)
+        .unwrap();
+    let denied = MigrationEngine::new(backend2.clone())
+        .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend2.clone())))
+        .with_approval(Arc::new(Approval(false)))
+        .purge_legacy(dir2.path(), &l4.name());
+    assert_eq!(denied.unwrap_err().code(), Code::ApprovalDenied);
+    assert!(backend2.exists(&l4.item_ref()).unwrap());
+    engine(backend2.clone(), Arc::new(NoPrompt), None)
+        .purge_legacy(dir2.path(), &l4.name())
+        .unwrap();
+    assert!(!backend2.exists(&l4.item_ref()).unwrap());
+    assert_eq!(
+        read_state(dir2.path()).unwrap().unwrap().state,
+        MigrationState::NeedsAttention,
+        "L1–L3 are still unverified, so purge must not forge complete"
+    );
+}
+
+#[test]
+fn rotation_in_progress_refuses_with_exit_five() {
+    let mut state = StateRecord::default();
+    state.rotation.state = RotationState::InProgress;
+    assert_eq!(
+        command_decision(Some(&state), "get"),
+        CommandDecision::RotationInProgress
+    );
+    assert_eq!(CommandDecision::RotationInProgress.exit_code(), 5);
+    assert!(!REPAIR_OPERATIONS.contains(&"hardening forget-passphrase"));
+}
+
+#[test]
+fn write_ahead_names_targets_before_the_first_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L1L2L3);
+    let gate_key = ItemRef::new(dir.path(), ItemClass::GateKey);
+    backend.inject(Fault::Write(gate_key.account.clone()));
+    let failed = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        None,
+    )
+    .run(main_input(dir.path(), None));
+    assert!(failed.is_err());
+    for class in main_targets() {
+        assert!(
+            !backend.exists(&ItemRef::new(dir.path(), class)).unwrap(),
+            "rollback must leave no untracked target: {class:?}"
+        );
+    }
+    let record = read_state(dir.path()).unwrap().unwrap();
+    assert!(record.written_targets.is_empty());
+    assert_eq!(record.active_slot, None);
+    assert_eq!(record.presence_slots, 0);
+    assert_eq!(record.generation, 0);
 }

@@ -29,7 +29,7 @@ pub use migration::{
     LegacyReader, MigrationEngine, MigrationInput, MigrationReport, NoApproval, NoFault,
     NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS, RecipientsCanary,
     SessionTerminator, StatePolicy, StepFault, StoreCanary, UnavailableGateSeal, agent_targets,
-    command_decision, cutover_state, doctor_failure, main_targets,
+    command_decision, cutover_state, doctor_failure, doctor_failure_with_items, main_targets,
 };
 pub use protocol::{
     GateMacVerifier, HelperService, NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, PresencePrompt,
