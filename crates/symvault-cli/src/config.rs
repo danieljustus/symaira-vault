@@ -499,8 +499,7 @@ fn set_inner(
             .max(config_counter)
             .checked_add(1)
             .ok_or_else(|| "the gate counter is exhausted".to_owned())?;
-        if downgrade.is_some() {
-            let (old, new) = downgrade.expect("checked above");
+        if let Some((old, new)) = downgrade {
             let request = ApprovalRequest::new(GateOperation::ConfigDowngrade)
                 .subject("config.yaml", SubjectKind::Config, path, bytes.clone())
                 .statement("key", key.as_bytes().to_vec())
