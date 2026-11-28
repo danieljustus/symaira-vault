@@ -39,8 +39,8 @@ read -r -a CARGO_CMD <<< "${CARGO:-cargo}"
 RUST_LIB="${SYMVAULT_HK_STATICLIB:-}"
 if [ -z "$RUST_LIB" ] && [ "$DRY_RUN" -eq 0 ]; then
   : "${CARGO_TARGET_DIR:?HK2 helper build needs CARGO_TARGET_DIR or SYMVAULT_HK_STATICLIB}"
-  "${CARGO_CMD[@]}" build --locked -p symvault-hk --lib
-  RUST_LIB="$CARGO_TARGET_DIR/debug/libsymvault_hk.a"
+  "${CARGO_CMD[@]}" build --release --locked -p symvault-hk --lib
+  RUST_LIB="$CARGO_TARGET_DIR/release/libsymvault_hk.a"
 fi
 CMD=("$CLANG" -O2 -Wall -Wextra -Werror -fblocks \
      "-DSYMVAULT_HELPER_VERSION=\"$VERSION\"" \

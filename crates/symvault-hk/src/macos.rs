@@ -14,17 +14,29 @@ use core_foundation_sys::{
     },
     string::{CFStringCreateWithBytes, CFStringRef, kCFStringEncodingUTF8},
 };
-use std::{ffi::c_void, ptr};
+use objc2::{
+    class, msg_send,
+    rc::{Retained, autoreleasepool},
+    runtime::{AnyObject, Bool},
+};
+use std::{
+    ffi::{CString, c_void},
+    ptr,
+};
 use zeroize::Zeroizing;
 
 use crate::{
     error::{Code, HkError, HkResult},
+    protocol::{PROMPT_REASON, PresencePrompt},
     store::{Accessibility, ItemRef, KeychainBackend, KeychainContext},
 };
 
 const ERR_ITEM_NOT_FOUND: i32 = -25300;
 const ERR_DUPLICATE_ITEM: i32 = -25299;
 const ERR_MISSING_ENTITLEMENT: i32 = -34018;
+const ERR_INTERACTION_NOT_ALLOWED: i32 = -25308;
+const ERR_USER_CANCELLED: i32 = -128;
+const ERR_AUTH_CANCELLED: i32 = -25293;
 const K_SEC_ACCESS_CONTROL_USER_PRESENCE: usize = 1 << 0;
 
 #[link(name = "Security", kind = "framework")]
@@ -44,6 +56,7 @@ unsafe extern "C" {
     static kSecMatchLimit: CFStringRef;
     static kSecMatchLimitOne: CFStringRef;
     static kSecUseDataProtectionKeychain: CFStringRef;
+    static kSecUseAuthenticationContext: CFStringRef;
 
     fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
     fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
@@ -174,9 +187,11 @@ impl Drop for Query {
 
 fn status_error(status: i32) -> HkError {
     match status {
-        ERR_MISSING_ENTITLEMENT | ERR_ITEM_NOT_FOUND | -25308 => {
-            HkError::new(Code::KeychainHardeningUnavailable)
+        ERR_ITEM_NOT_FOUND => HkError::new(Code::Locked),
+        ERR_INTERACTION_NOT_ALLOWED | ERR_USER_CANCELLED | ERR_AUTH_CANCELLED => {
+            HkError::new(Code::InteractionNotAllowed)
         }
+        ERR_MISSING_ENTITLEMENT => HkError::new(Code::KeychainHardeningUnavailable),
         _ => HkError::new(Code::Io),
     }
 }
@@ -189,6 +204,45 @@ fn accessibility(item: &ItemRef) -> CFStringRef {
         Accessibility::AfterFirstUnlockThisDeviceOnly => unsafe {
             kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         },
+    }
+}
+
+/// An `LAContext` carrying symvault's composed reason text. Passing it via
+/// `kSecUseAuthenticationContext` makes the ACL prompt name "Symaira Vault"
+/// (§4.2.8); the ACL, not a caller boolean, grants presence.
+fn presence_context(reason: &str) -> Retained<AnyObject> {
+    let reason = CString::new(reason.replace('\0', "")).expect("NUL removed");
+    let context: Retained<AnyObject> = unsafe { msg_send![class!(LAContext), new] };
+    let ns_reason: Retained<AnyObject> =
+        unsafe { msg_send![class!(NSString), stringWithUTF8String: reason.as_ptr()] };
+    // SAFETY: both objects are retained for the lifetime of this function;
+    // `setLocalizedReason:` copies the string into the context.
+    unsafe {
+        let _: () = msg_send![&*context, setLocalizedReason: &*ns_reason];
+    }
+    context
+}
+
+/// The shipped prompt decision: check whether local authentication is
+/// available without showing UI. The one actual prompt is raised by the
+/// presence ACL read, using [`presence_context`] for its reason text.
+pub struct MacOsPresencePrompt;
+
+impl PresencePrompt for MacOsPresencePrompt {
+    fn grant(&self, reason: &str) -> bool {
+        autoreleasepool(|_| {
+            let context = presence_context(reason);
+            let mut error: *mut AnyObject = ptr::null_mut();
+            // SAFETY: `canEvaluatePolicy:error:` is documented as non-interactive.
+            let ok: Bool = unsafe {
+                msg_send![
+                    &*context,
+                    canEvaluatePolicy: 1_isize,
+                    error: &mut error as *mut *mut AnyObject
+                ]
+            };
+            ok.as_bool()
+        })
     }
 }
 
@@ -207,12 +261,23 @@ fn base_query(item: &ItemRef) -> HkResult<Query> {
 /// Production backend. The signed helper and CLI carry the group entitlement;
 /// an unentitled process receives `-34018` and fails closed.
 #[derive(Default)]
-pub struct SecurityKeychain;
+pub(crate) struct SecurityKeychain;
 
 impl KeychainBackend for SecurityKeychain {
-    fn read(&self, item: &ItemRef, context: KeychainContext) -> HkResult<Zeroizing<Vec<u8>>> {
-        let _ = context; // the `userPresence` ACL, not a caller flag, decides
+    fn read(&self, item: &ItemRef, _context: KeychainContext) -> HkResult<Zeroizing<Vec<u8>>> {
+        // The ACL's userPresence decides; the caller flag is not trusted.
+        let context = if item.presence {
+            Some(presence_context(PROMPT_REASON))
+        } else {
+            None
+        };
         let mut query = base_query(item)?;
+        if let Some(context) = &context {
+            query.constant(
+                unsafe { kSecUseAuthenticationContext },
+                (&**context as *const AnyObject).cast::<c_void>(),
+            );
+        }
         query.boolean(unsafe { kSecReturnData }, true);
         query.constant(unsafe { kSecMatchLimit }, unsafe {
             kSecMatchLimitOne as CFTypeRef
@@ -227,24 +292,23 @@ impl KeychainBackend for SecurityKeychain {
             return Err(HkError::new(Code::Io));
         }
         let data = result as CFDataRef;
-        let bytes = unsafe {
+        let mut bytes = Zeroizing::new(unsafe {
             let pointer = CFDataGetBytePtr(data);
             let length = CFDataGetLength(data) as usize;
             let copy = std::slice::from_raw_parts(pointer, length).to_vec();
             CFRelease(result);
             copy
-        };
-        Ok(Zeroizing::new(bytes))
+        });
+        crate::store::lock_memory(&mut bytes);
+        Ok(bytes)
     }
 
     fn write(&self, item: &ItemRef, value: &[u8]) -> HkResult<()> {
         let mut add = base_query(item)?;
         add.data(unsafe { kSecValueData }, value)?;
-        add.constant(
-            unsafe { kSecAttrAccessible },
-            accessibility(item) as CFTypeRef,
-        );
         if item.presence {
+            // kSecAttrAccessible and kSecAttrAccessControl are mutually
+            // exclusive; the ACL supplies the protection class (I-6).
             let access = unsafe {
                 SecAccessControlCreateWithFlags(
                     ptr::null(),
@@ -257,6 +321,11 @@ impl KeychainBackend for SecurityKeychain {
                 return Err(HkError::new(Code::Io));
             }
             add.owned(unsafe { kSecAttrAccessControl }, access);
+        } else {
+            add.constant(
+                unsafe { kSecAttrAccessible },
+                accessibility(item) as CFTypeRef,
+            );
         }
         let add = add.finish()?;
         let status = unsafe { SecItemAdd(add.as_ptr(), ptr::null_mut()) };
@@ -305,7 +374,7 @@ impl KeychainBackend for SecurityKeychain {
         }
     }
 }
-/// Best-effort `mlock` of a secret buffer (design §4.2.5). Swap remains a
+/// Best-effort `mlock` of a secret buffer (§4.2.5). Swap remains a
 /// documented residual; a failure never becomes a functional error.
 pub fn mlock_buffer(bytes: &mut [u8]) {
     if bytes.is_empty() {
@@ -347,4 +416,35 @@ unsafe extern "C" {
     fn mlock(addr: *const c_void, len: usize) -> i32;
     fn setrlimit(resource: i32, limit: *const Rlimit) -> i32;
     fn ptrace(request: i32, pid: i32, address: *mut c_void, data: *mut c_void) -> i32;
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::{
+        ERR_AUTH_CANCELLED, ERR_INTERACTION_NOT_ALLOWED, ERR_ITEM_NOT_FOUND,
+        ERR_MISSING_ENTITLEMENT, ERR_USER_CANCELLED, status_error,
+    };
+    use crate::Code;
+
+    #[test]
+    fn security_status_maps_to_distinct_stable_codes() {
+        assert_eq!(status_error(ERR_ITEM_NOT_FOUND).code(), Code::Locked);
+        assert_eq!(
+            status_error(ERR_INTERACTION_NOT_ALLOWED).code(),
+            Code::InteractionNotAllowed
+        );
+        assert_eq!(
+            status_error(ERR_USER_CANCELLED).code(),
+            Code::InteractionNotAllowed
+        );
+        assert_eq!(
+            status_error(ERR_AUTH_CANCELLED).code(),
+            Code::InteractionNotAllowed
+        );
+        assert_eq!(
+            status_error(ERR_MISSING_ENTITLEMENT).code(),
+            Code::KeychainHardeningUnavailable
+        );
+        assert_eq!(status_error(-50).code(), Code::Io);
+    }
 }

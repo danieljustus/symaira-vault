@@ -13,22 +13,56 @@ use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
+
+use zeroize::Zeroizing;
 
 use crate::{
     error::{Code, HkError},
     gate_mac::HkGateMac,
     protocol::{HelperService, decode_request, encode_response},
-    session::SystemClock,
+    session::{SessionEndEvent, SystemClock},
 };
 
 #[cfg(target_os = "macos")]
 type ProductionBackend = crate::macos::SecurityKeychain;
 #[cfg(not(target_os = "macos"))]
-type ProductionBackend = crate::store::FakeKeychain;
+type ProductionBackend = UnavailableBackend;
+
+/// The helper is a macOS product. On other hosts the C ABI must fail closed
+/// instead of silently using a test double (M-4).
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+struct UnavailableBackend;
+
+#[cfg(not(target_os = "macos"))]
+impl crate::store::KeychainBackend for UnavailableBackend {
+    fn read(
+        &self,
+        _item: &crate::store::ItemRef,
+        _context: crate::store::KeychainContext,
+    ) -> crate::HkResult<zeroize::Zeroizing<Vec<u8>>> {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
+    }
+    fn write(&self, _item: &crate::store::ItemRef, _value: &[u8]) -> crate::HkResult<()> {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
+    }
+    fn delete(&self, _item: &crate::store::ItemRef) -> crate::HkResult<()> {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
+    }
+    fn exists(&self, _item: &crate::store::ItemRef) -> crate::HkResult<bool> {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
+    }
+    fn probe(&self) -> crate::HkResult<()> {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
+    }
+}
 
 type ProductionService = HelperService<ProductionBackend, HkGateMac<ProductionBackend>>;
+
+/// One request at a time in the helper, including during recovery (I-5).
+static REQUEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// ABI version; the helper refuses a mismatched staticlib.
 #[unsafe(no_mangle)]
@@ -40,16 +74,40 @@ pub extern "C" fn svk_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn svk_service_new(vault_root: *const c_char) -> *mut c_void {
     let _ = vault_root; // root is resolved per request; kept for the launchd seam
+    // §4.2.5: release builds harden the process. HK2b owns the matching CLI
+    // call at process entry; the helper's staticlib is built --release (M-1).
     #[cfg(target_os = "macos")]
-    crate::macos::harden_process();
+    if !cfg!(debug_assertions) {
+        crate::macos::harden_process();
+    }
+    #[cfg(target_os = "macos")]
+    let prompt: Arc<dyn crate::protocol::PresencePrompt> =
+        Arc::new(crate::macos::MacOsPresencePrompt);
+    #[cfg(not(target_os = "macos"))]
+    let prompt: Arc<dyn crate::protocol::PresencePrompt> = Arc::new(crate::protocol::NoPrompt);
     let service = ProductionService::new(
         ProductionBackend::default(),
         HkGateMac::new(ProductionBackend::default()),
-        Arc::new(crate::protocol::NoPrompt),
+        prompt,
         Arc::new(crate::rotation::AgeCrypto::shipping()),
         Arc::new(SystemClock),
     );
     Box::into_raw(Box::new(service)).cast::<c_void>()
+}
+
+/// OS lifecycle event from the XPC adapter (I-7). Codes: 1 sleep, 2 screen
+/// lock, 3 session resign, 4 helper restart, 5 rotation.
+#[unsafe(no_mangle)]
+pub extern "C" fn svk_session_event(code: u32) {
+    let event = match code {
+        1 => SessionEndEvent::Sleep,
+        2 => SessionEndEvent::ScreenLock,
+        3 => SessionEndEvent::SessionResign,
+        4 => SessionEndEvent::HelperRestart,
+        5 => SessionEndEvent::Rotation,
+        _ => return,
+    };
+    crate::session::SessionTable::end_all_tables(event);
 }
 
 /// Handles one protocol request. Returns 0 on success, non-zero on refusal;
@@ -66,17 +124,22 @@ pub extern "C" fn svk_service_handle(
     unsafe {
         *reply_json = std::ptr::null_mut();
     }
+    let _request_guard = REQUEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let service = unsafe { &*service.cast::<ProductionService>() };
         let text = unsafe { CStr::from_ptr(request_json) }
             .to_str()
             .map_err(|_| HkError::new(Code::UnknownOperation))?;
         let request = decode_request(text)?;
-        let response = service.dispatch(request);
-        encode_response(&response)
+        let mut reply = service.dispatch(request);
+        let json = encode_response(&reply)?;
+        reply.response.zeroize_secrets();
+        Ok::<_, HkError>(Zeroizing::new(json))
     }));
     match outcome {
-        Ok(Ok(json)) => match CString::new(json) {
+        Ok(Ok(json)) => match CString::new(json.as_str()) {
             Ok(value) => {
                 unsafe {
                     *reply_json = value.into_raw();

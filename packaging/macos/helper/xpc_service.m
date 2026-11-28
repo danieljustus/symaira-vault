@@ -33,6 +33,7 @@ extern void *svk_service_new(const char *vault_root);
 extern int svk_service_handle(void *service, const char *request_json, char **reply_json);
 extern void svk_service_free(void *service);
 extern void svk_free(char *value);
+extern void svk_session_event(uint32_t code);
 
 static void *g_service = NULL;
 
@@ -44,11 +45,40 @@ static void handle_peer_message(xpc_connection_t peer, xpc_object_t message) {
         /* Fail closed: never answer with a partial or guessed result. */
         reply = strdup("{\"version\":1,\"response\":{\"kind\":\"error\",\"code\":\"unknown_operation\",\"exit_code\":9}}");
     }
-    xpc_object_t answer = xpc_dictionary_create(NULL, NULL, 0);
+    /* A reply created from the request keeps the XPC reply bookkeeping intact;
+     * a bare send_message is not a reply to send_message_with_reply. */
+    xpc_object_t answer = xpc_dictionary_create_reply(message);
+    if (answer == NULL) {
+        svk_free(reply);
+        return;
+    }
     xpc_dictionary_set_string(answer, "reply", reply);
     xpc_dictionary_set_int64(answer, "rc", rc);
     xpc_connection_send_message(peer, answer);
+    xpc_release(answer);
     svk_free(reply);
+}
+
+/* Lifecycle observers zeroise helper sessions without writing state.
+ * Screen-lock events use the distributed notification name; the workspace
+ * notifications cover sleep and logout/session resign (§4.2.2). */
+static void install_lifecycle_observers(void) {
+    NSNotificationCenter *workspace =
+        [[NSWorkspace sharedWorkspace] notificationCenter];
+    NSNotificationCenter *distributed =
+        [NSDistributedNotificationCenter defaultCenter];
+    NSOperationQueue *main_queue = [NSOperationQueue mainQueue];
+    [workspace addObserverForName:NSWorkspaceWillSleepNotification
+                           object:nil queue:main_queue
+                       usingBlock:^(NSNotification *note) { (void)note; svk_session_event(1); }];
+    [workspace addObserverForName:NSWorkspaceSessionDidResignActiveNotification
+                           object:nil queue:main_queue
+                       usingBlock:^(NSNotification *note) { (void)note; svk_session_event(3); }];
+    [distributed addObserverForName:@"com.apple.screenIsLocked"
+                             object:nil queue:main_queue
+                         usingBlock:^(NSNotification *note) { (void)note; svk_session_event(2); }];
+    /* Helper exit/restart needs no callback: sessions exist only in memory and
+     * a relaunched helper starts with an empty table. */
 }
 
 static void handle_peer_event(xpc_connection_t peer, xpc_object_t event) {
@@ -68,6 +98,10 @@ void svk_helper_main(void) {
     @autoreleasepool {
         const char *root = getenv("SYMVAULT_VAULT");
         g_service = svk_service_new(root == NULL ? "" : root);
+        /* One request at a time: recovery and session state are shared (I-5). */
+        dispatch_queue_t requests = dispatch_queue_create(
+            "com.symaira.vault.helper.requests", DISPATCH_QUEUE_SERIAL);
+        install_lifecycle_observers();
         xpc_connection_t listener = xpc_connection_create_mach_service(
             kSymvaultMachService, NULL, XPC_CONNECTION_MACH_SERVICE_LISTENER);
         if (listener == NULL) {
@@ -82,14 +116,14 @@ void svk_helper_main(void) {
             if (xpc_connection_set_peer_code_signing_requirement(
                     peer, kSymvaultPeerRequirement) != 0) {
                 /* Invalid requirement is a programming error: refuse the peer. */
+                fprintf(stderr, "helper.peer_rejected\n"); /* no vault or request data */
                 xpc_connection_cancel(peer);
                 return;
             }
             xpc_connection_set_event_handler(peer, ^(xpc_object_t peer_event) {
                 handle_peer_event(peer, peer_event);
             });
-            xpc_connection_set_target_queue(peer,
-                dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+            xpc_connection_set_target_queue(peer, requests);
             xpc_connection_resume(peer);
         });
         xpc_connection_resume(listener);

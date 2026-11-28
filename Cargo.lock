@@ -4129,6 +4129,7 @@ dependencies = [
  "aes-gcm 0.11.1",
  "core-foundation-sys",
  "getrandom 0.4.3",
+ "objc2",
  "rustix",
  "serde",
  "serde_json",

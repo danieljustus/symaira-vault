@@ -455,20 +455,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year + i64::from(month <= 2), month, day)
 }
 
-#[cfg(test)]
-mod timestamp_tests {
-    use super::format_unix_ms;
-
-    #[test]
-    fn unix_zero_and_a_known_instant_are_real_timestamps() {
-        assert_eq!(format_unix_ms(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(
-            format_unix_ms(1_700_006_400_000),
-            "2023-11-15T00:00:00.000Z"
-        );
-    }
-}
-
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -714,6 +700,8 @@ pub fn recover<B: KeychainBackend>(vault: &Path, backend: &B) -> HkResult<Recove
             state.clear_marker();
             write_state(vault, &state)?;
         }
+        lock.retire(&lock_path);
+        sync_directory(vault);
         return Ok(RecoveryOutcome::None);
     };
     let state = read_state(vault)?.unwrap_or_default();
@@ -1018,5 +1006,19 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
             generation: flipped.generation,
             postcheck_required: input.slot_mode == SlotMode::Migrated,
         })
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::format_unix_ms;
+
+    #[test]
+    fn unix_zero_and_a_known_instant_are_real_timestamps() {
+        assert_eq!(format_unix_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            format_unix_ms(1_700_006_400_000),
+            "2023-11-15T00:00:00.000Z"
+        );
     }
 }

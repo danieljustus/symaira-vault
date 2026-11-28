@@ -3,14 +3,17 @@
 //! Fault injection covers every journal phase in all three slot modes with a
 //! fake Keychain and a temp vault; no real keychain, prompt or identity file
 //! from Daniel's vault is touched.
-use std::{fs, sync::Arc};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+};
 
 use zeroize::Zeroizing;
 
 use symvault_hk::{
-    FakeClock, FakeKeychain, Fault, IdentityCrypto, Journal, KeychainBackend, Phase,
-    RecoveryOutcome, RotationEngine, RotationInput, RotationReport, RotationState, SlotMode,
-    StateRecord, TestCrypto, write_journal, write_state,
+    Code, FakeClock, FakeKeychain, Fault, FaultHook, HkError, HkResult, IdentityCrypto, Journal,
+    KeychainBackend, Phase, RecoveryOutcome, RotationEngine, RotationInput, RotationReport,
+    RotationState, SlotMode, StateRecord, TestCrypto, write_journal, write_state,
 };
 
 fn digest(bytes: &[u8]) -> String {
@@ -469,4 +472,292 @@ fn crash_between_r6_state_write_and_journal_bumps_generation_once() {
             "{mode:?}"
         );
     }
+}
+
+// I-10: kill the real engine at every R1–R7 boundary (and every cleanup
+// boundary) instead of hand-building crash fixtures. The hook fails one
+// checkpoint, then startup recovery decides from the journal and digests.
+#[test]
+fn engine_fault_at_every_phase_recovers_to_one_decided_outcome() {
+    const CHECKPOINTS: &[&str] = &[
+        "begun",
+        "staged",
+        "staged-canary",
+        "slot",
+        "prev",
+        "published",
+        "flipped-state",
+        "flipped",
+        "verified",
+        "cleanup-old-slot",
+        "cleanup-prev",
+        "cleanup-marker",
+        "cleanup-journal",
+    ];
+    const NEW_IDENTITY: &[u8] = b"NEW-IDENTITY";
+    const NEW_PASSPHRASE: &[u8] = b"a-brand-new-passphrase";
+
+    for mode in all_modes() {
+        for checkpoint in CHECKPOINTS {
+            // The old-slot deletion only exists in migrated mode; the hook
+            // never fires there, so the engine finishes normally.
+            let fires = !(*checkpoint == "cleanup-old-slot" && mode != SlotMode::Migrated);
+            let dir = tempfile::tempdir().unwrap();
+            let backend = FakeKeychain::new();
+            let old =
+                symvault_hk::ItemRef::new(dir.path(), symvault_hk::ItemClass::PassphraseSlot(1));
+            if mode == SlotMode::Migrated {
+                backend.seed(&old, b"OLD-PASSPHRASE");
+            }
+            fs::write(dir.path().join("identity.age"), b"OLD-IDENTITY").unwrap();
+            let state = StateRecord {
+                active_slot: (mode == SlotMode::Migrated).then_some(1),
+                presence_slots: u8::from(mode == SlotMode::Migrated),
+                passphrase_presence: match mode {
+                    SlotMode::Migrated => symvault_hk::PassphrasePresence::Migrated,
+                    SlotMode::Absent => symvault_hk::PassphrasePresence::Absent,
+                    SlotMode::Declined => symvault_hk::PassphrasePresence::Declined,
+                },
+                ..StateRecord::default()
+            };
+            write_state(dir.path(), &state).unwrap();
+            let fired = Arc::new(Mutex::new(false));
+            let hook: Arc<FaultHook> = {
+                let fired = Arc::clone(&fired);
+                Arc::new(move |label: &str| {
+                    if label == *checkpoint {
+                        *fired.lock().unwrap() = true;
+                        Err(HkError::new(Code::FaultInjected))
+                    } else {
+                        Ok(())
+                    }
+                })
+            };
+            let engine =
+                RotationEngine::new(backend.clone(), TestCrypto, Arc::new(FakeClock::new(7)))
+                    .with_fault_hook(hook);
+            let result = engine.rotate(RotationInput {
+                vault: dir.path().to_owned(),
+                identity: Zeroizing::new(NEW_IDENTITY.to_vec()),
+                new_passphrase: Zeroizing::new(NEW_PASSPHRASE.to_vec()),
+                slot_mode: mode,
+                old_slot: (mode == SlotMode::Migrated).then_some(1),
+                spare_slot: (mode == SlotMode::Migrated).then_some(2),
+            });
+            let label = format!("{mode:?} {checkpoint}");
+            assert_eq!(*fired.lock().unwrap(), fires, "{label}: hook fired");
+            if fires {
+                assert!(
+                    matches!(result, Err(ref error) if error.code() == Code::FaultInjected),
+                    "{label}: {result:?}"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    RotationReport::Complete {
+                        generation: 1,
+                        postcheck_required: mode == SlotMode::Migrated,
+                    },
+                    "{label}"
+                );
+            }
+            // `rotate` already recovered on failure; a second startup recovery
+            // must be a no-op, proving the decision is idempotent.
+            assert_eq!(
+                symvault_hk::recover(dir.path(), &backend).unwrap(),
+                RecoveryOutcome::None,
+                "{label}: recovery settled"
+            );
+            let residue = [
+                ".rotation.json",
+                ".rotation.lock",
+                "identity.age.new",
+                "identity.age.prev",
+            ]
+            .iter()
+            .filter(|name| dir.path().join(name).exists())
+            .copied()
+            .collect::<Vec<_>>();
+            assert!(residue.is_empty(), "{label}: residue {residue:?}");
+            let final_state = symvault_hk::read_state(dir.path()).unwrap().unwrap();
+            assert_eq!(final_state.rotation.state, RotationState::None, "{label}");
+            let rolled_back = matches!(
+                checkpoint,
+                &"begun" | &"staged" | &"staged-canary" | &"slot" | &"prev"
+            );
+            let spare =
+                symvault_hk::ItemRef::new(dir.path(), symvault_hk::ItemClass::PassphraseSlot(2));
+            if rolled_back {
+                assert_eq!(
+                    fs::read(dir.path().join("identity.age")).unwrap(),
+                    b"OLD-IDENTITY",
+                    "{label}"
+                );
+                assert_eq!(final_state.generation, 0, "{label}");
+                assert_eq!(
+                    final_state.active_slot,
+                    (mode == SlotMode::Migrated).then_some(1),
+                    "{label}"
+                );
+                assert!(!backend.exists(&spare).unwrap(), "{label}: spare deleted");
+                if mode == SlotMode::Migrated {
+                    assert!(backend.exists(&old).unwrap(), "{label}: old slot kept");
+                }
+            } else {
+                let published = fs::read(dir.path().join("identity.age")).unwrap();
+                assert_eq!(
+                    TestCrypto.decrypt(&published, NEW_PASSPHRASE).unwrap(),
+                    NEW_IDENTITY,
+                    "{label}: live identity decrypts with the new passphrase"
+                );
+                assert_eq!(final_state.generation, 1, "{label}: one bump");
+                assert_eq!(
+                    final_state.active_slot,
+                    (mode == SlotMode::Migrated).then_some(2),
+                    "{label}"
+                );
+                assert_eq!(
+                    final_state.presence_slots,
+                    u8::from(mode == SlotMode::Migrated),
+                    "{label}"
+                );
+                if mode == SlotMode::Migrated {
+                    assert!(backend.exists(&spare).unwrap(), "{label}: spare promoted");
+                    assert!(!backend.exists(&old).unwrap(), "{label}: old slot retired");
+                }
+            }
+        }
+    }
+}
+
+// I-10: engine-level failures that never reach the journal flip, plus the
+// C8/C9/C10/C11 rows that hand-built fixtures previously skipped.
+#[test]
+fn engine_failures_leave_the_old_identity_and_no_journal() {
+    struct BadCrypto;
+    impl IdentityCrypto for BadCrypto {
+        fn recipient(&self, identity: &[u8]) -> HkResult<String> {
+            Ok(String::from_utf8(identity.to_vec()).unwrap())
+        }
+        fn encrypt(&self, identity: &[u8], passphrase: &[u8]) -> HkResult<Vec<u8>> {
+            TestCrypto.encrypt(identity, passphrase)
+        }
+        fn decrypt(&self, _envelope: &[u8], _passphrase: &[u8]) -> HkResult<Vec<u8>> {
+            Ok(b"DIFFERENT-IDENTITY".to_vec())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    fs::write(dir.path().join("identity.age"), b"OLD-IDENTITY").unwrap();
+    write_state(dir.path(), &StateRecord::default()).unwrap();
+    let engine = RotationEngine::new(backend.clone(), BadCrypto, Arc::new(FakeClock::new(7)));
+    let result = engine.rotate(RotationInput {
+        vault: dir.path().to_owned(),
+        identity: Zeroizing::new(b"NEW-IDENTITY".to_vec()),
+        new_passphrase: Zeroizing::new(b"a-brand-new-passphrase".to_vec()),
+        slot_mode: SlotMode::Absent,
+        old_slot: None,
+        spare_slot: None,
+    });
+    assert!(
+        matches!(result, Err(ref error) if error.code() == Code::RotationFailed),
+        "canary mismatch: {result:?}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("identity.age")).unwrap(),
+        b"OLD-IDENTITY"
+    );
+    assert!(!dir.path().join(".rotation.json").exists());
+    assert!(!dir.path().join("identity.age.new").exists());
+}
+
+#[test]
+fn recovery_subsets_c8_c9_c10_c11_and_concurrent_recovery() {
+    for mode in all_modes() {
+        // C8: `.prev` was already removed while the live file stayed NEW.
+        let (dir, backend) = scenario(mode, Phase::Published);
+        fs::remove_file(dir.path().join("identity.age.prev")).unwrap();
+        assert_eq!(
+            symvault_hk::recover(dir.path(), &backend).unwrap(),
+            RecoveryOutcome::Complete {
+                postcheck_required: mode == SlotMode::Migrated
+            },
+            "{mode:?} C8"
+        );
+
+        // C9: marker cleared but journal still present.
+        let (dir, backend) = scenario(mode, Phase::Verified);
+        let mut state = symvault_hk::read_state(dir.path()).unwrap().unwrap();
+        state.clear_marker();
+        write_state(dir.path(), &state).unwrap();
+        assert_eq!(
+            symvault_hk::recover(dir.path(), &backend).unwrap(),
+            RecoveryOutcome::Complete {
+                postcheck_required: mode == SlotMode::Migrated
+            },
+            "{mode:?} C9"
+        );
+
+        // C10 in another phase, and neither digest matching: incomplete,
+        // journal kept for a human, no deletion of the live file.
+        let (dir, backend) = scenario(mode, Phase::Published);
+        let mut journal = symvault_hk::read_journal(dir.path()).unwrap().unwrap();
+        journal.new_digest = Some(digest(b"NEVER-PUBLISHED"));
+        write_journal(dir.path(), &journal).unwrap();
+        let outcome = symvault_hk::recover(dir.path(), &backend).unwrap();
+        assert!(
+            matches!(outcome, RecoveryOutcome::Incomplete { .. }),
+            "{mode:?} C10"
+        );
+        assert_eq!(fs::read(dir.path().join("identity.age")).unwrap(), b"NEW");
+        assert!(dir.path().join(".rotation.json").exists(), "{mode:?} C10");
+
+        // Concurrent recovery: both processes take the same lock and only one
+        // performs the transition; neither leaves residue or double-bumps.
+        let (dir, backend) = scenario(mode, Phase::Verified);
+        let outcomes = std::thread::scope(|scope| {
+            let first = scope.spawn(|| symvault_hk::recover(dir.path(), &backend));
+            let second = scope.spawn(|| symvault_hk::recover(dir.path(), &backend));
+            [
+                first.join().unwrap().unwrap(),
+                second.join().unwrap().unwrap(),
+            ]
+        });
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|o| matches!(o, RecoveryOutcome::Complete { .. }))
+                .count(),
+            1,
+            "{mode:?}: exactly one recovery did the work"
+        );
+        assert!(outcomes.iter().all(|o| matches!(
+            o,
+            RecoveryOutcome::Complete { .. } | RecoveryOutcome::None | RecoveryOutcome::InProgress
+        )));
+        assert_eq!(
+            symvault_hk::read_state(dir.path())
+                .unwrap()
+                .unwrap()
+                .generation,
+            6,
+            "{mode:?}: single generation bump"
+        );
+        assert!(!dir.path().join("identity.age.prev").exists(), "{mode:?}");
+    }
+
+    // C11: unreadable (truncated) journal must not delete anything.
+    let (dir, backend) = scenario(SlotMode::Migrated, Phase::Published);
+    fs::write(dir.path().join(".rotation.json"), b"{").unwrap();
+    let result = symvault_hk::recover(dir.path(), &backend);
+    assert!(
+        matches!(
+            result,
+            Err(ref error) if error.code() == Code::RotationIncomplete
+        ) || matches!(result, Ok(RecoveryOutcome::Incomplete { .. })),
+        "C11 must fail closed: {result:?}"
+    );
+    assert_eq!(fs::read(dir.path().join("identity.age")).unwrap(), b"NEW");
+    let spare = symvault_hk::ItemRef::new(dir.path(), symvault_hk::ItemClass::PassphraseSlot(2));
+    assert!(backend.exists(&spare).unwrap(), "C11 deletes nothing");
 }

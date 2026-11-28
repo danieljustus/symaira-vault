@@ -2,9 +2,9 @@
 use std::{fs, sync::Arc, time::Duration};
 
 use symvault_hk::{
-    ACCESS_GROUP, Code, FakeClock, FakeKeychain, Fault, ItemClass, ItemRef, KeychainContext,
-    PassphrasePresence, PresenceStore, RotationState, SERVICE, SessionEndEvent, SessionTable,
-    StateRecord, vault_id, write_state,
+    ACCESS_GROUP, Accessibility, Code, FakeClock, FakeKeychain, Fault, ItemClass, ItemRef,
+    KeychainContext, PassphrasePresence, PresenceStore, RotationState, SERVICE, SessionEndEvent,
+    SessionTable, StateRecord, vault_id, write_state,
 };
 
 #[test]
@@ -12,29 +12,72 @@ fn dp_items_have_the_contract_account_and_acl() {
     let dir = tempfile::tempdir().unwrap();
     let id = vault_id(dir.path());
     assert_eq!(id.len(), 16);
+    // On macOS TMPDIR commonly resolves through /var -> /private/var. The
+    // production `vault_id` canonicalises, so the oracle must do the same.
+    let canonical = fs::canonicalize(dir.path()).unwrap();
     assert_eq!(
         id,
-        symvault_core::gate::sha256_hex(dir.path().to_string_lossy().as_bytes())[..16]
+        symvault_core::gate::sha256_hex(canonical.to_string_lossy().as_bytes())[..16]
     );
     assert_eq!(ACCESS_GROUP, "M4744F3TAA.com.symaira.symvault");
     assert_eq!(SERVICE, "com.symaira.symvault");
-    for (class, account, presence) in [
-        (ItemClass::WrapKey, "wrap-key", true),
-        (ItemClass::IdentityCache, "identity-cache", false),
-        (ItemClass::PassphraseSlot(1), "passphrase-presence.1", true),
-        (ItemClass::PassphraseSlot(2), "passphrase-presence.2", true),
-        (ItemClass::GateKey, "gate-key", false),
-        (ItemClass::GateCounter, "gate-counter", false),
-        (ItemClass::AgentSession, "agent-session", false),
+    for (class, account, presence, accessibility) in [
+        (
+            ItemClass::WrapKey,
+            "wrap-key",
+            true,
+            Accessibility::WhenPasscodeSetThisDeviceOnly,
+        ),
+        (
+            ItemClass::IdentityCache,
+            "identity-cache",
+            false,
+            Accessibility::WhenPasscodeSetThisDeviceOnly,
+        ),
+        (
+            ItemClass::PassphraseSlot(1),
+            "passphrase-presence.1",
+            true,
+            Accessibility::WhenPasscodeSetThisDeviceOnly,
+        ),
+        (
+            ItemClass::PassphraseSlot(2),
+            "passphrase-presence.2",
+            true,
+            Accessibility::WhenPasscodeSetThisDeviceOnly,
+        ),
+        (
+            ItemClass::GateKey,
+            "gate-key",
+            false,
+            Accessibility::AfterFirstUnlockThisDeviceOnly,
+        ),
+        (
+            ItemClass::GateCounter,
+            "gate-counter",
+            false,
+            Accessibility::AfterFirstUnlockThisDeviceOnly,
+        ),
+        (
+            ItemClass::AgentSession,
+            "agent-session",
+            false,
+            Accessibility::AfterFirstUnlockThisDeviceOnly,
+        ),
     ] {
         let item = ItemRef::new(dir.path(), class);
         assert_eq!(item.account, format!("{id}|{account}"));
         assert_eq!(item.service, SERVICE);
         assert_eq!(item.presence, presence);
+        assert_eq!(item.accessibility, accessibility, "{account}");
     }
     let probe = ItemRef::probe();
     assert_eq!(probe.service, "com.symaira.symvault.probe");
     assert!(!probe.presence);
+    assert_eq!(
+        probe.accessibility,
+        Accessibility::WhenPasscodeSetThisDeviceOnly
+    );
 }
 
 #[test]

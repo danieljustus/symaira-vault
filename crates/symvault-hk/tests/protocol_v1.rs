@@ -43,20 +43,22 @@ fn call<G: GateMacVerifier>(
 
 #[test]
 fn protocol_v1_offers_exactly_seven_operations_and_rejects_unknown_ops() {
+    let samples = Request::all();
+    assert_eq!(
+        samples.len(),
+        7,
+        "protocol v1 offers exactly seven operations"
+    );
     assert_eq!(
         offered_operations(),
-        [
-            "begin_unlock",
-            "gate_check",
-            "gate_seal",
-            "identity",
-            "lock",
-            "status",
-            "store_identity"
-        ]
-        .into_iter()
-        .collect()
+        samples.iter().map(Request::op).collect()
     );
+    for request in samples {
+        let json = serde_json::to_string(&envelope(request.clone())).unwrap();
+        let decoded = decode_request(&json).unwrap();
+        assert_eq!(decoded.request, request, "roundtrip {json}");
+        assert!(offered_operations().contains(&decoded.request.op()));
+    }
     let backend = FakeKeychain::new();
     let _service = symvault_hk::protocol::HelperService::new(
         backend.clone(),
@@ -71,6 +73,14 @@ fn protocol_v1_offers_exactly_seven_operations_and_rejects_unknown_ops() {
     assert_eq!(backend.reads().len(), before, "unknown op changes no state");
     let wrong_version = decode_request(r#"{"version":2,"op":"status","vault":"/v"}"#).unwrap_err();
     assert_eq!(wrong_version.code(), Code::UnknownOperation);
+    let extra_field =
+        decode_request(r#"{"version":1,"op":"status","vault":"/v","unexpected":"value"}"#)
+            .unwrap_err();
+    assert_eq!(
+        extra_field.code(),
+        Code::UnknownOperation,
+        "deny_unknown_fields"
+    );
     let malformed = decode_request("not json").unwrap_err();
     assert_eq!(malformed.code(), Code::UnknownOperation);
     for forbidden in symvault_hk::NOT_OFFERED {
@@ -365,6 +375,17 @@ fn the_helper_peer_requirement_uses_the_hk1_identifier_constant() {
     assert!(source.contains("com.symaira.symvault.helper.xpc"));
     assert!(source.contains("xpc_connection_set_peer_code_signing_requirement"));
     assert!(!source.contains("identifier \"symvault\""));
+    // The full HK1 requirement, not just the identifier (I-10).
+    assert!(source.contains("anchor apple generic"));
+    assert!(source.contains("field.1.2.840.113635.100.6.2.6"));
+    assert!(source.contains("field.1.2.840.113635.100.6.1.13"));
+    assert!(source.contains("subject.OU] = \\\"M4744F3TAA\\\""));
+    // XPC reply/lifecycle hygiene from I-7 is structural here.
+    assert!(source.contains("xpc_dictionary_create_reply"));
+    assert!(source.contains("NSWorkspaceWillSleepNotification"));
+    assert!(source.contains("@\"com.apple.screenIsLocked\""));
+    assert!(source.contains("svk_session_event("));
+    assert!(source.contains("helper.peer_rejected"));
 }
 
 /// Holds the rotation lock exactly as a live rotator does.
@@ -377,6 +398,7 @@ impl HeldRotationLock {
         let file = fs::OpenOptions::new()
             .write(true)
             .create(true)
+            .truncate(false)
             .open(vault.join(".rotation.lock"))
             .unwrap();
         flock(file.as_fd(), FlockOperation::LockExclusive).unwrap();

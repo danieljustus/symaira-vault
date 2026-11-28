@@ -91,7 +91,7 @@ fn validate_vault_path(text: &str) -> HkResult<PathBuf> {
 
 /// Exactly the seven operations offered by protocol v1 (§4.2.3).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     /// Session and rotation status. Never prompts.
     Status { vault: String },
@@ -140,6 +140,39 @@ impl Request {
             Self::GateSeal { .. } => "gate_seal",
             Self::Lock { .. } => "lock",
         }
+    }
+
+    /// One canonical sample per variant. `offered_operations()` is derived
+    /// from this list, so adding a protocol variant cannot silently leave the
+    /// advertised set (or its test) behind (I-10).
+    #[must_use]
+    pub fn all() -> [Self; 7] {
+        let vault = "/vault".to_owned();
+        [
+            Self::Status {
+                vault: vault.clone(),
+            },
+            Self::BeginUnlock {
+                vault: vault.clone(),
+            },
+            Self::StoreIdentity {
+                vault: vault.clone(),
+                identity: "AGE-SECRET".to_owned(),
+            },
+            Self::Identity {
+                vault: vault.clone(),
+            },
+            Self::GateCheck {
+                vault: vault.clone(),
+                state: "{}".to_owned(),
+                mac: "00".to_owned(),
+            },
+            Self::GateSeal {
+                vault: vault.clone(),
+                state: "{}".to_owned(),
+            },
+            Self::Lock { vault },
+        ]
     }
 }
 
@@ -645,13 +678,5 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
 /// The exact operation vocabulary, for a contract test.
 #[must_use]
 pub fn offered_operations() -> BTreeSet<&'static str> {
-    BTreeSet::from([
-        "status",
-        "begin_unlock",
-        "store_identity",
-        "identity",
-        "gate_check",
-        "gate_seal",
-        "lock",
-    ])
+    Request::all().iter().map(Request::op).collect()
 }

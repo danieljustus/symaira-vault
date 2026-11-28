@@ -49,6 +49,18 @@ pub use state::{
     write_state,
 };
 pub use store::{
-    ACCESS_GROUP, FakeKeychain, Fault, ItemClass, ItemRef, KeychainBackend, KeychainContext,
-    PresenceStore, SERVICE, WRAP_KEY_LEN, vault_id,
+    ACCESS_GROUP,
+    // Appended for the I-10 accessibility-class contract test; keep at the end
+    // so sibling slices can merge without conflicts.
+    Accessibility,
+    FakeKeychain,
+    Fault,
+    ItemClass,
+    ItemRef,
+    KeychainBackend,
+    KeychainContext,
+    PresenceStore,
+    SERVICE,
+    WRAP_KEY_LEN,
+    vault_id,
 };

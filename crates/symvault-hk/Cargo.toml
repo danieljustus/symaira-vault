@@ -25,6 +25,8 @@ zeroize = { version = "=1.9.1", features = ["alloc", "derive"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation-sys = "=0.8.7"
+# LAContext for the reason text on presence reads (design §4.2.8).
+objc2 = "=0.6.5"
 
 [dev-dependencies]
 tempfile = "=3.27.0"
