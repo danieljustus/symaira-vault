@@ -7,8 +7,8 @@
 //! fail-closed until HK4 joins the branch.
 
 use std::{
-    any::Any,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
     fs::{self, File},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -19,17 +19,16 @@ use std::{
 #[cfg(unix)]
 use std::os::fd::AsFd;
 
-use aes_gcm::{
-    Aes256Gcm, KeyInit, Nonce,
-    aead::{Aead, Payload},
-};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use symvault_core::config::{ApprovalFallback, Config, GateConfig, SecurityConfig, ValueApproval};
+
 use crate::{
     error::{Code, HkError, HkResult},
-    protocol::{GateMacVerifier, PresencePrompt},
+    protocol::PresencePrompt,
     rotation::{AgeCrypto, IdentityCrypto},
     state::{
         MigrationState, PassphrasePresence, RotationState, StateRecord, VaultKind, read_state,
@@ -183,29 +182,196 @@ impl LegacyInventory for DefaultInventory {
     }
 }
 
-/// Reads one legacy item and counts one foreign-ACL dialog per such read
-/// (HK0 Befund 12). A read is never retried inside one migration run.
-pub trait LegacyReader: Send + Sync {
-    fn read(&self, item: &LegacyItem) -> HkResult<Zeroizing<Vec<u8>>>;
-    /// Number of OS sheets requested for foreign-ACL items in this run.
-    fn prompts(&self) -> usize;
+/// Metadata-only enumeration (§4.4.1 P0) and the three value-bearing legacy
+/// operations, on a backend separate from the DP keychain. The login-keychain
+/// adapter enumerates Security attributes by service prefix (never `-d`/`-w`);
+/// the fake backend answers from its own, distinct item store.
+pub trait LegacyKeychain: Send + Sync {
+    /// Present L1–L6 items, including `symvault:/tmp/…` prefixes and every
+    /// `openpass-biometric:*` address. Metadata only.
+    fn enumerate(&self, vault: &Path) -> HkResult<Vec<LegacyItem>>;
+    /// Reads one item; `None` means a refused sheet or a read failure, which
+    /// must skip the source instead of aborting the run (Befund 12).
+    fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>>;
+    /// Deletes one named item; `false` means it is still present.
+    fn delete(&self, item: &LegacyItem) -> bool;
 }
 
-struct BackendLegacyReader<'a, B: KeychainBackend> {
-    backend: &'a B,
-    prompts: AtomicUsize,
+/// Production default until HK5 installs the login-keychain adapter. Failing
+/// enumeration closed keeps a real legacy vault from looking "fresh".
+pub struct UnavailableLegacyKeychain;
+
+impl LegacyKeychain for UnavailableLegacyKeychain {
+    fn enumerate(&self, _: &Path) -> HkResult<Vec<LegacyItem>> {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
+    }
+    fn read(&self, _: &LegacyItem) -> Option<Zeroizing<Vec<u8>>> {
+        None
+    }
+    fn delete(&self, _: &LegacyItem) -> bool {
+        false
+    }
 }
 
-impl<B: KeychainBackend> LegacyReader for BackendLegacyReader<'_, B> {
-    fn read(&self, item: &LegacyItem) -> HkResult<Zeroizing<Vec<u8>>> {
-        if matches!(item.id, LegacyId::L4 | LegacyId::L5) {
-            self.prompts.fetch_add(1, Ordering::Relaxed);
+/// A distinct in-memory legacy store for tests. It deliberately shares no
+/// item table with the DP backend, so a domain confusion is observable.
+pub struct FakeLegacyKeychain {
+    store: LegacyStore,
+    reads: AtomicUsize,
+    deletes: AtomicUsize,
+}
+
+impl Default for FakeLegacyKeychain {
+    fn default() -> Self {
+        Self {
+            store: LegacyStore::Owned(std::sync::Mutex::new(BTreeMap::new())),
+            reads: AtomicUsize::new(0),
+            deletes: AtomicUsize::new(0),
         }
-        self.backend.read(&item.item_ref(), KeychainContext::none())
+    }
+}
+
+enum LegacyStore {
+    Owned(std::sync::Mutex<BTreeMap<(String, String), Vec<u8>>>),
+    Mirrored(FakeKeychain),
+}
+
+impl FakeLegacyKeychain {
+    /// Creates an empty legacy store distinct from any DP backend.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
+    /// Test-only adapter over a fake DP store already seeded with legacy
+    /// items. Production always uses the separate login-keychain adapter.
+    #[must_use]
+    pub fn mirroring(backend: FakeKeychain) -> Self {
+        Self {
+            store: LegacyStore::Mirrored(backend),
+            reads: AtomicUsize::new(0),
+            deletes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Installs one legacy item without counting a prompt (owned store only).
+    pub fn seed(&self, item: &LegacyItem, value: &[u8]) {
+        if let LegacyStore::Owned(items) = &self.store {
+            items
+                .lock()
+                .expect("legacy mutex")
+                .insert((item.service.clone(), item.account.clone()), value.to_vec());
+        }
+    }
+
+    /// Number of value reads (each one foreign-ACL sheet).
+    #[must_use]
+    pub fn read_count(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// Number of delete attempts (each one foreign-ACL sheet on macOS).
+    #[must_use]
+    pub fn delete_count(&self) -> usize {
+        self.deletes.load(Ordering::Relaxed)
+    }
+}
+
+impl LegacyKeychain for FakeLegacyKeychain {
+    fn enumerate(&self, vault: &Path) -> HkResult<Vec<LegacyItem>> {
+        let candidates = DefaultInventory.candidates(vault);
+        match &self.store {
+            LegacyStore::Owned(items) => {
+                let items = items.lock().expect("legacy mutex");
+                Ok(candidates
+                    .into_iter()
+                    .filter(|item| {
+                        items.contains_key(&(item.service.clone(), item.account.clone()))
+                    })
+                    .collect())
+            }
+            LegacyStore::Mirrored(backend) => Ok(candidates
+                .into_iter()
+                .filter(|item| backend.exists(&item.item_ref()).unwrap_or(false))
+                .collect()),
+        }
+    }
+    fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        match &self.store {
+            LegacyStore::Owned(items) => items
+                .lock()
+                .expect("legacy mutex")
+                .get(&(item.service.clone(), item.account.clone()))
+                .map(|value| Zeroizing::new(value.clone())),
+            LegacyStore::Mirrored(backend) => {
+                backend.read(&item.item_ref(), KeychainContext::none()).ok()
+            }
+        }
+    }
+    fn delete(&self, item: &LegacyItem) -> bool {
+        self.deletes.fetch_add(1, Ordering::Relaxed);
+        match &self.store {
+            LegacyStore::Owned(items) => items
+                .lock()
+                .expect("legacy mutex")
+                .remove(&(item.service.clone(), item.account.clone()))
+                .is_some(),
+            LegacyStore::Mirrored(backend) => backend.delete(&item.item_ref()).is_ok(),
+        }
+    }
+}
+
+/// Reads each legacy item at most once per run, including refusals, and
+/// counts every foreign-ACL sheet (read *or* delete) for HK0 Befund 12.
+pub trait LegacyReader: Send + Sync {
+    fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>>;
+    fn delete(&self, item: &LegacyItem) -> bool;
+    fn prompts(&self) -> usize;
+    fn reads(&self) -> usize;
+}
+
+struct MemoReader<'a> {
+    keychain: &'a dyn LegacyKeychain,
+    cache: std::sync::RwLock<BTreeMap<String, Option<Zeroizing<Vec<u8>>>>>,
+    prompts: AtomicUsize,
+    reads: AtomicUsize,
+}
+
+impl<'a> MemoReader<'a> {
+    fn new(keychain: &'a dyn LegacyKeychain) -> Self {
+        Self {
+            keychain,
+            cache: std::sync::RwLock::new(BTreeMap::new()),
+            prompts: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl LegacyReader for MemoReader<'_> {
+    fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>> {
+        if let Some(cached) = self.cache.read().expect("memo lock").get(&item.name()) {
+            return cached.clone();
+        }
+        self.prompts.fetch_add(1, Ordering::Relaxed);
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let value = self.keychain.read(item);
+        self.cache
+            .write()
+            .expect("memo lock")
+            .insert(item.name(), value.clone());
+        value
+    }
+    fn delete(&self, item: &LegacyItem) -> bool {
+        self.prompts.fetch_add(1, Ordering::Relaxed);
+        self.keychain.delete(item)
+    }
     fn prompts(&self) -> usize {
         self.prompts.load(Ordering::Relaxed)
+    }
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
     }
 }
 
@@ -251,31 +417,8 @@ impl PassphraseSource for Zeroizing<Vec<u8>> {
     }
 }
 
-/// The narrow HK4 cutover seam. HK3 must seal the gate state at P6/B6 but
-/// must not invent MAC internals: the shipped implementation fails closed.
-/// The coordinator joins HK4 by building [`Hk2GateSeal`] over its verifier.
-pub trait GateCutoverSeal: Send + Sync {
-    /// Returns the sealed state's MAC; HK4 owns its persistence in config.
-    fn seal_cutover(
-        &self,
-        vault: &Path,
-        kind: VaultKind,
-        value_approval: &str,
-        counter: u64,
-    ) -> HkResult<String>;
-}
-
-/// Fail-closed production default until HK4 is integrated.
-pub struct UnavailableGateSeal;
-
-impl GateCutoverSeal for UnavailableGateSeal {
-    fn seal_cutover(&self, _: &Path, _: VaultKind, _: &str, _: u64) -> HkResult<String> {
-        Err(HkError::new(Code::GateSeamUnavailable))
-    }
-}
-
-/// Canonical gate state used by the HK4 adapter. The prefix keeps it distinct
-/// from the canonical config state of §4.3.
+/// Legacy test-only wire string from HK3's original seam. It is **not** a
+/// gate-state MAC input; P6/B6 uses the canonical §4.3 state instead.
 #[must_use]
 pub fn cutover_state(vault: &Path, kind: VaultKind, value_approval: &str, counter: u64) -> String {
     format!(
@@ -286,28 +429,90 @@ pub fn cutover_state(vault: &Path, kind: VaultKind, value_approval: &str, counte
     )
 }
 
-/// Bridge from HK4's injected `GateMacVerifier` to HK3's cutover seam.
-pub struct Hk2GateSeal<G: GateMacVerifier> {
-    verifier: G,
+/// The canonical §4.3 gate state sealed by the cutover, returned to HK3 so
+/// it can be persisted atomically with the cutover state record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealedCutover {
+    /// `GateState::canonical_hex()` handed to the helper's `gate_check`.
+    pub canonical: String,
+    /// Lowercase hex HMAC over that canonical state.
+    pub mac: String,
+    /// Authoritative counter stored in config and the DP `gate-counter` item.
+    pub counter: u64,
 }
 
-impl<G: GateMacVerifier> Hk2GateSeal<G> {
-    /// Wraps an HK4 gate verifier.
-    pub const fn new(verifier: G) -> Self {
-        Self { verifier }
-    }
-}
-
-impl<G: GateMacVerifier> GateCutoverSeal for Hk2GateSeal<G> {
+/// The narrow HK4 cutover seam (review I-6). `can_seal` is side-effect free;
+/// `seal_cutover` produces one canonical §4.3 state and never a preflight MAC.
+pub trait GateCutoverSeal: Send + Sync {
+    fn can_seal(&self) -> bool;
     fn seal_cutover(
         &self,
         vault: &Path,
         kind: VaultKind,
-        value_approval: &str,
-        counter: u64,
-    ) -> HkResult<String> {
-        self.verifier
-            .seal(vault, &cutover_state(vault, kind, value_approval, counter))
+        state: &symvault_core::gate::GateState,
+    ) -> HkResult<SealedCutover>;
+}
+
+/// Fail-closed production default until a real gate adapter is installed.
+pub struct UnavailableGateSeal;
+
+impl GateCutoverSeal for UnavailableGateSeal {
+    fn can_seal(&self) -> bool {
+        false
+    }
+    fn seal_cutover(
+        &self,
+        _: &Path,
+        _: VaultKind,
+        _: &symvault_core::gate::GateState,
+    ) -> HkResult<SealedCutover> {
+        Err(HkError::new(Code::GateSeamUnavailable))
+    }
+}
+
+/// HK4 adapter over the DP gate key. It consumes HK4's real
+/// `ApprovedGateState::for_cutover` and returns the canonical state, MAC and
+/// counter; no HK3-specific canonical string is invented.
+pub struct Hk2GateSeal<B: KeychainBackend> {
+    backend: B,
+}
+
+impl<B: KeychainBackend> Hk2GateSeal<B> {
+    /// Wraps the presence-free keychain backend used for gate reads.
+    #[must_use]
+    pub const fn new(backend: B) -> Self {
+        Self { backend }
+    }
+}
+
+impl<B: KeychainBackend> GateCutoverSeal for Hk2GateSeal<B> {
+    fn can_seal(&self) -> bool {
+        true
+    }
+
+    fn seal_cutover(
+        &self,
+        vault: &Path,
+        kind: VaultKind,
+        state: &symvault_core::gate::GateState,
+    ) -> HkResult<SealedCutover> {
+        use symvault_core::gate::{ApprovedGateState, GateMacKey};
+        let class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateKey
+        } else {
+            ItemClass::GateKey
+        };
+        let key_bytes = self
+            .backend
+            .read(&ItemRef::new(vault, class), KeychainContext::none())?;
+        let key = GateMacKey::new(key_bytes.to_vec())
+            .ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
+        let sealed = ApprovedGateState::for_cutover(state.clone(), &key);
+        Ok(SealedCutover {
+            canonical: sealed.canonical_hex(),
+            mac: sealed.seal().to_owned(),
+            counter: sealed.counter(),
+        })
     }
 }
 
@@ -347,7 +552,8 @@ pub trait IdentityCanary: Send + Sync {
     fn verify(&self, vault: &Path, identity: &[u8], crypto: &dyn IdentityCrypto) -> HkResult<bool>;
 }
 
-/// Recipient-based default canary (no plaintext output, no entry decrypt).
+/// Recipient comparison only; kept for tests with a deterministic crypto
+/// double. A missing or mismatched recipients file fails closed.
 pub struct RecipientsCanary;
 
 impl IdentityCanary for RecipientsCanary {
@@ -355,21 +561,90 @@ impl IdentityCanary for RecipientsCanary {
         let recipient = crypto.recipient(identity)?;
         match fs::read_to_string(vault.join("recipients.txt")) {
             Ok(contents) => Ok(contents.lines().any(|line| line.trim() == recipient)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(_) => Err(HkError::new(Code::Io)),
         }
     }
 }
 
+/// Shipped canary: decrypts one real ciphertext (the manifest, or one stored
+/// entry when the vault has no manifest) with the candidate identity. A
+/// recipient-file comparison alone is not a canary and a missing file is not
+/// a pass (§4.4.3, review I-7).
+pub struct StoreCanary;
+
+impl IdentityCanary for StoreCanary {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the HK3 canary decrypts one manifest or entry with the candidate identity; no plaintext is returned"
+    )]
+    fn verify(&self, vault: &Path, identity: &[u8], crypto: &dyn IdentityCrypto) -> HkResult<bool> {
+        let recipient = crypto.recipient(identity)?;
+        let Ok(contents) = fs::read_to_string(vault.join("recipients.txt")) else {
+            return Ok(false);
+        };
+        if !contents.lines().any(|line| line.trim() == recipient) {
+            return Ok(false);
+        }
+        let Some(ciphertext) = one_ciphertext(vault) else {
+            return Ok(false);
+        };
+        let Ok(text) = std::str::from_utf8(identity) else {
+            return Ok(false);
+        };
+        let Ok(parsed) = symvault_crypto::parse_identity(text) else {
+            return Ok(false);
+        };
+        Ok(symvault_crypto::decrypt(&ciphertext, &parsed).is_ok())
+    }
+}
+
+/// Finds one ciphertext to canary: `manifest.age` first, otherwise the first
+/// entry below `entries/`. Only metadata paths are enumerated; plaintext never
+/// leaves this process.
+fn one_ciphertext(vault: &Path) -> Option<Vec<u8>> {
+    let manifest = vault.join("manifest.age");
+    if manifest.is_file() {
+        return fs::read(manifest).ok();
+    }
+    let entries = fs::read_dir(vault.join("entries")).ok()?;
+    for group in entries.flatten() {
+        let Ok(children) = fs::read_dir(group.path()) else {
+            continue;
+        };
+        for child in children.flatten() {
+            if child.path().extension().is_some_and(|ext| ext == "age") {
+                return fs::read(child.path()).ok();
+            }
+        }
+    }
+    None
+}
+
 /// One migration or bootstrap request. `helper_registered` is supplied by the
 /// caller because the engine cannot contact the Mach service itself.
-#[derive(Debug)]
+/// `Debug` is redacted: passphrase bytes are never printable.
 pub struct MigrationInput {
     pub vault: PathBuf,
     pub kind: VaultKind,
     pub helper_registered: bool,
     /// Passphrase typed at `init` or the migration prompt, if any.
     pub user_passphrase: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl fmt::Debug for MigrationInput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MigrationInput")
+            .field("vault", &self.vault)
+            .field("kind", &self.kind)
+            .field("helper_registered", &self.helper_registered)
+            .field(
+                "user_passphrase",
+                &self.user_passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Value-free result of a migration or bootstrap run.
@@ -388,12 +663,11 @@ pub struct MigrationReport {
 }
 
 /// The only operations allowed while the state blocks normal service (§4.4.6).
-pub const REPAIR_OPERATIONS: [&str; 8] = [
+pub const REPAIR_OPERATIONS: [&str; 7] = [
     "hardening status",
     "hardening migrate",
     "hardening purge-legacy",
     "hardening verify-presence",
-    "hardening forget-passphrase",
     "doctor",
     "lock",
     "--help",
@@ -406,6 +680,8 @@ pub enum CommandDecision {
     MigrationRequired,
     LegacyItemsPending,
     RotationIncomplete,
+    /// A rotation owns the vault; no prompt and no keychain read (exit 5).
+    RotationInProgress,
 }
 
 impl CommandDecision {
@@ -417,6 +693,7 @@ impl CommandDecision {
             Self::MigrationRequired => "hardening_migration_required",
             Self::LegacyItemsPending => "legacy_items_pending",
             Self::RotationIncomplete => "rotation_incomplete",
+            Self::RotationInProgress => "rotation_in_progress",
         }
     }
 
@@ -427,6 +704,7 @@ impl CommandDecision {
             Self::Allow => 0,
             Self::MigrationRequired => 5,
             Self::LegacyItemsPending | Self::RotationIncomplete => 1,
+            Self::RotationInProgress => 5,
         }
     }
 }
@@ -450,7 +728,7 @@ pub fn command_decision(state: Option<&StateRecord>, operation: &str) -> Command
         return if operation == "status" || operation == "lock" {
             CommandDecision::Allow
         } else {
-            CommandDecision::RotationIncomplete
+            CommandDecision::RotationInProgress
         };
     }
     if state.rotation.state == RotationState::Incomplete {
@@ -470,11 +748,13 @@ pub fn command_decision(state: Option<&StateRecord>, operation: &str) -> Command
     if state.state == MigrationState::Written || state.state == MigrationState::Verified {
         return CommandDecision::MigrationRequired;
     }
+    // A crash between P6 and P7 leaves `Cutover` with no bookkeeping of the
+    // still-present L-items: it is blocked until P7/P8 actually ran.
+    let cutover_unfinished = state.state == MigrationState::Cutover
+        && !state.error_codes.iter().any(|code| code == "p8_complete");
     let blocked = state.state == MigrationState::NeedsAttention
         || !state.legacy_pending.is_empty()
-        || state.rotation.state == RotationState::PostcheckFailed
-            && state.state == MigrationState::Complete
-            && !state.legacy_pending.is_empty();
+        || cutover_unfinished;
     if blocked && !REPAIR_OPERATIONS.contains(&operation) {
         CommandDecision::LegacyItemsPending
     } else {
@@ -488,6 +768,23 @@ pub fn command_decision(state: Option<&StateRecord>, operation: &str) -> Command
 #[must_use]
 pub fn doctor_failure(state: Option<&StateRecord>) -> Option<String> {
     let state = state?;
+    doctor_failure_with_items(Some(state), &state.legacy_pending)
+}
+
+/// `doctor` verdict with a fresh keychain enumeration: bookkeeping alone can
+/// never overrule a still-present legacy item (§4.4.4 P8, T-HK17).
+#[must_use]
+pub fn doctor_failure_with_items(
+    state: Option<&StateRecord>,
+    remaining: &[String],
+) -> Option<String> {
+    let state = state?;
+    if !remaining.is_empty() {
+        return Some(format!(
+            "keychain_hardening: FAIL (legacy items pending: {})",
+            remaining.join(", ")
+        ));
+    }
     if state.rotation.state == RotationState::Incomplete {
         return Some("hardening_state: rotation incomplete".to_owned());
     }
@@ -521,6 +818,7 @@ impl crate::protocol::HkStatePolicy for StatePolicy {
             }
             CommandDecision::LegacyItemsPending => Err(HkError::new(Code::LegacyItemsPending)),
             CommandDecision::RotationIncomplete => Err(HkError::new(Code::RotationIncomplete)),
+            CommandDecision::RotationInProgress => Err(HkError::new(Code::RotationInProgress)),
         }
     }
 }
@@ -534,10 +832,12 @@ pub struct MigrationEngine<B: KeychainBackend> {
     gate: Arc<dyn GateCutoverSeal>,
     approval: Arc<dyn DestructiveApproval>,
     inventory: Arc<dyn LegacyInventory>,
+    legacy: Arc<dyn LegacyKeychain>,
     fault: Arc<dyn StepFault>,
     passphrase: Arc<dyn PassphraseSource>,
     canary: Arc<dyn IdentityCanary>,
     sessions: Arc<dyn SessionTerminator>,
+    prompt_grants: AtomicUsize,
 }
 
 use std::sync::Arc;
@@ -553,10 +853,12 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             gate: Arc::new(UnavailableGateSeal),
             approval: Arc::new(NoApproval),
             inventory: Arc::new(DefaultInventory),
+            legacy: Arc::new(UnavailableLegacyKeychain),
             fault: Arc::new(NoFault),
             passphrase: Arc::new(NoPassphrase),
-            canary: Arc::new(RecipientsCanary),
+            canary: Arc::new(StoreCanary),
             sessions: Arc::new(NoSessions),
+            prompt_grants: AtomicUsize::new(0),
         }
     }
 
@@ -595,6 +897,14 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         self
     }
 
+    /// Injects the legacy (login-keychain) store. It is separate from the DP
+    /// backend; production must install the Security attribute adapter here.
+    #[must_use]
+    pub fn with_legacy_keychain(mut self, legacy: Arc<dyn LegacyKeychain>) -> Self {
+        self.legacy = legacy;
+        self
+    }
+
     /// Injects a step-boundary fault.
     #[must_use]
     pub fn with_fault(mut self, fault: Arc<dyn StepFault>) -> Self {
@@ -623,27 +933,38 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         self
     }
 
-    /// The exclusive vault lock. Held for the whole run by the caller.
+    /// The exclusive vault lock: 0600, no symlink follow and a 30 s
+    /// acquisition deadline (§4.4.4 P1, review M-5).
     fn lock(&self, vault: &Path) -> HkResult<File> {
         let path = vault.join(crate::rotation::VAULT_LOCK);
-        let file = File::create(path).map_err(|_| HkError::new(Code::Io))?;
         #[cfg(unix)]
-        flock(file.as_fd(), FlockOperation::LockExclusive).map_err(|_| HkError::new(Code::Io))?;
-        Ok(file)
+        let file = {
+            use rustix::fs::{CWD, Mode, OFlags, openat};
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let owned =
+                openat(CWD, &path, flags, Mode::from(0o600)).map_err(|_| HkError::new(Code::Io))?;
+            std::fs::File::from(owned)
+        };
+        #[cfg(not(unix))]
+        let file = File::create(path).map_err(|_| HkError::new(Code::Io))?;
+        let started = std::time::Instant::now();
+        loop {
+            #[cfg(unix)]
+            let locked = flock(file.as_fd(), FlockOperation::NonBlockingLockExclusive).is_ok();
+            #[cfg(not(unix))]
+            let locked = true;
+            if locked {
+                return Ok(file);
+            }
+            if started.elapsed() >= Duration::from_secs(30) {
+                return Err(HkError::new(Code::Io));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     fn present(&self, vault: &Path) -> HkResult<Vec<LegacyItem>> {
-        let mut present = Vec::new();
-        for item in self.inventory.candidates(vault) {
-            if self
-                .backend
-                .exists(&item.item_ref())
-                .map_err(|_| HkError::new(Code::Io))?
-            {
-                present.push(item);
-            }
-        }
-        Ok(present)
+        self.legacy.enumerate(vault)
     }
 
     fn save(&self, vault: &Path, state: &StateRecord, step: &str) -> HkResult<()> {
@@ -668,6 +989,11 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         clean.identity_source.clear();
         clean.passphrase_source.clear();
         clean.canary.clear();
+        // A rolled-back slot must not be inherited by the next run (I-10).
+        clean.active_slot = None;
+        clean.presence_slots = 0;
+        clean.passphrase_presence = PassphrasePresence::Absent;
+        clean.generation = clean.generation.saturating_sub(1);
         let _ = write_state(vault, &clean);
     }
 
@@ -684,6 +1010,106 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             legacy_pending: state.legacy_pending.clone(),
             legacy_ignored: state.legacy_ignored.clone(),
         }
+    }
+
+    fn grant_presence(&self) -> bool {
+        self.prompt_grants.fetch_add(1, Ordering::Relaxed);
+        self.prompt.grant(crate::protocol::PROMPT_REASON)
+    }
+
+    /// Reads the cached identity through the presence decision. Only the
+    /// unlock path may build `granted()`; the engine asks the injected prompt
+    /// first. No test-double introspection is used in production code (I-12).
+    fn cached_identity_with_presence(
+        &self,
+        vault: &Path,
+        kind: VaultKind,
+    ) -> HkResult<Option<Zeroizing<Vec<u8>>>> {
+        if kind == VaultKind::Main
+            && self
+                .backend
+                .exists(&ItemRef::new(vault, ItemClass::IdentityCache))?
+            && !self.grant_presence()
+        {
+            return Err(HkError::new(Code::InteractionNotAllowed));
+        }
+        self.cached_identity(vault, kind)
+    }
+
+    /// Canonical §4.3 state for the cutover: the next counter is one past
+    /// the larger of the DP counter and the config counter (HK4 join note).
+    fn gate_state(
+        &self,
+        vault: &Path,
+        kind: VaultKind,
+    ) -> HkResult<symvault_core::gate::GateState> {
+        let counter_class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateCounter
+        } else {
+            ItemClass::GateCounter
+        };
+        let dp_counter = self
+            .backend
+            .read(&ItemRef::new(vault, counter_class), KeychainContext::none())
+            .ok()
+            .and_then(|bytes| {
+                let array: [u8; 8] = bytes.as_slice().try_into().ok()?;
+                Some(u64::from_be_bytes(array))
+            })
+            .unwrap_or(0);
+        let path = vault.join("config.yaml");
+        let config_counter = Config::load(&path)
+            .ok()
+            .and_then(|config| config.security.and_then(|security| security.gate))
+            .map_or(0, |gate| gate.counter);
+        Ok(symvault_core::gate::GateState {
+            vault_id: crate::store::vault_id(vault),
+            value_approval: Some(if kind == VaultKind::Agent {
+                ValueApproval::Off
+            } else {
+                ValueApproval::Required
+            }),
+            approval_fallback: Some(ApprovalFallback::DevicePassword),
+            counter: dp_counter.max(config_counter).saturating_add(1),
+        })
+    }
+
+    /// Persists the sealed state in config and the DP counter item. Called
+    /// after the `cutover` state write, so a crash in between re-seals on
+    /// resume (§4.4.4 P6).
+    fn persist_seal(&self, vault: &Path, kind: VaultKind, sealed: &SealedCutover) -> HkResult<()> {
+        let path = vault.join("config.yaml");
+        let mut config = Config::load(&path).unwrap_or_default();
+        let security = config.security.get_or_insert_with(SecurityConfig::default);
+        // The canonical gate state binds these two fields as well; writing
+        // them explicitly also keeps the config writer from collapsing the
+        // section to `security: {}`.
+        security.value_approval = Some(if kind == VaultKind::Agent {
+            ValueApproval::Off
+        } else {
+            ValueApproval::Required
+        });
+        security.approval_fallback = Some(ApprovalFallback::DevicePassword);
+        security.gate = Some(GateConfig {
+            counter: sealed.counter,
+            mac: Some(sealed.mac.clone()),
+        });
+        config.save_to(&path).map_err(|_| HkError::new(Code::Io))?;
+        let counter_class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateCounter
+        } else {
+            ItemClass::GateCounter
+        };
+        self.backend.write(
+            &ItemRef::new(vault, counter_class),
+            &sealed.counter.to_be_bytes(),
+        )
+    }
+
+    fn seal_cutover(&self, vault: &Path, kind: VaultKind) -> HkResult<()> {
+        let state = self.gate_state(vault, kind)?;
+        let sealed = self.gate.seal_cutover(vault, kind, &state)?;
+        self.persist_seal(vault, kind, &sealed)
     }
 
     fn write_context(kind: VaultKind) -> KeychainContext {
@@ -708,36 +1134,29 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         if input.kind == VaultKind::Main && !input.helper_registered {
             return Err(HkError::new(Code::KeychainHardeningUnavailable));
         }
-        // P6/B6 needs HK4's seal. Fail before any write when it is absent.
-        let approval = if input.kind == VaultKind::Agent {
-            "off"
-        } else {
-            "required"
-        };
-        self.gate
-            .seal_cutover(&input.vault, input.kind, approval, 0)?;
+        // Capability probe only: no MAC, counter or filesystem write here.
+        if !self.gate.can_seal() {
+            return Err(HkError::new(Code::GateSeamUnavailable));
+        }
 
         let mut state = read_state(&input.vault)?.unwrap_or_default();
         state.vault_kind = input.kind;
-        // One hidden prompt per run, and only before P3: P2 and P3 use the
-        // same answer. A resumed run already recorded its passphrase source.
-        let user = input.user_passphrase.clone().or_else(|| {
-            if input.kind == VaultKind::Main && state.passphrase_source.is_empty() {
-                self.passphrase.next()
-            } else {
-                None
-            }
-        });
+        // No hidden prompt before P3: a legacy source or the passphrase
+        // supplied by `init` may already be sufficient (review M-2). The
+        // engine never creates an identity; `init` owns that file (C-1).
         let effective = MigrationInput {
             vault: input.vault.clone(),
             kind: input.kind,
             helper_registered: input.helper_registered,
-            user_passphrase: user,
+            user_passphrase: input.user_passphrase.clone(),
         };
         let legacy = self.present(&input.vault)?;
         if input.kind == VaultKind::Agent {
             for item in &legacy {
-                if item.id == LegacyId::L4 && !state.legacy_ignored.contains(&item.name()) {
+                if input.kind == VaultKind::Agent
+                    && matches!(item.id, LegacyId::L4 | LegacyId::L5 | LegacyId::L6)
+                    && !state.legacy_ignored.contains(&item.name())
+                {
                     state.legacy_ignored.push(item.name());
                 }
             }
@@ -747,13 +1166,19 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         let relevant: Vec<LegacyItem> = legacy
             .iter()
             .filter(|item| {
-                input.kind != VaultKind::Agent || !matches!(item.id, LegacyId::L4 | LegacyId::L5)
+                input.kind != VaultKind::Agent
+                    || !matches!(item.id, LegacyId::L4 | LegacyId::L5 | LegacyId::L6)
             })
             .cloned()
             .collect();
         let prompts_at_start = state.migration_prompts;
         if state.state == MigrationState::None {
-            state.origin = if legacy.is_empty() { "fresh" } else { "legacy" }.to_owned();
+            let has_relevant = if input.kind == VaultKind::Agent {
+                !relevant.is_empty()
+            } else {
+                !legacy.is_empty()
+            };
+            state.origin = if has_relevant { "legacy" } else { "fresh" }.to_owned();
             state.state = MigrationState::Prepared;
             self.save(
                 &input.vault,
@@ -768,6 +1193,18 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         // P1/B1 also ends any open session before a legacy read or repair.
         self.sessions.end_open_sessions(&input.vault);
 
+        // Crash between the cutover state write and the MAC write: resume
+        // re-seals with the current counter instead of replaying counter 0.
+        if state.state == MigrationState::Cutover {
+            let path = input.vault.join("config.yaml");
+            let sealed = Config::load(&path)
+                .ok()
+                .and_then(|config| config.security.and_then(|security| security.gate))
+                .is_some_and(|gate| gate.mac.is_some());
+            if !sealed {
+                self.seal_cutover(&input.vault, input.kind)?;
+            }
+        }
         // After cutover the record is authoritative; only P7/P8 repair remains.
         if matches!(
             state.state,
@@ -793,10 +1230,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         legacy: &[LegacyItem],
         prompts_at_start: usize,
     ) -> HkResult<()> {
-        let reader = BackendLegacyReader {
-            backend: &self.backend,
-            prompts: AtomicUsize::new(0),
-        };
+        let reader = MemoReader::new(self.legacy.as_ref());
         let (identity, identity_source) = self.choose_identity(input, state, legacy, &reader)?;
         state.identity_source = identity_source;
         state.migration_prompts = prompts_at_start + reader.prompts();
@@ -836,7 +1270,13 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         )?;
 
         if !self.verify_targets(input, state, &identity, prompts_at_start, reader.prompts())? {
+            // No verified protected copy: stay out of cutover and never
+            // delete a legacy item (review I-4).
             state.error_codes.push("verify_skipped".to_owned());
+            state.state = MigrationState::NeedsAttention;
+            state.legacy_pending = legacy.iter().map(LegacyItem::name).collect();
+            write_state(&input.vault, state)?;
+            return Ok(());
         }
         self.save(
             &input.vault,
@@ -848,13 +1288,8 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             },
         )?;
 
-        let approval = if input.kind == VaultKind::Agent {
-            "off"
-        } else {
-            "required"
-        };
-        self.gate
-            .seal_cutover(&input.vault, input.kind, approval, state.generation)?;
+        // State first, then the gate MAC/counter (§4.4.4 P6). A crash in
+        // between is repaired by re-sealing on resume.
         state.state = MigrationState::Cutover;
         self.save(
             &input.vault,
@@ -865,7 +1300,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
                 "P6"
             },
         )?;
-        Ok(())
+        self.seal_cutover(&input.vault, input.kind)
     }
 
     fn finish(
@@ -878,7 +1313,12 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         // P7: delete legacy one at a time, each followed by a metadata check.
         // L4/L5 are retained when presence is declined; every survivor is
         // named in legacy_pending, never deleted by pattern.
-        if state.state != MigrationState::Complete {
+        let unverified_before = state
+            .error_codes
+            .iter()
+            .any(|code| code == "verify_skipped");
+        let deletion_reader = MemoReader::new(self.legacy.as_ref());
+        if state.state != MigrationState::Complete && !unverified_before {
             for item in legacy {
                 if matches!(item.id, LegacyId::L4 | LegacyId::L5)
                     && state.passphrase_presence == PassphrasePresence::Declined
@@ -886,17 +1326,21 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
                     Self::push_unique(&mut state.legacy_pending, item.name());
                     continue;
                 }
-                let reference = item.item_ref();
                 let mut deleted = false;
                 for attempt in 0..3 {
-                    if self.backend.delete(&reference).is_ok()
-                        && !self.backend.exists(&reference).unwrap_or(true)
+                    if deletion_reader.delete(item)
+                        && !self
+                            .present(&input.vault)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|present| present == item)
                     {
                         deleted = true;
                         break;
                     }
+                    // Three attempts with a bounded backoff (review M-9).
                     if attempt < 2 {
-                        thread::sleep(Duration::from_millis(1));
+                        thread::sleep(Duration::from_millis(4 * (attempt as u64 + 1)));
                     }
                 }
                 if !deleted {
@@ -921,7 +1365,8 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         for item in &remaining {
             Self::push_unique(&mut state.legacy_pending, item.name());
         }
-        state.migration_prompts = prompts_at_start.max(state.migration_prompts);
+        state.migration_prompts =
+            prompts_at_start.max(state.migration_prompts) + deletion_reader.prompts();
         let unverified = state
             .error_codes
             .iter()
@@ -931,6 +1376,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         } else {
             MigrationState::NeedsAttention
         };
+        Self::push_unique(&mut state.error_codes, "p8_complete".to_owned());
         write_state(&input.vault, state)?;
         self.fault.after(if input.kind == VaultKind::Agent {
             "B8"
@@ -954,89 +1400,87 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         reader: &dyn LegacyReader,
     ) -> HkResult<(Zeroizing<Vec<u8>>, String)> {
         if !state.identity_source.is_empty()
-            && let Some(identity) = self.cached_identity(&input.vault, input.kind)?
+            && let Some(identity) = self.cached_identity_with_presence(&input.vault, input.kind)?
         {
             return Ok((identity, state.identity_source.clone()));
         }
+        let l1 = legacy.iter().find(|item| item.id == LegacyId::L1);
         let l2 = legacy.iter().find(|item| item.id == LegacyId::L2);
         let l3 = legacy.iter().find(|item| item.id == LegacyId::L3);
-        let mut candidate_identities: Vec<(Zeroizing<Vec<u8>>, String)> = Vec::new();
-        if let (Some(l2), Some(l3)) = (l2, l3) {
-            let blob = reader.read(l2)?;
-            let key = reader.read(l3)?;
-            if let Ok(identity) = decrypt_legacy_cache(&blob, &key)
-                && self
-                    .canary
-                    .verify(&input.vault, &identity, self.crypto.as_ref())?
-            {
-                candidate_identities.push((identity, "L2".to_owned()));
-            }
+        let legacy_key = l3
+            .and_then(|item| reader.read(item))
+            .and_then(|raw| decode_legacy_wrap_key(&raw));
+        let mut candidates: Vec<(Zeroizing<Vec<u8>>, String)> = Vec::new();
+        // §4.4.3 precedence: L2 (with L3), then L1's cached passphrase with
+        // L3, then L4, L5 and finally the user's hidden entry.
+        if let (Some(l2), Some(key)) = (l2, legacy_key.as_ref())
+            && let Some(raw) = reader.read(l2)
+            && let Some(identity) = legacy_identity(&raw, Some(key))
+            && self
+                .canary
+                .verify(&input.vault, &identity, self.crypto.as_ref())?
+        {
+            candidates.push((identity, "L2".to_owned()));
         }
         let mut known = BTreeSet::new();
-        for (identity, _) in &candidate_identities {
+        for (identity, _) in &candidates {
             known.insert(self.crypto.recipient(identity)?);
         }
-        for (id, source) in [
-            (LegacyId::L4, "L4"),
-            (LegacyId::L5, "L5"),
-            (LegacyId::L1, "L1"),
-        ] {
-            let Some(item) = legacy.iter().find(|item| item.id == id) else {
-                continue;
-            };
-            let passphrase = reader.read(item)?;
-            if let Some(identity) =
-                self.identity_from_passphrase(input, state, &passphrase, &known)?
+        let mut passphrase_sources: Vec<(&str, Zeroizing<Vec<u8>>)> = Vec::new();
+        if let (Some(l1), Some(key)) = (l1, legacy_key.as_ref())
+            && let Some(raw) = reader.read(l1)
+            && let Some(passphrase) = legacy_passphrase(&raw, Some(key))
+        {
+            passphrase_sources.push(("L1", passphrase));
+        }
+        for (id, source) in [(LegacyId::L4, "L4"), (LegacyId::L5, "L5")] {
+            if let Some(item) = legacy.iter().find(|item| item.id == id)
+                && let Some(passphrase) = reader.read(item)
             {
-                candidate_identities.push((identity, source.to_owned()));
+                passphrase_sources.push((source, passphrase));
             }
         }
-        if let Some(passphrase) = input.user_passphrase.as_ref()
-            && let Some(identity) =
-                self.identity_from_passphrase(input, state, passphrase, &known)?
-        {
-            candidate_identities.push((identity, "user".to_owned()));
+        if let Some(passphrase) = input.user_passphrase.as_ref() {
+            passphrase_sources.push(("user", passphrase.clone()));
         }
-        if candidate_identities.is_empty()
-            && legacy.is_empty()
-            && let Some(passphrase) = input.user_passphrase.as_ref()
-        {
-            // B3 on a brand-new vault: no legacy identity exists yet. Generate
-            // one under the typed passphrase, never from an environment value.
-            return self.ensure_fresh_identity(input, passphrase);
+        for (source, passphrase) in passphrase_sources {
+            if let Some(identity) =
+                self.identity_from_passphrase(input, state, &passphrase, &known, source)?
+            {
+                candidates.push((identity, source.to_owned()));
+            }
         }
-        if candidate_identities.is_empty() {
+        if candidates.is_empty() {
             state.legacy_conflict = legacy.iter().map(LegacyItem::name).collect();
+            if state.legacy_conflict.is_empty() {
+                state.legacy_conflict.push("identity.age".to_owned());
+            }
             return Err(HkError::new(Code::MigrationUnsupported));
         }
-        let chosen = candidate_identities
-            .into_iter()
-            .next()
-            .ok_or_else(|| HkError::new(Code::MigrationUnsupported))?;
+        // Conflict rule: prefer the source that decrypts the live
+        // `identity.age` now (review M-4). Passphrase-derived candidates have
+        // already been checked against that file; L2 wins only when its
+        // recipient agrees with one of them.
+        let l2_recipient = candidates
+            .first()
+            .filter(|(_, source)| source == "L2")
+            .and_then(|(identity, _)| self.crypto.recipient(identity).ok());
+        let l2_agrees = l2_recipient.as_ref().is_some_and(|recipient| {
+            candidates.iter().skip(1).any(|(identity, _)| {
+                self.crypto.recipient(identity).ok().as_ref() == Some(recipient)
+            })
+        });
+        let chosen = if l2_agrees {
+            candidates.first().cloned()
+        } else {
+            candidates
+                .iter()
+                .find(|(_, source)| source != "L2")
+                .cloned()
+                .or_else(|| candidates.first().cloned())
+        }
+        .ok_or_else(|| HkError::new(Code::MigrationUnsupported))?;
         Ok(chosen)
-    }
-
-    fn ensure_fresh_identity(
-        &self,
-        input: &MigrationInput,
-        passphrase: &[u8],
-    ) -> HkResult<(Zeroizing<Vec<u8>>, String)> {
-        let identity = symvault_crypto::identity_string(&symvault_crypto::generate_identity())
-            .as_bytes()
-            .to_vec();
-        let encrypted = self.crypto.encrypt(&identity, passphrase)?;
-        crate::state::atomic_write(
-            &input.vault.join(crate::rotation::IDENTITY_FILE),
-            &encrypted,
-        )?;
-        let identity = Zeroizing::new(identity);
-        if !self
-            .canary
-            .verify(&input.vault, &identity, self.crypto.as_ref())?
-        {
-            return Err(HkError::new(Code::MigrationUnsupported));
-        }
-        Ok((identity, "init".to_owned()))
     }
 
     fn identity_from_passphrase(
@@ -1045,11 +1489,13 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         state: &mut StateRecord,
         passphrase: &[u8],
         known: &BTreeSet<String>,
+        source: &str,
     ) -> HkResult<Option<Zeroizing<Vec<u8>>>> {
         let _ = state;
         let Ok(bytes) = fs::read(input.vault.join(crate::rotation::IDENTITY_FILE)) else {
             return Ok(None);
         };
+        let bytes = Zeroizing::new(bytes);
         let Ok(identity) = self.crypto.decrypt(&bytes, passphrase) else {
             return Ok(None);
         };
@@ -1061,8 +1507,9 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         }
         let recipient = self.crypto.recipient(&identity)?;
         if !known.is_empty() && !known.contains(&recipient) {
-            state.legacy_conflict.push("identity_conflict".to_owned());
-            return Err(HkError::new(Code::MigrationUnsupported));
+            state
+                .legacy_conflict
+                .push(format!("identity_conflict:{source}"));
         }
         Ok(Some(Zeroizing::new(identity)))
     }
@@ -1092,21 +1539,52 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             .to_owned();
             return Ok((PassphrasePresence::Absent, source.to_owned()));
         }
+        let legacy_key = legacy
+            .iter()
+            .find(|item| item.id == LegacyId::L3)
+            .and_then(|item| reader.read(item))
+            .and_then(|raw| decode_legacy_wrap_key(&raw));
         let mut candidates: Vec<(&str, Zeroizing<Vec<u8>>)> = Vec::new();
         for (id, source) in [
             (LegacyId::L4, "L4"),
             (LegacyId::L5, "L5"),
             (LegacyId::L1, "L1"),
         ] {
-            if let Some(item) = legacy.iter().find(|item| item.id == id) {
-                let value = reader.read(item)?;
-                candidates.push((source, value));
+            if let Some(item) = legacy.iter().find(|item| item.id == id)
+                && let Some(raw) = reader.read(item)
+            {
+                let passphrase = if id == LegacyId::L1 {
+                    legacy_passphrase(&raw, legacy_key.as_ref())
+                } else {
+                    Some(raw)
+                };
+                if let Some(passphrase) = passphrase {
+                    candidates.push((source, passphrase));
+                }
             }
         }
         if let Some(value) = input.user_passphrase.as_ref() {
             candidates.push(("user", value.clone()));
         }
+        // The hidden prompt is a fallback, never a precondition: ask only
+        // when an earlier candidate has not already supplied the passphrase.
+        let mut hidden_used = false;
+        let mut hidden_declined = false;
+        let mut sheet_declined = false;
         for (source, passphrase) in candidates {
+            let passphrase = if source == "user" && input.user_passphrase.is_none() {
+                if hidden_used {
+                    continue;
+                }
+                hidden_used = true;
+                let Some(typed) = self.passphrase.next() else {
+                    hidden_declined = true;
+                    continue;
+                };
+                typed
+            } else {
+                passphrase
+            };
             if !self.passphrase_canary(&input.vault, &passphrase, identity)? {
                 state.error_codes.push(format!("canary_failed:{source}"));
                 continue;
@@ -1116,14 +1594,19 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             store.write_slot(&input.vault, slot, &passphrase)?;
             // One presence prompt for the slot read-back of each candidate;
             // a refusal ends that candidate, never a retry loop (HK0 Befund 12).
-            if input.kind == VaultKind::Main && !self.prompt.grant(crate::protocol::PROMPT_REASON) {
+            if input.kind == VaultKind::Main && !self.grant_presence() {
                 let _ = store.delete_slot(&input.vault, slot);
                 state.error_codes.push(format!("prompt_denied:{source}"));
-                continue;
+                // A cancelled sheet ends P3.5 as declined; never prompt
+                // again for the next candidate (review I-3).
+                sheet_declined = true;
+                break;
             }
-            let back = store
-                .read_slot(&input.vault, slot, KeychainContext::granted())
-                .map_err(|_| HkError::new(Code::InteractionNotAllowed))?;
+            let Ok(back) = store.read_slot(&input.vault, slot, KeychainContext::granted()) else {
+                let _ = store.delete_slot(&input.vault, slot);
+                state.error_codes.push(format!("slot_unreadable:{source}"));
+                continue;
+            };
             if !ct_eq(&back, &passphrase)
                 || !self.passphrase_canary(&input.vault, &back, identity)?
             {
@@ -1141,7 +1624,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             }
             return Ok((PassphrasePresence::Migrated, source.to_owned()));
         }
-        let declined = input.user_passphrase.is_none();
+        let declined = sheet_declined || hidden_declined || input.user_passphrase.is_none();
         state.canary = "skipped".to_owned();
         Ok((
             if declined {
@@ -1162,9 +1645,11 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         let Ok(bytes) = fs::read(vault.join(crate::rotation::IDENTITY_FILE)) else {
             return Ok(false);
         };
+        let bytes = Zeroizing::new(bytes);
         let Ok(decrypted) = self.crypto.decrypt(&bytes, passphrase) else {
             return Ok(false);
         };
+        let decrypted = Zeroizing::new(decrypted);
         Ok(ct_eq(&decrypted, identity)
             && self.canary.verify(vault, identity, self.crypto.as_ref())?)
     }
@@ -1209,6 +1694,19 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             main_targets()
         };
         let granted = Self::write_context(input.kind);
+        // Write-ahead: name the intended targets before the first write, so a
+        // real process kill in the middle of P4/B4 leaves no untracked item
+        // (review I-10, T-HK14).
+        for class in &targets {
+            let item = ItemRef::new(&input.vault, *class);
+            if *class == ItemClass::PassphraseSlot(1)
+                && state.passphrase_presence != PassphrasePresence::Migrated
+            {
+                continue;
+            }
+            Self::push_unique(&mut state.written_targets, item.account);
+        }
+        write_state(&input.vault, state)?;
         for class in targets {
             let item = ItemRef::new(&input.vault, class);
             if class == ItemClass::PassphraseSlot(1)
@@ -1241,7 +1739,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             if !ct_eq(&read_back, &value) {
                 return Err(HkError::new(Code::Io));
             }
-            state.written_targets.push(item.account);
+            Self::push_unique(&mut state.written_targets, item.account);
         }
         Ok(())
     }
@@ -1255,15 +1753,16 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         legacy_prompts: usize,
     ) -> HkResult<bool> {
         let prompts_before = self.prompt_count();
+        // Declined presence ends P3.5: do not ask another sheet here. The
+        // copy stays unverified, so no cutover and no legacy deletion.
         if input.kind == VaultKind::Main
-            && !self.prompt.grant(crate::protocol::PROMPT_REASON)
             && state.passphrase_presence == PassphrasePresence::Declined
         {
-            // The human declined presence: P5 cannot use the unlock path, so
-            // the migration stays repairable but never claims `complete`.
             return Ok(false);
         }
-        if input.kind == VaultKind::Main && !self.prompt.grant(crate::protocol::PROMPT_REASON) {
+        // Every other P5 asks exactly once (review I-4). A refusal is a hard
+        // failure: no cutover and no deletion from an unverified copy.
+        if input.kind == VaultKind::Main && !self.grant_presence() {
             return Err(HkError::new(Code::InteractionNotAllowed));
         }
         let verified = self.cached_identity(&input.vault, input.kind)?;
@@ -1286,11 +1785,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
     }
 
     fn prompt_count(&self) -> usize {
-        // Presence prompts are counted by the injected prompt implementation;
-        // the fake backend counts grants. Both are observable in tests.
-        (&self.backend as &dyn Any)
-            .downcast_ref::<FakeKeychain>()
-            .map_or(0, FakeKeychain::prompts)
+        self.prompt_grants.load(Ordering::Relaxed)
     }
 
     /// `hardening migrate --passphrase-presence`: re-runs P3.5 and P7/P8 on
@@ -1313,21 +1808,20 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             .error_codes
             .retain(|code| !code.starts_with("canary_failed"));
         state.error_codes.retain(|code| code != "verify_skipped");
+        // After cutover no legacy *reader* is reachable (T-HK7): the repair
+        // re-runs P3.5 from the hidden typed passphrase only. P7 may still
+        // delete the already-pending items by name, using metadata only.
+        let pending = state.legacy_pending.clone();
         let legacy: Vec<LegacyItem> = self
             .present(&input.vault)?
             .into_iter()
-            .filter(|item| {
-                input.kind != VaultKind::Agent || !matches!(item.id, LegacyId::L4 | LegacyId::L5)
-            })
+            .filter(|item| pending.contains(&item.name()))
             .collect();
-        let reader = BackendLegacyReader {
-            backend: &self.backend,
-            prompts: AtomicUsize::new(0),
-        };
+        let reader = MemoReader::new(self.legacy.as_ref());
         let identity = self
             .cached_identity(&input.vault, input.kind)?
             .ok_or_else(|| HkError::new(Code::Locked))?;
-        let presence = self.choose_passphrase(input, &mut state, &legacy, &reader, &identity)?;
+        let presence = self.choose_passphrase(input, &mut state, &[], &reader, &identity)?;
         state.passphrase_presence = presence.0;
         state.passphrase_source = presence.1;
         state.migration_prompts += reader.prompts();
@@ -1357,7 +1851,15 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         if recover {
             match crate::rotation::startup(vault, &self.backend)? {
                 crate::rotation::RecoveryOutcome::Incomplete { .. } => {
-                    return Err(HkError::new(Code::RotationIncomplete));
+                    // C11: `--recover` is the typed-passphrase recovery path;
+                    // it must not report `rotation_incomplete` when a source
+                    // is available.
+                    self.repair_presence(&MigrationInput {
+                        vault: vault.to_path_buf(),
+                        kind,
+                        helper_registered: false,
+                        user_passphrase: None,
+                    })?;
                 }
                 crate::rotation::RecoveryOutcome::InProgress => {
                     return Err(HkError::new(Code::RotationInProgress));
@@ -1365,6 +1867,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
                 _ => {}
             }
         }
+        let _guard = self.lock(vault)?;
         let state =
             read_state(vault)?.ok_or_else(|| HkError::new(Code::HardeningMigrationRequired))?;
         let identity = self
@@ -1382,6 +1885,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
     /// `hardening forget-passphrase`: both slots after one `auth_change`
     /// approval. Never deletes a legacy item or the identity cache.
     pub fn forget_passphrase(&self, vault: &Path) -> HkResult<()> {
+        let _guard = self.lock(vault)?;
         let mut state = read_state(vault)?.unwrap_or_default();
         if !self.approval.approve("auth_change", "passphrase-presence") {
             return Err(HkError::new(Code::ApprovalDenied));
@@ -1399,27 +1903,47 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
     /// `hardening purge-legacy --item <name> --confirm`: exactly one named
     /// item after one `hardening_purge` approval.
     pub fn purge_legacy(&self, vault: &Path, name: &str) -> HkResult<()> {
-        self.sessions.end_open_sessions(vault);
-        let candidates = self.inventory.candidates(vault);
-        let item = candidates
+        let _guard = self.lock(vault)?;
+        // Purge is a repair path after cutover, never a way to strip a
+        // never-migrated vault (review C-3, §4.4.6).
+        let mut state =
+            read_state(vault)?.ok_or_else(|| HkError::new(Code::HardeningMigrationRequired))?;
+        if !matches!(
+            state.state,
+            MigrationState::Cutover | MigrationState::NeedsAttention | MigrationState::Complete
+        ) {
+            return Err(HkError::new(Code::HardeningMigrationRequired));
+        }
+        let item = self
+            .present(vault)?
             .into_iter()
             .find(|item| item.name() == name)
             .ok_or_else(|| HkError::new(Code::MigrationUnsupported))?;
         if !self.approval.approve("hardening_purge", &item.name()) {
             return Err(HkError::new(Code::ApprovalDenied));
         }
-        self.backend.delete(&item.item_ref())?;
-        if self.backend.exists(&item.item_ref()).unwrap_or(true) {
+        if !self.legacy.delete(&item) {
             return Err(HkError::new(Code::Io));
         }
-        let mut state = read_state(vault)?.unwrap_or_default();
-        state.legacy_pending.retain(|pending| pending != name);
-        write_state(vault, &state)?;
-        if self.present(vault)?.is_empty() {
-            state.state = MigrationState::Complete;
-            write_state(vault, &state)?;
-        }
-        Ok(())
+        // Shared P8 conditions: fresh enumeration and the verify gate decide
+        // the terminal state; no direct `Complete` write here.
+        let remaining: Vec<String> = self
+            .present(vault)?
+            .into_iter()
+            .filter(|present| !state.legacy_ignored.contains(&present.name()))
+            .map(|item| item.name())
+            .collect();
+        state.legacy_pending = remaining.clone();
+        let unverified = state
+            .error_codes
+            .iter()
+            .any(|code| code == "verify_skipped");
+        state.state = if remaining.is_empty() && !unverified {
+            MigrationState::Complete
+        } else {
+            MigrationState::NeedsAttention
+        };
+        write_state(vault, &state)
     }
 }
 
@@ -1439,27 +1963,79 @@ fn ct_eq(left: &[u8], right: &[u8]) -> bool {
     subtle::ConstantTimeEq::ct_eq(&difference, &0_u64).into()
 }
 
-/// Decrypts a legacy `identity` item held under the legacy `wrap-key` (L3).
-/// The layout matches the HK2 `identity-cache` AES-GCM envelope.
-fn decrypt_legacy_cache(blob: &[u8], key: &[u8]) -> HkResult<Zeroizing<Vec<u8>>> {
-    if blob.len() < 12 {
-        return Err(HkError::new(Code::RotationFailed));
+/// Decodes the shipped legacy L3 record: standard base64 text of 32 key
+/// bytes (`symvault-core::session::load_wrap_key`, review C-2).
+fn decode_legacy_wrap_key(raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let decoded = Zeroizing::new(b64_decode(raw)?);
+    if decoded.len() != 32 {
+        return None;
     }
-    let key =
-        aes_gcm::Key::<Aes256Gcm>::try_from(key).map_err(|_| HkError::new(Code::RotationFailed))?;
-    let cipher = Aes256Gcm::new(&key);
-    let nonce = Nonce::try_from(&blob[..12]).map_err(|_| HkError::new(Code::RotationFailed))?;
-    let mut identity = cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: &blob[12..],
-                aad: b"symvault-identity-cache-v1",
-            },
-        )
-        .map_err(|_| HkError::new(Code::RotationFailed))?;
-    crate::store::lock_memory(&mut identity);
-    Ok(Zeroizing::new(identity))
+    Some(decoded)
+}
+
+/// Standard base64 decoder for the fields written by the shipping session
+/// manager. No external crate is needed and every intermediate is zeroized by
+/// the caller's `Zeroizing` wrapper.
+fn b64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut accumulator = 0_u32;
+    let mut bits = 0_u32;
+    let mut output = Vec::with_capacity(input.len().saturating_mul(3) / 4);
+    for byte in input {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\r' | b'\n' | b'\t' => continue,
+            _ => return None,
+        };
+        accumulator = (accumulator << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push((accumulator >> bits) as u8);
+        }
+    }
+    Some(output)
+}
+
+/// Decrypts a base64 `{encrypted_*, nonce}` field under the legacy wrap key.
+/// The shipping `StoredSession`/`StoredIdentity` use AES-GCM with no AAD.
+fn decrypt_legacy_field(key: &[u8], encrypted: &str, nonce: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let encrypted = Zeroizing::new(b64_decode(encrypted.as_bytes())?);
+    let nonce_bytes = Zeroizing::new(b64_decode(nonce.as_bytes())?);
+    let key = aes_gcm::Key::<Aes256Gcm>::try_from(key).ok()?;
+    let nonce = Nonce::try_from(nonce_bytes.as_slice()).ok()?;
+    let mut plaintext = Aes256Gcm::new(&key)
+        .decrypt(&nonce, encrypted.as_slice())
+        .ok()?;
+    crate::store::lock_memory(&mut plaintext);
+    Some(Zeroizing::new(plaintext))
+}
+
+/// Reads a legacy `StoredSession` (L1) and returns its passphrase. Both the
+/// encrypted form and the older plaintext `passphrase` form are accepted,
+/// exactly as `session.rs` writes/reads them.
+fn legacy_passphrase(raw: &[u8], key: Option<&Zeroizing<Vec<u8>>>) -> Option<Zeroizing<Vec<u8>>> {
+    let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    if let Some(plain) = value.get("passphrase").and_then(serde_json::Value::as_str)
+        && !plain.is_empty()
+    {
+        return Some(Zeroizing::new(plain.as_bytes().to_vec()));
+    }
+    let encrypted = value.get("encrypted_passphrase")?.as_str()?;
+    let nonce = value.get("nonce")?.as_str()?;
+    decrypt_legacy_field(key?.as_slice(), encrypted, nonce)
+}
+
+/// Reads a legacy `StoredIdentity` (L2) and returns the age identity string.
+fn legacy_identity(raw: &[u8], key: Option<&Zeroizing<Vec<u8>>>) -> Option<Zeroizing<Vec<u8>>> {
+    let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let encrypted = value.get("encrypted_identity")?.as_str()?;
+    let nonce = value.get("nonce")?.as_str()?;
+    decrypt_legacy_field(key?.as_slice(), encrypted, nonce)
 }
 
 /// Stable service constant for legacy item addresses.

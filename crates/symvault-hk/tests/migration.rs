@@ -3,17 +3,21 @@
 //! Every Keychain side effect uses the fake backend; no test here reaches a
 //! login keychain or `~/.symvault`.
 
+use std::time::Duration;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use symvault_core::session::Keyring;
 use symvault_hk::{
-    Code, CommandDecision, DefaultInventory, DestructiveApproval, GateCutoverSeal, IdentityCrypto,
-    KeychainBackend, LegacyId, LegacyInventory, LegacyItem, MigrationEngine, MigrationInput,
-    MigrationState, PassphrasePresence, PassphraseSource, PresencePrompt, RotationState,
+    Code, CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain,
+    GateCutoverSeal, IdentityCanary, IdentityCrypto, KeychainBackend, LegacyId, LegacyInventory,
+    LegacyItem, LegacyKeychain, MigrationEngine, MigrationInput, MigrationState,
+    PassphrasePresence, PassphraseSource, PresencePrompt, REPAIR_OPERATIONS, RotationState,
     SessionTerminator, StatePolicy, StateRecord, StepFault, TestCrypto, VaultKind, agent_targets,
-    command_decision, doctor_failure, main_targets, read_state,
+    command_decision, doctor_failure, doctor_failure_with_items, main_targets, read_state,
     store::{FakeKeychain, Fault, ItemClass, ItemRef},
 };
 use zeroize::Zeroizing;
@@ -27,15 +31,22 @@ struct TestGate {
 }
 
 impl GateCutoverSeal for TestGate {
+    fn can_seal(&self) -> bool {
+        true
+    }
+
     fn seal_cutover(
         &self,
         _: &std::path::Path,
         _: VaultKind,
-        _: &str,
-        _: u64,
-    ) -> symvault_hk::HkResult<String> {
+        state: &symvault_core::gate::GateState,
+    ) -> symvault_hk::HkResult<symvault_hk::SealedCutover> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok("test-mac".to_owned())
+        Ok(symvault_hk::SealedCutover {
+            canonical: state.canonical_hex(),
+            mac: "test-mac".to_owned(),
+            counter: state.counter,
+        })
     }
 }
 
@@ -122,18 +133,7 @@ fn legacy_items(dir: &std::path::Path) -> Vec<LegacyItem> {
 }
 
 fn seed(backend: &FakeKeychain, dir: &std::path::Path, combo: Combo) -> Vec<LegacyItem> {
-    let crypto = TestCrypto;
-    let pass = Zeroizing::new(PASSPHRASE.to_vec());
-    std::fs::write(
-        dir.join("identity.age"),
-        crypto.encrypt(IDENTITY, &pass).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("recipients.txt"),
-        crypto.recipient(IDENTITY).unwrap(),
-    )
-    .unwrap();
+    seed_identity(dir, PASSPHRASE);
     let items = legacy_items(dir);
     let get = |id: LegacyId| items.iter().find(|item| item.id == id).unwrap().clone();
     let mut present = Vec::new();
@@ -144,18 +144,37 @@ fn seed(backend: &FakeKeychain, dir: &std::path::Path, combo: Combo) -> Vec<Lega
         };
     match combo {
         Combo::L1L2L3 | Combo::L2L3 | Combo::L2L3L4 | Combo::StaleL4 => {
-            let wrap = [7_u8; 32];
-            install(backend, get(LegacyId::L3), &wrap, &mut present);
-            let blob = symvault_hk::store::PresenceStore::new(backend)
-                .encrypt_under(
-                    &get(LegacyId::L3).item_ref(),
-                    IDENTITY,
-                    symvault_hk::KeychainContext::none(),
+            // Real shipped records, produced by symvault_core::session and
+            // copied verbatim into the legacy keychain addresses (C-2).
+            let keyring = Arc::new(symvault_core::session::MemoryKeyring::new());
+            let manager = symvault_core::session::SessionManager::new(
+                keyring.clone(),
+                Arc::new(symvault_core::session::SystemClock),
+            );
+            let vault = dir.to_string_lossy().to_string();
+            manager
+                .save_passphrase(
+                    &vault,
+                    PASSPHRASE,
+                    Duration::from_secs(28_800),
+                    Duration::from_secs(86_400),
                 )
                 .unwrap();
-            install(backend, get(LegacyId::L2), &blob, &mut present);
-            if matches!(combo, Combo::L1L2L3) {
-                install(backend, get(LegacyId::L1), PASSPHRASE, &mut present);
+            manager
+                .save_identity(
+                    &vault,
+                    IDENTITY,
+                    Duration::from_secs(28_800),
+                    Duration::from_secs(86_400),
+                )
+                .unwrap();
+            for (id, account) in [
+                (LegacyId::L3, "wrap-key"),
+                (LegacyId::L2, "identity"),
+                (LegacyId::L1, "session"),
+            ] {
+                let value = keyring.get(&format!("symvault:{vault}|{account}")).unwrap();
+                install(backend, get(id), &value, &mut present);
             }
             if matches!(combo, Combo::L2L3L4 | Combo::StaleL4) {
                 let value = if matches!(combo, Combo::StaleL4) {
@@ -189,8 +208,10 @@ fn engine(
     prompt: Arc<dyn PresencePrompt>,
     user: Option<&[u8]>,
 ) -> MigrationEngine<FakeKeychain> {
-    let mut built = MigrationEngine::new(backend)
+    let mut built = MigrationEngine::new(backend.clone())
         .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend)))
         .with_prompt(prompt)
         .with_gate(Arc::new(TestGate {
             calls: AtomicUsize::new(0),
@@ -335,8 +356,12 @@ fn stale_l4_with_valid_l2_and_declined_user_ends_needs_attention() {
         .unwrap();
     assert_eq!(run.state, MigrationState::NeedsAttention);
     assert_eq!(run.passphrase_presence, PassphrasePresence::Declined);
-    assert_eq!(run.legacy_pending.len(), 1);
-    assert!(run.legacy_pending[0].contains("L4:"));
+    assert!(
+        run.legacy_pending.iter().any(|name| name.contains("L4:")),
+        "an unverified copy leaves every L-item pending: {:?}",
+        run.legacy_pending
+    );
+    assert!(run.legacy_pending.iter().any(|name| name.contains("L1:")));
     // L4/L5 are never deleted before presence is migrated or absent.
     let l4 = legacy_items(dir.path())
         .into_iter()
@@ -507,6 +532,7 @@ fn gate_seam_is_fail_closed_before_any_write() {
 fn agent_bootstrap_is_presence_free_and_never_touches_main_accounts() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeKeychain::new();
+    seed_identity(dir.path(), PASSPHRASE);
     let ignored = legacy_items(dir.path())
         .into_iter()
         .find(|item| item.id == LegacyId::L4)
@@ -727,6 +753,7 @@ fn fault_after_every_bootstrap_step_resumes_to_complete() {
     for step in ["B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"] {
         let dir = tempfile::tempdir().unwrap();
         let backend = FakeKeychain::new();
+        seed_identity(dir.path(), PASSPHRASE);
         let fault = Arc::new(StopAt {
             step,
             fired: AtomicBool::new(false),
@@ -821,7 +848,9 @@ fn deletion_failure_for_presence_and_stale_items_is_named() {
         if id == LegacyId::L6 {
             backend.seed(&item.item_ref(), b"stale fixture value");
         }
-        for _ in 0..3 {
+        // The L6 fixture shares its account with L1; exhaust both delete
+        // attempts so the named L6 item is the one that survives.
+        for _ in 0..6 {
             backend.inject(Fault::Delete(item.item_ref().account.clone()));
         }
         let run = engine(
@@ -888,6 +917,92 @@ fn doctor_fails_while_a_legacy_item_remains() {
     assert!(doctor_failure(Some(&StateRecord::default())).is_none());
 }
 
+/// Creates the identity the way `symvault init` would, before HK3 is called.
+fn seed_identity(dir: &std::path::Path, passphrase: &[u8]) -> Vec<u8> {
+    let crypto = TestCrypto;
+    let encrypted = crypto.encrypt(IDENTITY, passphrase).unwrap();
+    std::fs::write(dir.join("identity.age"), &encrypted).unwrap();
+    std::fs::write(
+        dir.join("recipients.txt"),
+        crypto.recipient(IDENTITY).unwrap(),
+    )
+    .unwrap();
+    encrypted
+}
+
+struct CountingPassphrase {
+    calls: AtomicUsize,
+    value: Zeroizing<Vec<u8>>,
+}
+
+impl PassphraseSource for CountingPassphrase {
+    fn next(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Some(self.value.clone())
+    }
+}
+
+#[test]
+fn existing_identity_wrong_passphrase_no_legacy_is_unsupported_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let before = seed_identity(dir.path(), PASSPHRASE);
+    let wrong = b"a mistyped passphrase of sufficient length";
+    let result = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        Some(wrong),
+    )
+    .run(main_input(dir.path(), Some(wrong)));
+    assert_eq!(result.unwrap_err().code(), Code::MigrationUnsupported);
+    assert_eq!(
+        std::fs::read(dir.path().join("identity.age")).unwrap(),
+        before
+    );
+    for class in main_targets() {
+        assert!(
+            !backend.exists(&ItemRef::new(dir.path(), class)).unwrap(),
+            "no DP target may be written: {class:?}"
+        );
+    }
+}
+
+#[test]
+fn recipient_canary_is_fail_closed_without_recipients() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        !symvault_hk::RecipientsCanary
+            .verify(dir.path(), IDENTITY, &TestCrypto)
+            .unwrap()
+    );
+}
+
+#[test]
+fn hidden_passphrase_is_not_requested_when_a_legacy_source_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L4);
+    let source = Arc::new(CountingPassphrase {
+        calls: AtomicUsize::new(0),
+        value: Zeroizing::new(STALE.to_vec()),
+    });
+    let run = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        None,
+    )
+    .with_passphrase(source.clone())
+    .run(main_input(dir.path(), None))
+    .unwrap();
+    assert_eq!(run.state, MigrationState::Complete);
+    assert_eq!(run.identity_source, "L4");
+    assert_eq!(source.calls.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn enumeration_overrides_an_empty_pending_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -920,4 +1035,374 @@ fn enumeration_overrides_an_empty_pending_list() {
     .unwrap();
     assert_eq!(second.state, MigrationState::NeedsAttention);
     assert!(second.legacy_pending.contains(&reappeared.name()));
+}
+
+struct SequencePrompt {
+    grants: AtomicUsize,
+    allowed: usize,
+}
+
+impl PresencePrompt for SequencePrompt {
+    fn grant(&self, _: &str) -> bool {
+        self.grants.fetch_add(1, Ordering::Relaxed) < self.allowed
+    }
+}
+
+#[test]
+fn cancelled_presence_sheet_is_declined_once_and_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L1L2L3);
+    let prompt = Arc::new(SequencePrompt {
+        grants: AtomicUsize::new(0),
+        allowed: 0,
+    });
+    let run = engine(backend.clone(), prompt.clone(), Some(PASSPHRASE))
+        .run(main_input(dir.path(), Some(PASSPHRASE)))
+        .unwrap();
+    assert_eq!(run.passphrase_presence, PassphrasePresence::Declined);
+    assert_eq!(run.state, MigrationState::NeedsAttention);
+    assert_eq!(
+        prompt.grants.load(Ordering::Relaxed),
+        1,
+        "no re-prompt loop"
+    );
+    for item in legacy_items(dir.path())
+        .into_iter()
+        .filter(|item| matches!(item.id, LegacyId::L1 | LegacyId::L2 | LegacyId::L3))
+    {
+        assert!(backend.exists(&item.item_ref()).unwrap(), "{}", item.name());
+    }
+}
+
+#[test]
+fn presence_is_requested_once_at_p35_and_once_at_p5() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L4);
+    let prompt = Arc::new(SequencePrompt {
+        grants: AtomicUsize::new(0),
+        allowed: 2,
+    });
+    let run = engine(backend.clone(), prompt.clone(), None)
+        .run(main_input(dir.path(), None))
+        .unwrap();
+    assert_eq!(run.state, MigrationState::Complete);
+    assert_eq!(prompt.grants.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn cutover_without_p8_blocks_commands_and_doctor_sees_legacy_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L1L2L3);
+    let fault = Arc::new(StopAt {
+        step: "P6",
+        fired: AtomicBool::new(false),
+    });
+    let first = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        None,
+    )
+    .with_fault(fault)
+    .run(main_input(dir.path(), None));
+    assert_eq!(first.unwrap_err().code(), Code::FaultInjected);
+    let record = read_state(dir.path()).unwrap().unwrap();
+    assert_eq!(record.state, MigrationState::Cutover);
+    assert_eq!(
+        command_decision(Some(&record), "get"),
+        CommandDecision::LegacyItemsPending
+    );
+    let remaining: Vec<String> = legacy_items(dir.path())
+        .iter()
+        .filter(|item| backend.exists(&item.item_ref()).unwrap())
+        .map(|item| item.name())
+        .collect();
+    assert!(
+        doctor_failure_with_items(Some(&record), &remaining)
+            .unwrap()
+            .contains("FAIL")
+    );
+    let done = engine(
+        backend,
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        None,
+    )
+    .run(main_input(dir.path(), None))
+    .unwrap();
+    assert_eq!(done.state, MigrationState::Complete);
+    assert_eq!(
+        command_decision(read_state(dir.path()).unwrap().as_ref(), "get"),
+        CommandDecision::Allow
+    );
+}
+
+#[test]
+fn purge_requires_cutover_approval_and_rechecks_p8() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let seeded = seed(&backend, dir.path(), Combo::L2L3);
+    let l2 = seeded
+        .iter()
+        .find(|item| item.id == LegacyId::L2)
+        .unwrap()
+        .clone();
+    let built = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        Some(PASSPHRASE),
+    );
+    assert_eq!(
+        built
+            .purge_legacy(dir.path(), &l2.name())
+            .unwrap_err()
+            .code(),
+        Code::HardeningMigrationRequired
+    );
+    assert!(backend.exists(&l2.item_ref()).unwrap());
+    let done = built.run(main_input(dir.path(), Some(PASSPHRASE))).unwrap();
+    assert_eq!(done.state, MigrationState::Complete);
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let backend2 = FakeKeychain::new();
+    seed(&backend2, dir2.path(), Combo::StaleL4);
+    let stuck = engine(backend2.clone(), Arc::new(NoPrompt), None)
+        .run(main_input(dir2.path(), None))
+        .unwrap();
+    assert_eq!(stuck.state, MigrationState::NeedsAttention);
+    let l4 = legacy_items(dir2.path())
+        .into_iter()
+        .find(|item| item.id == LegacyId::L4)
+        .unwrap();
+    let denied = MigrationEngine::new(backend2.clone())
+        .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend2.clone())))
+        .with_approval(Arc::new(Approval(false)))
+        .purge_legacy(dir2.path(), &l4.name());
+    assert_eq!(denied.unwrap_err().code(), Code::ApprovalDenied);
+    assert!(backend2.exists(&l4.item_ref()).unwrap());
+    engine(backend2.clone(), Arc::new(NoPrompt), None)
+        .purge_legacy(dir2.path(), &l4.name())
+        .unwrap();
+    assert!(!backend2.exists(&l4.item_ref()).unwrap());
+    assert_eq!(
+        read_state(dir2.path()).unwrap().unwrap().state,
+        MigrationState::NeedsAttention,
+        "L1–L3 are still unverified, so purge must not forge complete"
+    );
+}
+
+#[test]
+fn rotation_in_progress_refuses_with_exit_five() {
+    let mut state = StateRecord::default();
+    state.rotation.state = RotationState::InProgress;
+    assert_eq!(
+        command_decision(Some(&state), "get"),
+        CommandDecision::RotationInProgress
+    );
+    assert_eq!(CommandDecision::RotationInProgress.exit_code(), 5);
+    assert!(!REPAIR_OPERATIONS.contains(&"hardening forget-passphrase"));
+}
+
+#[test]
+fn cutover_persists_a_real_hk4_mac_and_counter() {
+    use symvault_core::config::{ApprovalFallback, Config, ValueApproval};
+    use symvault_core::gate::{GateMacKey, GateState};
+
+    for (kind, approval) in [
+        (VaultKind::Main, ValueApproval::Required),
+        (VaultKind::Agent, ValueApproval::Off),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeKeychain::new();
+        if kind == VaultKind::Main {
+            seed(&backend, dir.path(), Combo::L2L3L4);
+        } else {
+            seed_identity(dir.path(), PASSPHRASE);
+        }
+        let built = MigrationEngine::new(backend.clone())
+            .with_crypto(Arc::new(TestCrypto))
+            .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+            .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend.clone())))
+            .with_prompt(Arc::new(SequencePrompt {
+                grants: AtomicUsize::new(0),
+                allowed: 4,
+            }))
+            .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(backend.clone())));
+        let input = MigrationInput {
+            vault: dir.path().to_path_buf(),
+            kind,
+            helper_registered: kind == VaultKind::Main,
+            user_passphrase: Some(Zeroizing::new(PASSPHRASE.to_vec())),
+        };
+        let report = built.run(input).unwrap();
+        assert_eq!(report.state, MigrationState::Complete, "{kind:?}");
+        let config_text = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+        assert!(
+            config_text.contains("gate:"),
+            "config tail: {}",
+            &config_text[config_text.len().saturating_sub(600)..]
+        );
+        let config = Config::load(dir.path().join("config.yaml"))
+            .unwrap_or_else(|error| panic!("config load failed: {error:?}"));
+        let gate = config
+            .security
+            .as_ref()
+            .and_then(|security| security.gate.clone())
+            .expect("cutover persisted gate config");
+        let mac = gate.mac.expect("cutover persisted MAC");
+        assert_eq!(mac.len(), 64);
+        assert!(gate.counter >= 1, "no preflight seal with counter 0");
+        let class = if kind == VaultKind::Agent {
+            ItemClass::AgentGateKey
+        } else {
+            ItemClass::GateKey
+        };
+        let key_bytes = backend
+            .read(
+                &ItemRef::new(dir.path(), class),
+                symvault_hk::KeychainContext::none(),
+            )
+            .unwrap();
+        let key = GateMacKey::new(key_bytes.to_vec()).unwrap();
+        let state = GateState {
+            vault_id: symvault_hk::vault_id(dir.path()),
+            value_approval: Some(approval),
+            approval_fallback: Some(ApprovalFallback::DevicePassword),
+            counter: gate.counter,
+        };
+        assert!(
+            state.verify(&key, &mac, gate.counter),
+            "the canonical §4.3 MAC must verify: {kind:?}"
+        );
+    }
+}
+
+struct OnceLegacy {
+    inner: FakeLegacyKeychain,
+    seen: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl LegacyKeychain for OnceLegacy {
+    fn enumerate(&self, vault: &std::path::Path) -> symvault_hk::HkResult<Vec<LegacyItem>> {
+        self.inner.enumerate(vault)
+    }
+
+    fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>> {
+        assert!(
+            self.seen.lock().unwrap().insert(item.name()),
+            "legacy item read twice: {}",
+            item.name()
+        );
+        self.inner.read(item)
+    }
+
+    fn delete(&self, item: &LegacyItem) -> bool {
+        self.inner.delete(item)
+    }
+}
+
+#[test]
+fn agent_ignores_l5_and_l6_without_deleting_or_claiming_legacy_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L5);
+    let l6 = legacy_items(dir.path())
+        .into_iter()
+        .find(|item| item.id == LegacyId::L6)
+        .unwrap();
+    backend.seed(&l6.item_ref(), b"stale-legacy-presence");
+    let legacy = FakeLegacyKeychain::mirroring(backend.clone());
+    MigrationEngine::new(backend.clone())
+        .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(Arc::new(legacy))
+        .with_prompt(Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }))
+        .with_gate(Arc::new(TestGate {
+            calls: AtomicUsize::new(0),
+        }))
+        .with_approval(Arc::new(Approval(true)))
+        .with_passphrase(Arc::new(Fixed::new(PASSPHRASE)))
+        .run(MigrationInput {
+            vault: dir.path().to_path_buf(),
+            kind: VaultKind::Agent,
+            helper_registered: false,
+            user_passphrase: Some(Zeroizing::new(PASSPHRASE.to_vec())),
+        })
+        .unwrap();
+    let state = read_state(dir.path()).unwrap().unwrap();
+    assert_eq!(state.state, MigrationState::Complete);
+    assert_eq!(state.origin, "fresh");
+    assert_eq!(state.legacy_pending, Vec::<String>::new());
+    for id in [LegacyId::L5, LegacyId::L6] {
+        let item = legacy_items(dir.path())
+            .into_iter()
+            .find(|item| item.id == id)
+            .unwrap();
+        assert!(state.legacy_ignored.contains(&item.name()));
+        assert!(backend.exists(&item.item_ref()).unwrap(), "{id:?}");
+    }
+}
+
+#[test]
+fn each_legacy_item_is_read_at_most_once_per_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let items = seed(&backend, dir.path(), Combo::AllStaleUserValid);
+    let legacy = Arc::new(OnceLegacy {
+        inner: FakeLegacyKeychain::mirroring(backend.clone()),
+        seen: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+    });
+    MigrationEngine::new(backend)
+        .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(legacy.clone())
+        .with_prompt(Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }))
+        .with_gate(Arc::new(TestGate {
+            calls: AtomicUsize::new(0),
+        }))
+        .with_approval(Arc::new(Approval(true)))
+        .with_passphrase(Arc::new(Fixed::new(PASSPHRASE)))
+        .run(main_input(dir.path(), Some(PASSPHRASE)))
+        .unwrap();
+    assert_eq!(legacy.seen.lock().unwrap().len(), items.len());
+}
+
+#[test]
+fn write_ahead_names_targets_before_the_first_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L1L2L3);
+    let gate_key = ItemRef::new(dir.path(), ItemClass::GateKey);
+    backend.inject(Fault::Write(gate_key.account.clone()));
+    let failed = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        None,
+    )
+    .run(main_input(dir.path(), None));
+    assert!(failed.is_err());
+    for class in main_targets() {
+        assert!(
+            !backend.exists(&ItemRef::new(dir.path(), class)).unwrap(),
+            "rollback must leave no untracked target: {class:?}"
+        );
+    }
+    let record = read_state(dir.path()).unwrap().unwrap();
+    assert!(record.written_targets.is_empty());
+    assert_eq!(record.active_slot, None);
+    assert_eq!(record.presence_slots, 0);
+    assert_eq!(record.generation, 0);
 }

@@ -51,6 +51,7 @@ coverage/
 /target
 fuzz/artifacts/
 fuzz/target/
+crates/*/target/
 vault_coverage.html
 coverage.html
 *.html

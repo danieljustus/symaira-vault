@@ -36,6 +36,17 @@ enum Verb {
 }
 
 impl Verb {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Migrate => "migrate",
+            Self::VerifyPresence => "verify-presence",
+            Self::ForgetPassphrase => "forget-passphrase",
+            Self::PurgeLegacy => "purge-legacy",
+            Self::Help => "--help",
+        }
+    }
+
     fn parse(word: &str) -> Option<Self> {
         match word {
             "status" => Some(Self::Status),
@@ -49,6 +60,7 @@ impl Verb {
     }
 }
 
+#[derive(Debug)]
 struct Invocation {
     verb: Verb,
     vault: Option<PathBuf>,
@@ -86,31 +98,72 @@ impl PassphraseSource for TtyPassphrase {
 #[derive(Debug)]
 struct ClapError(String);
 
+impl ClapError {
+    /// Maps an internal parser detail to one fixed, value-free public message.
+    /// The original token is never echoed (review I-8).
+    fn public_message(&self) -> &'static str {
+        match self.0.as_str() {
+            "unknown hardening command" => "unknown hardening command",
+            "unexpected argument" => "unexpected argument",
+            "flag needs a value" => "flag needs a value",
+            "unknown flag" => "unknown flag",
+            _ => "invalid hardening arguments",
+        }
+    }
+}
+
 fn emit(value: serde_json::Value) {
     let _ = writeln!(io::stdout().lock(), "{value}");
 }
 
-fn failure(code: &str, message: &str, json: bool) -> ExitCode {
+fn failure(code: &str, message: &str, json: bool, exit: Option<u8>) -> ExitCode {
     if json {
         emit(json!({"schema_version": 1, "ok": false, "code": code, "message": message}));
     } else {
         let _ = writeln!(io::stderr().lock(), "Error: {code}: {message}");
     }
-    match code {
-        "hardening_migration_required"
-        | "approval_unavailable"
-        | "interaction_not_allowed"
-        | "gate_mac_unavailable" => ExitCode::from(5),
-        "legacy_items_pending" | "rotation_incomplete" | "io" => ExitCode::from(1),
-        _ => ExitCode::from(9),
+    ExitCode::from(exit.unwrap_or(9))
+}
+
+/// The index of the command word after root flags. Mirrors
+/// `access_commands::command_index`: a token named `hardening` in a value or
+/// a flag position is never a command (review I-8).
+fn command_index(tail: &[&str]) -> Option<usize> {
+    let mut index = 0;
+    while let Some(token) = tail.get(index) {
+        if *token == "--" {
+            return None;
+        }
+        if let Some(body) = token.strip_prefix("--") {
+            let (name, inline) = body.split_once('=').unwrap_or((body, ""));
+            if ["vault", "profile", "vault-kind", "item"].contains(&name) {
+                index += if inline.is_empty() { 2 } else { 1 };
+                continue;
+            }
+            if FLAG_GLOBALS.contains(&name) {
+                index += 1;
+                continue;
+            }
+            return None;
+        }
+        if token.starts_with('-') && *token != "-" {
+            return None;
+        }
+        return Some(index);
     }
+    None
 }
 
 /// Returns `None` for every argv that is not a `hardening` invocation.
 pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     let tail = args.get(1..)?;
     let words: Vec<&str> = tail.iter().map_while(|word| word.to_str()).collect();
-    let index = words.iter().position(|word| *word == "hardening")?;
+    // Only the command word counts. A value or flag token equal to
+    // "hardening" must stay with its own command (review I-8).
+    let index = command_index(&words)?;
+    if words.get(index) != Some(&"hardening") {
+        return None;
+    }
     // Root flags may precede the command word; move them behind it so the
     // same parser handles both `symvault --vault /v hardening status` and
     // `symvault hardening status --vault /v`.
@@ -118,7 +171,14 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     reordered.extend_from_slice(&words[..index]);
     let invocation = match parse(&reordered) {
         Ok(invocation) => invocation,
-        Err(ClapError(message)) => return Some(failure("invalid_value", &message, false)),
+        Err(error) => {
+            return Some(failure(
+                "invalid_value",
+                error.public_message(),
+                false,
+                None,
+            ));
+        }
     };
     if invocation.verb == Verb::Help {
         print_usage();
@@ -127,12 +187,24 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     let vault =
         match crate::resolve_vault(invocation.vault.as_deref(), invocation.profile.as_deref()) {
             Ok(vault) => vault,
-            Err(message) => return Some(failure("config_invalid", &message, invocation.json)),
+            Err(message) => {
+                return Some(failure(
+                    "config_invalid",
+                    &message,
+                    invocation.json,
+                    Some(9),
+                ));
+            }
         };
     let result = dispatch(&invocation, &vault);
     Some(match result {
         Ok(code) => code,
-        Err(error) => failure(error.reason(), error.reason(), invocation.json),
+        Err(error) => failure(
+            error.reason(),
+            error.reason(),
+            invocation.json,
+            Some(error.exit_code()),
+        ),
     })
 }
 
@@ -159,7 +231,7 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
                 Some((name, value)) => (name, Some(value.to_owned())),
                 None => (body, None),
             },
-            None => return Err(ClapError(format!("unexpected argument {word}"))),
+            None => return Err(ClapError("unexpected argument".to_owned())),
         };
         if FLAG_GLOBALS.contains(&name) {
             match name {
@@ -179,7 +251,7 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
         } else {
             let next = words
                 .get(index + 1)
-                .ok_or_else(|| ClapError(format!("--{name} needs a value")))?;
+                .ok_or_else(|| ClapError("flag needs a value".to_owned()))?;
             index += 1;
             (*next).to_owned()
         };
@@ -194,7 +266,7 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
                     _ => return Err(ClapError("--vault-kind must be main or agent".to_owned())),
                 };
             }
-            _ => return Err(ClapError(format!("unknown flag --{name}"))),
+            _ => return Err(ClapError("unknown flag".to_owned())),
         }
         index += 1;
     }
@@ -291,12 +363,48 @@ fn dispatch_on(
     invocation: &Invocation,
     vault: &std::path::Path,
 ) -> HkResult<ExitCode> {
+    let state = symvault_hk::read_state(vault)?;
+    let operation = format!("hardening {}", invocation.verb.as_str());
+    let decision = symvault_hk::command_decision(state.as_ref(), &operation);
+    if decision != symvault_hk::CommandDecision::Allow {
+        return Err(HkError::new(match decision {
+            symvault_hk::CommandDecision::RotationInProgress => {
+                symvault_hk::Code::RotationInProgress
+            }
+            symvault_hk::CommandDecision::RotationIncomplete => {
+                symvault_hk::Code::RotationIncomplete
+            }
+            symvault_hk::CommandDecision::LegacyItemsPending => {
+                symvault_hk::Code::LegacyItemsPending
+            }
+            symvault_hk::CommandDecision::MigrationRequired => {
+                symvault_hk::Code::HardeningMigrationRequired
+            }
+            symvault_hk::CommandDecision::Allow => unreachable!(),
+        }));
+    }
+    // HK2b owns general CLI startup recovery (rotation::startup) and the
+    // doctor output route; this group consumes the exported decision API.
     let input = MigrationInput {
         vault: vault.to_path_buf(),
         kind: invocation.kind,
         helper_registered: false, // HK5 wires the signed helper registration
         user_passphrase: None,
     };
+    // Hidden prompt for `migrate`/repair. The engine calls the source only
+    // when a legacy item fails to yield a usable identity (M-2), so no
+    // unnecessary terminal prompt happens.
+    let built = built.with_passphrase(Arc::new(TtyPassphrase::new()));
+    dispatch_on_with_input(built, invocation, vault, input)
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_on_with_input(
+    built: MigrationEngine<SecurityKeychain>,
+    invocation: &Invocation,
+    vault: &std::path::Path,
+    input: MigrationInput,
+) -> HkResult<ExitCode> {
     let result = match invocation.verb {
         Verb::Migrate if invocation.passphrase_presence => {
             built.repair_presence(&input).map(|report| {
@@ -396,5 +504,25 @@ mod parse_tests {
     fn unrelated_argv_is_not_intercepted() {
         assert!(intercept(&argv(&["list"])).is_none());
         assert!(intercept(&argv(&["access", "status"])).is_none());
+        assert!(intercept(&argv(&["get", "hardening"])).is_none());
+        assert!(intercept(&argv(&["search", "hardening"])).is_none());
+        assert!(intercept(&argv(&["--vault", "hardening", "status"])).is_none());
+        assert!(intercept(&argv(&["__complete", "get", "hardening"])).is_none());
+        assert!(intercept(&argv(&["--", "hardening", "status"])).is_none());
+    }
+
+    #[test]
+    fn parse_errors_never_echo_the_offending_token() {
+        let canary = "TOP-SECRET-CANARY-4b53f2";
+        let error = parse(&["migrate", &format!("--{canary}")]).unwrap_err();
+        assert!(!error.0.contains(canary));
+        assert_eq!(error.0, "flag needs a value");
+    }
+
+    #[test]
+    fn root_json_flag_before_the_command_still_intercepts() {
+        let words = ["--json", "hardening", "status"];
+        assert_eq!(command_index(&words), Some(1));
+        assert!(intercept(&argv(&words)).is_some());
     }
 }

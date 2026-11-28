@@ -24,12 +24,12 @@ pub mod macos;
 pub use error::{Code, HkError, HkResult};
 pub use gate_mac::{HkGateMac, install_agent_gate_material, install_gate_material};
 pub use migration::{
-    CommandDecision, DefaultInventory, DestructiveApproval, GateCutoverSeal, Hk2GateSeal,
-    IdentityCanary, LegacyId, LegacyInventory, LegacyItem, MigrationEngine, MigrationInput,
-    MigrationReport, NoApproval, NoFault, NoPassphrase, NoSessions, PassphraseSource,
-    REPAIR_OPERATIONS, RecipientsCanary, SessionTerminator, StatePolicy, StepFault,
-    UnavailableGateSeal, agent_targets, command_decision, cutover_state, doctor_failure,
-    main_targets,
+    CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain, GateCutoverSeal,
+    Hk2GateSeal, IdentityCanary, LegacyId, LegacyInventory, LegacyItem, LegacyKeychain,
+    LegacyReader, MigrationEngine, MigrationInput, MigrationReport, NoApproval, NoFault,
+    NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS, RecipientsCanary, SealedCutover,
+    SessionTerminator, StatePolicy, StepFault, StoreCanary, UnavailableGateSeal, agent_targets,
+    command_decision, cutover_state, doctor_failure, doctor_failure_with_items, main_targets,
 };
 pub use protocol::{
     GateMacVerifier, HelperService, NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, PresencePrompt,
