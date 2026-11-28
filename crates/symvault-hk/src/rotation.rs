@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -420,10 +420,15 @@ fn digest(bytes: &[u8]) -> String {
     symvault_core::gate::sha256_hex(bytes)
 }
 
-/// UTC RFC 3339-like timestamp from the injected clock's Unix milliseconds.
-/// Metadata only; `clock-<ms>` labels were not timestamps (M-8).
-fn stable_now(clock: &dyn Clock) -> String {
-    format_unix_ms(clock.now_ms())
+/// UTC RFC 3339-like timestamp from the real wall clock. The session clock is
+/// monotonic and has no epoch, so formatting it produced 1970 dates (M-8);
+/// callers still pass it only to keep the injection seam stable.
+fn stable_now(_clock: &dyn Clock) -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    format_unix_ms(millis)
 }
 
 fn format_unix_ms(millis: u128) -> String {
@@ -1011,7 +1016,8 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
 
 #[cfg(test)]
 mod timestamp_tests {
-    use super::format_unix_ms;
+    use super::{format_unix_ms, stable_now};
+    use crate::session::FakeClock;
 
     #[test]
     fn unix_zero_and_a_known_instant_are_real_timestamps() {
@@ -1019,6 +1025,16 @@ mod timestamp_tests {
         assert_eq!(
             format_unix_ms(1_700_006_400_000),
             "2023-11-15T00:00:00.000Z"
+        );
+    }
+
+    #[test]
+    fn journal_timestamps_are_wall_clock_even_with_a_fake_session_clock() {
+        let stamp = stable_now(&FakeClock::new(7));
+        let year: u32 = stamp[..4].parse().expect("four-digit year");
+        assert!(
+            year >= 2024,
+            "a monotonic session clock must never be formatted as an epoch date: {stamp}"
         );
     }
 }
