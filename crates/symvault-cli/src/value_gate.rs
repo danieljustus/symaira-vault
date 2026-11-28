@@ -36,7 +36,7 @@ use symvault_core::gate::{
     PromptText, RefusalClass, SealCheck, SubjectKind, ValueGate, production_seal_verdict,
     seal_verdict as core_seal_verdict, vault_id,
 };
-use symvault_core::session::{Keyring, gate_counter_item, gate_key_item};
+use symvault_core::session::Keyring;
 use symvault_crypto::Identity;
 use symvault_store::Store;
 use zeroize::Zeroizing;
@@ -590,6 +590,28 @@ fn approver_for(target: TtyTarget<'_>, channel: PromptChannel) -> Arc<dyn GateAp
     }
 }
 
+/// Keyring item names for the request vault. Agent vaults use the two
+/// presence-free agent items (§4.5); all other vaults use the main items.
+fn gate_item_names(vault: &Path) -> (String, String) {
+    let canonical = crate::oauth_approval::canonical_vault_string(vault);
+    let agent = symvault_hk::read_state(vault)
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.vault_kind == symvault_hk::VaultKind::Agent);
+    let (key, counter) = if agent {
+        ("agent-gate-key", "agent-gate-counter")
+    } else {
+        (
+            symvault_core::session::GATE_KEY_ACCOUNT,
+            symvault_core::session::GATE_COUNTER_ACCOUNT,
+        )
+    };
+    (
+        format!("symvault:{canonical}|{key}"),
+        format!("symvault:{canonical}|{counter}"),
+    )
+}
+
 /// Reads the gate key and the authoritative counter without creating either.
 ///
 /// The item names follow S19's canonical-vault convention; HK3's cutover moves
@@ -603,18 +625,12 @@ fn gate_material_with(
     let Some(keyring) = keyring else {
         return (None, None);
     };
-    let canonical = crate::oauth_approval::canonical_vault_string(vault);
-    let key = keyring
-        .get(&gate_key_item(&canonical))
-        .ok()
-        .and_then(GateMacKey::new);
-    let counter = keyring
-        .get(&gate_counter_item(&canonical))
-        .ok()
-        .and_then(|bytes| {
-            let bytes: [u8; 8] = bytes.try_into().ok()?;
-            Some(u64::from_be_bytes(bytes))
-        });
+    let (key_item, counter_item) = gate_item_names(vault);
+    let key = keyring.get(&key_item).ok().and_then(GateMacKey::new);
+    let counter = keyring.get(&counter_item).ok().and_then(|bytes| {
+        let bytes: [u8; 8] = bytes.try_into().ok()?;
+        Some(u64::from_be_bytes(bytes))
+    });
     (key, counter)
 }
 
@@ -1870,7 +1886,7 @@ mod tests {
     use super::{
         ApprovalRequest, AuditSink, FileSubjectApproval, LimiterFile, PassphraseTtyApprover,
         PromptChannel, TtyTarget, UnavailableApprover, ValueApproval, VaultApproval, approver_for,
-        availability, effective_gate, gate_seal_verdict_with, holds_entries,
+        availability, effective_gate, gate_material_with, gate_seal_verdict_with, holds_entries,
         passphrase_env_present, presence_approver_for, presence_only_policy, refusal_message,
     };
     use std::sync::Arc;
@@ -1914,6 +1930,34 @@ mod tests {
 
     fn gated_config(text: &str) -> symvault_core::config::Config {
         symvault_core::config::Config::load_from_bytes(text.as_bytes()).expect("gated config")
+    }
+
+    #[test]
+    fn agent_vault_gate_material_uses_the_agent_item_names() {
+        let (_dir, vault) = test_vault();
+        std::fs::write(
+            vault.join(".hk-migration.json"),
+            r#"{"schema_version":3,"vault_kind":"agent","state":"complete"}"#,
+        )
+        .expect("agent state");
+        let keyring = symvault_core::session::MemoryKeyring::new();
+        let canonical = crate::oauth_approval::canonical_vault_string(&vault);
+        keyring
+            .set(
+                &format!("symvault:{canonical}|agent-gate-key"),
+                b"agent-gate-key-material",
+            )
+            .expect("agent key");
+        keyring
+            .set(
+                &format!("symvault:{canonical}|agent-gate-counter"),
+                &13_u64.to_be_bytes(),
+            )
+            .expect("agent counter");
+
+        let (key, counter) = gate_material_with(&vault, Some(&keyring));
+        assert!(key.is_some(), "agent gate key was not read");
+        assert_eq!(counter, Some(13));
     }
 
     #[test]

@@ -12,6 +12,7 @@ use symvault_core::gate::{CanonicalGateState, GateMacKey};
 use crate::{
     error::{Code, HkError, HkResult},
     protocol::GateMacVerifier,
+    state::{VaultKind, read_state},
     store::{ItemClass, ItemRef, KeychainBackend, KeychainContext},
 };
 
@@ -47,11 +48,35 @@ fn decode_counter(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(array))
 }
 
+/// M3: a canonical state is only meaningful for the vault named in the
+/// request. Reject a state carrying another vault's id before touching the
+/// material or comparing the MAC.
+fn bind_state(state: &CanonicalGateState, vault: &Path) -> HkResult<()> {
+    if state.state().vault_id == crate::vault_id(vault) {
+        Ok(())
+    } else {
+        Err(HkError::new(Code::GateStateInvalid))
+    }
+}
+
+/// True when HK3's metadata marks the request's vault as an agent vault. This
+/// lets the one production verifier constructed by the C ABI read agent gate
+/// items without a second service or a caller-supplied flag (M5).
+fn is_agent_vault(vault: &Path) -> bool {
+    read_state(vault)
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.vault_kind == VaultKind::Agent)
+}
+
 impl<B: KeychainBackend> GateMacVerifier for HkGateMac<B> {
     fn check(&self, vault: &Path, state: &str, mac: &str) -> HkResult<bool> {
         let Some(parsed) = CanonicalGateState::from_hex(state) else {
             return Ok(false);
         };
+        if bind_state(&parsed, vault).is_err() {
+            return Ok(false);
+        }
         let (key, counter) = self.material(vault)?;
         Ok(parsed.verify(&key, mac, counter))
     }
@@ -59,6 +84,7 @@ impl<B: KeychainBackend> GateMacVerifier for HkGateMac<B> {
     fn seal(&self, vault: &Path, state: &str) -> HkResult<String> {
         let parsed = CanonicalGateState::from_hex(state)
             .ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
+        bind_state(&parsed, vault)?;
         let (key, counter) = self.material(vault)?;
         if parsed.state().counter != counter {
             return Err(HkError::new(Code::GateStateInvalid));
@@ -99,9 +125,12 @@ pub fn install_agent_gate_material<B: KeychainBackend>(
 impl<B: KeychainBackend> HkGateMac<B> {
     /// Reads both presence-free items with no grant and no output path.
     fn material(&self, vault: &Path) -> HkResult<(GateMacKey, u64)> {
+        // `for_agent` forces the agent items for headless fixtures; the
+        // production verifier discovers the kind from HK3 metadata per vault.
+        let agent = self.agent || is_agent_vault(vault);
         let key_item = ItemRef::new(
             vault,
-            if self.agent {
+            if agent {
                 ItemClass::AgentGateKey
             } else {
                 ItemClass::GateKey
@@ -109,7 +138,7 @@ impl<B: KeychainBackend> HkGateMac<B> {
         );
         let counter_item = ItemRef::new(
             vault,
-            if self.agent {
+            if agent {
                 ItemClass::AgentGateCounter
             } else {
                 ItemClass::GateCounter

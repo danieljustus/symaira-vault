@@ -7,8 +7,8 @@ use symvault_core::{
     gate::{ApprovedGateState, GateMacKey, GatePlatform, GateState, SealCheck, seal_verdict},
 };
 use symvault_hk::{
-    FakeClock, FakeKeychain, HkGateMac, Request, Response, TestCrypto, install_agent_gate_material,
-    install_gate_material,
+    FakeClock, FakeKeychain, HkGateMac, ItemClass, ItemRef, Request, Response, TestCrypto,
+    install_agent_gate_material, install_gate_material,
     protocol::{GateMacVerifier, HelperService, PresencePrompt},
     vault_id,
 };
@@ -132,6 +132,80 @@ fn helper_refuses_noncanonical_states_and_replayed_counters() {
 }
 
 #[test]
+fn helper_binds_the_canonical_state_to_the_request_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let backend = FakeKeychain::new();
+    install_gate_material(&backend, &source, KEY, 4).unwrap();
+    install_gate_material(&backend, &target, KEY, 4).unwrap();
+    let helper = service(backend);
+
+    // A valid MAC for `source` must not be accepted for `target`, even with
+    // the same key and counter installed in both vaults (M3).
+    let foreign = state(&source, 4);
+    let checked = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::GateCheck {
+            vault: target.to_string_lossy().into_owned(),
+            state: foreign.canonical_hex(),
+            mac: seal_for_test(&foreign, &GateMacKey::new(KEY.to_vec()).unwrap()),
+        },
+    });
+    assert_eq!(checked.response, Response::GateCheck { allowed: false });
+    let sealed = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::GateSeal {
+            vault: target.to_string_lossy().into_owned(),
+            state: foreign.canonical_hex(),
+        },
+    });
+    assert_eq!(sealed.response.error_code(), Some("gate_state_invalid"));
+}
+
+#[test]
+fn production_verifier_reads_agent_gate_items_for_an_agent_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("agent");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(
+        vault.join(".hk-migration.json"),
+        r#"{"schema_version":3,"vault_kind":"agent","state":"complete"}"#,
+    )
+    .unwrap();
+    let backend = FakeKeychain::new();
+    install_agent_gate_material(&backend, &vault, KEY, 1).unwrap();
+    // The shipped C ABI constructs `HkGateMac::new`, not `for_agent`.
+    let helper = service(backend.clone());
+    let agent_state = state(&vault, 1);
+    let checked = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::GateCheck {
+            vault: vault.to_string_lossy().into_owned(),
+            state: agent_state.canonical_hex(),
+            mac: seal_for_test(&agent_state, &GateMacKey::new(KEY.to_vec()).unwrap()),
+        },
+    });
+    assert_eq!(checked.response, Response::GateCheck { allowed: true });
+    let reads = backend.reads();
+    for class in [ItemClass::AgentGateKey, ItemClass::AgentGateCounter] {
+        let account = ItemRef::new(&vault, class).account;
+        assert!(
+            reads.contains(&account),
+            "missing read of {account}: {reads:?}"
+        );
+    }
+    assert!(
+        reads
+            .iter()
+            .all(|item| !item.contains("wrap-key") && !item.contains("passphrase")),
+        "headless gate read touched a presence item: {reads:?}"
+    );
+}
+
+#[test]
 fn an_agent_vault_off_verifies_headlessly_without_presence_reads() {
     let dir = tempfile::tempdir().unwrap();
     let vault = dir.path();
@@ -145,6 +219,13 @@ fn an_agent_vault_off_verifies_headlessly_without_presence_reads() {
             .unwrap()
     );
     let reads = backend.reads();
+    for class in [ItemClass::AgentGateKey, ItemClass::AgentGateCounter] {
+        let account = ItemRef::new(vault, class).account;
+        assert!(
+            reads.contains(&account),
+            "missing read of {account}: {reads:?}"
+        );
+    }
     assert!(
         reads
             .iter()
