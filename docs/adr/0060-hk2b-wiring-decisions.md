@@ -63,3 +63,42 @@ acceptance, real login-keychain reads and launchd registration remain HK5.
 - **M-1/M-3/M-6/M-10** — Unreadable state refuses, unresolvable vaults refuse in release, XPC JSON strings are zeroised, and ordinary helper disconnects no longer log `helper.peer_rejected`.
 - M-4 (reduced `doctor`), M-7 (atomic `wrap-key` across processes), M-8 (this table) and M-9 (round-2 red evidence) are documented/handoff items: M-4/M-7 need device or cross-process work in HK5; M-8 is corrected here; M-9's missing red log is recorded as missing, not recreated.
 
+
+## Round 4 (release-only path closure, local commits only)
+
+- **B0–B8 bootstrap is one function.** `symvault_hk::bootstrap_after_init_with`
+  is called by CLI `init`, FFI `init_vault` (fresh macOS vaults) and the
+  regression tests. Only the injected backend, prompt, approval, session
+  terminator and helper answer differ; no `#[cfg(not(debug_assertions))]`
+  twin owns the flow. The creation `.lock` is dropped before the engine takes
+  the same lock (N-C1); a failed bootstrap removes the fresh artifacts.
+- **`init` and `hardening migrate` share `wired_engine`.** Both use the real
+  presence prompt, DP gate seal, ValueGate approval and XPC session end
+  (N-I4/N-15/HK3 I-9/M-2).
+- **Helper lookup fails closed.** ServiceManagement is linked into the release
+  binary (`otool -L` receipt); `SMAppService` is resolved with `AnyClass::get`
+  and a missing class maps to `KeychainHardeningUnavailable`. The XPC peer
+  requirement setter is declared with its SDK `int` return and a non-zero
+  result stops the connection before `resume` (N-I1/N-I5).
+- **Gate custody.** The MCP HTTP server uses DP `K_gate` after cutover with no
+  runtime-keyring fallback (N-I3); one debug-only `fixture_backed_gate()` in
+  `symvault-core` governs CLI, MCP and HTTP; `dp_authoritative_for_fixture` is
+  debug-only (N-M3).
+- **Fresh means fresh.** `setup`, `restore`, CLI `init` and FFI `init_vault`
+  exempt only a target with no state record and no pre-HK files. FFI refuses
+  to overwrite an existing vault instead of marking-and-clobbering (N-I2).
+- **Minor fixes:** L4/L5 legacy values stay raw bytes (N-M1); the release
+  receipt is SHA-bound with `nm` on an unstripped build and `strings`/`otool`
+  on the shipped binary, and `build_bundle.sh` refuses a debug CLI (N-M2);
+  `access clipboard-clear` is exempt while an unresolvable vault refuses
+  (N-M4); the README states 48 operations (N-M5); a rejected helper peer is
+  logged on the invalid-connection event (N-M6); the legacy keychain path
+  comes from the account database, not `$HOME` (N-M7); presence falls back
+  once to `deviceOwnerAuthentication` only when biometrics is unusable
+  (N-M8); `__complete` preflights only entry lookups (N-M10); CFString
+  wrappers and XPC reply strings are released/zeroized (N-M11/M-12).
+- **Still open by design:** B0–B8 remains a record-admission rule with no DP
+  cross-check (M-5 accepted); signed helper/launchd, real keychain and Touch
+  ID device checks remain HK5; release notes, migration guide and man/completion
+  wording remain HK6. CString copies in the XPC transport are not zeroized —
+  the claim is limited to the transport reply wrapper.
