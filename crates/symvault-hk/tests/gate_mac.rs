@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use symvault_core::{
     config::{ApprovalFallback, ValueApproval},
-    gate::{GateMacKey, GatePlatform, GateState, SealCheck, seal_verdict},
+    gate::{ApprovedGateState, GateMacKey, GatePlatform, GateState, SealCheck, seal_verdict},
 };
 use symvault_hk::{
-    FakeClock, FakeKeychain, HkGateMac, Request, Response, TestCrypto, install_agent_gate_material,
-    install_gate_material,
+    FakeClock, FakeKeychain, HkGateMac, ItemClass, ItemRef, Request, Response, TestCrypto,
+    install_agent_gate_material, install_gate_material,
     protocol::{GateMacVerifier, HelperService, PresencePrompt},
     vault_id,
 };
@@ -22,6 +22,14 @@ fn state(vault: &std::path::Path, counter: u64) -> GateState {
         approval_fallback: Some(ApprovalFallback::None),
         counter,
     }
+}
+
+fn seal_for_test(state: &GateState, key: &GateMacKey) -> String {
+    // External callers seal only through an approval-bound type; the cutover
+    // constructor is the trusted seam used by this test fixture.
+    ApprovedGateState::for_cutover(state.clone(), key)
+        .seal()
+        .to_owned()
 }
 
 struct NoPrompt;
@@ -47,7 +55,7 @@ fn request(vault: &std::path::Path, mac: bool) -> Request {
         Request::GateCheck {
             vault: vault.to_string_lossy().into_owned(),
             state: encoded,
-            mac: state(vault, 4).seal(&GateMacKey::new(KEY.to_vec()).unwrap()),
+            mac: seal_for_test(&state(vault, 4), &GateMacKey::new(KEY.to_vec()).unwrap()),
         }
     } else {
         Request::GateSeal {
@@ -75,7 +83,7 @@ fn helper_seals_and_checks_a_canonical_gate_state() {
     };
     assert_eq!(
         mac,
-        state(&vault, 4).seal(&GateMacKey::new(KEY.to_vec()).unwrap())
+        seal_for_test(&state(&vault, 4), &GateMacKey::new(KEY.to_vec()).unwrap())
     );
     let checked = helper.dispatch(symvault_hk::RequestEnvelope {
         version: 1,
@@ -111,7 +119,7 @@ fn helper_refuses_noncanonical_states_and_replayed_counters() {
     });
     assert_eq!(replay.response.error_code(), Some("gate_state_invalid"));
 
-    let old_mac = state(&vault, 3).seal(&GateMacKey::new(KEY.to_vec()).unwrap());
+    let old_mac = seal_for_test(&state(&vault, 3), &GateMacKey::new(KEY.to_vec()).unwrap());
     let checked = helper.dispatch(symvault_hk::RequestEnvelope {
         version: 1,
         request: Request::GateCheck {
@@ -124,6 +132,80 @@ fn helper_refuses_noncanonical_states_and_replayed_counters() {
 }
 
 #[test]
+fn helper_binds_the_canonical_state_to_the_request_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let target = dir.path().join("target");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let backend = FakeKeychain::new();
+    install_gate_material(&backend, &source, KEY, 4).unwrap();
+    install_gate_material(&backend, &target, KEY, 4).unwrap();
+    let helper = service(backend);
+
+    // A valid MAC for `source` must not be accepted for `target`, even with
+    // the same key and counter installed in both vaults (M3).
+    let foreign = state(&source, 4);
+    let checked = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::GateCheck {
+            vault: target.to_string_lossy().into_owned(),
+            state: foreign.canonical_hex(),
+            mac: seal_for_test(&foreign, &GateMacKey::new(KEY.to_vec()).unwrap()),
+        },
+    });
+    assert_eq!(checked.response, Response::GateCheck { allowed: false });
+    let sealed = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::GateSeal {
+            vault: target.to_string_lossy().into_owned(),
+            state: foreign.canonical_hex(),
+        },
+    });
+    assert_eq!(sealed.response.error_code(), Some("gate_state_invalid"));
+}
+
+#[test]
+fn production_verifier_reads_agent_gate_items_for_an_agent_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("agent");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(
+        vault.join(".hk-migration.json"),
+        r#"{"schema_version":3,"vault_kind":"agent","state":"complete"}"#,
+    )
+    .unwrap();
+    let backend = FakeKeychain::new();
+    install_agent_gate_material(&backend, &vault, KEY, 1).unwrap();
+    // The shipped C ABI constructs `HkGateMac::new`, not `for_agent`.
+    let helper = service(backend.clone());
+    let agent_state = state(&vault, 1);
+    let checked = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::GateCheck {
+            vault: vault.to_string_lossy().into_owned(),
+            state: agent_state.canonical_hex(),
+            mac: seal_for_test(&agent_state, &GateMacKey::new(KEY.to_vec()).unwrap()),
+        },
+    });
+    assert_eq!(checked.response, Response::GateCheck { allowed: true });
+    let reads = backend.reads();
+    for class in [ItemClass::AgentGateKey, ItemClass::AgentGateCounter] {
+        let account = ItemRef::new(&vault, class).account;
+        assert!(
+            reads.contains(&account),
+            "missing read of {account}: {reads:?}"
+        );
+    }
+    assert!(
+        reads
+            .iter()
+            .all(|item| !item.contains("wrap-key") && !item.contains("passphrase")),
+        "headless gate read touched a presence item: {reads:?}"
+    );
+}
+
+#[test]
 fn an_agent_vault_off_verifies_headlessly_without_presence_reads() {
     let dir = tempfile::tempdir().unwrap();
     let vault = dir.path();
@@ -131,12 +213,19 @@ fn an_agent_vault_off_verifies_headlessly_without_presence_reads() {
     install_agent_gate_material(&backend, vault, KEY, 1).unwrap();
     let gate = HkGateMac::for_agent(backend.clone());
     let agent_state = state(vault, 1);
-    let mac = agent_state.seal(&GateMacKey::new(KEY.to_vec()).unwrap());
+    let mac_value = seal_for_test(&agent_state, &GateMacKey::new(KEY.to_vec()).unwrap());
     assert!(
-        gate.check(vault, &agent_state.canonical_hex(), &mac)
+        gate.check(vault, &agent_state.canonical_hex(), &mac_value)
             .unwrap()
     );
     let reads = backend.reads();
+    for class in [ItemClass::AgentGateKey, ItemClass::AgentGateCounter] {
+        let account = ItemRef::new(vault, class).account;
+        assert!(
+            reads.contains(&account),
+            "missing read of {account}: {reads:?}"
+        );
+    }
     assert!(
         reads
             .iter()
@@ -158,7 +247,7 @@ fn an_absent_mac_is_required_on_macos_but_a_valid_off_is_honoured() {
     assert_eq!(
         seal_verdict(
             &off,
-            Some(&off.seal(&key)),
+            Some(&seal_for_test(&off, &key)),
             Some(&key),
             Some(4),
             GatePlatform::MacOs

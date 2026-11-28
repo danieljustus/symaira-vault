@@ -36,9 +36,13 @@ use std::time::SystemTime;
 use symvault_core::config::Config;
 use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalStateStore, AuditStage, EffectiveGate,
-    GateApprover, GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform, LimiterState,
-    PromptText, RefusalClass, SealCheck, ValueGate,
+    GateApprover, GateAudit, GateAuditRow, GateError, GateMacKey, GateOperation, GatePlatform,
+    GateState, HK_MIGRATION_STATE_FILE, LimiterState, PromptText, RefusalClass, SealCheck,
+    ValueGate, dp_authoritative_state, production_seal_verdict, seal_verdict as core_seal_verdict,
+    vault_id,
 };
+use symvault_core::session::{Keyring, gate_counter_item, gate_key_item};
+use symvault_platform::{FallbackKeyring, OsKeyring};
 
 use crate::store_adapter::SharedAuditLogger;
 
@@ -439,11 +443,123 @@ pub fn off_policy() -> EffectiveGate {
     )
 }
 
+/// The MCP gate reads the same presence-free key material as the CLI (§4.1).
+/// Test and CI processes use the process-lifetime memory fallback, so no
+/// automated run reaches the developer's keychain.
+fn gate_material(vault: &Path) -> (Option<GateMacKey>, Option<u64>) {
+    let keyring = FallbackKeyring::new(Arc::new(OsKeyring), test_or_ci_process());
+    gate_material_with(vault, Some(keyring.as_ref() as &dyn Keyring))
+}
+
+fn gate_material_with(
+    vault: &Path,
+    keyring: Option<&dyn Keyring>,
+) -> (Option<GateMacKey>, Option<u64>) {
+    let Some(keyring) = keyring else {
+        return (None, None);
+    };
+    let canonical = std::fs::canonicalize(vault)
+        .unwrap_or_else(|_| vault.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let key = keyring
+        .get(&gate_key_item(&canonical))
+        .ok()
+        .and_then(GateMacKey::new);
+    let counter = keyring
+        .get(&gate_counter_item(&canonical))
+        .ok()
+        .and_then(|bytes| {
+            let bytes: [u8; 8] = bytes.try_into().ok()?;
+            Some(u64::from_be_bytes(bytes))
+        });
+    (key, counter)
+}
+
+/// Whether HK3's metadata record says the DP store is authoritative (§4.4.6).
+fn dp_authoritative(vault: &Path) -> bool {
+    let state = std::fs::read_to_string(vault.join(HK_MIGRATION_STATE_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|record| {
+            record
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    dp_authoritative_state(state.as_deref())
+}
+
+/// The shipped MCP verdict (design §4.3, T-HK10): an explicit `off` needs a
+/// valid MAC and counter, with no `Unavailable` passthrough on macOS once DP
+/// is authoritative.
+#[must_use]
+pub fn gate_seal_verdict(vault: &Path, config: Option<&Config>) -> SealCheck {
+    let (key, counter) = gate_material(vault);
+    gate_seal_verdict_material(
+        vault,
+        config,
+        key.as_ref(),
+        counter,
+        dp_authoritative(vault),
+    )
+}
+
+/// The verdict with injected material, used by the CLI-equivalent tests.
+#[must_use]
+pub fn gate_seal_verdict_with(
+    vault: &Path,
+    config: Option<&Config>,
+    key: Option<&GateMacKey>,
+    counter: Option<u64>,
+    dp_authoritative: bool,
+) -> SealCheck {
+    gate_seal_verdict_material(vault, config, key, counter, dp_authoritative)
+}
+
+/// Full material variant: both the key and counter are supplied by the caller
+/// in tests; production supplies the key through [`gate_material_with`].
+#[must_use]
+pub fn gate_seal_verdict_material(
+    vault: &Path,
+    config: Option<&Config>,
+    key: Option<&GateMacKey>,
+    counter: Option<u64>,
+    dp_authoritative: bool,
+) -> SealCheck {
+    let Some(security) = config.and_then(|config| config.security.as_ref()) else {
+        return core_seal_verdict(
+            &GateState {
+                vault_id: vault_id(vault),
+                value_approval: None,
+                approval_fallback: None,
+                counter: 0,
+            },
+            None,
+            None,
+            None,
+            GatePlatform::current(),
+        );
+    };
+    let state = GateState {
+        vault_id: vault_id(vault),
+        value_approval: security.value_approval(),
+        approval_fallback: security.approval_fallback(),
+        counter: security.gate().map_or(0, |gate| gate.counter),
+    };
+    let mac = security.gate().and_then(|gate| gate.mac.as_deref());
+    production_seal_verdict(
+        core_seal_verdict(&state, mac, key, counter, GatePlatform::current()),
+        dp_authoritative,
+        GatePlatform::current(),
+    )
+}
+
 /// The configured gate state of the vault this server serves (design §5.2).
 ///
 /// A config that does not parse is treated as absent: `required` on macOS,
-/// `off` on Linux. The gate-state MAC lands with HK4, so an explicit `off` is
-/// unauthenticated today and reported as such by `status`/`doctor`.
+/// `off` on Linux. The same §4.3 verdict the CLI uses authenticates an
+/// explicit `off`, so MCP and the CLI cannot disagree on one config (I2).
 #[must_use]
 pub fn effective_gate(vault: &Path) -> EffectiveGate {
     let config = Config::load_quiet(vault.join("config.yaml")).ok();
@@ -452,7 +568,7 @@ pub fn effective_gate(vault: &Path) -> EffectiveGate {
         security.and_then(|security| security.value_approval()),
         security.and_then(|security| security.approval_fallback()),
         GatePlatform::current(),
-        SealCheck::Unavailable,
+        gate_seal_verdict(vault, config.as_ref()),
     )
 }
 
@@ -481,6 +597,78 @@ mod tests {
         ApprovalAvailability, ApprovalMethod, AuditStage, GateAudit, GateAuditRow, GateOperation,
         Manifest, ManifestTarget, RequestId,
     };
+    use symvault_core::session::Keyring;
+
+    #[test]
+    fn an_unsealed_off_with_gate_material_is_required_through_the_mcp_wiring() {
+        let dir = tempfile::tempdir().expect("vault");
+        let vault = dir.path();
+        let config =
+            symvault_core::config::Config::load_from_bytes(b"security:\n  value_approval: off\n")
+                .expect("config");
+        let keyring = symvault_core::session::MemoryKeyring::new();
+        let canonical = std::fs::canonicalize(vault)
+            .unwrap_or_else(|_| vault.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let key = symvault_core::gate::GateMacKey::new(key_material()).expect("key");
+        keyring
+            .set(
+                &symvault_core::session::gate_key_item(&canonical),
+                &key_material(),
+            )
+            .expect("key item");
+        keyring
+            .set(
+                &symvault_core::session::gate_counter_item(&canonical),
+                &3_u64.to_be_bytes(),
+            )
+            .expect("counter item");
+
+        let verdict =
+            super::gate_seal_verdict_with(vault, Some(&config), Some(&key), Some(3), false);
+        assert_eq!(verdict, symvault_core::gate::SealCheck::Failed);
+        let gate = symvault_core::gate::EffectiveGate::resolve(
+            Some(symvault_core::config::ValueApproval::Off),
+            None,
+            symvault_core::gate::GatePlatform::MacOs,
+            verdict,
+        );
+        assert_eq!(gate.state(), symvault_core::gate::ValueGateState::Required);
+    }
+
+    fn key_material() -> Vec<u8> {
+        b"mcp-gate-key-material".to_vec()
+    }
+
+    #[test]
+    fn a_valid_off_mac_is_honoured_and_missing_material_after_cutover_is_required() {
+        let dir = tempfile::tempdir().expect("vault");
+        let vault = dir.path();
+        let key = symvault_core::gate::GateMacKey::new(key_material()).expect("key");
+        let state = symvault_core::gate::GateState {
+            vault_id: symvault_core::gate::vault_id(vault),
+            value_approval: Some(symvault_core::config::ValueApproval::Off),
+            approval_fallback: None,
+            counter: 3,
+        };
+        let mac = symvault_core::gate::ApprovedGateState::for_cutover(state.clone(), &key)
+            .seal()
+            .to_owned();
+        let text = format!(
+            "security:\n  value_approval: off\n  gate:\n    counter: 3\n    mac: \"{mac}\"\n"
+        );
+        let config =
+            symvault_core::config::Config::load_from_bytes(text.as_bytes()).expect("config");
+        assert_eq!(
+            super::gate_seal_verdict_with(vault, Some(&config), Some(&key), Some(3), false),
+            symvault_core::gate::SealCheck::Verified
+        );
+        assert_eq!(
+            super::gate_seal_verdict_with(vault, Some(&config), None, None, true),
+            symvault_core::gate::SealCheck::NoMaterial
+        );
+    }
 
     #[test]
     fn every_gated_catalog_tool_maps_to_a_design_operation() {

@@ -96,9 +96,17 @@ impl GateState {
     }
 
     /// Lowercase hex MAC over [`Self::canonical_bytes`].
-    #[must_use]
-    pub fn seal(&self, key: &GateMacKey) -> String {
-        mac(key, self).map_or_else(String::new, |tag| to_hex(&tag))
+    ///
+    /// Restricted to the gate module: external callers must go through
+    /// [`ApprovedGateState`] (a gated path or the HK3 cutover) or
+    /// [`CanonicalGateState`] (the helper's canonical protocol state). HMAC
+    /// accepts any non-empty key, so the impossible failure cannot turn into
+    /// an empty MAC (M4).
+    pub(crate) fn seal(&self, key: &GateMacKey) -> String {
+        mac(key, self).map_or_else(
+            || panic!("HMAC-SHA-256 accepts a non-empty gate key"),
+            |tag| to_hex(&tag),
+        )
     }
 
     /// True only when the MAC verifies in constant time and `current_counter`
@@ -168,20 +176,58 @@ impl GateState {
     }
 }
 
-/// A gate state sealed only after an in-process `config_downgrade` or
-/// `auth_change` approval (§4.2.3). The sole constructor consumes an
-/// [`ApprovedCall`], whose constructor is private to the gate module tree.
+/// The helper protocol's canonical wire state (§4.2.3, §4.3).
+///
+/// Only a value parsed from the strict canonical hex form can seal here; a
+/// config-writing caller cannot manufacture one by building a `GateState`.
 #[derive(Clone, Debug)]
-pub struct ApprovedGateState(GateState);
+pub struct CanonicalGateState(GateState);
+
+impl CanonicalGateState {
+    /// Parses the canonical wire form; rejects anything else.
+    #[must_use]
+    pub fn from_hex(value: &str) -> Option<Self> {
+        GateState::from_canonical_hex(value).map(Self)
+    }
+
+    /// The underlying state, for field checks such as the vault id (M3).
+    #[must_use]
+    pub const fn state(&self) -> &GateState {
+        &self.0
+    }
+
+    /// The MAC returned by `gate_seal` (never empty, M4).
+    #[must_use]
+    pub fn seal(&self, key: &GateMacKey) -> String {
+        self.0.seal(key)
+    }
+
+    /// Constant-time check used by `gate_check`.
+    #[must_use]
+    pub fn verify(&self, key: &GateMacKey, supplied: &str, current_counter: u64) -> bool {
+        self.0.verify(key, supplied, current_counter)
+    }
+}
+
+/// A gate state sealed only after an in-process `config_downgrade` or
+/// `auth_change` approval (§4.2.3). The sole constructors consume an
+/// [`ApprovedCall`] or the HK3 cutover seam; the MAC is computed inside them,
+/// so the key argument cannot be ignored (I5).
+#[derive(Clone, Debug)]
+pub struct ApprovedGateState {
+    state: GateState,
+    mac: String,
+}
 
 impl ApprovedGateState {
     /// Seals `state` after one of the two gated approvals, incrementing the
-    /// counter for this write. `None` for any other approved operation.
+    /// counter for this write. `None` for any other approved operation, a
+    /// counter overflow or an impossible HMAC failure.
     #[must_use]
     pub fn after_approval(
         approved: &ApprovedCall,
         state: GateState,
-        _key: &GateMacKey,
+        key: &GateMacKey,
     ) -> Option<Self> {
         if !matches!(
             approved.operation(),
@@ -193,33 +239,42 @@ impl ApprovedGateState {
             counter: state.counter.checked_add(1)?,
             ..state
         };
-        Some(Self(state))
+        let mac = state.seal(key);
+        (!mac.is_empty()).then_some(Self { state, mac })
     }
 
-    /// The HK3 migration/bootstrap cutover seam (design §4.4 P6/B6). HK4 does
-    /// not implement migration; the cutover path owns its own authorization
-    /// and calls this to produce exactly one canonical sealed state.
+    /// The HK3 migration/bootstrap cutover seam (design §4.4 P6/B6).
+    ///
+    /// Contract for the migration caller: `state.counter` must already be the
+    /// target counter, computed as `max(keyring_counter, config.gate.counter) +
+    /// 1` (checked). This function returns the MAC for exactly that state; the
+    /// caller persists both the counter and the returned MAC in
+    /// `security.gate`, and never writes a MAC without its counter. No
+    /// `ApprovedCall` exists in the cutover path; its authorization comes from
+    /// the §4.4 state machine, whose `cutover` phase is the trust boundary.
     #[must_use]
-    pub fn for_cutover(state: GateState, _key: &GateMacKey) -> Self {
-        Self(state)
+    pub fn for_cutover(state: GateState, key: &GateMacKey) -> Self {
+        let mac = state.seal(key);
+        assert!(!mac.is_empty(), "HMAC-SHA-256 accepts a non-empty gate key");
+        Self { state, mac }
     }
 
     /// The sealed state's canonical wire form (safe to hand to the helper).
     #[must_use]
     pub fn canonical_hex(&self) -> String {
-        self.0.canonical_hex()
+        self.state.canonical_hex()
     }
 
     /// The MAC the CLI writes into `security.gate.mac`.
     #[must_use]
-    pub fn seal(&self, key: &GateMacKey) -> String {
-        self.0.seal(key)
+    pub fn seal(&self) -> &str {
+        &self.mac
     }
 
     /// The counter the CLI writes into `security.gate.counter`.
     #[must_use]
     pub const fn counter(&self) -> u64 {
-        self.0.counter
+        self.state.counter
     }
 }
 
@@ -250,8 +305,50 @@ fn from_hex(value: &str) -> Option<Vec<u8>> {
 
 /// HMAC used by both sealing and verification; constant-time tag comparison
 /// is performed with `subtle`'s `ConstantTimeEq`.
+///
+/// M9 (accepted): `K_gate` is also the OAuth MAC key. The OAuth domains
+/// (`oauth-pending-v1`, `oauth-approval-v1`, u64-prefixed parts) and this
+/// state's domain (`symvault-gate-state-v1`, u32-prefixed parts) are distinct,
+/// so no cross-protocol collision is known. Deriving a per-purpose HKDF subkey
+/// would change the frozen HK4 golden vector, which is a frozen contract; it
+/// is deferred rather than silently broken here.
 fn mac(key: &GateMacKey, state: &GateState) -> Option<[u8; 32]> {
     key.gate_state_mac(&state.canonical_bytes())
+}
+
+/// Name of HK3's metadata-only state record (§4.4.2). Readers that do not
+/// depend on the HK crate use this constant plus [`dp_authoritative_state`].
+pub const HK_MIGRATION_STATE_FILE: &str = ".hk-migration.json";
+
+/// Whether the DP store is authoritative in an HK3 state record (§4.4.6).
+/// Before `cutover` the S4 `off (unauthenticated)` label is still the honest
+/// reading of a vault without gate material; after it, missing material fails
+/// closed (design §4.3, T-HK10).
+#[must_use]
+pub fn dp_authoritative_state(state: Option<&str>) -> bool {
+    matches!(state, Some("cutover" | "complete" | "needs_attention"))
+}
+
+/// Upgrades a pure verdict for the shipped wiring.
+///
+/// On macOS a DP-authoritative vault with no readable gate key or counter is
+/// [`SealCheck::NoMaterial`]: the policy resolves to `required` while
+/// `status`/`doctor` keep the `off (unauthenticated)` label. Before cutover the
+/// verdict stays `Unavailable` so the frozen S4 contract is unchanged.
+#[must_use]
+pub const fn production_seal_verdict(
+    verdict: SealCheck,
+    dp_authoritative: bool,
+    platform: GatePlatform,
+) -> SealCheck {
+    if dp_authoritative
+        && matches!(platform, GatePlatform::MacOs)
+        && matches!(verdict, SealCheck::Unavailable)
+    {
+        SealCheck::NoMaterial
+    } else {
+        verdict
+    }
 }
 
 /// The verdict used by policy resolution for an explicit `off`.
@@ -259,7 +356,8 @@ fn mac(key: &GateMacKey, state: &GateState) -> Option<[u8; 32]> {
 /// macOS fails closed on a missing/invalid seal when key material exists; in a
 /// process with no gate key at all the verdict stays `Unavailable`, which is
 /// the honest S4/HK2 label (`off (unauthenticated)`). Linux keeps D7: an
-/// explicit `off` without a MAC is honoured exactly as before.
+/// explicit `off` without a MAC is honoured exactly as before. Other platforms
+/// have no approval primitive, so an explicit `off` fails closed (M7).
 #[must_use]
 pub fn seal_verdict(
     state: &GateState,
@@ -275,8 +373,11 @@ pub fn seal_verdict(
             SealCheck::Unavailable
         };
     };
-    if platform != GatePlatform::MacOs {
+    if platform == GatePlatform::Linux {
         return SealCheck::Verified;
+    }
+    if platform != GatePlatform::MacOs {
+        return SealCheck::Failed;
     }
     // Without the authoritative counter there is no replay check, so a claim
     // of `off` cannot be authenticated on macOS (S4's honest label persists).
@@ -347,6 +448,39 @@ mod tests {
     }
 
     #[test]
+    fn other_platforms_fail_closed_and_missing_material_is_a_production_decision() {
+        let off = state();
+        let key = key();
+        assert_eq!(
+            seal_verdict(&off, None, Some(&key), Some(7), GatePlatform::Other),
+            SealCheck::Failed
+        );
+        assert_eq!(
+            seal_verdict(&off, None, None, None, GatePlatform::Linux),
+            SealCheck::Verified
+        );
+        // The pure verdict keeps S4's label; the shipped wiring upgrades it
+        // only once HK3 says DP is authoritative.
+        assert_eq!(
+            production_seal_verdict(SealCheck::Unavailable, false, GatePlatform::MacOs),
+            SealCheck::Unavailable
+        );
+        assert_eq!(
+            production_seal_verdict(SealCheck::Unavailable, true, GatePlatform::MacOs),
+            SealCheck::NoMaterial
+        );
+        assert_eq!(
+            production_seal_verdict(SealCheck::Unavailable, true, GatePlatform::Linux),
+            SealCheck::Unavailable
+        );
+        assert!(dp_authoritative_state(Some("cutover")));
+        assert!(dp_authoritative_state(Some("complete")));
+        assert!(dp_authoritative_state(Some("needs_attention")));
+        assert!(!dp_authoritative_state(Some("verified")));
+        assert!(!dp_authoritative_state(None));
+    }
+
+    #[test]
     fn an_agent_vault_off_verifies_without_presence() {
         let agent = GateState {
             vault_id: "fedcba9876543210".to_owned(),
@@ -370,6 +504,72 @@ mod tests {
     }
 
     #[test]
+    fn adversarial_wire_inputs_are_rejected_or_bound_to_the_exact_bytes() {
+        let base = state();
+        let canonical = base.canonical_hex();
+        assert!(GateState::from_canonical_hex(&canonical).is_some());
+        assert!(GateState::from_canonical_hex(&format!("{canonical}00")).is_none());
+        assert!(GateState::from_canonical_hex("zz").is_none());
+        let wrong_domain = GateState::from_canonical_hex(&canonical.replacen(
+            "0000001673796d7661756c742d676174652d73746174652d7631",
+            "0000001673796d7661756c742d676174652d73746174652d7632",
+            1,
+        ));
+        assert!(wrong_domain.is_none());
+        let mut adversarial_id = GateState {
+            vault_id: "0123456789abcdef:../../etc/passwd".to_owned(),
+            ..state()
+        };
+        let mac = approved_mac_for_test(&adversarial_id, &key());
+        // A free-form id is safe only because it is length-prefixed and
+        // authenticated; changing it must break the MAC.
+        adversarial_id.vault_id.push('x');
+        assert!(!adversarial_id.verify(&key(), &mac, 7));
+        let lowercase = base.seal(&key());
+        assert!(base.verify(&key(), &lowercase.to_ascii_uppercase(), 7));
+        assert!(!base.verify(&key(), &format!("{lowercase}00"), 7));
+    }
+
+    fn approved_mac_for_test(state: &GateState, key: &GateMacKey) -> String {
+        ApprovedGateState::for_cutover(state.clone(), key)
+            .seal()
+            .to_owned()
+    }
+
+    #[test]
+    fn only_approval_bound_constructors_seal_and_a_mac_is_never_empty() {
+        let key = key();
+        let sealed = ApprovedGateState::after_approval(
+            &approved(GateOperation::ConfigDowngrade),
+            state(),
+            &key,
+        )
+        .expect("approved downgrade");
+        assert!(!sealed.seal().is_empty());
+        assert_eq!(sealed.counter(), 8);
+        // The cutover contract: the caller supplies the target counter and
+        // persists both it and the returned MAC.
+        let cutover = ApprovedGateState::for_cutover(
+            GateState {
+                counter: 9,
+                ..state()
+            },
+            &key,
+        );
+        assert_eq!(cutover.counter(), 9);
+        assert!(
+            GateState {
+                counter: 9,
+                ..state()
+            }
+            .verify(&key, cutover.seal(), 9)
+        );
+        let canonical = CanonicalGateState::from_hex(&state().canonical_hex()).expect("wire form");
+        assert_eq!(canonical.seal(&key), state().seal(&key));
+        assert!(CanonicalGateState::from_hex("off").is_none());
+    }
+
+    #[test]
     fn sealing_requires_a_gated_approval() {
         let sealed = ApprovedGateState::after_approval(
             &approved(GateOperation::ConfigDowngrade),
@@ -383,7 +583,7 @@ mod tests {
                 counter: 8,
                 ..state()
             }
-            .verify(&key(), &sealed.seal(&key()), 8)
+            .verify(&key(), sealed.seal(), 8)
         );
         assert!(
             ApprovedGateState::after_approval(&approved(GateOperation::Reveal), state(), &key())

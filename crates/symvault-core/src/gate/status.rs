@@ -142,10 +142,7 @@ pub fn value_approval_row(gate: EffectiveGate, holds_entries: bool) -> GateRow {
 /// `value_gate: …` — the effective state plus whether it could be authenticated.
 #[must_use]
 pub fn value_gate_row(gate: EffectiveGate) -> GateRow {
-    if !matches!(gate.state(), ValueGateState::Off) {
-        return row(VALUE_GATE_ID, "value_gate", RowStatus::Ok, "required");
-    }
-    if gate.is_unauthenticated_off() {
+    if gate.shows_unauthenticated_off() {
         return row(
             VALUE_GATE_ID,
             "value_gate",
@@ -155,6 +152,9 @@ pub fn value_gate_row(gate: EffectiveGate) -> GateRow {
         .with_hint(
             "an explicit off is not sealed by a gate MAC in this build; a hand edit cannot be told from a deliberate setting",
         );
+    }
+    if !matches!(gate.state(), ValueGateState::Off) {
+        return row(VALUE_GATE_ID, "value_gate", RowStatus::Ok, "required");
     }
     row(
         VALUE_GATE_ID,
@@ -241,7 +241,7 @@ pub fn status_document(
 /// for surfaces that render a sentence instead of the enum.
 #[must_use]
 pub fn value_gate_label(gate: EffectiveGate) -> String {
-    if gate.is_unauthenticated_off() {
+    if gate.shows_unauthenticated_off() {
         return "off (unauthenticated)".to_owned();
     }
     gate.state().as_str().to_owned()
@@ -256,9 +256,9 @@ mod tests {
     use crate::config::{ApprovalFallback, ValueApproval};
     use crate::gate::json::{
         ApprovalAvailability, CapabilitiesJson, Capability, HardeningStatus, KeychainStatusJson,
-        PassphrasePresence, RotationState,
+        PassphrasePresence, RotationState, ValueGateState,
     };
-    use crate::gate::policy::{EffectiveGate, GatePlatform, SealCheck};
+    use crate::gate::policy::{EffectiveGate, GateOrigin, GatePlatform, SealCheck};
 
     fn gate(
         configured: Option<ValueApproval>,
@@ -344,6 +344,26 @@ mod tests {
         );
         assert_eq!(value_gate_row(verified).message, "off (authenticated)");
         assert_eq!(value_gate_label(verified), "off");
+    }
+
+    #[test]
+    fn a_missing_material_off_is_required_but_keeps_the_unauthenticated_label() {
+        let rejected = gate(
+            Some(ValueApproval::Off),
+            None,
+            GatePlatform::MacOs,
+            SealCheck::NoMaterial,
+        );
+        assert_eq!(rejected.state(), ValueGateState::Required);
+        assert_eq!(rejected.origin(), GateOrigin::RejectedUnauthenticated);
+        assert_eq!(value_gate_label(rejected), "off (unauthenticated)");
+        let row = value_gate_row(rejected);
+        assert_eq!(row.status, RowStatus::Warn);
+        assert_eq!(row.message, "off (unauthenticated)");
+        assert_eq!(
+            value_approval_row(rejected, false).message,
+            "required (the configured off state could not be authenticated)"
+        );
     }
 
     #[test]
