@@ -8,6 +8,13 @@ use std::{
     str::FromStr,
 };
 
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only fault injection between the counter and config writes (M1).
+    /// Thread-local so parallel unit tests cannot trip each other's fault.
+    static GATE_FAULT_AFTER_COUNTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 use symvault_core::{
     config::Config,
     gate::{ApprovedGateState, GateOperation, GateState, SubjectKind, vault_id},
@@ -413,6 +420,19 @@ fn set_inner(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // M2: the counter read-modify-write, the approval's re-read compare and
+    // both persisted writes share the vault's cross-process write lock.
+    let _gate_lock = if matches!(
+        key,
+        "security.value_approval" | "security.approval_fallback"
+    ) {
+        Some(
+            symvault_store::VaultWriteLock::acquire(vault)
+                .map_err(|error| format!("cannot acquire the vault write lock: {error}"))?,
+        )
+    } else {
+        None
+    };
     if key.starts_with("security.gate") {
         return Err(
             "security.gate is written only by a gated config set or the migration cutover".into(),
@@ -641,6 +661,10 @@ fn set_inner(
             .map_err(|_| {
                 "the gate counter could not be persisted; the gate now fails closed".to_owned()
             })?;
+    }
+    #[cfg(test)]
+    if GATE_FAULT_AFTER_COUNTER.with(|flag| flag.replace(false)) {
+        return Err("injected fault after the counter write, before config.yaml".into());
     }
     atomic_write(path, rendered.as_bytes())?;
     // Go rejects traversal on its post-write reload, even when Windows
@@ -1932,6 +1956,113 @@ mod hk4_tests {
                 ))
                 .expect("counter item"),
             8_u64.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn a_crash_between_counter_and_config_writes_is_recoverable_and_fails_closed() {
+        let (dir, config) = vault_with_config();
+        let keyring = MemoryKeyring::new();
+        let canonical = crate::oauth_approval::canonical_vault_string(dir.path());
+        let original = fs::read_to_string(&config).expect("config");
+
+        super::GATE_FAULT_AFTER_COUNTER.with(|flag| flag.set(true));
+        let interrupted = set_inner(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .expect_err("injected crash");
+        assert!(format!("{interrupted:?}").contains("injected fault"));
+        assert_eq!(fs::read_to_string(&config).expect("config"), original);
+        assert_eq!(
+            keyring
+                .get(&symvault_core::session::gate_counter_item(&canonical))
+                .expect("counter was written first"),
+            1_u64.to_be_bytes()
+        );
+
+        // The next command re-seals at the next counter instead of treating
+        // the already-`required` file as a no-op.
+        set_inner(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .expect("retry after the crash");
+        let loaded = symvault_core::config::Config::load(&config).expect("parse");
+        let security = loaded.security.as_ref().expect("security");
+        let gate = security.gate.as_ref().expect("gate");
+        assert_eq!(gate.counter, 2);
+        let key = load_or_create_gate_key(&keyring, &gate_key_item(&canonical)).expect("key");
+        let state = GateState {
+            vault_id: vault_id(dir.path()),
+            value_approval: Some(ValueApproval::Off),
+            approval_fallback: security.approval_fallback(),
+            counter: 2,
+        };
+        assert!(state.verify(&key, gate.mac.as_deref().expect("mac"), 2));
+    }
+
+    #[test]
+    fn concurrent_gate_writes_serialize_under_the_vault_lock() {
+        use std::sync::mpsc;
+
+        let (dir, config) = vault_with_config();
+        let keyring = MemoryKeyring::new();
+        let canonical = crate::oauth_approval::canonical_vault_string(dir.path());
+        // Hold the vault lock until both writers have entered `set_inner`.
+        let holder = symvault_store::VaultWriteLock::acquire(dir.path()).expect("outer lock");
+        let shared_dir = &dir;
+        let shared_keyring = &keyring;
+        std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            for (key, value) in [
+                ("security.value_approval", "off"),
+                ("security.approval_fallback", "device_password"),
+            ] {
+                let config = config.clone();
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    sender.send(()).expect("started");
+                    set_inner(
+                        &config,
+                        key,
+                        value,
+                        true,
+                        &approving(shared_dir.path()),
+                        Some(shared_keyring as &dyn symvault_core::session::Keyring),
+                    )
+                });
+            }
+            drop(sender);
+            receiver.recv().expect("first writer entered");
+            receiver.recv().expect("second writer entered");
+            std::thread::sleep(Duration::from_millis(150));
+            drop(holder);
+        });
+
+        let loaded = symvault_core::config::Config::load(&config).expect("parse");
+        let gate = loaded
+            .security
+            .as_ref()
+            .and_then(|security| security.gate.as_ref())
+            .expect("gate");
+        assert_eq!(
+            gate.counter, 2,
+            "both writers must read different counters under the lock"
+        );
+        assert_eq!(
+            keyring
+                .get(&symvault_core::session::gate_counter_item(&canonical))
+                .expect("counter item"),
+            2_u64.to_be_bytes()
         );
     }
 
