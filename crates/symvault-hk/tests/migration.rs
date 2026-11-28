@@ -3,17 +3,21 @@
 //! Every Keychain side effect uses the fake backend; no test here reaches a
 //! login keychain or `~/.symvault`.
 
+use std::time::Duration;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use symvault_core::session::Keyring;
 use symvault_hk::{
-    Code, CommandDecision, DefaultInventory, DestructiveApproval, GateCutoverSeal, IdentityCrypto,
-    KeychainBackend, LegacyId, LegacyInventory, LegacyItem, MigrationEngine, MigrationInput,
-    MigrationState, PassphrasePresence, PassphraseSource, PresencePrompt, RotationState,
-    SessionTerminator, StatePolicy, StateRecord, StepFault, TestCrypto, VaultKind, agent_targets,
-    command_decision, doctor_failure, main_targets, read_state,
+    Code, CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain,
+    GateCutoverSeal, IdentityCanary, IdentityCrypto, KeychainBackend, LegacyId, LegacyInventory,
+    LegacyItem, MigrationEngine, MigrationInput, MigrationState, PassphrasePresence,
+    PassphraseSource, PresencePrompt, RotationState, SessionTerminator, StatePolicy, StateRecord,
+    StepFault, TestCrypto, VaultKind, agent_targets, command_decision, doctor_failure,
+    main_targets, read_state,
     store::{FakeKeychain, Fault, ItemClass, ItemRef},
 };
 use zeroize::Zeroizing;
@@ -122,18 +126,7 @@ fn legacy_items(dir: &std::path::Path) -> Vec<LegacyItem> {
 }
 
 fn seed(backend: &FakeKeychain, dir: &std::path::Path, combo: Combo) -> Vec<LegacyItem> {
-    let crypto = TestCrypto;
-    let pass = Zeroizing::new(PASSPHRASE.to_vec());
-    std::fs::write(
-        dir.join("identity.age"),
-        crypto.encrypt(IDENTITY, &pass).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join("recipients.txt"),
-        crypto.recipient(IDENTITY).unwrap(),
-    )
-    .unwrap();
+    seed_identity(dir, PASSPHRASE);
     let items = legacy_items(dir);
     let get = |id: LegacyId| items.iter().find(|item| item.id == id).unwrap().clone();
     let mut present = Vec::new();
@@ -144,18 +137,37 @@ fn seed(backend: &FakeKeychain, dir: &std::path::Path, combo: Combo) -> Vec<Lega
         };
     match combo {
         Combo::L1L2L3 | Combo::L2L3 | Combo::L2L3L4 | Combo::StaleL4 => {
-            let wrap = [7_u8; 32];
-            install(backend, get(LegacyId::L3), &wrap, &mut present);
-            let blob = symvault_hk::store::PresenceStore::new(backend)
-                .encrypt_under(
-                    &get(LegacyId::L3).item_ref(),
-                    IDENTITY,
-                    symvault_hk::KeychainContext::none(),
+            // Real shipped records, produced by symvault_core::session and
+            // copied verbatim into the legacy keychain addresses (C-2).
+            let keyring = Arc::new(symvault_core::session::MemoryKeyring::new());
+            let manager = symvault_core::session::SessionManager::new(
+                keyring.clone(),
+                Arc::new(symvault_core::session::SystemClock),
+            );
+            let vault = dir.to_string_lossy().to_string();
+            manager
+                .save_passphrase(
+                    &vault,
+                    PASSPHRASE,
+                    Duration::from_secs(28_800),
+                    Duration::from_secs(86_400),
                 )
                 .unwrap();
-            install(backend, get(LegacyId::L2), &blob, &mut present);
-            if matches!(combo, Combo::L1L2L3) {
-                install(backend, get(LegacyId::L1), PASSPHRASE, &mut present);
+            manager
+                .save_identity(
+                    &vault,
+                    IDENTITY,
+                    Duration::from_secs(28_800),
+                    Duration::from_secs(86_400),
+                )
+                .unwrap();
+            for (id, account) in [
+                (LegacyId::L3, "wrap-key"),
+                (LegacyId::L2, "identity"),
+                (LegacyId::L1, "session"),
+            ] {
+                let value = keyring.get(&format!("symvault:{vault}|{account}")).unwrap();
+                install(backend, get(id), &value, &mut present);
             }
             if matches!(combo, Combo::L2L3L4 | Combo::StaleL4) {
                 let value = if matches!(combo, Combo::StaleL4) {
@@ -189,8 +201,10 @@ fn engine(
     prompt: Arc<dyn PresencePrompt>,
     user: Option<&[u8]>,
 ) -> MigrationEngine<FakeKeychain> {
-    let mut built = MigrationEngine::new(backend)
+    let mut built = MigrationEngine::new(backend.clone())
         .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend)))
         .with_prompt(prompt)
         .with_gate(Arc::new(TestGate {
             calls: AtomicUsize::new(0),
@@ -507,6 +521,7 @@ fn gate_seam_is_fail_closed_before_any_write() {
 fn agent_bootstrap_is_presence_free_and_never_touches_main_accounts() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeKeychain::new();
+    seed_identity(dir.path(), PASSPHRASE);
     let ignored = legacy_items(dir.path())
         .into_iter()
         .find(|item| item.id == LegacyId::L4)
@@ -727,6 +742,7 @@ fn fault_after_every_bootstrap_step_resumes_to_complete() {
     for step in ["B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"] {
         let dir = tempfile::tempdir().unwrap();
         let backend = FakeKeychain::new();
+        seed_identity(dir.path(), PASSPHRASE);
         let fault = Arc::new(StopAt {
             step,
             fired: AtomicBool::new(false),
@@ -821,7 +837,9 @@ fn deletion_failure_for_presence_and_stale_items_is_named() {
         if id == LegacyId::L6 {
             backend.seed(&item.item_ref(), b"stale fixture value");
         }
-        for _ in 0..3 {
+        // The L6 fixture shares its account with L1; exhaust both delete
+        // attempts so the named L6 item is the one that survives.
+        for _ in 0..6 {
             backend.inject(Fault::Delete(item.item_ref().account.clone()));
         }
         let run = engine(
@@ -886,6 +904,92 @@ fn doctor_fails_while_a_legacy_item_remains() {
     assert!(verdict.contains("keychain_hardening: FAIL"));
     assert!(verdict.contains("L4:"));
     assert!(doctor_failure(Some(&StateRecord::default())).is_none());
+}
+
+/// Creates the identity the way `symvault init` would, before HK3 is called.
+fn seed_identity(dir: &std::path::Path, passphrase: &[u8]) -> Vec<u8> {
+    let crypto = TestCrypto;
+    let encrypted = crypto.encrypt(IDENTITY, passphrase).unwrap();
+    std::fs::write(dir.join("identity.age"), &encrypted).unwrap();
+    std::fs::write(
+        dir.join("recipients.txt"),
+        crypto.recipient(IDENTITY).unwrap(),
+    )
+    .unwrap();
+    encrypted
+}
+
+struct CountingPassphrase {
+    calls: AtomicUsize,
+    value: Zeroizing<Vec<u8>>,
+}
+
+impl PassphraseSource for CountingPassphrase {
+    fn next(&self) -> Option<Zeroizing<Vec<u8>>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Some(self.value.clone())
+    }
+}
+
+#[test]
+fn existing_identity_wrong_passphrase_no_legacy_is_unsupported_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let before = seed_identity(dir.path(), PASSPHRASE);
+    let wrong = b"a mistyped passphrase of sufficient length";
+    let result = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        Some(wrong),
+    )
+    .run(main_input(dir.path(), Some(wrong)));
+    assert_eq!(result.unwrap_err().code(), Code::MigrationUnsupported);
+    assert_eq!(
+        std::fs::read(dir.path().join("identity.age")).unwrap(),
+        before
+    );
+    for class in main_targets() {
+        assert!(
+            !backend.exists(&ItemRef::new(dir.path(), class)).unwrap(),
+            "no DP target may be written: {class:?}"
+        );
+    }
+}
+
+#[test]
+fn recipient_canary_is_fail_closed_without_recipients() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        !symvault_hk::RecipientsCanary
+            .verify(dir.path(), IDENTITY, &TestCrypto)
+            .unwrap()
+    );
+}
+
+#[test]
+fn hidden_passphrase_is_not_requested_when_a_legacy_source_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L4);
+    let source = Arc::new(CountingPassphrase {
+        calls: AtomicUsize::new(0),
+        value: Zeroizing::new(STALE.to_vec()),
+    });
+    let run = engine(
+        backend.clone(),
+        Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }),
+        None,
+    )
+    .with_passphrase(source.clone())
+    .run(main_input(dir.path(), None))
+    .unwrap();
+    assert_eq!(run.state, MigrationState::Complete);
+    assert_eq!(run.identity_source, "L4");
+    assert_eq!(source.calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
