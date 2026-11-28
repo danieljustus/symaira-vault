@@ -69,7 +69,8 @@ impl<T: XpcTransport> XpcClient<T> {
             version: PROTOCOL_VERSION,
             request,
         };
-        let encoded = serde_json::to_string(&envelope).map_err(|_| HkError::new(Code::Io))?;
+        let encoded =
+            Zeroizing::new(serde_json::to_string(&envelope).map_err(|_| HkError::new(Code::Io))?);
         let reply = self
             .transport
             .call(HELPER_MACH_SERVICE, &encoded, self.timeout)?;

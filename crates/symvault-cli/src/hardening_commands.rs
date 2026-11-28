@@ -511,9 +511,24 @@ fn dispatch_on_with_input(
         Verb::VerifyPresence => built
             .verify_presence(vault, invocation.kind, invocation.recover)
             .map(|summary| json!({"schema_version": 1, "ok": true, "summary": summary})),
-        Verb::ForgetPassphrase => built
-            .forget_passphrase(vault)
-            .map(|()| json!({"schema_version": 1, "ok": true, "passphrase_presence": "absent"})),
+        Verb::ForgetPassphrase => {
+            // Round 3: carry the live config bytes and old/new values through
+            // the HK3 seam so ValueGate can approve a real `auth_change`.
+            let config = std::fs::read(vault.join("config.yaml")).unwrap_or_default();
+            let old = symvault_hk::read_state(vault)
+                .ok()
+                .flatten()
+                .map(|state| state.passphrase_presence.as_str().to_owned());
+            symvault_hk::set_auth_change_values(symvault_hk::ApprovalValues {
+                config,
+                key: "security.passphrase_presence".to_owned(),
+                old,
+                new: Some("absent".to_owned()),
+            });
+            built
+                .forget_passphrase(vault)
+                .map(|()| json!({"schema_version": 1, "ok": true, "passphrase_presence": "absent"}))
+        }
         Verb::PurgeLegacy => {
             let name = invocation.item.as_deref().unwrap_or_default();
             if !invocation.confirm {

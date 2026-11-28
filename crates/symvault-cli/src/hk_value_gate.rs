@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use symvault_core::gate::{
-    GateOperation, GateRequest, Manifest, ManifestSource, Requester, hardening_purge,
+    CONFIG_SUBJECT, ConfigChange, GateOperation, GateRequest, ManifestSource, Requester,
+    auth_change, hardening_purge,
 };
 
 use crate::value_gate::hardening_gate;
@@ -31,15 +32,40 @@ impl ManifestSource for PurgeSource {
     }
 }
 
-fn authorize(operation: &str, item: &str, vault: &Path) -> bool {
-    let manifest: Manifest = match operation {
+fn authorize(
+    operation: &str,
+    item: &str,
+    vault: &Path,
+    values: &symvault_hk::ApprovalValues,
+) -> bool {
+    let (manifest, gate_operation, mut source) = match operation {
         "hardening_purge" => match hardening_purge(item) {
-            Ok(manifest) => manifest,
+            Ok(manifest) => (
+                manifest,
+                GateOperation::HardeningPurge,
+                Source::Purge(PurgeSource {
+                    item: item.as_bytes().to_vec(),
+                }),
+            ),
             Err(_) => return false,
         },
-        // `auth_change` needs the live config bytes and old/new values at the
-        // call site; this HK3 seam only receives an item name. Fail closed
-        // rather than invent an approval target.
+        "auth_change" => {
+            let change = ConfigChange {
+                key: values.key.as_str(),
+                old: values.old.as_deref(),
+                new: values.new.as_deref(),
+            };
+            match auth_change(&values.config, &change) {
+                Ok(manifest) => (
+                    manifest,
+                    GateOperation::AuthChange,
+                    Source::Config(AuthChangeSource {
+                        config: values.config.clone(),
+                    }),
+                ),
+                Err(_) => return false,
+            }
+        }
         _ => return false,
     };
     let gate = hardening_gate(vault);
@@ -49,23 +75,47 @@ fn authorize(operation: &str, item: &str, vault: &Path) -> bool {
     let requester = Requester::HostApplication {
         name: "symvault".to_owned(),
     };
-    let mut source = PurgeSource {
-        item: item.as_bytes().to_vec(),
-    };
-    let request = GateRequest::new(
-        GateOperation::HardeningPurge,
-        &manifest,
-        &requester,
-        &mut source,
-    )
-    .reason("hardening migration will delete a legacy Keychain item");
+    let request = GateRequest::new(gate_operation, &manifest, &requester, source.as_mut())
+        .reason("hardening migration will change authentication material");
     gate.require(request).is_ok()
+}
+
+enum Source {
+    Purge(PurgeSource),
+    Config(AuthChangeSource),
+}
+
+impl Source {
+    fn as_mut(&mut self) -> &mut dyn ManifestSource {
+        match self {
+            Self::Purge(source) => source,
+            Self::Config(source) => source,
+        }
+    }
+}
+
+struct AuthChangeSource {
+    config: Vec<u8>,
+}
+
+impl ManifestSource for AuthChangeSource {
+    fn ciphertext(&mut self, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn subject(&mut self, label: &str) -> Option<Vec<u8>> {
+        (label == CONFIG_SUBJECT).then(|| self.config.clone())
+    }
+
+    fn paths(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn approval(vault: &Path) -> symvault_hk::ValueGateApproval {
     let vault = vault.to_path_buf();
-    symvault_hk::ValueGateApproval::new(Arc::new(move |operation, item| {
-        authorize(operation, item, &vault)
+    symvault_hk::ValueGateApproval::with_values(Arc::new(move |operation, item, values| {
+        authorize(operation, item, &vault, values)
     }))
 }

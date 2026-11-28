@@ -444,6 +444,7 @@ fn the_helper_peer_requirement_uses_the_hk1_identifier_constant() {
     assert!(source.contains("@\"com.apple.screenIsLocked\""));
     assert!(source.contains("svk_session_event("));
     assert!(source.contains("helper.peer_rejected"));
+    assert!(source.contains("helper.connection_lost"));
 }
 
 /// Holds the rotation lock exactly as a live rotator does.

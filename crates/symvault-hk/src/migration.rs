@@ -541,6 +541,27 @@ impl<B: KeychainBackend> GateCutoverSeal for Hk2GateSeal<B> {
     }
 }
 
+/// Values of one `auth_change` decision, carried from the hardening command
+/// through the HK3 seam to the HK4 ValueGate (round-3 fix).
+#[derive(Clone, Debug, Default)]
+pub struct ApprovalValues {
+    pub config: Vec<u8>,
+    pub key: String,
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+thread_local! {
+    static PENDING_APPROVAL_VALUES: std::cell::RefCell<ApprovalValues> =
+        const { std::cell::RefCell::new(ApprovalValues { config: Vec::new(), key: String::new(), old: None, new: None }) };
+}
+
+/// Sets the config and old/new values for the next `auth_change` approval on
+/// this thread. An empty config fails closed in the ValueGate.
+pub fn set_auth_change_values(values: ApprovalValues) {
+    PENDING_APPROVAL_VALUES.with(|slot| *slot.borrow_mut() = values);
+}
+
 /// One `auth_change` or `hardening_purge` approval for destructive repair
 /// (§4.4.6). Fail-closed until HK4's ValueGate is wired into this group.
 pub trait DestructiveApproval: Send + Sync {
@@ -558,17 +579,28 @@ impl DestructiveApproval for NoApproval {
 
 /// One ValueGate grant callback: operation and item to a boolean decision.
 pub type ApprovalCallback = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Extended callback: the second form receives the current `auth_change`
+/// config bytes and old/new values.
+pub type ApprovalCallbackWithValues =
+    Arc<dyn Fn(&str, &str, &ApprovalValues) -> bool + Send + Sync>;
 
 /// A `DestructiveApproval` backed by a real HK4 ValueGate decision. The
 /// closure returns the gate's grant for exactly one operation/item pair;
 /// anything outside `auth_change` / `hardening_purge` is refused.
 pub struct ValueGateApproval {
-    approve: ApprovalCallback,
+    approve: ApprovalCallbackWithValues,
 }
 
 impl ValueGateApproval {
     #[must_use]
     pub fn new(approve: ApprovalCallback) -> Self {
+        Self {
+            approve: Arc::new(move |operation, item, _values| approve(operation, item)),
+        }
+    }
+
+    #[must_use]
+    pub fn with_values(approve: ApprovalCallbackWithValues) -> Self {
         Self { approve }
     }
 }
@@ -576,7 +608,10 @@ impl ValueGateApproval {
 impl DestructiveApproval for ValueGateApproval {
     fn approve(&self, operation: &str, item: &str) -> bool {
         match operation {
-            "auth_change" | "hardening_purge" => (self.approve)(operation, item),
+            "auth_change" | "hardening_purge" => {
+                let values = PENDING_APPROVAL_VALUES.with(|slot| slot.borrow().clone());
+                (self.approve)(operation, item, &values)
+            }
             _ => false,
         }
     }

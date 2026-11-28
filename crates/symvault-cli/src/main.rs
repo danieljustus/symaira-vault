@@ -1636,13 +1636,25 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
     // preflight before the config-secret hook, a store or a session is opened.
     // The selection is a defined no-op on Linux and on frozen CLI fixtures;
     // a release macOS binary enforces it with the DP backend (§4.2.10b).
-    if let Ok(vault) = resolve_vault_quiet(cli.vault.as_deref(), cli._profile.as_deref())
-        && let Some(command) = cli.command.as_ref()
-        && !preflight_exempt(command, &vault)
+    if let Some(command) = cli.command.as_ref()
+        && !preflight_exempt_without_vault(command)
     {
-        let operation = product_operation(command);
-        if let Err(error) = symvault_hk::product_preflight(&vault, operation) {
-            return hk_refusal(error);
+        match resolve_vault_quiet(cli.vault.as_deref(), cli._profile.as_deref()) {
+            Ok(vault) if !preflight_exempt(command, &vault) => {
+                let operation = product_operation(command);
+                if let Err(error) = symvault_hk::product_preflight(&vault, operation) {
+                    return hk_refusal(error);
+                }
+            }
+            // M-3: a release macOS build must not skip the refusal just
+            // because the vault path cannot be resolved. Frozen fixtures and
+            // non-macOS builds keep the historical no-op.
+            Err(_) if cfg!(all(target_os = "macos", not(debug_assertions))) => {
+                return hk_refusal(symvault_hk::HkError::new(
+                    symvault_hk::Code::KeychainHardeningUnavailable,
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -3955,7 +3967,12 @@ fn run_auth_rotate_passphrase(
     #[cfg(target_os = "macos")]
     {
         if let Ok(vault) = resolve_vault_quiet(explicit_vault, profile) {
-            let state = symvault_hk::read_state(&vault).unwrap_or(None);
+            // M-1: an unreadable state record must refuse, not be treated as
+            // a pre-cutover vault (which would read legacy material).
+            let state = match symvault_hk::read_state(&vault) {
+                Ok(state) => state,
+                Err(error) => return hk_refusal(error),
+            };
             match hardened_rotation::rotation_branch(
                 state.as_ref(),
                 cfg!(target_os = "macos"),
@@ -7040,6 +7057,20 @@ command_operations! {
     (Update, "update"),
     (Auth, "auth"),
     (Version, "version"),
+}
+
+/// Commands that are exempt from preflight even when no vault can be resolved
+/// (M-3): they never open a vault or can create one at an explicit path.
+fn preflight_exempt_without_vault(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Init { .. }
+            | Command::Setup { .. }
+            | Command::Restore { .. }
+            | Command::Help { .. }
+            | Command::Completion { .. }
+            | Command::Version { .. }
+    )
 }
 
 /// I-3: bootstrap/diagnostic commands must be reachable before HK state exists.

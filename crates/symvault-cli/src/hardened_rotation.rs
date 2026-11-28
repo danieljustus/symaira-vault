@@ -149,6 +149,13 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
 
     let attempt = (|| -> Result<(), String> {
         crate::require_initialized(vault)?;
+        // P-A/M-1: check for a terminal before reading any passphrase; absent
+        // and declined slots have no cached passphrase to fall back on.
+        if state.passphrase_presence != symvault_hk::PassphrasePresence::Migrated
+            && !tty_available()
+        {
+            return Err("passphrase rotation needs a terminal".to_owned());
+        }
         let original = std::fs::read(vault.join("identity.age"))
             .map_err(|error| format!("cannot read current passphrase: {error}"))?;
         let current = session_input::read_passphrase("Current passphrase: ")
