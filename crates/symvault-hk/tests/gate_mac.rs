@@ -49,6 +49,48 @@ fn service(backend: FakeKeychain) -> HelperService<FakeKeychain, HkGateMac<FakeK
     )
 }
 
+fn granting_service(backend: FakeKeychain) -> HelperService<FakeKeychain, HkGateMac<FakeKeychain>> {
+    HelperService::new(
+        backend.clone(),
+        HkGateMac::new(backend),
+        Arc::new(GrantPrompt),
+        Arc::new(TestCrypto),
+        Arc::new(FakeClock::new(1)),
+    )
+}
+
+/// Opens the session the main-vault helper now requires before a gate check.
+fn unlock_for_gate_checks(
+    backend: &FakeKeychain,
+    helper: &HelperService<FakeKeychain, HkGateMac<FakeKeychain>>,
+    vault: &std::path::Path,
+) {
+    backend.seed(&ItemRef::new(vault, ItemClass::WrapKey), &[7_u8; 32]);
+    let identity = symvault_crypto::identity_string(&symvault_crypto::generate_identity());
+    let hex_identity: String = identity
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let path = vault.to_string_lossy().into_owned();
+    helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::StoreIdentity {
+            vault: path.clone(),
+            identity: hex_identity,
+        },
+    });
+    let reply = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::BeginUnlock { vault: path },
+    });
+    assert!(
+        matches!(reply.response, Response::BeginUnlock { .. }),
+        "unlock failed: {:?}",
+        reply.response
+    );
+}
+
 fn request(vault: &std::path::Path, mac: bool) -> Request {
     let encoded = state(vault, 4).canonical_hex();
     if mac {
@@ -65,13 +107,110 @@ fn request(vault: &std::path::Path, mac: bool) -> Request {
     }
 }
 
+struct GrantPrompt;
+impl PresencePrompt for GrantPrompt {
+    fn grant(&self, _reason: &str) -> bool {
+        true
+    }
+}
+
+#[test]
+fn helper_uses_the_unlock_session_gate_key_and_drops_it_on_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().to_path_buf();
+    let backend = FakeKeychain::new();
+    install_gate_material(&backend, &vault, KEY, 4).unwrap();
+    backend.seed(&ItemRef::new(&vault, ItemClass::WrapKey), &[7_u8; 32]);
+    let helper = HelperService::new(
+        backend.clone(),
+        HkGateMac::new(backend.clone()),
+        Arc::new(GrantPrompt),
+        Arc::new(TestCrypto),
+        Arc::new(FakeClock::new(1)),
+    );
+    let path = vault.to_string_lossy().into_owned();
+    let identity = symvault_crypto::identity_string(&symvault_crypto::generate_identity());
+    let hex_identity: String = identity
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let stored = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::StoreIdentity {
+            vault: path.clone(),
+            identity: hex_identity,
+        },
+    });
+    assert_eq!(stored.response, Response::StoreIdentity { stored: true });
+
+    let check = symvault_hk::RequestEnvelope {
+        version: 1,
+        request: request(&vault, true),
+    };
+    assert_eq!(
+        helper.dispatch(check.clone()).response.error_code(),
+        Some("locked"),
+        "a gate check without an authenticated session must not read DP material"
+    );
+    let unlocked = helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::BeginUnlock {
+            vault: path.clone(),
+        },
+    });
+    assert!(
+        matches!(unlocked.response, Response::BeginUnlock { .. }),
+        "unlock failed: {:?}",
+        unlocked.response
+    );
+    let gate_key_account = ItemRef::new(&vault, ItemClass::GateKey).account;
+    let gate_key_reads_after_unlock = backend
+        .reads()
+        .iter()
+        .filter(|account| **account == gate_key_account)
+        .count();
+    assert_eq!(
+        helper.dispatch(check.clone()).response,
+        Response::GateCheck { allowed: true }
+    );
+    assert_eq!(
+        backend
+            .reads()
+            .iter()
+            .filter(|account| **account == gate_key_account)
+            .count(),
+        gate_key_reads_after_unlock,
+        "the helper verifier must use the session key, not a fresh DP key read"
+    );
+    assert_eq!(
+        backend
+            .reads()
+            .iter()
+            .filter(|account| **account == gate_key_account)
+            .count(),
+        1,
+        "the gate key is read once, at unlock"
+    );
+    helper.dispatch(symvault_hk::RequestEnvelope {
+        version: 1,
+        request: Request::Lock { vault: path },
+    });
+    assert_eq!(
+        helper.dispatch(check).response.error_code(),
+        Some("locked"),
+        "lock must zeroise the session gate key"
+    );
+}
+
 #[test]
 fn helper_seals_and_checks_a_canonical_gate_state() {
     let dir = tempfile::tempdir().unwrap();
     let vault = dir.path().to_path_buf();
     let backend = FakeKeychain::new();
     install_gate_material(&backend, &vault, KEY, 4).unwrap();
-    let helper = service(backend.clone());
+    let helper = granting_service(backend.clone());
+    unlock_for_gate_checks(&backend, &helper, &vault);
 
     let sealed = helper.dispatch(symvault_hk::RequestEnvelope {
         version: 1,
@@ -98,7 +237,8 @@ fn helper_refuses_noncanonical_states_and_replayed_counters() {
     let vault = dir.path().to_path_buf();
     let backend = FakeKeychain::new();
     install_gate_material(&backend, &vault, KEY, 4).unwrap();
-    let helper = service(backend.clone());
+    let helper = granting_service(backend.clone());
+    unlock_for_gate_checks(&backend, &helper, &vault);
     let path = vault.to_string_lossy().into_owned();
 
     let bare = helper.dispatch(symvault_hk::RequestEnvelope {
@@ -141,7 +281,8 @@ fn helper_binds_the_canonical_state_to_the_request_vault() {
     let backend = FakeKeychain::new();
     install_gate_material(&backend, &source, KEY, 4).unwrap();
     install_gate_material(&backend, &target, KEY, 4).unwrap();
-    let helper = service(backend);
+    let helper = granting_service(backend.clone());
+    unlock_for_gate_checks(&backend, &helper, &target);
 
     // A valid MAC for `source` must not be accepted for `target`, even with
     // the same key and counter installed in both vaults (M3).

@@ -81,6 +81,18 @@ impl<B: KeychainBackend> GateMacVerifier for HkGateMac<B> {
         Ok(parsed.verify(&key, mac, counter))
     }
 
+    fn check_with_key(&self, vault: &Path, state: &str, mac: &str, key: &[u8]) -> HkResult<bool> {
+        let Some(parsed) = CanonicalGateState::from_hex(state) else {
+            return Ok(false);
+        };
+        if bind_state(&parsed, vault).is_err() {
+            return Ok(false);
+        }
+        let key =
+            GateMacKey::new(key.to_vec()).ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
+        Ok(parsed.verify(&key, mac, self.counter(vault)?))
+    }
+
     fn seal(&self, vault: &Path, state: &str) -> HkResult<String> {
         let parsed = CanonicalGateState::from_hex(state)
             .ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
@@ -123,6 +135,20 @@ pub fn install_agent_gate_material<B: KeychainBackend>(
 }
 
 impl<B: KeychainBackend> HkGateMac<B> {
+    fn counter(&self, vault: &Path) -> HkResult<u64> {
+        let agent = self.agent || is_agent_vault(vault);
+        let counter_item = ItemRef::new(
+            vault,
+            if agent {
+                ItemClass::AgentGateCounter
+            } else {
+                ItemClass::GateCounter
+            },
+        );
+        let bytes = self.backend.read(&counter_item, KeychainContext::none())?;
+        decode_counter(&bytes).ok_or_else(|| HkError::new(Code::GateStateInvalid))
+    }
+
     /// Reads both presence-free items with no grant and no output path.
     fn material(&self, vault: &Path) -> HkResult<(GateMacKey, u64)> {
         // `for_agent` forces the agent items for headless fixtures; the
@@ -136,21 +162,10 @@ impl<B: KeychainBackend> HkGateMac<B> {
                 ItemClass::GateKey
             },
         );
-        let counter_item = ItemRef::new(
-            vault,
-            if agent {
-                ItemClass::AgentGateCounter
-            } else {
-                ItemClass::GateCounter
-            },
-        );
         let context = KeychainContext::none();
         let key = self.backend.read(&key_item, context)?;
         let key =
             GateMacKey::new(key.to_vec()).ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
-        let counter = self.backend.read(&counter_item, context)?;
-        let counter =
-            decode_counter(&counter).ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
-        Ok((key, counter))
+        Ok((key, self.counter(vault)?))
     }
 }

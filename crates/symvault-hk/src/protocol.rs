@@ -18,7 +18,7 @@ use crate::{
     error::{Code, HkError, HkResult},
     rotation::{IdentityCrypto, recover},
     session::{Clock, SessionEndEvent, SessionStatus, SessionTable, SystemClock},
-    state::{RotationState, StateRecord, read_state},
+    state::{RotationState, StateRecord, VaultKind, read_state},
     store::{KeychainBackend, KeychainContext, PresenceStore},
 };
 
@@ -357,6 +357,18 @@ pub fn encode_response(reply: &ResponseEnvelope) -> HkResult<String> {
 pub trait GateMacVerifier: Send + Sync {
     /// Verifies `mac` over canonical `state` for one vault.
     fn check(&self, vault: &Path, state: &str, mac: &str) -> HkResult<bool>;
+    /// Verifies with the gate key already loaded into the unlock session.
+    /// Implementations that cannot use a caller-supplied key must fail closed
+    /// rather than silently re-reading DP material (N-13).
+    fn check_with_key(
+        &self,
+        _vault: &Path,
+        _state: &str,
+        _mac: &str,
+        _key: &[u8],
+    ) -> HkResult<bool> {
+        Err(HkError::new(Code::GateSeamUnavailable))
+    }
     /// Seals canonical `state` for one vault.
     fn seal(&self, vault: &Path, state: &str) -> HkResult<String>;
 }
@@ -663,7 +675,25 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                 state,
                 mac,
             } => {
-                let allowed = self.gate.check(&vault, &state, &mac)?;
+                // The helper verifies with the key loaded by `begin_unlock`,
+                // never with a fresh unauthenticated DP read. Dropping the
+                // session on lock leaves no key and refuses the check (N-13).
+                // The agent vault has no presence session by design (§4.5);
+                // its headless verifier remains the direct HK4 path.
+                let agent = read_state(&vault)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|record| record.vault_kind == VaultKind::Agent);
+                let allowed = if agent {
+                    self.gate.check(&vault, &state, &mac)?
+                } else {
+                    let key = self
+                        .sessions
+                        .gate_key_for(&vault)
+                        .ok_or_else(|| HkError::new(Code::Locked))?;
+                    self.gate
+                        .check_with_key(&vault, &state, &mac, key.as_slice())?
+                };
                 Ok(Response::GateCheck { allowed })
             }
             Request::GateSeal { vault: _, state } => {

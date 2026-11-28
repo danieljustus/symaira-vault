@@ -22,6 +22,15 @@ impl GateMacVerifier for FakeGate {
     fn check(&self, _: &std::path::Path, state: &str, mac: &str) -> HkResult<bool> {
         Ok(mac == format!("mac:{state}"))
     }
+    fn check_with_key(
+        &self,
+        vault: &std::path::Path,
+        state: &str,
+        mac: &str,
+        _: &[u8],
+    ) -> HkResult<bool> {
+        self.check(vault, state, mac)
+    }
     fn seal(&self, _: &std::path::Path, state: &str) -> HkResult<String> {
         Ok(format!("mac:{state}"))
     }
@@ -282,13 +291,37 @@ fn begin_unlock_identity_and_lock_use_the_session_only() {
 fn gate_operations_roundtrip_but_the_mac_implementation_is_hk4_seamed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_string_lossy().into_owned();
+    let backend = FakeKeychain::new();
+    let vault_path = std::path::Path::new(&path);
+    symvault_hk::install_gate_material(
+        &backend,
+        vault_path,
+        b"0123456789abcdef0123456789abcdef",
+        1,
+    )
+    .unwrap();
+    let store = PresenceStore::new(&backend);
+    store.create_wrap_key(vault_path).unwrap();
+    store
+        .store_identity(vault_path, b"age-secret", KeychainContext::granted())
+        .unwrap();
     let fake = symvault_hk::protocol::HelperService::new(
-        FakeKeychain::new(),
+        backend,
         FakeGate,
-        Arc::new(Prompt(false)),
+        Arc::new(Prompt(true)),
         Arc::new(TestCrypto),
         Arc::new(FakeClock::new(1)),
     );
+    assert!(matches!(
+        call(
+            &fake,
+            Request::BeginUnlock {
+                vault: path.clone()
+            }
+        )
+        .response,
+        Response::BeginUnlock { .. }
+    ));
     let sealed = call(
         &fake,
         Request::GateSeal {
