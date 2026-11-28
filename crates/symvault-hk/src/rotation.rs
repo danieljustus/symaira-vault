@@ -732,8 +732,11 @@ pub fn recover<B: KeychainBackend>(vault: &Path, backend: &B) -> HkResult<Recove
         | Phase::PrevKept => {
             // C5: from R4 onwards the digest of the live file decides, never
             // the journal phase. A NEW digest here is a kill inside R5.
+            // M-A: a roll-forward (unlike a rollback) still needs the canary
+            // to have passed; digests alone cannot authorise promotion.
             if live.as_deref() == journal.new_digest.as_deref()
                 && journal.phase.at_or_after(Phase::PrevKept)
+                && journal.canary == Canary::Passed
             {
                 roll_forward(vault, &journal, &store, &state, &mut lock)
             } else if live.as_deref() == Some(journal.old_digest.as_str()) {

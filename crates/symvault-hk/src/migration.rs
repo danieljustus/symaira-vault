@@ -1639,8 +1639,11 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             return Ok(None);
         };
         let bytes = Zeroizing::new(bytes);
-        let Ok(identity) = self.crypto.decrypt(&bytes, passphrase) else {
-            return Ok(None);
+        // HK3 M-8: wrap the plaintext immediately on every path, including a
+        // failed decrypt; a bare `Vec` here would linger on the error path.
+        let identity = match self.crypto.decrypt(&bytes, passphrase) {
+            Ok(plaintext) => Zeroizing::new(plaintext),
+            Err(_) => return Ok(None),
         };
         if !self
             .canary
@@ -1654,7 +1657,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
                 .legacy_conflict
                 .push(format!("identity_conflict:{source}"));
         }
-        Ok(Some(Zeroizing::new(identity)))
+        Ok(Some(identity))
     }
 
     fn choose_passphrase(

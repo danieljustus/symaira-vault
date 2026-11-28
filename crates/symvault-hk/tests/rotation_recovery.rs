@@ -111,6 +111,24 @@ fn scenario(mode: SlotMode, phase: Phase) -> (tempfile::TempDir, FakeKeychain) {
 }
 
 #[test]
+fn roll_forward_from_prev_kept_refuses_a_pending_canary() {
+    let (dir, backend) = scenario(SlotMode::Absent, Phase::PrevKept);
+    let mut journal = symvault_hk::read_journal(dir.path()).unwrap().unwrap();
+    journal.canary = symvault_hk::rotation::Canary::Pending;
+    write_journal(dir.path(), &journal).unwrap();
+    // The live file carries the NEW digest, as if R8 had run before R9.
+    fs::write(dir.path().join("identity.age"), b"NEW").unwrap();
+    let outcome = symvault_hk::recover(dir.path(), &backend).unwrap();
+    assert_eq!(
+        outcome,
+        RecoveryOutcome::Incomplete {
+            phase: "prev_kept".to_owned(),
+        },
+        "a pending canary must not be rolled forward"
+    );
+}
+
+#[test]
 fn every_crash_prefix_recovers_to_one_decided_outcome_in_all_slot_modes() {
     for mode in all_modes() {
         for phase in all_phases() {

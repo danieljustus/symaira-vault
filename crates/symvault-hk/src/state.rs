@@ -284,15 +284,35 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> HkResult<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| HkError::new(Code::Io))?;
-    let temporary = directory.join(format!(".{file_name}.tmp-{}", std::process::id()));
-    if temporary.exists() {
-        return Err(HkError::new(Code::Io));
-    }
+    // M-B: a name derived only from the PID collides between threads (and a
+    // stale temp file blocks all later writes). Include a process-wide unique
+    // counter and retry on create_new so independent writers never share a
+    // temporary inode.
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let uniqueness = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     options.mode(0o600);
-    let mut file = options.open(&temporary)?;
+    let mut file = None;
+    let mut temporary = None;
+    for attempt in 0..32u64 {
+        let candidate = directory.join(format!(
+            ".{file_name}.tmp-{}-{uniqueness}-{attempt}",
+            std::process::id()
+        ));
+        match options.open(&candidate) {
+            Ok(opened) => {
+                file = Some(opened);
+                temporary = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut file = file.ok_or_else(|| HkError::new(Code::Io))?;
+    let temporary = temporary.ok_or_else(|| HkError::new(Code::Io))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
