@@ -24,6 +24,8 @@ pub mod wiring;
 pub mod xpc_client;
 
 #[cfg(target_os = "macos")]
+pub use macos::MacOsPresencePrompt;
+#[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod macos;
 
@@ -66,8 +68,8 @@ pub use session::{
     SystemClock,
 };
 pub use state::{
-    MigrationState, PassphrasePresence, RotationState, StateRecord, VaultKind, read_state,
-    write_state,
+    MigrationState, PassphrasePresence, RotationState, STATE_FILE, StateRecord, VaultKind,
+    read_state, write_state,
 };
 pub use store::{
     ACCESS_GROUP,

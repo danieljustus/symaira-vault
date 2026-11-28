@@ -1636,11 +1636,12 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
     // preflight before the config-secret hook, a store or a session is opened.
     // The selection is a defined no-op on Linux and on frozen CLI fixtures;
     // a release macOS binary enforces it with the DP backend (§4.2.10b).
-    if let Some(command) = cli.command.as_ref()
-        && let Ok(vault) = resolve_vault_quiet(cli.vault.as_deref(), cli._profile.as_deref())
+    if let Ok(vault) = resolve_vault_quiet(cli.vault.as_deref(), cli._profile.as_deref())
+        && let Some(command) = cli.command.as_ref()
+        && !preflight_exempt(command, &vault)
     {
         let operation = product_operation(command);
-        if let Err(error) = symvault_hk::product_preflight(&vault, &operation) {
+        if let Err(error) = symvault_hk::product_preflight(&vault, operation) {
             return hk_refusal(error);
         }
     }
@@ -4408,6 +4409,14 @@ fn run_init(
         let secret = SecretBytes::new(passphrase.as_bytes());
         let lock = vault_commands::lock_for_init(&vault)?;
         let identity = vault_commands::initialize_locked(&vault, &lock, &secret)?;
+        // §4.4.5: on a release macOS install this is the B0–B7 bootstrap, so
+        // the freshly created vault is usable by product commands. Debug and
+        // other platforms keep the byte-identical legacy init.
+        hardening_commands::bootstrap_after_init(
+            &vault,
+            &Zeroizing::new(passphrase.as_bytes().to_vec()),
+        )
+        .map_err(|error| error.reason().to_owned())?;
         let repository = GitRepository::init(lock.root())
             .map_err(|error| format!("cannot initialize git: {error}"))?;
         repository
@@ -6964,15 +6973,94 @@ pub(crate) fn require_initialized(vault: &Path) -> Result<(), String> {
     }
 }
 
-/// Stable lowercase command name for the HK decision table. Only the top-level
-/// variant matters: nested subcommands are generic product operations.
-fn product_operation(command: &Command) -> String {
-    let debug = format!("{command:?}");
-    debug
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
+/// Top-level command names for the HK decision table, derived from the typed
+/// enum (I-3). Nested subcommands are generic product operations. No argument
+/// is ever formatted or copied: the result is a static label.
+macro_rules! command_operations {
+    ($(($variant:ident, $name:literal)),* $(,)?) => {
+        /// Every top-level operation name; also used by the coverage test so a
+        /// newly added variant cannot silently skip the decision table.
+        #[cfg_attr(not(test), allow(dead_code))]
+        const COMMAND_OPERATIONS: &[&str] = &[$($name),*];
+
+        fn product_operation(command: &Command) -> &'static str {
+            match command {
+                $(Command::$variant { .. } => $name),*
+            }
+        }
+    };
+}
+
+command_operations! {
+    (Ui, "ui"),
+    (Intake, "intake"),
+    (Completion, "completion"),
+    (Run, "run"),
+    (Broker, "broker"),
+    (Share, "share"),
+    (Approval, "approval"),
+    (Policy, "policy"),
+    (Agent, "agent"),
+    (Init, "init"),
+    (Setup, "setup"),
+    (Add, "add"),
+    (Edit, "edit"),
+    (List, "list"),
+    (Get, "get"),
+    (Find, "find"),
+    (Generate, "generate"),
+    (Doctor, "doctor"),
+    (Git, "git"),
+    (Recipients, "recipients"),
+    (Migrate, "migrate"),
+    (Dynamic, "dynamic"),
+    (Template, "template"),
+    (Backup, "backup"),
+    (Restore, "restore"),
+    (File, "file"),
+    (Verify, "verify"),
+    (Sync, "sync"),
+    (Remote, "remote"),
+    (Profile, "profile"),
+    (Audit, "audit"),
+    (Export, "export"),
+    (StartupProfile, "startup-profile"),
+    (Mcp, "mcp"),
+    (Serve, "serve"),
+    (McpConfig, "mcp-config"),
+    (McpTokenRotate, "mcp-token-rotate"),
+    (Set, "set"),
+    (Delete, "delete"),
+    (Import, "import"),
+    (Help, "help"),
+    (Device, "device"),
+    (Config, "config"),
+    (Lock, "lock"),
+    (Unlock, "unlock"),
+    (Update, "update"),
+    (Auth, "auth"),
+    (Version, "version"),
+}
+
+/// I-3: bootstrap/diagnostic commands must be reachable before HK state exists.
+/// `init` is exempt only for a target with no state record; a vault that has
+/// already begun hardening still goes through the normal decision table.
+fn preflight_exempt(command: &Command, resolved_vault: &Path) -> bool {
+    match command {
+        Command::Init { vault_dir, .. } => {
+            let target = vault_dir
+                .as_deref()
+                .and_then(|path| expand_vault_path(path).ok())
+                .unwrap_or_else(|| resolved_vault.to_path_buf());
+            !target.join(symvault_hk::STATE_FILE).exists()
+        }
+        Command::Setup { .. }
+        | Command::Restore { .. }
+        | Command::Help { .. }
+        | Command::Completion { .. }
+        | Command::Version { .. } => true,
+        _ => false,
+    }
 }
 
 /// Value-free refusal for a preflight decision (§4.2.10b, §4.2.6).
@@ -7922,6 +8010,52 @@ mod touch_id_skip_warning_tests {
         assert_eq!(
             TOUCH_ID_SKIPPED,
             "Touch ID skipped (no GUI session); use 'symvault unlock' in a graphical session or enable security.allow_env_passphrase / SYMVAULT_ALLOW_ENV_PASSPHRASE"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hk2b_r3_operation_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn operation_names_are_typed_and_never_copy_arguments() {
+        let version = Cli::try_parse_from(["symvault", "version"]).expect("parse version");
+        assert_eq!(
+            product_operation(version.command.as_ref().expect("command")),
+            "version"
+        );
+        let add = Cli::try_parse_from([
+            "symvault",
+            "add",
+            "fixture/item",
+            "--value",
+            "do-not-copy-this-secret",
+        ])
+        .expect("parse add");
+        let operation = product_operation(add.command.as_ref().expect("command"));
+        assert_eq!(operation, "add");
+        assert!(!operation.contains("do-not-copy-this-secret"));
+        assert!(!operation.contains('('));
+    }
+
+    #[test]
+    fn every_top_level_subcommand_has_a_decision_table_name() {
+        let from_clap: BTreeSet<String> = Cli::command()
+            .get_subcommands()
+            .map(|command| command.get_name().to_owned())
+            .collect();
+        let from_table: BTreeSet<String> = COMMAND_OPERATIONS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
+        assert_eq!(from_clap, from_table, "the typed table must cover clap exactly");
+        assert!(
+            COMMAND_OPERATIONS
+                .iter()
+                .all(|name| !name.contains('(') && !name.contains(char::is_whitespace)),
+            "operation labels must be plain static names"
         );
     }
 }

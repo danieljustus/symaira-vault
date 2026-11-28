@@ -10,7 +10,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -271,6 +271,43 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
         index += 1;
     }
     Ok(invocation)
+}
+
+/// I-3 / §4.4.5: a fresh release macOS install bootstraps the main vault from
+/// `init`. The engine owns B0–B7; `init` owns the identity file and the typed
+/// passphrase. Debug and non-macOS builds keep the frozen no-op.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+pub(crate) fn bootstrap_after_init(vault: &Path, passphrase: &Zeroizing<Vec<u8>>) -> HkResult<()> {
+    use symvault_hk::{MigrationState, SessionTerminator};
+
+    struct XpcSessions;
+    impl SessionTerminator for XpcSessions {
+        fn end_open_sessions(&self, vault: &Path) {
+            crate::hk_xpc::lock_sessions(vault);
+        }
+    }
+
+    let built = engine()
+        .with_crypto(Arc::new(symvault_hk::AgeCrypto::shipping()))
+        .with_prompt(Arc::new(symvault_hk::MacOsPresencePrompt::default()))
+        .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(SecurityKeychain)))
+        .with_approval(Arc::new(crate::hk_value_gate::approval(vault)))
+        .with_sessions(Arc::new(XpcSessions));
+    let report = built.run(MigrationInput {
+        vault: vault.to_path_buf(),
+        kind: VaultKind::Main,
+        helper_registered: crate::hk_xpc::helper_registered(),
+        user_passphrase: Some(passphrase.clone()),
+    })?;
+    if report.state != MigrationState::Complete {
+        return Err(HkError::new(symvault_hk::Code::KeychainHardeningUnavailable));
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+pub(crate) fn bootstrap_after_init(_vault: &Path, _passphrase: &Zeroizing<Vec<u8>>) -> HkResult<()> {
+    Ok(())
 }
 
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
