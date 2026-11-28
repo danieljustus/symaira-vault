@@ -1559,6 +1559,13 @@ fn run_cli() -> ExitCode {
 }
 
 fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
+    // §4.2.6: on a signed macOS build, refuse a bare binary before any config,
+    // store, session or legacy item is read. Debug fixtures keep the no-op.
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    if let Err(error) = symvault_hk::assert_production_ready(&symvault_hk::macos::SecurityKeychain)
+    {
+        return hk_refusal(error);
+    }
     // Go's `init` in internal/cli: config deprecation warnings go to stderr.
     // Installed before anything can load a config, `__complete` included.
     symvault_core::config::set_warn_hook(config::warn_sink);
@@ -3576,6 +3583,20 @@ fn run_doctor(
     };
 
     let mut results = doctor_commands::run_checks(&vault_dir, &opts);
+
+    // §4.2.6 / P-B: a signed release binary also reports a symvault outside
+    // the wrapper and any second copy in a Cellar or formula directory. These
+    // rows are exposure-only; debug fixtures never see them.
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    for (id, message) in symvault_hk::doctor_findings() {
+        results.push(doctor_commands::DoctorResult::new(
+            id.clone(),
+            id,
+            doctor_commands::Status::Fail,
+            message,
+            false,
+        ));
+    }
 
     if let Some(format) = output_format
         && format != "text"

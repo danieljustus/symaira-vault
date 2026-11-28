@@ -12,6 +12,7 @@ pub mod error;
 pub mod gate_mac;
 pub mod migration;
 pub mod protocol;
+pub mod release_gate;
 pub mod rotation;
 pub mod session;
 pub mod state;
@@ -38,6 +39,12 @@ pub use migration::{
 pub use protocol::{
     GateMacVerifier, HelperService, NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, PresencePrompt,
     Request, RequestEnvelope, Response, ResponseEnvelope, UnavailableGate,
+};
+#[cfg(target_os = "macos")]
+pub use release_gate::assert_production_ready;
+pub use release_gate::{
+    BundlePathCheck, FixedBundleCheck, SystemBundlePath, assert_ready_with, doctor_findings,
+    doctor_findings_with, real_bundle_for,
 };
 pub use rotation::{
     AgeCrypto, FaultHook, IdentityCrypto, Journal, Phase, RecoveryOutcome, RotationEngine,

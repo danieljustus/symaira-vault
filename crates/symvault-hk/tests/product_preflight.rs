@@ -25,9 +25,11 @@ fn no_op_returns_allow_without_touching_the_vault() {
 fn enforced_preflight_refuses_product_commands_before_cutover() {
     let dir = vault();
     let backend = FakeKeychain::new();
-    let mut state = StateRecord::default();
-    state.vault_kind = VaultKind::Main;
-    state.state = MigrationState::Prepared;
+    let state = StateRecord {
+        vault_kind: VaultKind::Main,
+        state: MigrationState::Prepared,
+        ..Default::default()
+    };
     write_state(dir.path(), &state).unwrap();
     let error = product_preflight_with(dir.path(), "get", &backend, PreflightMode::Enforced)
         .expect_err("pre-cutover product command must refuse");
@@ -38,9 +40,11 @@ fn enforced_preflight_refuses_product_commands_before_cutover() {
 fn enforced_preflight_keeps_diagnostic_and_repair_operations_available() {
     let dir = vault();
     let backend = FakeKeychain::new();
-    let mut state = StateRecord::default();
-    state.state = MigrationState::NeedsAttention;
-    state.legacy_pending.push("L4".to_owned());
+    let state = StateRecord {
+        state: MigrationState::NeedsAttention,
+        legacy_pending: vec!["L4".to_owned()],
+        ..Default::default()
+    };
     write_state(dir.path(), &state).unwrap();
     for operation in [
         "doctor",
@@ -67,8 +71,10 @@ fn enforced_preflight_keeps_diagnostic_and_repair_operations_available() {
 fn enforced_preflight_allows_a_completed_vault_and_sees_a_fresh_marker() {
     let dir = vault();
     let backend = FakeKeychain::new();
-    let mut state = StateRecord::default();
-    state.state = MigrationState::Complete;
+    let mut state = StateRecord {
+        state: MigrationState::Complete,
+        ..Default::default()
+    };
     write_state(dir.path(), &state).unwrap();
     let result = product_preflight_with(dir.path(), "get", &backend, PreflightMode::Enforced)
         .unwrap()
