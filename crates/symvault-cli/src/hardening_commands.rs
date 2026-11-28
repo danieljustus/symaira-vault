@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use symvault_hk::{
-    HkError, HkResult, MigrationEngine, MigrationInput, PassphraseSource, VaultKind,
+    AgeCrypto, HkError, HkResult, MigrationEngine, MigrationInput, PassphraseSource, VaultKind,
 };
 use zeroize::Zeroizing;
 
@@ -273,12 +273,18 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
     Ok(invocation)
 }
 
-/// I-3 / §4.4.5: a fresh release macOS install bootstraps the main vault from
-/// `init`. The engine owns B0–B7; `init` owns the identity file and the typed
-/// passphrase. Debug and non-macOS builds keep the frozen no-op.
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
-pub(crate) fn bootstrap_after_init(vault: &Path, passphrase: &Zeroizing<Vec<u8>>) -> HkResult<()> {
-    use symvault_hk::{MigrationState, SessionTerminator};
+/// N-C1/N-I4: one builder for `init` bootstrap and `hardening migrate`. Both
+/// run the same engine with the real presence prompt and XPC session end;
+/// tests exercise the shared engine with injected fakes instead.
+#[cfg(target_os = "macos")]
+fn wired_engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
+    base: MigrationEngine<B>,
+    backend: B,
+    vault: &Path,
+) -> MigrationEngine<B> {
+    use std::sync::Arc;
+
+    use symvault_hk::{Hk2GateSeal, MacOsPresencePrompt, PresencePrompt, SessionTerminator};
 
     struct XpcSessions;
     impl SessionTerminator for XpcSessions {
@@ -287,27 +293,45 @@ pub(crate) fn bootstrap_after_init(vault: &Path, passphrase: &Zeroizing<Vec<u8>>
         }
     }
 
-    let built = engine()
-        .with_crypto(Arc::new(symvault_hk::AgeCrypto::shipping()))
-        .with_prompt(Arc::new(symvault_hk::MacOsPresencePrompt::default()))
-        .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(SecurityKeychain)))
+    base.with_crypto(Arc::new(AgeCrypto::shipping()))
+        .with_prompt(Arc::new(MacOsPresencePrompt::default()) as Arc<dyn PresencePrompt>)
+        .with_gate(Arc::new(Hk2GateSeal::new(backend)))
         .with_approval(Arc::new(crate::hk_value_gate::approval(vault)))
-        .with_sessions(Arc::new(XpcSessions));
-    let report = built.run(MigrationInput {
-        vault: vault.to_path_buf(),
-        kind: VaultKind::Main,
-        helper_registered: crate::hk_xpc::helper_registered(),
-        user_passphrase: Some(passphrase.clone()),
-    })?;
-    if report.state != MigrationState::Complete {
-        return Err(HkError::new(
-            symvault_hk::Code::KeychainHardeningUnavailable,
-        ));
-    }
-    Ok(())
+        .with_sessions(Arc::new(XpcSessions))
 }
 
-#[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+/// §4.4.5: a fresh release macOS install bootstraps the main vault from
+/// `init`. The same shared HK function runs in tests with injected fakes;
+/// frozen debug process fixtures use the explicit no-op backend selection.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+pub(crate) fn bootstrap_after_init(vault: &Path, passphrase: &Zeroizing<Vec<u8>>) -> HkResult<()> {
+    let helper = crate::hk_xpc::require_helper_registered()?;
+    let engine = wired_engine(engine()?, SecurityKeychain, vault);
+    symvault_hk::bootstrap_after_init_with(
+        vault,
+        passphrase,
+        symvault_hk::BootstrapBackend::Engine(engine),
+        helper,
+    )
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub(crate) fn bootstrap_after_init(
+    _vault: &Path,
+    _passphrase: &Zeroizing<Vec<u8>>,
+) -> HkResult<()> {
+    // Frozen Go-oracle fixtures run in debug with a memory keyring. They must
+    // stay byte-identical; the release path itself is covered by the shared
+    // `bootstrap_after_init_with` tests with injected fakes.
+    symvault_hk::bootstrap_after_init_with::<symvault_hk::store::FakeKeychain>(
+        _vault,
+        _passphrase,
+        symvault_hk::BootstrapBackend::Fixture,
+        false,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn bootstrap_after_init(
     _vault: &Path,
     _passphrase: &Zeroizing<Vec<u8>>,
@@ -315,19 +339,38 @@ pub(crate) fn bootstrap_after_init(
     Ok(())
 }
 
+/// N-M7: the file keychain path comes from the account database, not `$HOME`.
+/// A different `HOME` in a test process must not redirect reads or deletes.
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
-fn engine() -> MigrationEngine<SecurityKeychain> {
+fn login_keychain_path() -> HkResult<PathBuf> {
+    // SAFETY: getuid/getpwuid are process-scoped, read-only libc calls; the
+    // returned static record stays valid for the process lifetime.
+    let record = unsafe { libc::getpwuid(libc::getuid()) };
+    if record.is_null() {
+        return Err(HkError::new(
+            symvault_hk::Code::KeychainHardeningUnavailable,
+        ));
+    }
+    let home = unsafe { std::ffi::CStr::from_ptr((*record).pw_dir) }
+        .to_str()
+        .map_err(|_| HkError::new(symvault_hk::Code::KeychainHardeningUnavailable))?;
+    Ok(Path::new(home).join("Library/Keychains/login.keychain-db"))
+}
+
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+fn engine() -> HkResult<MigrationEngine<SecurityKeychain>> {
     use symvault_hk::{FileLoginKeychainBackend, SecurityLegacyKeychain};
-    let home = std::env::var("HOME").unwrap_or_default();
-    let keychain = std::path::Path::new(&home).join("Library/Keychains/login.keychain-db");
-    MigrationEngine::new(SecurityKeychain).with_legacy_keychain(Arc::new(
-        SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(keychain)),
-    ))
+    let keychain = login_keychain_path()?;
+    Ok(
+        MigrationEngine::new(SecurityKeychain).with_legacy_keychain(Arc::new(
+            SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(keychain)),
+        )),
+    )
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]
-fn engine() -> MigrationEngine<SecurityKeychain> {
-    MigrationEngine::new(SecurityKeychain)
+fn engine() -> HkResult<MigrationEngine<SecurityKeychain>> {
+    Ok(MigrationEngine::new(SecurityKeychain))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -412,14 +455,9 @@ fn dispatch(invocation: &Invocation, vault: &std::path::Path) -> HkResult<ExitCo
     }
 
     #[cfg(target_os = "macos")]
-    // The cutover seal uses HK4's real DP gate key and the ValueGate grants
-    // destructive repair. Without a gate the engine's default stays fail-closed.
-    let built = engine()
-        .with_crypto(Arc::new(symvault_hk::AgeCrypto::shipping()))
-        // HK5 owns the OS Touch ID sheet; no silent approval is available.
-        .with_prompt(Arc::new(symvault_hk::protocol::NoPrompt))
-        .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(SecurityKeychain)))
-        .with_approval(Arc::new(crate::hk_value_gate::approval(vault)));
+    // N-I4: the same wired engine as `init` — real presence prompt, XPC
+    // session terminator, DP gate and ValueGate approval. NoPrompt is gone.
+    let built = wired_engine(engine()?, SecurityKeychain, vault);
 
     #[cfg(target_os = "macos")]
     {
@@ -464,6 +502,9 @@ fn dispatch_on(
     let input = MigrationInput {
         vault: vault.to_path_buf(),
         kind: invocation.kind,
+        #[cfg(all(target_os = "macos", not(debug_assertions)))]
+        helper_registered: crate::hk_xpc::require_helper_registered()?,
+        #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
         helper_registered: crate::hk_xpc::helper_registered(),
         user_passphrase: None,
     };

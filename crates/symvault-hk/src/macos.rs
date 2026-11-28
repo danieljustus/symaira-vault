@@ -279,7 +279,7 @@ fn base_query(item: &ItemRef) -> HkResult<Query> {
 
 /// Production backend. The signed helper and CLI carry the group entitlement;
 /// an unentitled process receives `-34018` and fails closed.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct SecurityKeychain;
 
 impl KeychainBackend for SecurityKeychain {

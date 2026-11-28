@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+pub mod bootstrap;
 #[allow(unsafe_code)]
 pub mod cabi;
 pub mod error;
@@ -29,6 +30,7 @@ pub use macos::MacOsPresencePrompt;
 #[allow(unsafe_code)]
 pub mod macos;
 
+pub use bootstrap::{BootstrapBackend, bootstrap_after_init_with};
 pub use error::{Code, HkError, HkResult, KEYCHAIN_HARDENING_MESSAGE};
 pub use gate_mac::{
     HkGateMac, dp_authoritative, dp_authoritative_for_fixture, dp_authoritative_from_presence,
@@ -98,8 +100,8 @@ pub use wiring::{
 };
 pub use xpc_client::{
     DEFAULT_TIMEOUT, HELPER_MACH_SERVICE, HELPER_PEER_REQUIREMENT, HELPER_PLIST_NAME,
-    HelperRegistration, HelperStatus, XpcClient, XpcTransport, helper_status, registered,
-    system_helper_registered,
+    HelperRegistration, HelperStatus, XpcClient, XpcTransport, check_peer_pin, helper_status,
+    helper_status_from_lookup, registered, require_registered, system_helper_registered,
 };
 #[cfg(debug_assertions)]
 pub use xpc_client::{FixedHelperRegistration, FixedHelperStatus, RecordingTransport};

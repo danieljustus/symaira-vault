@@ -4,12 +4,20 @@
 //! a release macOS build uses the Mach service with a reply message and a
 //! bounded wait. No operation carries a passphrase, wrap key or presence slot.
 
+use std::ffi::c_int;
 use std::path::Path;
 #[cfg(debug_assertions)]
 use std::sync::Mutex;
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 use std::sync::mpsc;
 use std::time::Duration;
+
+// N-I1: `SMAppService` is resolved at run time. Without this framework in the
+// binary's load commands the class is absent and `objc2::class!` would panic
+// (abort under the release profile). The lookup below is non-panicking too.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+#[link(name = "ServiceManagement", kind = "framework")]
+unsafe extern "C" {}
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -263,10 +271,36 @@ impl HelperStatus {
     }
 }
 
+/// N-I1: a missing Objective-C class is an error, never a panic. The lookup is
+/// a closure so the same function runs in tests (no frameworks, no launchd) and
+/// in the release binary (real class table).
+pub fn helper_status_from_lookup(
+    lookup: impl FnOnce() -> Option<HelperStatus>,
+) -> HkResult<HelperStatus> {
+    lookup().ok_or_else(|| HkError::new(Code::KeychainHardeningUnavailable))
+}
+
+/// N-I5: the SDK returns `int` (0 = success) from the peer-requirement setter.
+/// A non-zero result must stop the connection before it is resumed. The same
+/// function is exercised in debug tests and in the release XPC path.
+pub fn check_peer_pin(result: c_int) -> HkResult<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
+    }
+}
+
 /// Helper registration status through a seam: the CLI asks SMAppService, tests
 /// supply a fixed answer. No test registers a real launchd job.
 pub trait HelperRegistration: Send + Sync {
     fn status(&self) -> HelperStatus;
+
+    /// Typed status. Implementors that resolve classes at run time override
+    /// this so a missing class fails closed instead of panicking.
+    fn try_status(&self) -> HkResult<HelperStatus> {
+        Ok(self.status())
+    }
 
     fn is_registered(&self) -> bool {
         self.status().is_registered()
@@ -314,6 +348,13 @@ pub fn helper_status(probe: &dyn HelperRegistration) -> HelperStatus {
     probe.status()
 }
 
+/// Bootstrap and repair call this, so a missing helper class or an
+/// unresolvable launchd service is a typed `KeychainHardeningUnavailable`,
+/// never a panic and never a silent "registered" answer.
+pub fn require_registered(probe: &dyn HelperRegistration) -> HkResult<bool> {
+    Ok(probe.try_status()?.is_registered())
+}
+
 /// Release macOS helper status: `SMAppService.agent(plistName:)` (the helper
 /// is a LaunchAgent, not the main app's login item). Raw values are probe
 /// verified against MacOSX27.2.sdk (I-7).
@@ -323,23 +364,33 @@ pub struct SystemHelperRegistration;
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 impl HelperRegistration for SystemHelperRegistration {
     fn status(&self) -> HelperStatus {
-        use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
-        let name = std::ffi::CString::new(HELPER_PLIST_NAME).expect("literal plist name");
-        let plist: Retained<AnyObject> = unsafe {
-            msg_send![
-                class!(NSString),
-                stringWithUTF8String: name.as_ptr()
-            ]
-        };
-        let service: Retained<AnyObject> =
-            unsafe { msg_send![class!(SMAppService), agentServiceWithPlistName: &*plist] };
-        let raw: isize = unsafe { msg_send![&*service, status] };
-        match raw {
-            0 => HelperStatus::NotRegistered,
-            1 => HelperStatus::Enabled,
-            2 => HelperStatus::RequiresApproval,
-            _ => HelperStatus::NotFound,
-        }
+        // No class table, no launchd: fail closed with a value the diagnostics
+        // can report. Typed callers use `try_status` and see the real cause.
+        self.try_status().unwrap_or(HelperStatus::NotFound)
+    }
+
+    fn try_status(&self) -> HkResult<HelperStatus> {
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyClass, AnyObject};
+
+        helper_status_from_lookup(|| {
+            let service_class = AnyClass::get(c"SMAppService")?;
+            let string_class = AnyClass::get(c"NSString")?;
+            let name = std::ffi::CString::new(HELPER_PLIST_NAME).ok()?;
+            let plist: Retained<AnyObject> =
+                unsafe { msg_send![string_class, stringWithUTF8String: name.as_ptr()] };
+            let service: Option<Retained<AnyObject>> =
+                unsafe { msg_send![service_class, agentServiceWithPlistName: &*plist] };
+            let service = service?;
+            let raw: isize = unsafe { msg_send![&*service, status] };
+            Some(match raw {
+                0 => HelperStatus::NotRegistered,
+                1 => HelperStatus::Enabled,
+                2 => HelperStatus::RequiresApproval,
+                _ => HelperStatus::NotFound,
+            })
+        })
     }
 }
 
@@ -391,7 +442,7 @@ impl XpcTransport for MachTransport {
             fn xpc_connection_set_peer_code_signing_requirement(
                 connection: *mut c_void,
                 requirement: *const c_char,
-            );
+            ) -> c_int;
             fn xpc_connection_resume(connection: *mut c_void);
             fn xpc_dictionary_create(
                 keys: *const *const c_void,
@@ -432,40 +483,47 @@ impl XpcTransport for MachTransport {
                 if connection.is_null() {
                     Err(HkError::new(Code::KeychainHardeningUnavailable))
                 } else {
-                    // I-8: a mach-service connection starts suspended. Install
-                    // an event handler and the helper's peer requirement before
-                    // resuming, otherwise the sync call never completes.
-                    let handler = RcBlock::new(|_event: *mut c_void| {});
-                    let handler_ptr =
-                        (&*handler as *const block2::Block<dyn Fn(*mut c_void)>).cast::<c_void>();
-                    xpc_connection_set_peer_code_signing_requirement(
+                    // I-8/N-I5: a mach-service connection starts suspended.
+                    // Install the event handler and the helper's peer
+                    // requirement before resuming; a non-zero pin result
+                    // fails closed with no message sent.
+                    let pin = xpc_connection_set_peer_code_signing_requirement(
                         connection,
                         requirement.as_ptr(),
                     );
-                    xpc_connection_set_event_handler(connection, handler_ptr);
-                    xpc_connection_resume(connection);
-                    let message = xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0);
-                    xpc_dictionary_set_string(message, key.as_ptr(), request_text.as_ptr());
-                    let answer = xpc_connection_send_message_with_reply_sync(connection, message);
-                    let reply = if answer.is_null() {
-                        Err(HkError::new(Code::Io))
+                    if let Err(error) = check_peer_pin(pin) {
+                        xpc_release(connection);
+                        Err(error)
                     } else {
-                        let text = xpc_dictionary_get_string(answer, reply_key.as_ptr());
-                        if text.is_null() {
+                        let handler = RcBlock::new(|_event: *mut c_void| {});
+                        let handler_ptr = (&*handler as *const block2::Block<dyn Fn(*mut c_void)>)
+                            .cast::<c_void>();
+                        xpc_connection_set_event_handler(connection, handler_ptr);
+                        xpc_connection_resume(connection);
+                        let message = xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0);
+                        xpc_dictionary_set_string(message, key.as_ptr(), request_text.as_ptr());
+                        let answer =
+                            xpc_connection_send_message_with_reply_sync(connection, message);
+                        let reply = if answer.is_null() {
                             Err(HkError::new(Code::Io))
                         } else {
-                            std::ffi::CStr::from_ptr(text)
-                                .to_str()
-                                .map(|value| Zeroizing::new(value.to_owned()))
-                                .map_err(|_| HkError::new(Code::UnknownOperation))
+                            let text = xpc_dictionary_get_string(answer, reply_key.as_ptr());
+                            if text.is_null() {
+                                Err(HkError::new(Code::Io))
+                            } else {
+                                std::ffi::CStr::from_ptr(text)
+                                    .to_str()
+                                    .map(|value| Zeroizing::new(value.to_owned()))
+                                    .map_err(|_| HkError::new(Code::UnknownOperation))
+                            }
+                        };
+                        if !answer.is_null() {
+                            xpc_release(answer);
                         }
-                    };
-                    if !answer.is_null() {
-                        xpc_release(answer);
+                        xpc_release(message);
+                        xpc_release(connection);
+                        reply
                     }
-                    xpc_release(message);
-                    xpc_release(connection);
-                    reply
                 }
             };
             let _ = sender.send(result);

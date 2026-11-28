@@ -23,6 +23,13 @@ pub(crate) fn helper_registered() -> bool {
     symvault_hk::system_helper_registered()
 }
 
+/// N-I1: bootstrap/repair use the typed probe. A missing class or service maps
+/// to `KeychainHardeningUnavailable` and fails closed.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+pub(crate) fn require_helper_registered() -> symvault_hk::HkResult<bool> {
+    symvault_hk::require_registered(&symvault_hk::SystemHelperRegistration)
+}
+
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub(crate) fn helper_registered() -> bool {
     std::env::var("SYMVAULT_HK2B_HELPER").as_deref() == Ok("memory")

@@ -4397,6 +4397,43 @@ fn run_setup(
     }
 }
 
+/// N-C1/N-M9: one init flow shared by production and the regression tests.
+/// The creation lock ends before `bootstrap` runs, so the migration engine can
+/// take the same `.lock`. A failed bootstrap removes the freshly created
+/// artifacts instead of leaving a vault that a second `init` cannot repair.
+pub fn init_create_and_bootstrap(
+    vault: &Path,
+    secret: &SecretBytes,
+    bootstrap: impl FnOnce(&Path) -> symvault_hk::HkResult<()>,
+) -> Result<symvault_crypto::Identity, String> {
+    let identity = {
+        let lock = vault_commands::lock_for_init(vault)?;
+        let identity = vault_commands::initialize_locked(vault, &lock, secret)?;
+        // The HK bootstrap canary authenticates the newly created identity
+        // against the vault's recipient list (§4.4.3). Without this file a
+        // release `init` would fail with `migration_unsupported`.
+        let recipient = symvault_crypto::recipient_string(&identity);
+        std::fs::write(vault.join("recipients.txt"), recipient.as_bytes())
+            .map_err(|error| format!("save recipients: {error}"))?;
+        identity
+    };
+    if let Err(error) = bootstrap(vault) {
+        for name in [
+            "config.yaml",
+            "identity.age",
+            symvault_hk::STATE_FILE,
+            "recipients.txt",
+            "manifest.age",
+            symvault_store::data_safety::MARKER_FILE,
+        ] {
+            let _ = std::fs::remove_file(vault.join(name));
+        }
+        let _ = std::fs::remove_dir(vault.join("entries"));
+        return Err(error.reason().to_owned());
+    }
+    Ok(identity)
+}
+
 fn run_init(
     explicit_vault: Option<&Path>,
     profile: Option<&str>,
@@ -4419,22 +4456,26 @@ fn run_init(
         if vault.join("config.yaml").is_file() {
             return Err(format!("vault already initialized at {}", vault.display()));
         }
+        // N-M9: the helper must be resolvable before any identity is written.
+        // A missing SMAppService class or unapproved helper now refuses with a
+        // typed, non-panicking error and leaves no half-created vault.
+        #[cfg(all(target_os = "macos", not(debug_assertions)))]
+        crate::hk_xpc::require_helper_registered().map_err(|error| error.reason().to_owned())?;
         let passphrase = init_passphrase()?;
         if passphrase.len() < 12 {
             return Err("passphrase must be at least 12 characters".to_owned());
         }
         let secret = SecretBytes::new(passphrase.as_bytes());
-        let lock = vault_commands::lock_for_init(&vault)?;
-        let identity = vault_commands::initialize_locked(&vault, &lock, &secret)?;
-        // §4.4.5: on a release macOS install this is the B0–B7 bootstrap, so
-        // the freshly created vault is usable by product commands. Debug and
-        // other platforms keep the byte-identical legacy init.
-        hardening_commands::bootstrap_after_init(
-            &vault,
-            &Zeroizing::new(passphrase.as_bytes().to_vec()),
-        )
-        .map_err(|error| error.reason().to_owned())?;
-        let repository = GitRepository::init(lock.root())
+        // §4.4.5: end the creation lock before bootstrapping. `MigrationEngine`
+        // takes the same `.lock` with a second open file description, which
+        // self-deadlocks for 30 s if the creation guard is still held (N-C1).
+        let identity = init_create_and_bootstrap(&vault, &secret, |path| {
+            hardening_commands::bootstrap_after_init(
+                path,
+                &Zeroizing::new(passphrase.as_bytes().to_vec()),
+            )
+        })?;
+        let repository = GitRepository::init(&vault)
             .map_err(|error| format!("cannot initialize git: {error}"))?;
         repository
             .create_gitignore()
@@ -8091,5 +8132,117 @@ mod hk2b_r3_operation_tests {
                 .all(|name| !name.contains('(') && !name.contains(char::is_whitespace)),
             "operation labels must be plain static names"
         );
+    }
+}
+
+#[cfg(test)]
+mod hk2b_r4_init_tests {
+    use std::sync::mpsc;
+    use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use symvault_crypto::SecretBytes;
+    use symvault_hk::{
+        AgeCrypto, BootstrapBackend, DestructiveApproval, FakeLegacyKeychain, Hk2GateSeal,
+        MigrationEngine, MigrationState, PresencePrompt, RecipientsCanary, SessionTerminator,
+        install_gate_material, read_state, store::FakeKeychain,
+    };
+    use symvault_store::VaultWriteLock;
+    use zeroize::Zeroizing;
+
+    use super::init_create_and_bootstrap;
+
+    const PASSPHRASE: &[u8] = b"a-long-synthetic-init-passphrase";
+
+    struct Grant;
+    impl PresencePrompt for Grant {
+        fn grant(&self, _reason: &str) -> bool {
+            true
+        }
+    }
+    struct Approve;
+    impl DestructiveApproval for Approve {
+        fn approve(&self, _: &str, _: &str) -> bool {
+            true
+        }
+    }
+    struct Sessions(AtomicUsize);
+    impl SessionTerminator for Sessions {
+        fn end_open_sessions(&self, _: &std::path::Path) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The regression that fails on the round-3 code: `init` used to call the
+    /// bootstrap while still holding `VaultWriteLock`, so a second acquisition
+    /// of the same `.lock` blocked for 30 s. Two seconds is enough to detect
+    /// the self-deadlock without slowing the suite.
+    #[test]
+    fn bootstrap_runs_after_the_creation_lock_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let result = init_create_and_bootstrap(dir.path(), &SecretBytes::new(PASSPHRASE), |path| {
+            let target = path.to_path_buf();
+            thread::spawn(move || {
+                let _held = VaultWriteLock::acquire(&target);
+                let _ = tx.send(());
+            });
+            let observed = rx.recv_timeout(Duration::from_secs(2));
+            assert!(observed.is_ok(), "bootstrap ran under the creation .lock");
+            Ok(())
+        });
+        assert!(result.is_ok(), "{}", result.unwrap_err());
+        assert!(dir.path().join("identity.age").is_file());
+    }
+
+    #[test]
+    fn failed_bootstrap_removes_the_half_created_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = init_create_and_bootstrap(dir.path(), &SecretBytes::new(PASSPHRASE), |_| {
+            Err(symvault_hk::HkError::new(symvault_hk::Code::Io))
+        });
+        assert!(failed.is_err());
+        for name in ["identity.age", "config.yaml", symvault_hk::STATE_FILE] {
+            assert!(!dir.path().join(name).exists(), "leftover {name}");
+        }
+        let retried =
+            init_create_and_bootstrap(dir.path(), &SecretBytes::new(PASSPHRASE), |_| Ok(()));
+        assert!(retried.is_ok(), "{}", retried.unwrap_err());
+    }
+
+    /// The release path itself: the same `bootstrap_after_init_with` function
+    /// production calls, executed with injected fakes and a real identity.
+    #[test]
+    fn release_bootstrap_function_completes_end_to_end_with_fakes() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeKeychain::new();
+        install_gate_material(&backend, dir.path(), &[9u8; 32], 0).unwrap();
+        let sessions = Arc::new(Sessions(AtomicUsize::new(0)));
+        let sessions_for_engine = sessions.clone();
+        let backend_for_engine = backend.clone();
+        let result = init_create_and_bootstrap(dir.path(), &SecretBytes::new(PASSPHRASE), |path| {
+            let engine = MigrationEngine::new(backend_for_engine.clone())
+                .with_crypto(Arc::new(AgeCrypto::shipping()))
+                .with_canary(Arc::new(RecipientsCanary))
+                .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(
+                    backend_for_engine.clone(),
+                )))
+                .with_prompt(Arc::new(Grant))
+                .with_gate(Arc::new(Hk2GateSeal::new(backend_for_engine.clone())))
+                .with_approval(Arc::new(Approve))
+                .with_sessions(sessions_for_engine.clone());
+            symvault_hk::bootstrap_after_init_with(
+                path,
+                &Zeroizing::new(PASSPHRASE.to_vec()),
+                BootstrapBackend::Engine(engine),
+                true,
+            )
+        });
+        assert!(result.is_ok(), "{}", result.unwrap_err());
+        let record = read_state(dir.path()).unwrap().unwrap();
+        assert_eq!(record.state, MigrationState::Complete);
+        assert_eq!(record.origin, "fresh");
+        assert!(sessions.0.load(Ordering::Relaxed) > 0);
     }
 }
