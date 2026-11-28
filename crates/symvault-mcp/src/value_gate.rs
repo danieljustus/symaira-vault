@@ -456,15 +456,7 @@ fn gate_material(vault: &Path) -> (Option<GateMacKey>, Option<u64>) {
 /// byte-identical while release fails closed (I-5).
 #[cfg(target_os = "macos")]
 fn fixture_backed_gate() -> bool {
-    #[cfg(debug_assertions)]
-    {
-        std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory")
-            || std::env::var("CI").as_deref() == Ok("1")
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        false
-    }
+    symvault_core::gate::fixture_backed_gate()
 }
 
 fn gate_material_with(

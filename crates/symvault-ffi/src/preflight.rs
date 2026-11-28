@@ -9,7 +9,7 @@ pub(crate) fn check(vault_dir: &str, operation: &str) -> Result<(), String> {
     // I-3: `init_vault` creates the vault, so there is no HK state to decide
     // against. The exemption is limited to a target with no state record; an
     // existing vault goes through the normal decision table.
-    if operation == "init_vault" && !Path::new(vault_dir).join(symvault_hk::STATE_FILE).exists() {
+    if operation == "init_vault" && symvault_hk::is_fresh_target(Path::new(vault_dir)) {
         return Ok(());
     }
     symvault_hk::product_preflight(Path::new(vault_dir), &format!("ffi:{operation}"))

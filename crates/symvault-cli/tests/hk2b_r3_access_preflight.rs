@@ -11,15 +11,8 @@ use std::process::{Command, Output, Stdio};
 use rustix::fd::AsFd;
 use rustix::fs::FlockOperation;
 
-const VERBS: [&str; 8] = [
-    "status",
-    "fields",
-    "reveal",
-    "copy",
-    "totp",
-    "set",
-    "create",
-    "clipboard-clear",
+const VERBS: [&str; 7] = [
+    "status", "fields", "reveal", "copy", "totp", "set", "create",
 ];
 
 fn binary() -> PathBuf {
@@ -144,6 +137,18 @@ fn assert_refused(output: &Output, code: &str, exit: i32, verb: &str) {
     assert_eq!(json["error"]["code"], code, "{verb}: {stdout}");
     assert_eq!(json["error"]["exit_code"], exit, "{verb}: {stdout}");
     assert_eq!(json["schema_version"], 1, "{verb}: {stdout}");
+}
+
+#[test]
+fn clipboard_clear_is_exempt_because_it_reads_no_vault() {
+    // N-M4: the detached clearer must not be blocked by a vault decision.
+    let sandbox = Sandbox::new("prepared", "");
+    let output = sandbox.run(&verb_args("clipboard-clear"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("hardening_migration_required"),
+        "clipboard-clear ran a vault preflight: {stdout}"
+    );
 }
 
 #[test]

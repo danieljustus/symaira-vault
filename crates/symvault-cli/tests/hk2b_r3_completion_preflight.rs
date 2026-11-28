@@ -112,3 +112,33 @@ fn completion_still_works_on_a_completed_vault() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn static_profile_completion_is_not_blocked_by_the_vault_decision() {
+    // N-M10: only entry lookups read the vault. A static profile flag list is
+    // still offered on a pre-cutover vault.
+    let sandbox = Sandbox::new("prepared");
+    let output = Command::new(binary())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &sandbox.home)
+        .env("XDG_CONFIG_HOME", sandbox.home.join("config"))
+        .env("XDG_DATA_HOME", sandbox.home.join("data"))
+        .env("TMPDIR", sandbox.home.join("tmp"))
+        .env("NO_COLOR", "1")
+        .env("LC_ALL", "C")
+        .env("CI", "1")
+        .env("SYMVAULT_TEST_KEYRING", "memory")
+        .env("SYMVAULT_HK2B_PREFLIGHT", "memory")
+        .arg("--vault")
+        .arg(&sandbox.vault)
+        .args(["__complete", "--profile", ""])
+        .current_dir(&sandbox.home)
+        .output()
+        .expect("run symvault");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("hardening_migration_required"),
+        "static completion was refused: {stderr}"
+    );
+}

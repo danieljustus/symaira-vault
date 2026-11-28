@@ -345,23 +345,23 @@ pub fn run(
             ..symvault_mcp::http::HttpServerOptions::default()
         };
         // `K_gate` for the persisted OAuth flow record (§5.12.3). After
-        // cutover it comes from DP custody; frozen fixture processes keep the
-        // legacy keyring item. This selection is self-contained because this
-        // file is also compiled directly into the MCP contract test crates.
+        // cutover it comes from DP custody and a missing DP key is an error,
+        // never a runtime-keyring fallback (N-I3). The frozen fixture switch
+        // is the one shared core helper (N-M3).
         let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let gate_item = symvault_core::session::gate_key_item(&resolved.to_string_lossy());
         #[cfg(target_os = "macos")]
-        let dp_key = {
-            let fixture = cfg!(debug_assertions)
-                && std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory");
-            if !fixture
-                && symvault_hk::dp_authoritative(root, &symvault_hk::macos::SecurityKeychain)
-            {
-                symvault_hk::gate_material_from_dp(root, &symvault_hk::macos::SecurityKeychain).0
-            } else {
-                None
-            }
-        };
+        let dp_key = symvault_hk::gate_key_for_server_with(
+            root,
+            &symvault_hk::macos::SecurityKeychain,
+            symvault_core::gate::fixture_backed_gate(),
+        )
+        .map_err(|error| {
+            format!(
+                "MCP HTTP: protected gate key unavailable: {}",
+                error.reason()
+            )
+        })?;
         #[cfg(not(target_os = "macos"))]
         let dp_key: Option<symvault_core::gate::GateMacKey> = None;
         let gate_key = match dp_key {

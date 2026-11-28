@@ -164,6 +164,7 @@ pub fn dp_authoritative<B: KeychainBackend>(vault: &Path, backend: &B) -> bool {
 /// The legacy fixture reading: only a complete pair of DP items grants
 /// authority. Debug fixture backends use this so frozen verdicts stay
 /// byte-identical; release builds always use [`dp_authoritative`].
+#[cfg(debug_assertions)]
 #[must_use]
 pub fn dp_authoritative_for_fixture<B: KeychainBackend>(vault: &Path, backend: &B) -> bool {
     let pairs = [
@@ -206,6 +207,24 @@ pub fn gate_material_from_dp<B: KeychainBackend>(
         .ok()
         .and_then(|bytes| decode_counter(&bytes));
     (key, counter)
+}
+
+/// N-I3: the one DP-custody decision for long-running servers (MCP HTTP).
+/// `None` means this process is a frozen fixture or has no DP authority; a
+/// DP-authoritative process must produce a DP key or fail closed. The runtime
+/// keyring is never recreated here.
+pub fn gate_key_for_server_with<B: KeychainBackend>(
+    vault: &Path,
+    backend: &B,
+    fixture_backed: bool,
+) -> HkResult<Option<GateMacKey>> {
+    if !fixture_backed && dp_authoritative(vault, backend) {
+        let (key, _) = gate_material_from_dp(vault, backend);
+        return key
+            .map(Some)
+            .ok_or_else(|| HkError::new(Code::KeychainHardeningUnavailable));
+    }
+    Ok(None)
 }
 
 /// Writes only the DP counter after a gated `config set` on macOS (I-4).

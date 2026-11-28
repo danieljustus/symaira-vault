@@ -22,6 +22,31 @@ pub const STATE_SCHEMA: u32 = 3;
 /// File name inside the vault directory.
 pub const STATE_FILE: &str = ".hk-migration.json";
 
+/// N-I2: "genuinely fresh" means no state record *and* no pre-HK vault files.
+/// A pre-HK vault has no state record; exempting it would overwrite identity
+/// and config from `setup`, `restore` or FFI `init_vault`.
+#[must_use]
+pub fn is_fresh_target(vault: &Path) -> bool {
+    for name in [
+        STATE_FILE,
+        "identity.age",
+        "config.yaml",
+        "manifest.age",
+        "recipients.txt",
+        symvault_store::data_safety::MARKER_FILE,
+    ] {
+        if vault.join(name).symlink_metadata().is_ok() {
+            return false;
+        }
+    }
+    let entries = vault.join("entries");
+    !entries.symlink_metadata().is_ok_and(|metadata| {
+        metadata.file_type().is_symlink()
+            || (metadata.is_dir()
+                && fs::read_dir(&entries).is_ok_and(|mut items| items.next().is_some()))
+    })
+}
+
 /// Vault kind.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

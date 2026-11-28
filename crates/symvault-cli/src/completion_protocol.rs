@@ -581,7 +581,35 @@ fn option(args: &[String], name: &str) -> Option<PathBuf> {
 /// command runs. A refusal yields no candidates and the typed exit class;
 /// an unresolvable vault has no store to protect and stays with the existing
 /// empty-candidates behaviour.
+/// N-M10: only dynamic entry lookups touch the vault. Static flag/profile
+/// candidate lists stay available on a blocked vault; the same production
+/// `complete()` resolver decides which dynamic source would be consulted.
+fn requests_entries(args: &[OsString], index: usize) -> bool {
+    let raw: Option<Vec<String>> = args[index + 1..]
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect();
+    let Some(raw) = raw.filter(|a| !a.is_empty()) else {
+        return false;
+    };
+    let globals: Vec<String> = args[1..index]
+        .iter()
+        .filter_map(|a| a.to_str().map(str::to_owned))
+        .collect();
+    let mut entry_lookup = false;
+    let _ = complete(&raw, &globals, |kind, _prefix| {
+        if kind == "entries" {
+            entry_lookup = true;
+        }
+        Vec::new()
+    });
+    entry_lookup
+}
+
 pub fn preflight(args: &[OsString], index: usize) -> Option<ExitCode> {
+    if !requests_entries(args, index) {
+        return None;
+    }
     let globals: Vec<String> = args[1..index]
         .iter()
         .filter_map(|a| a.to_str().map(str::to_owned))

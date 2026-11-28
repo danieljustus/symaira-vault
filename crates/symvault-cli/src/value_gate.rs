@@ -616,15 +616,7 @@ fn gate_item_names(vault: &Path) -> (String, String) {
 /// byte-identical even though release DP authority now fails closed (I-5).
 #[cfg(target_os = "macos")]
 pub(crate) fn fixture_backed_gate() -> bool {
-    #[cfg(debug_assertions)]
-    {
-        std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory")
-            || std::env::var("CI").as_deref() == Ok("1")
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        false
-    }
+    symvault_core::gate::fixture_backed_gate()
 }
 
 /// Whether gate writes and OAuth MAC keys must use DP custody (I-4).

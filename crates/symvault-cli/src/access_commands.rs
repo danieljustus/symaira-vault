@@ -494,15 +494,29 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     // recovery-first preflight here, before the S18 hook, a session or any
     // store read. `--help` reads no vault and stays exempt; a refusal uses this
     // group's one-document JSON envelope with an empty stderr (§6.6).
-    if invocation != Invocation::Help
-        && let Ok(vault) =
-            crate::resolve_vault_quiet(globals.vault.as_deref(), globals.profile.as_deref())
-        && let Err(error) =
-            symvault_hk::product_preflight(&vault, &format!("access {}", invocation.verb()))
-    {
-        let refusal = AccessError::hk(error);
-        refusal.emit();
-        return Some(ExitCode::from(refusal.exit));
+    if invocation != Invocation::Help && !matches!(invocation, Invocation::ClipboardClear { .. }) {
+        // N-M4: an unresolvable vault is a refusal here too, not a silent
+        // skip. The detached clipboard clearer is exempt below because it
+        // reads no vault; `clipboard-clear` likewise needs no preflight.
+        match crate::resolve_vault_quiet(globals.vault.as_deref(), globals.profile.as_deref()) {
+            Ok(vault) => {
+                if let Err(error) =
+                    symvault_hk::product_preflight(&vault, &format!("access {}", invocation.verb()))
+                {
+                    let refusal = AccessError::hk(error);
+                    refusal.emit();
+                    return Some(ExitCode::from(refusal.exit));
+                }
+            }
+            Err(_) if cfg!(all(target_os = "macos", not(debug_assertions))) => {
+                let refusal = AccessError::hk(symvault_hk::HkError::new(
+                    symvault_hk::Code::KeychainHardeningUnavailable,
+                ));
+                refusal.emit();
+                return Some(ExitCode::from(refusal.exit));
+            }
+            Err(_) => {}
+        }
     }
     // The detached clearer is a timer process spawned by an earlier `access
     // copy`, not a user command: re-running the first-command migration hook

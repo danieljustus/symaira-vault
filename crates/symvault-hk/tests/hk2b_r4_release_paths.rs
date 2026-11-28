@@ -98,3 +98,55 @@ impl XpcTransport for RecordingTransport {
         Ok(self.replies.lock().unwrap().remove(0))
     }
 }
+
+#[test]
+fn fresh_target_rule_covers_pre_hk_vaults() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(symvault_hk::is_fresh_target(dir.path()));
+    std::fs::write(dir.path().join("identity.age"), b"legacy identity").unwrap();
+    assert!(
+        !symvault_hk::is_fresh_target(dir.path()),
+        "a pre-HK vault has no state file but must not be treated as fresh"
+    );
+    let other = tempfile::tempdir().unwrap();
+    std::fs::create_dir(other.path().join("entries")).unwrap();
+    assert!(symvault_hk::is_fresh_target(other.path()));
+    std::fs::write(other.path().join("entries/a.age"), b"x").unwrap();
+    assert!(!symvault_hk::is_fresh_target(other.path()));
+}
+
+#[test]
+fn mcp_gate_key_has_no_runtime_keyring_fallback_after_cutover() {
+    use symvault_hk::{
+        KeychainBackend, install_gate_material,
+        store::{FakeKeychain, ItemClass, ItemRef},
+        write_dp_gate_counter,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    // A single DP item makes DP authoritative; the key itself is absent.
+    write_dp_gate_counter(dir.path(), &backend, 7).unwrap();
+    let missing = symvault_hk::gate_key_for_server_with(dir.path(), &backend, false);
+    assert_eq!(
+        missing.unwrap_err().code(),
+        symvault_hk::Code::KeychainHardeningUnavailable
+    );
+    assert!(
+        !backend
+            .exists(&ItemRef::new(dir.path(), ItemClass::GateKey))
+            .unwrap(),
+        "the refusal must not create a key"
+    );
+    install_gate_material(&backend, dir.path(), &[5u8; 32], 7).unwrap();
+    assert!(
+        symvault_hk::gate_key_for_server_with(dir.path(), &backend, false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        symvault_hk::gate_key_for_server_with(dir.path(), &backend, true)
+            .unwrap()
+            .is_none(),
+        "frozen fixtures keep the legacy authority"
+    );
+}

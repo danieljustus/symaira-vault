@@ -23,6 +23,7 @@
 mod approved;
 mod error;
 pub mod field;
+pub mod fixture;
 mod json;
 mod limiter;
 mod manifest;
@@ -39,6 +40,7 @@ mod version;
 pub use approved::ApprovedCall;
 pub use error::GateError;
 pub use field::{FieldAccess, FieldKind, FieldRefusal, Releasable};
+pub use fixture::fixture_backed_gate;
 pub use json::{
     AccessStatusJson, ApprovalAvailability, CapabilitiesJson, Capability, ErrorJson,
     FieldProjectionJson, FieldsJson, HardeningStatus, IDLE_LOCK_NONE, KeychainStatusJson,

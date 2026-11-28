@@ -32,8 +32,10 @@ pub mod macos;
 
 pub use bootstrap::{BootstrapBackend, bootstrap_after_init_with};
 pub use error::{Code, HkError, HkResult, KEYCHAIN_HARDENING_MESSAGE};
+#[cfg(debug_assertions)]
+pub use gate_mac::dp_authoritative_for_fixture;
 pub use gate_mac::{
-    HkGateMac, dp_authoritative, dp_authoritative_for_fixture, dp_authoritative_from_presence,
+    HkGateMac, dp_authoritative, dp_authoritative_from_presence, gate_key_for_server_with,
     gate_material_from_dp, install_agent_gate_material, install_gate_material,
     write_dp_gate_counter,
 };
@@ -74,7 +76,7 @@ pub use session::{
 };
 pub use state::{
     MigrationState, PassphrasePresence, RotationState, STATE_FILE, StateRecord, VaultKind,
-    read_state, write_state,
+    is_fresh_target, read_state, write_state,
 };
 pub use store::{
     ACCESS_GROUP,

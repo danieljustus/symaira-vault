@@ -7124,13 +7124,13 @@ fn preflight_exempt(command: &Command, resolved_vault: &Path) -> bool {
                 .as_deref()
                 .and_then(|path| expand_vault_path(path).ok())
                 .unwrap_or_else(|| resolved_vault.to_path_buf());
-            !target.join(symvault_hk::STATE_FILE).exists()
+            symvault_hk::is_fresh_target(&target)
         }
-        Command::Setup { .. }
-        | Command::Restore { .. }
-        | Command::Help { .. }
-        | Command::Completion { .. }
-        | Command::Version { .. } => true,
+        // N-I2: setup/restore overwrite vault files; no blanket exemption.
+        Command::Setup { .. } | Command::Restore { .. } => {
+            symvault_hk::is_fresh_target(resolved_vault)
+        }
+        Command::Help { .. } | Command::Completion { .. } | Command::Version { .. } => true,
         _ => false,
     }
 }
@@ -8151,9 +8151,42 @@ mod hk2b_r4_init_tests {
     use symvault_store::VaultWriteLock;
     use zeroize::Zeroizing;
 
-    use super::init_create_and_bootstrap;
+    use clap::Parser;
+
+    use super::{init_create_and_bootstrap, preflight_exempt};
 
     const PASSPHRASE: &[u8] = b"a-long-synthetic-init-passphrase";
+
+    /// N-I2: init/setup/restore are exempt only for a genuinely fresh target;
+    /// a pre-HK vault without a state record must still reach the decision.
+    #[test]
+    fn creation_commands_are_not_exempt_on_a_pre_hk_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(symvault_hk::is_fresh_target(dir.path()));
+        for args in [
+            vec!["symvault", "init"],
+            vec!["symvault", "setup"],
+            vec!["symvault", "restore", "/tmp/hk2b-r4-fake.tar.gz"],
+        ] {
+            let command = super::Cli::try_parse_from(args).unwrap().command.unwrap();
+            assert!(preflight_exempt(&command, dir.path()));
+        }
+        std::fs::write(dir.path().join("identity.age"), b"a pre-HK identity").unwrap();
+        for args in [
+            vec!["symvault", "init"],
+            vec!["symvault", "setup"],
+            vec!["symvault", "restore", "/tmp/hk2b-r4-fake.tar.gz"],
+        ] {
+            let command = super::Cli::try_parse_from(args.clone())
+                .unwrap()
+                .command
+                .unwrap();
+            assert!(
+                !preflight_exempt(&command, dir.path()),
+                "{args:?} was exempt on a pre-HK vault"
+            );
+        }
+    }
 
     struct Grant;
     impl PresencePrompt for Grant {

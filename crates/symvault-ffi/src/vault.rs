@@ -157,13 +157,14 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
         return Err("passphrase is empty".to_owned());
     }
     crate::preflight::check(dir, "init_vault")?;
-    symvault_sync::data_safety::install();
-    // InitVault overwrites identity.age and config.yaml of an existing Go vault:
-    // that is a mutation, so such a vault is backed up (and marked) first.
-    if Path::new(dir).join("identity.age").exists() || config_path(dir).exists() {
-        symvault_store::data_safety::ensure_marker(Path::new(dir))
-            .map_err(|error| error.to_string())?;
+    // N-I2: never overwrite the identity/config of an existing Go or Rust
+    // vault. The old marker-and-overwrite path is gone; migration owns it.
+    if !symvault_hk::is_fresh_target(Path::new(dir)) {
+        return Err(
+            "init_vault refuses to overwrite an existing vault; migrate it first".to_owned(),
+        );
     }
+    symvault_sync::data_safety::install();
     let identity = generate_identity();
     let entries = Path::new(dir).join("entries");
     go_mkdir_all(&entries, 0o700).map_err(|reason| format!("create vault dir: {reason}"))?;
@@ -190,9 +191,56 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
     .map_err(|error| format!("save identity with argon2id: {error}"))?;
     atomic_write(&Path::new(dir).join("identity.age"), &sealed, 0o600)
         .map_err(|error| format!("save identity with argon2id: {}", errno_text(&error)))?;
+    let recipient = symvault_crypto::recipient_string(&identity);
+    atomic_write(
+        &Path::new(dir).join("recipients.txt"),
+        recipient.as_bytes(),
+        0o600,
+    )
+    .map_err(|error| format!("save recipients: {}", errno_text(&error)))?;
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    bootstrap_fresh_release_vault(Path::new(dir), passphrase)?;
     symvault_store::data_safety::mark_created(Path::new(dir))
         .map_err(|error| format!("write rust marker: {error}"))?;
     Ok(())
+}
+
+/// N-I2: a fresh FFI-created macOS vault runs the same shared bootstrap as
+/// CLI `init`; only the injected backends differ. A fresh vault has no legacy
+/// items, so destructive repair stays fail-closed with `NoApproval`.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+fn bootstrap_fresh_release_vault(dir: &Path, passphrase: &[u8]) -> R<()> {
+    use std::sync::Arc;
+
+    use symvault_hk::{
+        AgeCrypto, BootstrapBackend, Hk2GateSeal, MacOsPresencePrompt, MachTransport,
+        MigrationEngine, NoApproval, SessionTerminator, SystemHelperRegistration, XpcClient,
+        bootstrap_after_init_with, macos::SecurityKeychain, require_registered,
+    };
+
+    struct XpcSessions;
+    impl SessionTerminator for XpcSessions {
+        fn end_open_sessions(&self, vault: &Path) {
+            let _ = XpcClient::new(MachTransport).lock(vault);
+        }
+    }
+
+    let helper =
+        require_registered(&SystemHelperRegistration).map_err(|error| error.reason().to_owned())?;
+    let backend = SecurityKeychain;
+    let engine = MigrationEngine::new(backend)
+        .with_crypto(Arc::new(AgeCrypto::shipping()))
+        .with_prompt(Arc::new(MacOsPresencePrompt::default()))
+        .with_gate(Arc::new(Hk2GateSeal::new(backend)))
+        .with_approval(Arc::new(NoApproval))
+        .with_sessions(Arc::new(XpcSessions));
+    bootstrap_after_init_with(
+        dir,
+        &zeroize::Zeroizing::new(passphrase.to_vec()),
+        BootstrapBackend::Engine(engine),
+        helper,
+    )
+    .map_err(|error| error.reason().to_owned())
 }
 
 /// The identity string in a buffer that zeroizes on drop (only the
