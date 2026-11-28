@@ -18,7 +18,7 @@ use symvault_hk::{
     PassphrasePresence, PassphraseSource, PresencePrompt, REPAIR_OPERATIONS, RotationState,
     SessionTerminator, StatePolicy, StateRecord, StepFault, TestCrypto, VaultKind, agent_targets,
     command_decision, doctor_failure, doctor_failure_with_items, main_targets, read_state,
-    store::{FakeKeychain, Fault, ItemClass, ItemRef},
+    store::{FakeKeychain, Fault, ItemClass, ItemRef, KeychainContext},
 };
 use zeroize::Zeroizing;
 
@@ -201,6 +201,74 @@ fn seed(backend: &FakeKeychain, dir: &std::path::Path, combo: Combo) -> Vec<Lega
         }
     }
     present
+}
+
+/// A legacy store owned separately from the DP fake. The one-time fixture copy
+/// happens here, before the engine runs; after that, reads and deletes cannot
+/// cross between domains (invariant 4).
+struct DistinctLegacy {
+    dp: FakeKeychain,
+    inner: std::sync::Mutex<Option<FakeLegacyKeychain>>,
+    seen: std::sync::Mutex<Vec<String>>,
+}
+
+impl DistinctLegacy {
+    fn new(dp: FakeKeychain) -> Self {
+        Self {
+            dp,
+            inner: std::sync::Mutex::new(None),
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl LegacyKeychain for DistinctLegacy {
+    fn enumerate(&self, vault: &std::path::Path) -> symvault_hk::HkResult<Vec<LegacyItem>> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.is_none() {
+            let owned = FakeLegacyKeychain::new();
+            for item in DefaultInventory.candidates(vault) {
+                if let Ok(value) = self.dp.read(&item.item_ref(), KeychainContext::none()) {
+                    owned.seed(&item, &value);
+                }
+            }
+            *inner = Some(owned);
+        }
+        inner
+            .as_ref()
+            .expect("seeded legacy store")
+            .enumerate(vault)
+    }
+
+    fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("{}|{}", item.service, item.account));
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|inner| inner.read(item))
+    }
+
+    fn delete(&self, item: &LegacyItem) -> bool {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("{}|{}", item.service, item.account));
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|inner| inner.delete(item))
+    }
+}
+
+impl DistinctLegacy {
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
 }
 
 fn engine(
@@ -1182,7 +1250,7 @@ fn purge_requires_cutover_approval_and_rechecks_p8() {
         .find(|item| item.id == LegacyId::L4)
         .unwrap();
     let denied = MigrationEngine::new(backend2.clone())
-        .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend2.clone())))
+        .with_legacy_keychain(Arc::new(DistinctLegacy::new(backend2.clone())))
         .with_approval(Arc::new(Approval(false)))
         .purge_legacy(dir2.path(), &l4.name());
     assert_eq!(denied.unwrap_err().code(), Code::ApprovalDenied);
@@ -1229,7 +1297,7 @@ fn cutover_persists_a_real_hk4_mac_and_counter() {
         let built = MigrationEngine::new(backend.clone())
             .with_crypto(Arc::new(TestCrypto))
             .with_canary(Arc::new(symvault_hk::RecipientsCanary))
-            .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend.clone())))
+            .with_legacy_keychain(Arc::new(DistinctLegacy::new(backend.clone())))
             .with_prompt(Arc::new(SequencePrompt {
                 grants: AtomicUsize::new(0),
                 allowed: 4,
@@ -1307,7 +1375,7 @@ fn agent_engine(
     let mut built = MigrationEngine::new(backend.clone())
         .with_crypto(Arc::new(TestCrypto))
         .with_canary(Arc::new(symvault_hk::RecipientsCanary))
-        .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend.clone())))
+        .with_legacy_keychain(Arc::new(DistinctLegacy::new(backend.clone())))
         .with_prompt(Arc::new(NoPrompt))
         .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(backend)));
     if let Some(fault) = fault {
@@ -1483,6 +1551,54 @@ fn an_unreadable_dp_counter_is_not_treated_as_missing() {
         !config.contains("mac:"),
         "no seal after a counter read failure"
     );
+}
+
+#[test]
+fn legacy_and_dp_item_domains_never_reach_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let legacy_items = seed(&backend, dir.path(), Combo::L2L3L4);
+    let legacy = Arc::new(DistinctLegacy::new(backend.clone()));
+    let engine = MigrationEngine::new(backend.clone())
+        .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(legacy.clone())
+        .with_prompt(Arc::new(NoPrompt))
+        .with_passphrase(Arc::new(Fixed::new(PASSPHRASE)))
+        .with_gate(Arc::new(TestGate {
+            calls: AtomicUsize::new(0),
+        }));
+    engine
+        .run(main_input(dir.path(), Some(PASSPHRASE)))
+        .unwrap();
+
+    let dp_service = symvault_hk::SERVICE;
+    let dp_accounts = [backend.reads(), backend.writes(), backend.deletes()].concat();
+    for item in &legacy_items {
+        for account in &dp_accounts {
+            assert_ne!(
+                format!("{dp_service}|{account}"),
+                format!("{}|{}", item.service, item.account),
+                "the DP backend reached a legacy account: {}",
+                item.name()
+            );
+        }
+    }
+    let seen = legacy.seen();
+    assert!(!seen.is_empty(), "the legacy store was never exercised");
+    for entry in seen {
+        assert!(
+            !entry.starts_with(dp_service),
+            "the legacy store reached a DP service: {entry}"
+        );
+        for class in main_targets() {
+            assert_ne!(
+                entry,
+                format!("{dp_service}|{}", ItemRef::new(dir.path(), class).account),
+                "the legacy store reached a DP item"
+            );
+        }
+    }
 }
 
 struct OnceLegacy {
