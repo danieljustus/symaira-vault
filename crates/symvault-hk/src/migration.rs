@@ -579,42 +579,60 @@ impl IdentityCanary for StoreCanary {
         reason = "the HK3 canary decrypts one manifest or entry with the candidate identity; no plaintext is returned"
     )]
     fn verify(&self, vault: &Path, identity: &[u8], crypto: &dyn IdentityCrypto) -> HkResult<bool> {
-        let recipient = crypto.recipient(identity)?;
-        let Ok(contents) = fs::read_to_string(vault.join("recipients.txt")) else {
-            return Ok(false);
-        };
-        if !contents.lines().any(|line| line.trim() == recipient) {
-            return Ok(false);
-        }
-        let Some(ciphertext) = one_ciphertext(vault) else {
-            return Ok(false);
-        };
         let Ok(text) = std::str::from_utf8(identity) else {
             return Ok(false);
         };
         let Ok(parsed) = symvault_crypto::parse_identity(text) else {
             return Ok(false);
         };
-        Ok(symvault_crypto::decrypt(&ciphertext, &parsed).is_ok())
+        let recipient = crypto.recipient(identity)?;
+        let Ok(contents) = fs::read_to_string(vault.join("recipients.txt")) else {
+            return Ok(false);
+        };
+        // Recipient files carry comments and per-line annotations; a whole
+        // line match silently rejects the shipped format (N-9).
+        let listed = contents.lines().any(|line| {
+            line.split('#')
+                .next()
+                .is_some_and(|value| value.trim() == recipient)
+        });
+        if !listed {
+            return Ok(false);
+        }
+        if let Some(ciphertext) = one_ciphertext(vault) {
+            let plaintext = Zeroizing::new(ciphertext);
+            return Ok(symvault_crypto::decrypt(&plaintext, &parsed).is_ok());
+        }
+        // Empty vault: the identity file is the only ciphertext. The candidate
+        // recipient is already bound above, so there is no second raw lookup.
+        Ok(vault.join("identity.age").is_file())
     }
 }
 
-/// Finds one ciphertext to canary: `manifest.age` first, otherwise the first
-/// entry below `entries/`. Only metadata paths are enumerated; plaintext never
-/// leaves this process.
+/// Finds one ciphertext using the store's own entry-path rule. The walk is
+/// recursive so nested logical names and pseudonymized `entries/aa/bb.age`
+/// layouts are found without assuming a directory shape (N-9).
 fn one_ciphertext(vault: &Path) -> Option<Vec<u8>> {
     let manifest = vault.join("manifest.age");
     if manifest.is_file() {
         return fs::read(manifest).ok();
     }
-    let entries = fs::read_dir(vault.join("entries")).ok()?;
-    for group in entries.flatten() {
-        let Ok(children) = fs::read_dir(group.path()) else {
-            continue;
-        };
-        for child in children.flatten() {
-            if child.path().extension().is_some_and(|ext| ext == "age") {
-                return fs::read(child.path()).ok();
+    let mut pending = vec![vault.join("entries")];
+    while let Some(directory) = pending.pop() {
+        for child in fs::read_dir(directory).ok()?.flatten() {
+            let path = child.path();
+            let Ok(file_type) = child.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(vault).unwrap_or(&path);
+            if symvault_store::is_entry_path(relative) {
+                if let Ok(bytes) = fs::read(path) {
+                    return Some(bytes);
+                }
             }
         }
     }

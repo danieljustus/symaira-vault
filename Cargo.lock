@@ -4137,6 +4137,7 @@ dependencies = [
  "symvault-core",
  "symvault-crypto",
  "symvault-platform",
+ "symvault-store",
  "tempfile",
  "yaml-edit",
  "zeroize",
