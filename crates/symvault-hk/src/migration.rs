@@ -507,7 +507,11 @@ impl<B: KeychainBackend> GateCutoverSeal for Hk2GateSeal<B> {
             .read(&ItemRef::new(vault, class), KeychainContext::none())?;
         let key = GateMacKey::new(key_bytes.to_vec())
             .ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
-        let sealed = ApprovedGateState::for_cutover(state.clone(), &key);
+        let sealed = ApprovedGateState::for_cutover(
+            state.clone(),
+            &key,
+            symvault_core::gate::issue_cutover_capability(),
+        );
         Ok(SealedCutover {
             canonical: sealed.canonical_hex(),
             mac: sealed.seal().to_owned(),

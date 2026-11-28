@@ -27,9 +27,13 @@ fn state(vault: &std::path::Path, counter: u64) -> GateState {
 fn seal_for_test(state: &GateState, key: &GateMacKey) -> String {
     // External callers seal only through an approval-bound type; the cutover
     // constructor is the trusted seam used by this test fixture.
-    ApprovedGateState::for_cutover(state.clone(), key)
-        .seal()
-        .to_owned()
+    ApprovedGateState::for_cutover(
+        state.clone(),
+        key,
+        symvault_core::gate::issue_cutover_capability(),
+    )
+    .seal()
+    .to_owned()
 }
 
 struct NoPrompt;

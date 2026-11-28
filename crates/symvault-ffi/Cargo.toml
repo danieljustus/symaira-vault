@@ -37,6 +37,8 @@ serde_json.workspace = true
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 
 [dev-dependencies]
+# Fixture-only access to the HK3 cutover seal capability (HK4 I5).
+symvault-core = { workspace = true, features = ["cutover"] }
 # Fixtures mark their throw-away vaults as Rust-created (test-only helper).
 symvault-store = { path = "../symvault-store", version = "=0.0.0", features = ["test-support"] }
 # The observer-installation counters of the production host path (T-I12's

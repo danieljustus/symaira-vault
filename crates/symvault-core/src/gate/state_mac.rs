@@ -209,6 +209,23 @@ impl CanonicalGateState {
     }
 }
 
+/// Capability required to seal a cutover gate state (HK4 I5). The field is
+/// private, so no crate can forge the token by struct literal; the only
+/// constructor is feature-gated to the HK cutover owner and test builds.
+#[derive(Clone, Copy, Debug)]
+pub struct CutoverCapability {
+    _issued: (),
+}
+
+/// Issues the single cutover capability available to this process. Only
+/// `symvault-hk` enables the `cutover` feature in shipped builds; no library
+/// consumer can call this constructor in a normal dependency build.
+#[cfg(any(feature = "cutover", test))]
+#[must_use]
+pub const fn issue_cutover_capability() -> CutoverCapability {
+    CutoverCapability { _issued: () }
+}
+
 /// A gate state sealed only after an in-process `config_downgrade` or
 /// `auth_change` approval (§4.2.3). The sole constructors consume an
 /// [`ApprovedCall`] or the HK3 cutover seam; the MAC is computed inside them,
@@ -253,7 +270,7 @@ impl ApprovedGateState {
     /// `ApprovedCall` exists in the cutover path; its authorization comes from
     /// the §4.4 state machine, whose `cutover` phase is the trust boundary.
     #[must_use]
-    pub fn for_cutover(state: GateState, key: &GateMacKey) -> Self {
+    pub fn for_cutover(state: GateState, key: &GateMacKey, _capability: CutoverCapability) -> Self {
         let mac = state.seal(key);
         assert!(!mac.is_empty(), "HMAC-SHA-256 accepts a non-empty gate key");
         Self { state, mac }
@@ -531,7 +548,7 @@ mod tests {
     }
 
     fn approved_mac_for_test(state: &GateState, key: &GateMacKey) -> String {
-        ApprovedGateState::for_cutover(state.clone(), key)
+        ApprovedGateState::for_cutover(state.clone(), key, issue_cutover_capability())
             .seal()
             .to_owned()
     }
@@ -555,6 +572,7 @@ mod tests {
                 ..state()
             },
             &key,
+            issue_cutover_capability(),
         );
         assert_eq!(cutover.counter(), 9);
         assert!(

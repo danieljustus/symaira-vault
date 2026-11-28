@@ -71,10 +71,12 @@ pub use prompt::{
     APP_NAME, MAX_CONTEXT_CHARS, MAX_FIELD_CHARS, MAX_HOST_SUFFIX_CHARS, MAX_NAME_CHARS,
     MAX_PATH_CHARS, PromptRequest, PromptText, Requester, VERIFIED_TEAM_ID, sanitize_display,
 };
+#[cfg(any(feature = "cutover", test))]
+pub use state_mac::issue_cutover_capability;
 pub use state_mac::{
-    ApprovedGateState, CanonicalGateState, GATE_MAC_HEX_LEN, GATE_STATE_DOMAIN, GateState,
-    HK_MIGRATION_STATE_FILE, dp_authoritative_state, production_seal_verdict, seal_verdict,
-    vault_id,
+    ApprovedGateState, CanonicalGateState, CutoverCapability, GATE_MAC_HEX_LEN, GATE_STATE_DOMAIN,
+    GateState, HK_MIGRATION_STATE_FILE, dp_authoritative_state, production_seal_verdict,
+    seal_verdict, vault_id,
 };
 pub use status::{
     APPROVAL_ID, GateRow, PASSPHRASE_ENV_ID, RowStatus, VALUE_APPROVAL_ID, VALUE_GATE_ID,

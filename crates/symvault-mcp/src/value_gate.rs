@@ -652,9 +652,13 @@ mod tests {
             approval_fallback: None,
             counter: 3,
         };
-        let mac = symvault_core::gate::ApprovedGateState::for_cutover(state.clone(), &key)
-            .seal()
-            .to_owned();
+        let mac = symvault_core::gate::ApprovedGateState::for_cutover(
+            state.clone(),
+            &key,
+            symvault_core::gate::issue_cutover_capability(),
+        )
+        .seal()
+        .to_owned();
         let text = format!(
             "security:\n  value_approval: off\n  gate:\n    counter: 3\n    mac: \"{mac}\"\n"
         );

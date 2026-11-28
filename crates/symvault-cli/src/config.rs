@@ -1725,9 +1725,13 @@ mod hk4_tests {
     fn approved_mac(state: &GateState, key: &GateMacKey) -> String {
         // A fixture needs a MAC without an OS sheet; the cutover constructor
         // is the trusted seam for exactly this purpose.
-        ApprovedGateState::for_cutover(state.clone(), key)
-            .seal()
-            .to_owned()
+        ApprovedGateState::for_cutover(
+            state.clone(),
+            key,
+            symvault_core::gate::issue_cutover_capability(),
+        )
+        .seal()
+        .to_owned()
     }
 
     fn vault_with_config() -> (tempfile::TempDir, std::path::PathBuf) {

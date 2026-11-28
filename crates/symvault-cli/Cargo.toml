@@ -65,6 +65,8 @@ x509-parser = "=0.18.1"
 ctrlc = { version = "=3.5.2", features = ["termination"] }
 
 [dev-dependencies]
+# Fixture-only access to the HK3 cutover seal capability (HK4 I5).
+symvault-core = { workspace = true, features = ["cutover"] }
 # Fixtures mark their throw-away vaults as Rust-created (test-only helper).
 symvault-store = { path = "../symvault-store", version = "=0.0.0", features = ["test-support"] }
 

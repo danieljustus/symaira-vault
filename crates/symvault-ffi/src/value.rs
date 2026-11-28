@@ -1164,9 +1164,13 @@ mod tests {
             approval_fallback: None,
             counter: 3,
         };
-        let mac = symvault_core::gate::ApprovedGateState::for_cutover(state, &key)
-            .seal()
-            .to_owned();
+        let mac = symvault_core::gate::ApprovedGateState::for_cutover(
+            state,
+            &key,
+            symvault_core::gate::issue_cutover_capability(),
+        )
+        .seal()
+        .to_owned();
         std::fs::write(
             vault.join("config.yaml"),
             format!(

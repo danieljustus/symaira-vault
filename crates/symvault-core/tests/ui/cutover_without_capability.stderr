@@ -1,0 +1,15 @@
+error[E0061]: this function takes 3 arguments but 2 arguments were supplied
+  --> tests/ui/cutover_without_capability.rs:14:13
+   |
+14 |     let _ = ApprovedGateState::for_cutover(state, &key);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^------------- argument #3 of type `CutoverCapability` is missing
+   |
+note: associated function defined here
+  --> src/gate/state_mac.rs
+   |
+   |     pub fn for_cutover(
+   |            ^^^^^^^^^^^
+help: provide the argument
+   |
+14 |     let _ = ApprovedGateState::for_cutover(state, &key, /* CutoverCapability */);
+   |                                                       +++++++++++++++++++++++++

@@ -1971,9 +1971,13 @@ mod tests {
             approval_fallback: None,
             counter: 7,
         };
-        let mac = symvault_core::gate::ApprovedGateState::for_cutover(state, &key)
-            .seal()
-            .to_owned();
+        let mac = symvault_core::gate::ApprovedGateState::for_cutover(
+            state,
+            &key,
+            symvault_core::gate::issue_cutover_capability(),
+        )
+        .seal()
+        .to_owned();
         let keyring = seeded_keyring(&vault, b"cli-gate-key-material", 7);
         let keyring_ref = Some(&keyring as &dyn symvault_core::session::Keyring);
         let good = gated_config(&format!(

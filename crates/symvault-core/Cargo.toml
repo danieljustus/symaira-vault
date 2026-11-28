@@ -17,6 +17,10 @@ publish = false
 # MCP server or the FFI library compiles the environment read at all, so a
 # release artifact cannot honour the override (review S19-C2).
 test-gate-key = []
+# Capability to seal the HK3 cutover gate state. Enabled only by symvault-hk
+# (production) and by test builds of the shipped crates; never by a library
+# consumer (HK4 I5).
+cutover = []
 
 [dependencies]
 base32 = "=0.5.1"
@@ -41,6 +45,9 @@ unicode_categories = "=0.1.1"
 # a case-insensitive filesystem. Already in the lock via `url`/`idna`.
 unicode-normalization = "=0.1.22"
 zeroize = { version = "=1.9.1", features = ["alloc"] }
+
+[dev-dependencies]
+trybuild = "=1.0.116"
 
 [lints]
 workspace = true
