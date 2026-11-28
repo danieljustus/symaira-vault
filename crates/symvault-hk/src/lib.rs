@@ -36,8 +36,9 @@ pub use protocol::{
     Request, RequestEnvelope, Response, ResponseEnvelope, UnavailableGate,
 };
 pub use rotation::{
-    AgeCrypto, IdentityCrypto, Journal, Phase, RecoveryOutcome, RotationEngine, RotationInput,
-    RotationReport, SlotMode, TestCrypto, read_journal, recover, startup, write_journal,
+    AgeCrypto, FaultHook, IdentityCrypto, Journal, Phase, RecoveryOutcome, RotationEngine,
+    RotationInput, RotationReport, SlotMode, TestCrypto, mark_postcheck_failed, read_journal,
+    recover, startup, write_journal,
 };
 pub use session::{
     Clock, FakeClock, IDLE_LOCK, SESSION_TTL, SessionEndEvent, SessionStatus, SessionTable,

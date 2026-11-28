@@ -39,6 +39,9 @@ pub enum Code {
     RotationFailed,
     /// Backend or filesystem failure.
     Io,
+    /// `store_identity` payload is not a canonical age secret key or is too
+    /// large (I-8).
+    InvalidIdentity,
 }
 
 impl Code {
@@ -57,6 +60,7 @@ impl Code {
             Self::LegacyItemsPending => 1,
             Self::MigrationUnsupported => 9,
             Self::GateStateInvalid => 1,
+            Self::InvalidIdentity => 9,
         }
     }
 
@@ -81,6 +85,7 @@ impl Code {
             Self::GateStateInvalid => "gate_state_invalid",
             Self::RotationFailed => "rotation_failed",
             Self::Io => "io",
+            Self::InvalidIdentity => "invalid_identity",
         }
     }
 }

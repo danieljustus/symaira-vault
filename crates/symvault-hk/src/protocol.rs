@@ -5,13 +5,14 @@
 //! unit-testable without XPC, a signed binary or a keychain.
 
 use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     error::{Code, HkError, HkResult},
@@ -28,6 +29,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const WRAPPER_IDENTIFIER: &str = symvault_platform::bundle_path::WRAPPER_IDENTIFIER;
 /// Prompt reason composed by symvault, naming the wrapper (§4.2.8).
 pub const PROMPT_REASON: &str = "Symaira Vault needs presence to unlock this vault";
+/// Hard ceiling on one XPC request (M-2).
+pub const MAX_REQUEST_BYTES: usize = 65_536;
+/// An age identity string is far smaller than this; reject oversized payloads.
+pub const MAX_IDENTITY_HEX: usize = 16_384;
 
 /// Hex encoding for identity bytes in the reply. No binary XPC blob is needed.
 fn hex(bytes: &[u8]) -> String {
@@ -38,24 +43,50 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn unhex(text: &str) -> HkResult<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return Err(HkError::new(Code::UnknownOperation));
+fn unhex(text: &str) -> HkResult<Zeroizing<Vec<u8>>> {
+    if text.len() > MAX_IDENTITY_HEX || !text.len().is_multiple_of(2) {
+        return Err(HkError::new(Code::InvalidIdentity));
     }
     let bytes = text.as_bytes();
     let mut result = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.as_chunks::<2>().0 {
         let high = (pair[0] as char)
             .to_digit(16)
-            .ok_or(HkError::new(Code::UnknownOperation))?;
+            .ok_or(HkError::new(Code::InvalidIdentity))?;
         let low = (pair[1] as char)
             .to_digit(16)
-            .ok_or(HkError::new(Code::UnknownOperation))?;
+            .ok_or(HkError::new(Code::InvalidIdentity))?;
         result.push(
-            u8::try_from((high << 4) | low).map_err(|_| HkError::new(Code::UnknownOperation))?,
+            u8::try_from((high << 4) | low).map_err(|_| HkError::new(Code::InvalidIdentity))?,
         );
     }
-    Ok(result)
+    Ok(Zeroizing::new(result))
+}
+
+/// `store_identity` accepts only a canonical age secret key, never arbitrary
+/// bytes (I-8). The check is format-level; the helper never returns the payload.
+fn validate_identity(bytes: &Zeroizing<Vec<u8>>) -> HkResult<()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| HkError::new(Code::InvalidIdentity))?;
+    symvault_crypto::parse_identity(text).map_err(|_| HkError::new(Code::InvalidIdentity))?;
+    Ok(())
+}
+
+/// Peer-supplied vault paths must be absolute, free of `..` and bounded (M-2).
+/// An existing path is canonicalised so its spelling matches `vault_id` and
+/// the state record; a path that does not exist yet stays absolute and lexical.
+fn validate_vault_path(text: &str) -> HkResult<PathBuf> {
+    if text.is_empty() || text.len() > 4096 {
+        return Err(HkError::new(Code::UnknownOperation));
+    }
+    let path = Path::new(text);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err(HkError::new(Code::UnknownOperation));
+    }
+    Ok(fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()))
 }
 
 /// Exactly the seven operations offered by protocol v1 (§4.2.3).
@@ -133,7 +164,7 @@ pub struct ResponseEnvelope {
 
 /// Every possible reply. No variant can carry a passphrase, wrap key, gate
 /// key, presence-slot content or a raw session key.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
     /// Status of one vault.
@@ -186,6 +217,73 @@ impl Response {
             _ => None,
         }
     }
+
+    /// Wipes the identity/MAC strings once the reply has been encoded (I-9).
+    pub fn zeroize_secrets(&mut self) {
+        match self {
+            Self::Identity { identity } => identity.zeroize(),
+            Self::GateSeal { mac } => mac.zeroize(),
+            _ => {}
+        }
+    }
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Identity { .. } => formatter.write_str("Identity { identity: <redacted> }"),
+            Self::GateSeal { .. } => formatter.write_str("GateSeal { mac: <redacted> }"),
+            Self::Status {
+                unlocked,
+                expires_in_s,
+                idle_lock,
+                ttl_s,
+                rotation,
+                phase,
+                generation,
+                presence_slots,
+                passphrase_presence,
+            } => formatter
+                .debug_struct("Status")
+                .field("unlocked", unlocked)
+                .field("expires_in_s", expires_in_s)
+                .field("idle_lock", idle_lock)
+                .field("ttl_s", ttl_s)
+                .field("rotation", rotation)
+                .field("phase", phase)
+                .field("generation", generation)
+                .field("presence_slots", presence_slots)
+                .field("passphrase_presence", passphrase_presence)
+                .finish(),
+            Self::BeginUnlock {
+                already_unlocked,
+                expires_in_s,
+                idle_lock,
+            } => formatter
+                .debug_struct("BeginUnlock")
+                .field("already_unlocked", already_unlocked)
+                .field("expires_in_s", expires_in_s)
+                .field("idle_lock", idle_lock)
+                .finish(),
+            Self::StoreIdentity { stored } => formatter
+                .debug_struct("StoreIdentity")
+                .field("stored", stored)
+                .finish(),
+            Self::GateCheck { allowed } => formatter
+                .debug_struct("GateCheck")
+                .field("allowed", allowed)
+                .finish(),
+            Self::Lock { unlocked_before } => formatter
+                .debug_struct("Lock")
+                .field("unlocked_before", unlocked_before)
+                .finish(),
+            Self::Error { code, exit_code } => formatter
+                .debug_struct("Error")
+                .field("code", code)
+                .field("exit_code", exit_code)
+                .finish(),
+        }
+    }
 }
 
 /// Operations deliberately absent from **every** protocol version (§4.2.3).
@@ -205,6 +303,9 @@ pub const NOT_OFFERED: [&str; 10] = [
 /// Decodes a request. Unknown operations and wrong shapes are errors with no
 /// state change; the caller must not open a store for them.
 pub fn decode_request(json: &str) -> HkResult<RequestEnvelope> {
+    if json.len() > MAX_REQUEST_BYTES {
+        return Err(HkError::new(Code::UnknownOperation));
+    }
     let envelope: RequestEnvelope =
         serde_json::from_str(json).map_err(|_| HkError::new(Code::UnknownOperation))?;
     if envelope.version != PROTOCOL_VERSION {
@@ -268,11 +369,14 @@ impl PresencePrompt for NoPrompt {
 /// The helper service: protocol, session and marker gate in one place.
 pub struct HelperService<B: KeychainBackend, G: GateMacVerifier> {
     store: PresenceStore<B>,
-    sessions: SessionTable,
+    sessions: Arc<SessionTable>,
     gate: G,
     prompt: Arc<dyn PresencePrompt>,
     crypto: Arc<dyn IdentityCrypto>,
     state_policy: Option<Arc<dyn HkStatePolicy>>,
+    /// Per-vault critical section covering "re-read marker → insert session"
+    /// and `lock` (T-HK18).
+    vault_gates: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
@@ -285,14 +389,26 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
         crypto: Arc<dyn IdentityCrypto>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let sessions = Arc::new(SessionTable::new(clock));
+        SessionTable::register(&sessions);
         Self {
             store: PresenceStore::new(backend),
-            sessions: SessionTable::new(clock.clone()),
+            sessions,
             gate,
             prompt,
             crypto,
             state_policy: None,
+            vault_gates: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn vault_gate(&self, vault: &Path) -> Arc<Mutex<()>> {
+        let key = crate::store::vault_id(vault);
+        let mut gates = self.vault_gates.lock().expect("vault gate mutex");
+        gates
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Installs the HK3 state policy without changing HK2's default behaviour.
@@ -329,6 +445,39 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
         read_state(vault)
     }
 
+    /// `status` never fails: an in-progress or undecidable rotation is reported
+    /// as a state, not as an error (I-2).
+    fn status_state(&self, vault: &Path) -> (String, String, Option<StateRecord>) {
+        let mut override_label: Option<&str> = None;
+        match recover(vault, self.store.backend()) {
+            Ok(crate::rotation::RecoveryOutcome::InProgress) => {
+                override_label = Some("in_progress");
+            }
+            Ok(crate::rotation::RecoveryOutcome::Incomplete { phase }) => {
+                return (
+                    "incomplete".to_owned(),
+                    phase,
+                    read_state(vault).ok().flatten(),
+                );
+            }
+            Ok(_) => {}
+            Err(_) => override_label = Some("incomplete"),
+        }
+        let state = read_state(vault).ok().flatten();
+        let label = override_label.unwrap_or_else(|| {
+            state
+                .as_ref()
+                .map_or(RotationState::None.as_str(), |record| {
+                    record.rotation.state.as_str()
+                })
+        });
+        let phase = state
+            .as_ref()
+            .map(|record| record.rotation.phase.clone())
+            .unwrap_or_default();
+        (label.to_owned(), phase, state)
+    }
+
     /// Handles one decoded request. Unknown operations are rejected by
     /// [`decode_request`] before this method, so no state can change.
     pub fn dispatch(&self, envelope: RequestEnvelope) -> ResponseEnvelope {
@@ -343,49 +492,66 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
     }
 
     fn dispatch_inner(&self, request: Request) -> HkResult<Response> {
-        let vault = PathBuf::from(request.vault());
+        let vault = validate_vault_path(request.vault())?;
+
+        // I-2: `lock` is always served, even with a live rotator or a broken
+        // journal. It takes the same per-vault gate as session activation.
+        if let Request::Lock { .. } = request {
+            let guard = self.vault_gate(&vault);
+            let _active = guard.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(policy) = &self.state_policy {
+                policy.check(&vault, request.op())?;
+            }
+            let unlocked_before =
+                self.sessions.lock(&vault) || self.sessions.status(&vault).unlocked;
+            self.sessions
+                .on_event_for(SessionEndEvent::Explicit, &vault);
+            return Ok(Response::Lock { unlocked_before });
+        }
+
+        // I-2: `status` reports rotation state instead of failing.
+        if let Request::Status { .. } = request {
+            if let Some(policy) = &self.state_policy {
+                policy.check(&vault, request.op())?;
+            }
+            let (rotation, phase, state) = self.status_state(&vault);
+            let status: SessionStatus = self.sessions.status(&vault);
+            return Ok(Response::Status {
+                unlocked: status.unlocked,
+                expires_in_s: status.expires_in_s,
+                idle_lock: status.idle_lock.to_owned(),
+                ttl_s: status.ttl_s,
+                rotation,
+                phase,
+                generation: state.as_ref().map_or(0, |record| record.generation),
+                presence_slots: state.as_ref().map_or(0, |record| record.presence_slots),
+                passphrase_presence: state.as_ref().map_or(
+                    crate::state::PassphrasePresence::Absent.as_str().to_owned(),
+                    |record| record.passphrase_presence.as_str().to_owned(),
+                ),
+            });
+        }
+
         let state = self.recover_first(&vault)?;
         let rotation = state
             .as_ref()
             .map(|record| record.rotation.state)
             .unwrap_or(RotationState::None);
-        let phase = state
-            .as_ref()
-            .map(|record| record.rotation.phase.clone())
-            .unwrap_or_default();
-        let allowed = match request {
-            Request::Status { .. } | Request::Lock { .. } => true,
-            _ => rotation == RotationState::None,
-        };
-        if !allowed {
-            return Err(HkError::new(if rotation == RotationState::InProgress {
-                Code::RotationInProgress
-            } else {
-                Code::RotationIncomplete
-            }));
+        if rotation == RotationState::InProgress {
+            return Err(HkError::new(Code::RotationInProgress));
+        }
+        if rotation == RotationState::Incomplete {
+            return Err(HkError::new(Code::RotationIncomplete));
         }
         if let Some(policy) = &self.state_policy {
             policy.check(&vault, request.op())?;
         }
         match request {
-            Request::Status { .. } => {
-                let status: SessionStatus = self.sessions.status(&vault);
-                Ok(Response::Status {
-                    unlocked: status.unlocked,
-                    expires_in_s: status.expires_in_s,
-                    idle_lock: status.idle_lock.to_owned(),
-                    ttl_s: status.ttl_s,
-                    rotation: rotation.as_str().to_owned(),
-                    phase,
-                    generation: state.as_ref().map_or(0, |record| record.generation),
-                    presence_slots: state.as_ref().map_or(0, |record| record.presence_slots),
-                    passphrase_presence: state.as_ref().map_or(
-                        crate::state::PassphrasePresence::Absent.as_str().to_owned(),
-                        |record| record.passphrase_presence.as_str().to_owned(),
-                    ),
-                })
-            }
             Request::BeginUnlock { .. } => {
+                // T-HK18: hold the per-vault gate from the marker re-read
+                // through session insertion; `lock` takes the same gate.
+                let guard = self.vault_gate(&vault);
+                let _active = guard.lock().unwrap_or_else(|error| error.into_inner());
                 if self.sessions.status(&vault).unlocked {
                     return Ok(Response::BeginUnlock {
                         already_unlocked: true,
@@ -393,19 +559,20 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                         idle_lock: "none".to_owned(),
                     });
                 }
-                // Re-read the marker immediately before activating a session
-                // (T-HK18): a rotation that raced R1 must still be refused.
-                if self
-                    .recover_first(&vault)?
-                    .is_some_and(|record| record.blocks_sessions())
-                {
-                    return Err(HkError::new(Code::RotationInProgress));
-                }
                 let context = if self.prompt.grant(PROMPT_REASON) {
                     KeychainContext::granted()
                 } else {
                     return Err(HkError::new(Code::InteractionNotAllowed));
                 };
+                // T-HK18: the marker is re-read *after* the prompt, still under
+                // the per-vault gate that `lock` also takes.
+                let state = self.recover_first(&vault)?;
+                if state
+                    .as_ref()
+                    .is_some_and(|record| record.blocks_sessions())
+                {
+                    return Err(HkError::new(Code::RotationInProgress));
+                }
                 let identity = if self.store.has_identity_cache(&vault)? {
                     self.store.cached_identity(&vault, context)?
                 } else {
@@ -414,13 +581,28 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                         .and_then(|record| record.active_slot)
                         .ok_or_else(|| HkError::new(Code::Locked))?;
                     let passphrase = self.store.read_slot(&vault, slot, context)?;
-                    let ciphertext = std::fs::read(vault.join("identity.age"))
+                    let ciphertext = fs::read(vault.join("identity.age"))
                         .map_err(|_| HkError::new(Code::Locked))?;
                     Zeroizing::new(self.crypto.decrypt(&ciphertext, &passphrase)?)
                 };
-                let already = self
-                    .sessions
-                    .begin_unlock(&vault, identity.as_slice().to_vec())?;
+                // §4.2.2: load gate material at unlock; HK4 owns its use.
+                let mut gate_key = Zeroizing::new(Vec::new());
+                if self.store.gate_key_exists(&vault)? {
+                    gate_key = self.store.gate_key(&vault)?;
+                }
+                // Final re-read immediately before activation, still under the
+                // gate: a rotator cannot slip between decrypt and insertion.
+                if self
+                    .recover_first(&vault)?
+                    .is_some_and(|record| record.blocks_sessions())
+                {
+                    return Err(HkError::new(Code::RotationInProgress));
+                }
+                let already = self.sessions.begin_unlock_with_gate_key(
+                    &vault,
+                    identity.as_slice().to_vec(),
+                    gate_key,
+                )?;
                 let status = self.sessions.status(&vault);
                 Ok(Response::BeginUnlock {
                     already_unlocked: already,
@@ -429,15 +611,18 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                 })
             }
             Request::StoreIdentity { vault: _, identity } => {
+                // I-8: no prompt here; only `begin_unlock` prompts.
                 let bytes = unhex(&identity)?;
-                let context = KeychainContext::granted();
-                self.store.store_identity(&vault, &bytes, context)?;
+                validate_identity(&bytes)?;
+                self.store
+                    .store_identity(&vault, &bytes, KeychainContext::helper_only())?;
                 Ok(Response::StoreIdentity { stored: true })
             }
             Request::Identity { .. } => {
                 let identity = self.sessions.identity(&vault)?;
+                let encoded = Zeroizing::new(hex(&identity));
                 Ok(Response::Identity {
-                    identity: hex(&identity),
+                    identity: encoded.as_str().to_owned(),
                 })
             }
             Request::GateCheck {
@@ -452,12 +637,7 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                 let mac = self.gate.seal(&vault, &state)?;
                 Ok(Response::GateSeal { mac })
             }
-            Request::Lock { .. } => {
-                let unlocked_before =
-                    self.sessions.lock(&vault) || self.sessions.status(&vault).unlocked;
-                self.sessions.on_event(SessionEndEvent::Explicit);
-                Ok(Response::Lock { unlocked_before })
-            }
+            Request::Status { .. } | Request::Lock { .. } => unreachable!("handled above"),
         }
     }
 }

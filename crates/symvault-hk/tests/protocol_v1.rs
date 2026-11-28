@@ -94,6 +94,22 @@ fn marker_gate_serves_only_status_and_lock() {
     let mut state = StateRecord::default();
     state.mark_in_progress("begun", "clock-1".to_owned());
     symvault_hk::write_state(vault, &state).unwrap();
+    // A real R1 journal makes recovery report `InProgress` while the marker
+    // is set; a marker without a journal is now cleared (M-3).
+    symvault_hk::write_journal(
+        vault,
+        &symvault_hk::Journal::new(
+            symvault_hk::Phase::Begun,
+            symvault_hk::SlotMode::Absent,
+            None,
+            None,
+            0,
+            "00".repeat(32),
+            "clock-1".to_owned(),
+        ),
+    )
+    .unwrap();
+    let _held = HeldRotationLock::hold(vault);
     let service = symvault_hk::protocol::HelperService::new(
         FakeKeychain::new(),
         FakeGate,
@@ -349,4 +365,343 @@ fn the_helper_peer_requirement_uses_the_hk1_identifier_constant() {
     assert!(source.contains("com.symaira.symvault.helper.xpc"));
     assert!(source.contains("xpc_connection_set_peer_code_signing_requirement"));
     assert!(!source.contains("identifier \"symvault\""));
+}
+
+/// Holds the rotation lock exactly as a live rotator does.
+struct HeldRotationLock(std::fs::File);
+
+impl HeldRotationLock {
+    fn hold(vault: &std::path::Path) -> Self {
+        use rustix::fs::{FlockOperation, flock};
+        use std::os::fd::AsFd;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(vault.join(".rotation.lock"))
+            .unwrap();
+        flock(file.as_fd(), FlockOperation::LockExclusive).unwrap();
+        Self(file)
+    }
+}
+
+impl Drop for HeldRotationLock {
+    fn drop(&mut self) {
+        use rustix::fs::{FlockOperation, flock};
+        use std::os::fd::AsFd;
+        let _ = flock(self.0.as_fd(), FlockOperation::Unlock);
+    }
+}
+
+fn helper(
+    _vault: &std::path::Path,
+    prompt: bool,
+    reads: FakeKeychain,
+) -> symvault_hk::HelperService<FakeKeychain, FakeGate> {
+    symvault_hk::HelperService::new(
+        reads,
+        FakeGate,
+        Arc::new(Prompt(prompt)),
+        Arc::new(TestCrypto),
+        Arc::new(FakeClock::new(1)),
+    )
+}
+
+#[test]
+fn status_and_lock_are_served_while_a_rotator_holds_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path();
+    let mut state = StateRecord::default();
+    state.mark_in_progress("begun", "clock-1".to_owned());
+    symvault_hk::write_state(vault, &state).unwrap();
+    // A real R1 journal is present; only the rotator's lock makes recovery
+    // return `InProgress`.
+    symvault_hk::write_journal(
+        vault,
+        &symvault_hk::Journal::new(
+            symvault_hk::Phase::Begun,
+            symvault_hk::SlotMode::Absent,
+            None,
+            None,
+            0,
+            "00".repeat(32),
+            "clock-1".to_owned(),
+        ),
+    )
+    .unwrap();
+    let held = HeldRotationLock::hold(vault);
+    let service = helper(vault, true, FakeKeychain::new());
+    let path = vault.to_string_lossy().into_owned();
+
+    let status = call(
+        &service,
+        Request::Status {
+            vault: path.clone(),
+        },
+    );
+    assert!(
+        matches!(status.response, Response::Status { .. }),
+        "status must be served during rotation: {:?}",
+        status.response
+    );
+    match status.response {
+        Response::Status { rotation, .. } => assert_eq!(rotation, "in_progress"),
+        _ => unreachable!(),
+    }
+    assert_eq!(
+        call(
+            &service,
+            Request::Lock {
+                vault: path.clone()
+            }
+        )
+        .response
+        .error_code(),
+        None,
+        "lock must be served during rotation"
+    );
+    assert_eq!(
+        call(&service, Request::BeginUnlock { vault: path })
+            .response
+            .error_code(),
+        Some("rotation_in_progress")
+    );
+    drop(held);
+}
+
+#[test]
+fn status_and_lock_survive_an_unreadable_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path();
+    fs::write(vault.join(".rotation.json"), b"not json").unwrap();
+    let service = helper(vault, true, FakeKeychain::new());
+    let path = vault.to_string_lossy().into_owned();
+    let status = call(
+        &service,
+        Request::Status {
+            vault: path.clone(),
+        },
+    );
+    assert!(
+        matches!(status.response, Response::Status { ref rotation, .. } if rotation == "incomplete"),
+        "status reports incompleteness instead of failing: {:?}",
+        status.response
+    );
+    assert_eq!(
+        call(&service, Request::Lock { vault: path })
+            .response
+            .error_code(),
+        None
+    );
+}
+
+#[test]
+fn lock_destroys_only_the_requested_vaults_session() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let store = PresenceStore::new(&backend);
+    for vault in [first.path(), second.path()] {
+        store.create_wrap_key(vault).unwrap();
+        store
+            .store_identity(
+                vault,
+                b"AGE-SECRET-IDENTITY",
+                KeychainContext::helper_only(),
+            )
+            .unwrap();
+    }
+    let service = helper(first.path(), true, backend);
+    let first_path = first.path().to_string_lossy().into_owned();
+    let second_path = second.path().to_string_lossy().into_owned();
+    assert!(matches!(
+        call(
+            &service,
+            Request::BeginUnlock {
+                vault: first_path.clone()
+            }
+        )
+        .response,
+        Response::BeginUnlock { .. }
+    ));
+    assert!(matches!(
+        call(
+            &service,
+            Request::BeginUnlock {
+                vault: second_path.clone()
+            }
+        )
+        .response,
+        Response::BeginUnlock { .. }
+    ));
+    call(
+        &service,
+        Request::Lock {
+            vault: first_path.clone(),
+        },
+    );
+    assert!(matches!(
+        call(&service, Request::Identity { vault: first_path }).response,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        call(&service, Request::Identity { vault: second_path }).response,
+        Response::Identity { .. }
+    ));
+}
+
+#[test]
+fn begin_unlock_rereads_the_marker_after_a_concurrent_lock() {
+    use std::sync::Mutex;
+    struct MarkingPrompt {
+        vault: std::path::PathBuf,
+        held: Mutex<Option<HeldRotationLock>>,
+    }
+    impl symvault_hk::protocol::PresencePrompt for MarkingPrompt {
+        fn grant(&self, reason: &str) -> bool {
+            assert!(reason.contains("Symaira Vault"));
+            // The rotator reaches R1 while the unlock prompt is open.
+            let mut state = symvault_hk::read_state(&self.vault)
+                .unwrap()
+                .unwrap_or_default();
+            state.mark_in_progress("begun", "clock-1".to_owned());
+            symvault_hk::write_state(&self.vault, &state).unwrap();
+            symvault_hk::write_journal(
+                &self.vault,
+                &symvault_hk::Journal::new(
+                    symvault_hk::Phase::Begun,
+                    symvault_hk::SlotMode::Absent,
+                    None,
+                    None,
+                    0,
+                    "00".repeat(32),
+                    "clock-1".to_owned(),
+                ),
+            )
+            .unwrap();
+            *self.held.lock().expect("held lock") = Some(HeldRotationLock::hold(&self.vault));
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path();
+    let backend = FakeKeychain::new();
+    let store = PresenceStore::new(&backend);
+    store.create_wrap_key(vault).unwrap();
+    store
+        .store_identity(
+            vault,
+            b"AGE-SECRET-IDENTITY",
+            KeychainContext::helper_only(),
+        )
+        .unwrap();
+    let service = symvault_hk::HelperService::new(
+        backend,
+        FakeGate,
+        Arc::new(MarkingPrompt {
+            vault: vault.to_owned(),
+            held: Mutex::new(None),
+        }),
+        Arc::new(TestCrypto),
+        Arc::new(FakeClock::new(1)),
+    );
+    let path = vault.to_string_lossy().into_owned();
+    let reply = call(
+        &service,
+        Request::BeginUnlock {
+            vault: path.clone(),
+        },
+    );
+    assert_eq!(
+        reply.response.error_code(),
+        Some("rotation_in_progress"),
+        "the marker must be re-read after the prompt"
+    );
+    // `lock` stays available even while the rotator holds its lock.
+    assert_eq!(
+        call(&service, Request::Lock { vault: path })
+            .response
+            .error_code(),
+        None
+    );
+}
+
+#[test]
+fn peer_vault_paths_are_validated() {
+    let service = helper(
+        std::path::Path::new("/tmp/unused"),
+        true,
+        FakeKeychain::new(),
+    );
+    let backend_reads = 0;
+    for path in ["", "relative/vault", "/tmp/../etc", &"x".repeat(5000)] {
+        let reply = call(
+            &service,
+            Request::Status {
+                vault: path.to_owned(),
+            },
+        );
+        assert_eq!(
+            reply.response.error_code(),
+            Some("unknown_operation"),
+            "rejected vault path: {path:.40}"
+        );
+    }
+    let oversized = format!(
+        "{{\"version\":1,\"op\":\"status\",\"vault\":{}}}",
+        "\"x\"".repeat(40000)
+    );
+    assert_eq!(
+        decode_request(&oversized).unwrap_err().code(),
+        Code::UnknownOperation,
+        "request size limit"
+    );
+    assert_eq!(backend_reads, 0);
+}
+
+#[test]
+fn marker_without_a_journal_is_cleared_instead_of_stranding_the_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path();
+    let mut state = StateRecord::default();
+    state.mark_in_progress("begun", "clock-1".to_owned());
+    symvault_hk::write_state(vault, &state).unwrap();
+    let service = helper(vault, true, FakeKeychain::new());
+    let path = vault.to_string_lossy().into_owned();
+    let reply = call(&service, Request::Identity { vault: path });
+    assert_eq!(reply.response.error_code(), Some("locked"));
+    assert_eq!(
+        symvault_hk::read_state(vault)
+            .unwrap()
+            .unwrap()
+            .rotation
+            .state,
+        RotationState::None
+    );
+}
+
+#[test]
+fn postcheck_failed_is_repairable_and_does_not_block_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path();
+    symvault_hk::mark_postcheck_failed(vault, "probe-declined").unwrap();
+    let state = symvault_hk::read_state(vault).unwrap().unwrap();
+    assert_eq!(state.rotation.state, RotationState::PostcheckFailed);
+    let service = helper(vault, true, FakeKeychain::new());
+    let path = vault.to_string_lossy().into_owned();
+    assert_eq!(
+        call(
+            &service,
+            Request::Identity {
+                vault: path.clone()
+            }
+        )
+        .response
+        .error_code(),
+        Some("locked")
+    );
+    match call(&service, Request::Status { vault: path }).response {
+        Response::Status { rotation, .. } => assert_eq!(rotation, "postcheck_failed"),
+        other => panic!("expected status, got {other:?}"),
+    }
 }

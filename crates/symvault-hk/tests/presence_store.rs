@@ -54,7 +54,7 @@ fn wrap_key_identity_cache_roundtrip_needs_one_presence_grant() {
         .store_identity(
             dir.path(),
             b"AGE-SECRET-IDENTITY",
-            KeychainContext::granted(),
+            KeychainContext::helper_only(),
         )
         .unwrap();
     let identity = store
@@ -63,8 +63,8 @@ fn wrap_key_identity_cache_roundtrip_needs_one_presence_grant() {
     assert_eq!(identity.as_slice(), b"AGE-SECRET-IDENTITY");
     assert_eq!(
         backend.prompts(),
-        2,
-        "one wrap-key read per cache write/unlock"
+        1,
+        "only begin_unlock prompts; store_identity uses the helper-only context"
     );
     backend.inject(Fault::Probe);
     assert!(store.probe().is_err(), "fail-closed DP probe");
@@ -117,6 +117,39 @@ fn session_has_eight_hours_no_idle_and_does_not_extend_on_begin_unlock() {
     sessions.begin_unlock(vault, b"identity".to_vec()).unwrap();
     sessions.on_event(SessionEndEvent::ScreenLock);
     assert!(!sessions.status(vault).unlocked);
+}
+
+#[test]
+fn gate_key_is_loaded_at_unlock_and_zeroised_on_every_lock_event() {
+    use zeroize::Zeroizing;
+    let clock = Arc::new(FakeClock::new(1_000_000));
+    let sessions = SessionTable::new(clock);
+    let vault = std::path::Path::new("/private/tmp/hk2-gate-key-vault");
+    sessions
+        .begin_unlock_with_gate_key(
+            vault,
+            b"identity".to_vec(),
+            Zeroizing::new(b"gate-key-bytes".to_vec()),
+        )
+        .unwrap();
+    assert_eq!(
+        sessions
+            .gate_key_for(vault)
+            .as_ref()
+            .map(|value| value.as_slice()),
+        Some(b"gate-key-bytes".as_slice())
+    );
+    sessions.on_event(SessionEndEvent::Sleep);
+    assert!(sessions.gate_key_for(vault).is_none());
+    sessions
+        .begin_unlock_with_gate_key(
+            vault,
+            b"identity".to_vec(),
+            Zeroizing::new(b"second-key".to_vec()),
+        )
+        .unwrap();
+    sessions.on_event(SessionEndEvent::Rotation);
+    assert!(sessions.gate_key_for(vault).is_none());
 }
 
 #[test]

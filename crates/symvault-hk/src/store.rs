@@ -172,6 +172,7 @@ pub fn vault_id(path: &Path) -> String {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeychainContext {
     presence_granted: bool,
+    prompted: bool,
 }
 
 impl KeychainContext {
@@ -180,15 +181,34 @@ impl KeychainContext {
     pub const fn none() -> Self {
         Self {
             presence_granted: false,
+            prompted: false,
         }
     }
 
-    /// A read after the OS granted presence (only `begin_unlock` may build it).
+    /// A read after `begin_unlock` prompted the human (or a migration canary
+    /// prompt). This is the only context that counts as a user prompt.
     #[must_use]
     pub const fn granted() -> Self {
         Self {
             presence_granted: true,
+            prompted: true,
         }
+    }
+
+    /// A helper-internal read after a prompt already happened elsewhere:
+    /// `store_identity` writes the cache without showing a second prompt.
+    #[must_use]
+    pub const fn helper_only() -> Self {
+        Self {
+            presence_granted: true,
+            prompted: false,
+        }
+    }
+
+    /// Whether this read performs an OS presence prompt.
+    #[must_use]
+    pub const fn prompted(&self) -> bool {
+        self.prompted
     }
 }
 
@@ -327,7 +347,7 @@ impl KeychainBackend for FakeKeychain {
         if item.presence && !context.presence_granted {
             return Err(HkError::new(Code::InteractionNotAllowed));
         }
-        if item.presence {
+        if item.presence && context.prompted() {
             state.prompts += 1;
         }
         let key = (item.service.clone(), item.account.clone());
@@ -529,6 +549,12 @@ impl<B: KeychainBackend> PresenceStore<B> {
             &ItemRef::new(vault, ItemClass::PassphraseSlot(slot)),
             context,
         )
+    }
+
+    /// Whether a presence-free `gate-key` exists, by metadata only.
+    pub fn gate_key_exists(&self, vault: &Path) -> HkResult<bool> {
+        self.backend
+            .exists(&ItemRef::new(vault, ItemClass::GateKey))
     }
 
     /// Reads a presence-free gate item (§4.1; HK4 owns its use).
