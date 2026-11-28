@@ -82,7 +82,7 @@ pub extern "C" fn svk_service_new(vault_root: *const c_char) -> *mut c_void {
     }
     #[cfg(target_os = "macos")]
     let prompt: Arc<dyn crate::protocol::PresencePrompt> =
-        Arc::new(crate::macos::MacOsPresencePrompt);
+        Arc::new(crate::macos::MacOsPresencePrompt::default());
     #[cfg(not(target_os = "macos"))]
     let prompt: Arc<dyn crate::protocol::PresencePrompt> = Arc::new(crate::protocol::NoPrompt);
     let service = ProductionService::new(

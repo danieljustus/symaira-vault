@@ -223,27 +223,66 @@ fn presence_context(reason: &str) -> Retained<AnyObject> {
     context
 }
 
-/// The shipped prompt decision: check whether local authentication is
-/// available without showing UI. The one actual prompt is raised by the
-/// presence ACL read, using [`presence_context`] for its reason text.
-pub struct MacOsPresencePrompt;
+/// The shipped prompt: one real `LAContext.evaluatePolicy` with symvault's
+/// composed reason (§4.2.8). Cancel, denial and unavailable policy all map to
+/// `false`, which the engine records once as `approval_denied` and never
+/// retries in a loop (N-15). The evaluator is a function pointer so the
+/// mapping can be unit-tested without a Touch ID sheet.
+pub struct MacOsPresencePrompt {
+    evaluate: fn(&str) -> bool,
+}
+
+impl Default for MacOsPresencePrompt {
+    fn default() -> Self {
+        Self {
+            evaluate: evaluate_policy,
+        }
+    }
+}
+
+impl MacOsPresencePrompt {
+    /// Test seam: inject an evaluator that returns `false` for cancel/deny.
+    #[must_use]
+    pub const fn with_evaluator(evaluate: fn(&str) -> bool) -> Self {
+        Self { evaluate }
+    }
+}
 
 impl PresencePrompt for MacOsPresencePrompt {
     fn grant(&self, reason: &str) -> bool {
-        autoreleasepool(|_| {
-            let context = presence_context(reason);
-            let mut error: *mut AnyObject = ptr::null_mut();
-            // SAFETY: `canEvaluatePolicy:error:` is documented as non-interactive.
-            let ok: Bool = unsafe {
-                msg_send![
-                    &*context,
-                    canEvaluatePolicy: 1_isize,
-                    error: &mut error as *mut *mut AnyObject
-                ]
-            };
-            ok.as_bool()
-        })
+        let composed = format!("{PROMPT_REASON}: {reason}");
+        (self.evaluate)(&composed)
     }
+}
+
+fn evaluate_policy(reason: &str) -> bool {
+    autoreleasepool(|_| {
+        let context = presence_context(reason);
+        let mut error: *mut AnyObject = ptr::null_mut();
+        // SAFETY: the synchronous `evaluatePolicy:localizedReason:error:`
+        // form shows exactly one system sheet and returns after the human
+        // answers. Cancel/deny are error returns, mapped to `false` below.
+        let ns_reason: Retained<AnyObject> = unsafe {
+            msg_send![
+                class!(NSString),
+                stringWithUTF8String: CString::new(reason.replace('\0', ""))
+                    .expect("NUL removed")
+                    .as_ptr()
+            ]
+        };
+        let ok: Bool = unsafe {
+            msg_send![
+                &*context,
+                evaluatePolicy: 1_isize,
+                localizedReason: &*ns_reason,
+                error: &mut error as *mut *mut AnyObject
+            ]
+        };
+        // `error:` returns an autoreleased NSError; the pool releases it. We only
+        // use its existence to map a cancel/deny to `false`.
+        let _ = error;
+        ok.as_bool()
+    })
 }
 
 fn base_query(item: &ItemRef) -> HkResult<Query> {
@@ -446,5 +485,52 @@ mod status_tests {
             Code::KeychainHardeningUnavailable
         );
         assert_eq!(status_error(-50).code(), Code::Io);
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::{MacOsPresencePrompt, PROMPT_REASON};
+    use crate::protocol::PresencePrompt;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn deny(reason: &str) -> bool {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+        assert!(
+            reason.starts_with(PROMPT_REASON),
+            "composed reason: {reason}"
+        );
+        false
+    }
+
+    fn allow(reason: &str) -> bool {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+        assert!(
+            reason.starts_with(PROMPT_REASON),
+            "composed reason: {reason}"
+        );
+        true
+    }
+
+    #[test]
+    fn cancel_and_deny_map_to_one_refusal_not_a_retry() {
+        CALLS.with(|calls| calls.set(0));
+        let prompt = MacOsPresencePrompt::with_evaluator(deny);
+        // The engine records one denial and stops; it never calls grant again
+        // in this flow (N-15).
+        assert!(!prompt.grant("P3.5"));
+        assert_eq!(CALLS.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn an_approval_uses_the_symvault_composed_reason() {
+        CALLS.with(|calls| calls.set(0));
+        let prompt = MacOsPresencePrompt::with_evaluator(allow);
+        assert!(prompt.grant("P5"));
+        assert_eq!(CALLS.with(Cell::get), 1);
     }
 }

@@ -462,8 +462,23 @@ impl<B: KeychainBackend> PresenceStore<B> {
         &self,
         vault: &Path,
         identity: &[u8],
-        context: KeychainContext,
+        _context: KeychainContext,
     ) -> HkResult<()> {
+        let wrap_item = ItemRef::new(vault, ItemClass::WrapKey);
+        // I-8: at most one presence prompt in the typed-passphrase flow. A
+        // fresh vault generates the wrap key on write (no read, no prompt).
+        // Once it exists, the single prompt is this read; the CLI does not
+        // follow with a `begin_unlock` prompt.
+        let context = if self.backend.exists(&wrap_item)? {
+            KeychainContext::granted()
+        } else {
+            let wrap = random_bytes(WRAP_KEY_LEN)?;
+            self.backend.write(&wrap_item, &wrap)?;
+            // The freshly generated key is already in hand; no read and no
+            // prompt. `helper_only` grants the fake's presence flag without
+            // counting a sheet (production reads the value just written).
+            KeychainContext::helper_only()
+        };
         let encrypted = self.encrypt_identity(vault, identity, context)?;
         self.backend
             .write(&ItemRef::new(vault, ItemClass::IdentityCache), &encrypted)

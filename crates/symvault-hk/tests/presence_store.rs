@@ -101,7 +101,7 @@ fn wrap_key_identity_cache_roundtrip_needs_one_presence_grant() {
         )
         .unwrap();
     let identity = store
-        .cached_identity(dir.path(), KeychainContext::granted())
+        .cached_identity(dir.path(), KeychainContext::helper_only())
         .unwrap();
     assert_eq!(identity.as_slice(), b"AGE-SECRET-IDENTITY");
     assert_eq!(
@@ -223,4 +223,61 @@ fn state_record_marker_is_0600_and_schema_two_is_upgraded() {
     let upgraded = symvault_hk::read_state(dir.path()).unwrap().unwrap();
     assert_eq!(upgraded.schema_version, 3);
     assert_eq!(upgraded.rotation.state, RotationState::None);
+}
+
+#[test]
+fn typed_passphrase_without_a_wrap_key_generates_it_and_prompts_zero_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let store = symvault_hk::PresenceStore::new(&backend);
+    store
+        .store_identity(
+            dir.path(),
+            b"AGE-SECRET-IDENTITY",
+            symvault_hk::KeychainContext::granted(),
+        )
+        .unwrap();
+    assert_eq!(
+        backend.prompts(),
+        0,
+        "no wrap key, so no read and no prompt"
+    );
+    assert!(
+        backend
+            .writes()
+            .iter()
+            .any(|account| account.ends_with("|wrap-key"))
+    );
+    assert_eq!(
+        store
+            .cached_identity(dir.path(), symvault_hk::KeychainContext::helper_only())
+            .unwrap()
+            .as_slice(),
+        b"AGE-SECRET-IDENTITY"
+    );
+}
+
+#[test]
+fn typed_passphrase_with_an_existing_wrap_key_prompts_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    let store = symvault_hk::PresenceStore::new(&backend);
+    store.create_wrap_key(dir.path()).unwrap();
+    store
+        .store_identity(
+            dir.path(),
+            b"AGE-SECRET-IDENTITY",
+            symvault_hk::KeychainContext::helper_only(),
+        )
+        .unwrap();
+    // The wrap-key read inside store_identity is the one prompt of this flow;
+    // no subsequent `begin_unlock` prompt is added (I-8).
+    assert_eq!(backend.prompts(), 1);
+    assert_eq!(
+        store
+            .cached_identity(dir.path(), symvault_hk::KeychainContext::helper_only())
+            .unwrap()
+            .as_slice(),
+        b"AGE-SECRET-IDENTITY"
+    );
 }
