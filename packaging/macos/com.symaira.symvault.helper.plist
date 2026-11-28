@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- HK2: SMAppService.agent(plistName:) registration publishes this Mach
+     service. HK5 registers it on the signed, installed app only. -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.symaira.symvault.helper</string>
+  <key>MachServices</key><dict>
+    <key>com.symaira.symvault.helper.xpc</key><true/>
+  </dict>
+  <key>ProgramArguments</key><array>
+    <string>/Applications/Symaira Vault.app/Contents/Library/LoginItems/Symaira Vault Helper.app/Contents/MacOS/symvault-helper</string>
+  </array>
+  <key>RunAtLoad</key><false/>
+  <key>KeepAlive</key><false/>
+</dict></plist>

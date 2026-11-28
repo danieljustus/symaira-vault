@@ -14,7 +14,21 @@ static const char kInsideBundleSuffix[] =
     "/Symaira Vault.app/Contents/Library/LoginItems/"
     "Symaira Vault Helper.app/Contents/MacOS/symvault-helper";
 
+/* HK1 direct-invocation probe. Under launchd the Objective-C/XPC adapter takes
+ * over before this branch: launchd always sets XPC_SERVICE_NAME. */
+extern void svk_helper_main(void);
+
 int main(void) {
+    /* Launchd publishes our Mach service under this exact XPC_SERVICE_NAME.
+     * An unrelated XPC_SERVICE_NAME inherited from a calling shell (for
+     * example `ai.hermes.gateway`) must not divert the HK1 direct probe. */
+    const char *service = getenv("XPC_SERVICE_NAME");
+    if (service != NULL &&
+        strcmp(service, "com.symaira.symvault.helper.xpc") == 0) {
+        svk_helper_main();
+        return 0;
+    }
+
     uint32_t size = 512;
     char *raw = malloc(size);
     if (raw == NULL) {

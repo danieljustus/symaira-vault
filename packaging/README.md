@@ -1,11 +1,12 @@
 # HK1 macOS packaging (Symaira Vault.app)
 
 Scope: build/sign/notarise preparation only (design §4.2, §8.2 item 7, §10.1
-HK1). HK1 does **not** sign with the real Developer ID, does not notarise,
-does not install, and does not launch via LaunchServices. The helper here is a
-placeholder executable; its XPC service is HK2. See [ADR 0057](../../docs/adr/0057-hk1-macos-wrapper-identifier.md)
-for the identifier decision. The coordinator records the evidence in
-`/Volumes/1TB_NVMe_SN850X/Dev/evidence/symaira/umbau-2026-11/v1/hk1/README.md`.
+HK1, extended by HK2). HK1/HK2 do **not** sign with the real Developer ID, do
+not notarise, do not install, and do not launch via LaunchServices. The helper
+is now the HK2 XPC adapter (`helper/xpc_service.m`) linked against the Rust
+`symvault-hk` staticlib; the direct invocation remains the HK1 bundle probe.
+See [ADR 0057](../../docs/adr/0057-hk1-macos-wrapper-identifier.md) and
+[ADR 0058](../../docs/adr/0058-hk2-presence-store.md).
 
 ## Layout
 
@@ -16,10 +17,12 @@ Symaira Vault.app/
     MacOS/symvault                     # release CLI
     embedded.provisionprofile          # from --profile-main (placeholder locally)
     Resources/
+    Library/LaunchAgents/
+      com.symaira.symvault.helper.plist # HK2: publishes the Mach service
     Library/LoginItems/
       Symaira Vault Helper.app/
         Contents/Info.plist            # com.symaira.symvault.helper
-        Contents/MacOS/symvault-helper # placeholder: version + bundle check
+        Contents/MacOS/symvault-helper # HK1 probe + HK2 XPC adapter + Rust core
         Contents/embedded.provisionprofile
 ```
 
@@ -44,6 +47,24 @@ a direct-path helper run, a zip round trip and the post-install probe through a
 cask-shaped symlink. The probe is expected to report missing Developer ID
 markers, no team and no secure timestamp for an ad-hoc bundle; exit 1 is the
 expected probe result in that test.
+
+`build_helper.sh` builds the `symvault-hk` staticlib before compiling the
+adapter. It uses `$CARGO` (default `cargo`) and requires `CARGO_TARGET_DIR` or
+an explicit `SYMVAULT_HK_STATICLIB`; no second Cargo target directory is made.
+Under launchd the helper enters the XPC service only when `XPC_SERVICE_NAME`
+equals `com.symaira.symvault.helper.xpc`; any other inherited value leaves the
+HK1 direct probe intact. `register_helper.sh` prints the `SMAppService.agent`
+registration call but never executes it unless `SYMVAULT_HK_ALLOW_REGISTER=1`
+is set explicitly in HK5 on the signed, installed app.
+
+## XPC protocol v1
+
+The typed protocol (status, begin_unlock, store_identity, identity, gate_check,
+gate_seal, lock) lives in `crates/symvault-hk`; the Objective-C files are only
+the Mach transport. Every peer connection gets the Developer-ID/team/identifier
+requirement before messages are processed, applied by XPC to the audit token.
+No operation returns a passphrase, wrap key, gate key, presence-slot content or
+raw session key.
 
 ## Real signing and notarisation (coordinator only)
 

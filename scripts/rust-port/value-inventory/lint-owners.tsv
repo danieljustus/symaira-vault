@@ -76,3 +76,4 @@ crates/symvault-store/src/metadata_view.rs	from_entry	extract structural kinds i
 crates/symvault-store/src/zero_key.rs	heal_zero_key_identity	heal a zero-key identity only under independent trusted authorities
 crates/symvault-store/src/zero_key.rs	rewrite_identity	verify a freshly written zero-key identity envelope
 crates/symvault-sync/src/git/pairing.rs	receive_inner	unwrap a verified pairing artifact with the paired token only
+crates/symvault-hk/src/rotation.rs	decrypt	the HK2 rotation canary unwraps an identity envelope into a typed Identity

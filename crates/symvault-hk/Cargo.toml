@@ -1,0 +1,32 @@
+[package]
+name = "symvault-hk"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+# The staticlib is consumed by the macOS helper's Objective-C/XPC adapter.
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+getrandom = "=0.4.3"
+rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+symvault-core.workspace = true
+symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }
+symvault-crypto = { path = "../symvault-crypto", version = "=0.0.0" }
+zeroize = { version = "=1.9.1", features = ["alloc", "derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = "=0.8.7"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true

@@ -87,14 +87,17 @@ if [ "$DRY_RUN" -eq 0 ]; then
 fi
 
 run /bin/mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources" \
-  "$OUT/Contents/Library/LoginItems" "$HELPER_APP/Contents/MacOS" \
-  "$HELPER_APP/Contents/Resources"
+  "$OUT/Contents/Library/LoginItems" "$OUT/Contents/Library/LaunchAgents" \
+  "$HELPER_APP/Contents/MacOS" "$HELPER_APP/Contents/Resources"
 run /bin/cp "$CLI" "$OUT/Contents/MacOS/symvault"
 run /bin/chmod 755 "$OUT/Contents/MacOS/symvault"
 run /bin/cp "$HELPER" "$HELPER_APP/Contents/MacOS/symvault-helper"
 run /bin/chmod 755 "$HELPER_APP/Contents/MacOS/symvault-helper"
 render_plist "$PKG/Info.plist" "$OUT/Contents/Info.plist"
 render_plist "$PKG/Helper-Info.plist" "$HELPER_APP/Contents/Info.plist"
+# HK2: SMAppService.agent(plistName:) loads this copy from the app bundle.
+run /bin/cp "$PKG/com.symaira.symvault.helper.plist" \
+  "$OUT/Contents/Library/LaunchAgents/com.symaira.symvault.helper.plist"
 copy_profile "$MAIN_PROFILE" "$OUT/Contents/embedded.provisionprofile" \
   "com.symaira.symvault.provisionprofile.placeholder"
 copy_profile "$HELPER_PROFILE" "$HELPER_APP/Contents/embedded.provisionprofile" \

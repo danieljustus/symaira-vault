@@ -1,0 +1,41 @@
+//! HK2 presence-bound store (design §4.1–§4.2.10e).
+//!
+//! Platform-independent core. macOS-only Keychain and Mach/XPC adapters live
+//! behind `cfg(target_os = "macos")`; Linux keeps its existing behaviour and
+//! uses the in-memory fake backend in tests.
+#![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+
+#[allow(unsafe_code)]
+pub mod cabi;
+pub mod error;
+pub mod protocol;
+pub mod rotation;
+pub mod session;
+pub mod state;
+pub mod store;
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub mod macos;
+
+pub use error::{Code, HkError, HkResult};
+pub use protocol::{
+    NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, Request, RequestEnvelope, Response,
+    ResponseEnvelope,
+};
+pub use rotation::{
+    AgeCrypto, IdentityCrypto, Journal, Phase, RecoveryOutcome, RotationEngine, RotationInput,
+    RotationReport, SlotMode, TestCrypto, read_journal, recover, startup, write_journal,
+};
+pub use session::{
+    Clock, FakeClock, IDLE_LOCK, SESSION_TTL, SessionEndEvent, SessionStatus, SessionTable,
+    SystemClock,
+};
+pub use state::{
+    MigrationState, PassphrasePresence, RotationState, StateRecord, read_state, write_state,
+};
+pub use store::{
+    ACCESS_GROUP, FakeKeychain, Fault, ItemClass, ItemRef, KeychainBackend, KeychainContext,
+    PresenceStore, SERVICE, WRAP_KEY_LEN, vault_id,
+};

@@ -32,8 +32,23 @@ done
 }
 PKG="$(cd "$(dirname "$0")" && pwd)"
 CLANG="${CLANG:-/usr/bin/clang}"
-CMD=("$CLANG" -O2 -Wall -Wextra -Werror "-DSYMVAULT_HELPER_VERSION=\"$VERSION\"" \
-     "$PKG/helper/main.c" -o "$OUT")
+# HK2: the helper's transport is Objective-C/XPC; all protocol, session and
+# keychain decisions live in the Rust staticlib. The gate hands the warm Cargo
+# target dir through CARGO_TARGET_DIR; no second target directory is created.
+read -r -a CARGO_CMD <<< "${CARGO:-cargo}"
+RUST_LIB="${SYMVAULT_HK_STATICLIB:-}"
+if [ -z "$RUST_LIB" ] && [ "$DRY_RUN" -eq 0 ]; then
+  : "${CARGO_TARGET_DIR:?HK2 helper build needs CARGO_TARGET_DIR or SYMVAULT_HK_STATICLIB}"
+  "${CARGO_CMD[@]}" build --locked -p symvault-hk --lib
+  RUST_LIB="$CARGO_TARGET_DIR/debug/libsymvault_hk.a"
+fi
+CMD=("$CLANG" -O2 -Wall -Wextra -Werror -fblocks \
+     "-DSYMVAULT_HELPER_VERSION=\"$VERSION\"" \
+     "$PKG/helper/main.c" "$PKG/helper/xpc_service.m")
+if [ -n "$RUST_LIB" ]; then
+  CMD+=("$RUST_LIB")
+fi
+CMD+=(-framework Foundation -framework Security -o "$OUT")
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf '+'
