@@ -28,6 +28,11 @@ unsafe extern "C" {}
 /// [`crate::presence::ApprovalPolicy`]; this module only takes raw values.
 pub(crate) const POLICY_BIOMETRICS: isize = 1;
 
+/// `LAPolicyDeviceOwnerAuthentication` (raw 2): biometrics or the account
+/// password. Used only when policy 1 cannot be evaluated; the weaker grant is
+/// still a user-presence decision, matching the ACL's `userPresence` (N-M8).
+pub(crate) const POLICY_DEVICE_OWNER: isize = 2;
+
 /// The result of one `evaluatePolicy:` call.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PolicyOutcome {
@@ -68,11 +73,14 @@ pub enum PresenceDecision {
 
 /// Runs the documented reply-block form once with a bounded wait and maps the
 /// SDK's negative `LAError.code` values (verified against MacOSX27.2.sdk).
+/// Maps one SDK reply to the stable decision and says whether policy 2 may be
+/// tried. A shown sheet that was refused by the human is final; only an
+/// unusable sensor (or a policy that cannot be evaluated at all) retries.
 #[cfg(target_os = "macos")]
 #[must_use]
-pub fn evaluate_presence(reason: &str, timeout: Duration) -> PresenceDecision {
-    match evaluate(POLICY_BIOMETRICS, reason, timeout) {
-        PolicyOutcome::Authenticated => PresenceDecision::Approved,
+fn policy_outcome(outcome: PolicyOutcome) -> (PresenceDecision, bool) {
+    match outcome {
+        PolicyOutcome::Authenticated => (PresenceDecision::Approved, false),
         PolicyOutcome::Rejected { code } => {
             const USER_CANCEL: i64 = -2;
             const USER_FALLBACK: i64 = -3;
@@ -86,18 +94,68 @@ pub fn evaluate_presence(reason: &str, timeout: Duration) -> PresenceDecision {
             const NOT_INTERACTIVE: i64 = -1004;
             match code {
                 -1 | USER_CANCEL | USER_FALLBACK | SYSTEM_CANCEL | APP_CANCEL | INVALID_CONTEXT => {
-                    PresenceDecision::Denied
+                    (PresenceDecision::Denied, false)
                 }
                 PASSCODE_NOT_SET
                 | BIOMETRY_NOT_AVAILABLE
                 | BIOMETRY_NOT_ENROLLED
                 | BIOMETRY_LOCKOUT
-                | NOT_INTERACTIVE => PresenceDecision::Unavailable,
-                _ => PresenceDecision::Unavailable,
+                | NOT_INTERACTIVE => (PresenceDecision::Unavailable, true),
+                _ => (PresenceDecision::Unavailable, false),
             }
         }
-        PolicyOutcome::TimedOut => PresenceDecision::Denied,
-        PolicyOutcome::NotEvaluable => PresenceDecision::Unavailable,
+        PolicyOutcome::TimedOut => (PresenceDecision::Denied, false),
+        PolicyOutcome::NotEvaluable => (PresenceDecision::Unavailable, true),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn evaluate_presence(reason: &str, timeout: Duration) -> PresenceDecision {
+    let started = std::time::Instant::now();
+    let first = policy_outcome(evaluate(POLICY_BIOMETRICS, reason, timeout));
+    if !first.1 {
+        return first.0;
+    }
+    // One deadline for the whole call: the fallback sheet never gets a fresh
+    // full timeout (ADR 0050, review A5).
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return PresenceDecision::Denied;
+    }
+    policy_outcome(evaluate(POLICY_DEVICE_OWNER, reason, remaining)).0
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod presence_policy_tests {
+    use super::{PolicyOutcome, PresenceDecision, policy_outcome};
+
+    #[test]
+    fn unavailable_biometrics_retry_once_with_the_device_owner_policy() {
+        for code in [-5, -6, -7, -8, -1004] {
+            assert_eq!(
+                policy_outcome(PolicyOutcome::Rejected { code }),
+                (PresenceDecision::Unavailable, true)
+            );
+        }
+        assert_eq!(
+            policy_outcome(PolicyOutcome::NotEvaluable),
+            (PresenceDecision::Unavailable, true)
+        );
+    }
+
+    #[test]
+    fn a_shown_but_refused_sheet_is_final() {
+        for code in [-1, -2, -3, -4, -9, -10] {
+            assert_eq!(
+                policy_outcome(PolicyOutcome::Rejected { code }),
+                (PresenceDecision::Denied, false)
+            );
+        }
+        assert_eq!(
+            policy_outcome(PolicyOutcome::TimedOut),
+            (PresenceDecision::Denied, false)
+        );
     }
 }
 

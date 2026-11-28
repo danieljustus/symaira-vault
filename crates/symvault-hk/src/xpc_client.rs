@@ -45,7 +45,14 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The XPC transport seam. `call` sends only the versioned request JSON and
 /// returns the reply JSON from the reply message, never a secret in argv.
 pub trait XpcTransport: Send + Sync {
-    fn call(&self, service: &str, request_json: &str, timeout: Duration) -> HkResult<String>;
+    /// The reply is zeroized on drop; it carries protocol JSON, never a
+    /// passphrase, but the transport still avoids a second plain heap copy.
+    fn call(
+        &self,
+        service: &str,
+        request_json: &str,
+        timeout: Duration,
+    ) -> HkResult<Zeroizing<String>>;
 }
 
 /// Default-wait client over any transport.
@@ -228,7 +235,12 @@ impl RecordingTransport {
 
 #[cfg(debug_assertions)]
 impl XpcTransport for RecordingTransport {
-    fn call(&self, service: &str, request_json: &str, timeout: Duration) -> HkResult<String> {
+    fn call(
+        &self,
+        service: &str,
+        request_json: &str,
+        timeout: Duration,
+    ) -> HkResult<Zeroizing<String>> {
         // Validate the request with the production decoder before answering.
         crate::protocol::decode_request(request_json)?;
         self.calls.lock().expect("recording transport calls").push((
@@ -240,7 +252,7 @@ impl XpcTransport for RecordingTransport {
         if replies.is_empty() {
             return Err(HkError::new(Code::Io));
         }
-        Ok(replies.remove(0))
+        Ok(Zeroizing::new(replies.remove(0)))
     }
 }
 
@@ -531,6 +543,5 @@ impl XpcTransport for MachTransport {
         receiver
             .recv_timeout(timeout)
             .map_err(|_| HkError::new(Code::Io))?
-            .map(|reply| reply.to_string())
     }
 }

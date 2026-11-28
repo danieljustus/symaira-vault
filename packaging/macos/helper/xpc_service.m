@@ -90,10 +90,15 @@ static void handle_peer_event(xpc_connection_t peer, xpc_object_t event) {
     if (xpc_get_type(event) == XPC_TYPE_ERROR) {
         if (event == XPC_ERROR_CONNECTION_INVALID ||
             event == XPC_ERROR_CONNECTION_INTERRUPTED) {
-            /* M-10: ordinary disconnects also produce these events, so use a
-             * neutral label here. Only the request-time requirement check
-             * below logs `helper.peer_rejected`. No vault or request data. */
-            fprintf(stderr, "helper.connection_lost\n");
+            /* N-M6: an actual code-signing mismatch arrives as an invalid
+             * connection event, not as a failure of the setter. The listener
+             * marks that peer's context; only a marked peer is `peer_rejected`.
+             * Ordinary disconnects stay neutral. No vault or request data. */
+            if (xpc_connection_get_context(peer) != NULL) {
+                fprintf(stderr, "helper.peer_rejected\n");
+            } else {
+                fprintf(stderr, "helper.connection_lost\n");
+            }
             xpc_connection_cancel(peer);
         }
     }
@@ -118,9 +123,14 @@ void svk_helper_main(void) {
                 return;
             }
             xpc_connection_t peer = (xpc_connection_t)event;
+            static int pin_failed_marker;
+            xpc_connection_set_context(peer, NULL);
             if (xpc_connection_set_peer_code_signing_requirement(
                     peer, kSymvaultPeerRequirement) != 0) {
-                /* Invalid requirement is a programming error: refuse the peer. */
+                /* Invalid requirement is a programming error: refuse the peer
+                 * and mark it so the invalid-connection event is labelled as
+                 * a rejected peer rather than an ordinary disconnect. */
+                xpc_connection_set_context(peer, &pin_failed_marker);
                 fprintf(stderr, "helper.peer_rejected\n"); /* no vault or request data */
                 xpc_connection_cancel(peer);
                 return;

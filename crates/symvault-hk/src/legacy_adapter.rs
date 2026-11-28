@@ -56,12 +56,17 @@ impl<B: LegacyBackend> LegacyKeychain for SecurityLegacyKeychain<B> {
     }
 
     fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>> {
-        // The shipped Go/rust-keyring provider wraps values in
-        // `go-keyring-base64:` / `go-keyring-encoded:`; decode exactly as the
-        // runtime OS keyring does, otherwise migration sees the wrapper text
-        // instead of the secret (I-9).
+        // L1–L3 were written through the keyring provider, which wraps values
+        // in `go-keyring-base64:` / `go-keyring-encoded:`. L4/L5 (the Touch ID
+        // passphrases) are raw bytes; the platform deliberately does not
+        // decode a wrapper value there (N-M1). Decoding them would trim the
+        // passphrase and fall back to the typed value silently.
         let bytes = self.backend.read(&item.service, &item.account)?;
-        decode_provider_value(&bytes).map(Zeroizing::new)
+        let value = match item.id {
+            crate::migration::LegacyId::L4 | crate::migration::LegacyId::L5 => bytes,
+            _ => decode_provider_value(&bytes)?,
+        };
+        Some(Zeroizing::new(value))
     }
 
     fn delete(&self, item: &LegacyItem) -> bool {
@@ -290,6 +295,10 @@ fn build_query(
             void(search_list_key),
             search_list.cast::<std::ffi::c_void>(),
         );
+        // N-M11: the dictionary retains its keys and values; our own
+        // CFString wrappers must be released once the copy is made.
+        CFRelease(service_value.cast());
+        CFRelease(account_value.cast());
         CFRelease(search_list.cast());
         if return_data {
             CFDictionaryAddValue(query, void(match_key), void(limit_key));
@@ -451,6 +460,48 @@ mod tests {
         fn delete(&self, _service: &str, _account: &str) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn biometric_passphrase_items_are_read_as_raw_bytes() {
+        let backend = MemoryLegacyBackend::new();
+        backend.insert(
+            "openpass-biometric:/vault",
+            "passphrase",
+            b"  a passphrase with spaces  ".to_vec(),
+        );
+        backend.insert(
+            "openpass-biometric:/vault",
+            "other",
+            b"go-keyring-base64:c2VjcmV0".to_vec(),
+        );
+        let keychain = SecurityLegacyKeychain::new(backend);
+        let item = |id: crate::migration::LegacyId, account: &str| LegacyItem {
+            id,
+            service: "openpass-biometric:/vault".to_owned(),
+            account: account.to_owned(),
+        };
+        assert_eq!(
+            keychain
+                .read(&item(crate::migration::LegacyId::L4, "passphrase"))
+                .unwrap()
+                .as_slice(),
+            b"  a passphrase with spaces  "
+        );
+        assert_eq!(
+            keychain
+                .read(&item(crate::migration::LegacyId::L5, "other"))
+                .unwrap()
+                .as_slice(),
+            b"go-keyring-base64:c2VjcmV0"
+        );
+        assert_eq!(
+            keychain
+                .read(&item(crate::migration::LegacyId::L2, "other"))
+                .unwrap()
+                .as_slice(),
+            b"secret"
+        );
     }
 
     #[test]

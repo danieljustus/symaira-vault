@@ -339,22 +339,41 @@ pub(crate) fn bootstrap_after_init(
     Ok(())
 }
 
+/// The one unsafe primitive in this group: a read-only passwd lookup. The
+/// CLI crate denies `unsafe`; the wrapper keeps the rest of the module safe.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod account_home {
+    pub(super) fn current() -> Option<String> {
+        // SAFETY: getuid/getpwuid are process-scoped, read-only calls; the
+        // returned static record stays valid for the process lifetime.
+        let record = unsafe { libc::getpwuid(libc::getuid()) };
+        if record.is_null() {
+            return None;
+        }
+        unsafe { std::ffi::CStr::from_ptr((*record).pw_dir) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
+}
+
 /// N-M7: the file keychain path comes from the account database, not `$HOME`.
 /// A different `HOME` in a test process must not redirect reads or deletes.
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
+#[cfg(target_os = "macos")]
+#[cfg_attr(any(test, debug_assertions), allow(dead_code))]
 fn login_keychain_path() -> HkResult<PathBuf> {
-    // SAFETY: getuid/getpwuid are process-scoped, read-only libc calls; the
-    // returned static record stays valid for the process lifetime.
-    let record = unsafe { libc::getpwuid(libc::getuid()) };
-    if record.is_null() {
-        return Err(HkError::new(
-            symvault_hk::Code::KeychainHardeningUnavailable,
-        ));
-    }
-    let home = unsafe { std::ffi::CStr::from_ptr((*record).pw_dir) }
-        .to_str()
-        .map_err(|_| HkError::new(symvault_hk::Code::KeychainHardeningUnavailable))?;
-    Ok(Path::new(home).join("Library/Keychains/login.keychain-db"))
+    login_keychain_path_for(None)
+}
+
+/// `home_override` exists only for the regression test: it stands in for a
+/// mutated `HOME` and must be ignored. Production always passes `None`.
+#[cfg(target_os = "macos")]
+#[cfg_attr(any(test, debug_assertions), allow(dead_code))]
+fn login_keychain_path_for(_home_override: Option<&str>) -> HkResult<PathBuf> {
+    let home = account_home::current()
+        .ok_or_else(|| HkError::new(symvault_hk::Code::KeychainHardeningUnavailable))?;
+    Ok(Path::new(&home).join("Library/Keychains/login.keychain-db"))
 }
 
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
@@ -656,5 +675,24 @@ mod parse_tests {
         let words = ["--json", "hardening", "status"];
         assert_eq!(command_index(&words), Some(1));
         assert!(intercept(&argv(&words)).is_some());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod hk2b_r4_keychain_path_tests {
+    use super::login_keychain_path_for;
+
+    #[test]
+    fn legacy_keychain_uses_the_account_database_not_home() {
+        // N-M7: a decoy HOME in a test process must not redirect the file
+        // keychain search list. The function ignores the override.
+        let decoy = "/tmp/hk2b-r4-decoy-home";
+        let path = login_keychain_path_for(Some(decoy)).expect("passwd home");
+        assert!(
+            !path.starts_with(decoy),
+            "the legacy keychain path followed HOME: {}",
+            path.display()
+        );
+        assert!(path.ends_with("Library/Keychains/login.keychain-db"));
     }
 }

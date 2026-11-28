@@ -92,10 +92,12 @@ impl XpcTransport for RecordingTransport {
         _service: &str,
         request: &str,
         _timeout: Duration,
-    ) -> symvault_hk::HkResult<String> {
+    ) -> symvault_hk::HkResult<zeroize::Zeroizing<String>> {
         symvault_hk::protocol::decode_request(request)?;
         self.requests.lock().unwrap().push(request.to_owned());
-        Ok(self.replies.lock().unwrap().remove(0))
+        Ok(zeroize::Zeroizing::new(
+            self.replies.lock().unwrap().remove(0),
+        ))
     }
 }
 
