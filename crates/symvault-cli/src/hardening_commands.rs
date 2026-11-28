@@ -1,0 +1,400 @@
+//! Hidden `hardening` command group (design §4.4, §4.4.5a, §4.4.6, §6.1).
+//!
+//! `symvault hardening status|migrate|verify-presence|forget-passphrase|
+//! purge-legacy` is intercepted before clap, like the `access` group, so the
+//! frozen help, completion and Go differential surfaces stay byte-identical.
+//! Every answer is a value-free JSON document; no item value, passphrase or
+//! identity is printed. The shipped seams for HK4's gate MAC and ValueGate
+//! approvals, HK5's OS presence prompt and HK4's signed CLI are fail-closed:
+//! this slice provides the engine and the command surface, not the secrets.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use serde_json::json;
+use symvault_hk::{
+    HkError, HkResult, MigrationEngine, MigrationInput, NoApproval, PassphraseSource, VaultKind,
+};
+use zeroize::Zeroizing;
+
+#[cfg(target_os = "macos")]
+use symvault_hk::macos::SecurityKeychain;
+
+const FLAG_GLOBALS: [&str; 5] = ["json", "quiet", "passphrase-presence", "recover", "confirm"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Verb {
+    Status,
+    Migrate,
+    VerifyPresence,
+    ForgetPassphrase,
+    PurgeLegacy,
+    Help,
+}
+
+impl Verb {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "status" => Some(Self::Status),
+            "migrate" => Some(Self::Migrate),
+            "verify-presence" => Some(Self::VerifyPresence),
+            "forget-passphrase" => Some(Self::ForgetPassphrase),
+            "purge-legacy" => Some(Self::PurgeLegacy),
+            "--help" | "-h" | "help" => Some(Self::Help),
+            _ => None,
+        }
+    }
+}
+
+struct Invocation {
+    verb: Verb,
+    vault: Option<PathBuf>,
+    profile: Option<String>,
+    kind: VaultKind,
+    recover: bool,
+    passphrase_presence: bool,
+    item: Option<String>,
+    confirm: bool,
+    json: bool,
+}
+
+struct TtyPassphrase {
+    used: std::sync::atomic::AtomicBool,
+}
+
+impl TtyPassphrase {
+    fn new() -> Self {
+        Self {
+            used: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl PassphraseSource for TtyPassphrase {
+    fn next(&self) -> Option<Zeroizing<Vec<u8>>> {
+        if self.used.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let typed = rpassword::prompt_password("Symaira Vault passphrase: ").ok()?;
+        Some(Zeroizing::new(typed.into_bytes()))
+    }
+}
+
+#[derive(Debug)]
+struct ClapError(String);
+
+fn emit(value: serde_json::Value) {
+    let _ = writeln!(io::stdout().lock(), "{value}");
+}
+
+fn failure(code: &str, message: &str, json: bool) -> ExitCode {
+    if json {
+        emit(json!({"schema_version": 1, "ok": false, "code": code, "message": message}));
+    } else {
+        let _ = writeln!(io::stderr().lock(), "Error: {code}: {message}");
+    }
+    match code {
+        "hardening_migration_required"
+        | "approval_unavailable"
+        | "interaction_not_allowed"
+        | "gate_mac_unavailable" => ExitCode::from(5),
+        "legacy_items_pending" | "rotation_incomplete" | "io" => ExitCode::from(1),
+        _ => ExitCode::from(9),
+    }
+}
+
+/// Returns `None` for every argv that is not a `hardening` invocation.
+pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
+    let tail = args.get(1..)?;
+    let words: Vec<&str> = tail.iter().map_while(|word| word.to_str()).collect();
+    let index = words.iter().position(|word| *word == "hardening")?;
+    // Root flags may precede the command word; move them behind it so the
+    // same parser handles both `symvault --vault /v hardening status` and
+    // `symvault hardening status --vault /v`.
+    let mut reordered: Vec<&str> = words[index + 1..].to_vec();
+    reordered.extend_from_slice(&words[..index]);
+    let invocation = match parse(&reordered) {
+        Ok(invocation) => invocation,
+        Err(ClapError(message)) => return Some(failure("invalid_value", &message, false)),
+    };
+    if invocation.verb == Verb::Help {
+        print_usage();
+        return Some(ExitCode::SUCCESS);
+    }
+    let vault =
+        match crate::resolve_vault(invocation.vault.as_deref(), invocation.profile.as_deref()) {
+            Ok(vault) => vault,
+            Err(message) => return Some(failure("config_invalid", &message, invocation.json)),
+        };
+    let result = dispatch(&invocation, &vault);
+    Some(match result {
+        Ok(code) => code,
+        Err(error) => failure(error.reason(), error.reason(), invocation.json),
+    })
+}
+
+fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
+    let verb = words
+        .first()
+        .and_then(|word| Verb::parse(word))
+        .ok_or_else(|| ClapError("unknown hardening command".to_owned()))?;
+    let mut invocation = Invocation {
+        verb,
+        vault: None,
+        profile: None,
+        kind: VaultKind::Main,
+        recover: false,
+        passphrase_presence: false,
+        item: None,
+        confirm: false,
+        json: false,
+    };
+    let mut index = 1;
+    while let Some(word) = words.get(index) {
+        let (name, inline) = match word.strip_prefix("--") {
+            Some(body) => match body.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_owned())),
+                None => (body, None),
+            },
+            None => return Err(ClapError(format!("unexpected argument {word}"))),
+        };
+        if FLAG_GLOBALS.contains(&name) {
+            match name {
+                "json" => invocation.json = true,
+                "recover" => invocation.recover = true,
+                "passphrase-presence" => invocation.passphrase_presence = true,
+                "confirm" => invocation.confirm = true,
+                _ => {
+                    // `quiet` is accepted for root-flag compatibility.
+                }
+            }
+            index += 1;
+            continue;
+        }
+        let value = if let Some(value) = inline {
+            value
+        } else {
+            let next = words
+                .get(index + 1)
+                .ok_or_else(|| ClapError(format!("--{name} needs a value")))?;
+            index += 1;
+            (*next).to_owned()
+        };
+        match name {
+            "vault" => invocation.vault = Some(PathBuf::from(value)),
+            "profile" => invocation.profile = Some(value),
+            "item" => invocation.item = Some(value),
+            "vault-kind" => {
+                invocation.kind = match value.as_str() {
+                    "agent" => VaultKind::Agent,
+                    "main" => VaultKind::Main,
+                    _ => return Err(ClapError("--vault-kind must be main or agent".to_owned())),
+                };
+            }
+            _ => return Err(ClapError(format!("unknown flag --{name}"))),
+        }
+        index += 1;
+    }
+    Ok(invocation)
+}
+
+#[cfg(target_os = "macos")]
+fn engine() -> MigrationEngine<SecurityKeychain> {
+    MigrationEngine::new(SecurityKeychain)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn engine() -> HkResult<MigrationEngine<symvault_hk::store::FakeKeychain>> {
+    Err(HkError::new(
+        symvault_hk::Code::KeychainHardeningUnavailable,
+    ))
+}
+
+fn dispatch(invocation: &Invocation, vault: &std::path::Path) -> HkResult<ExitCode> {
+    // The state record is pure metadata; `status` works before cutover and
+    // never touches the keychain.
+    if invocation.verb == Verb::Status {
+        let state = symvault_hk::read_state(vault)?;
+        let (state_name, presence, slots, generation, pending, rotation, origin) =
+            if let Some(record) = state {
+                (
+                    record.state.as_str().to_owned(),
+                    record.passphrase_presence.as_str().to_owned(),
+                    record.presence_slots,
+                    record.generation,
+                    record.legacy_pending.clone(),
+                    record.rotation.state.as_str().to_owned(),
+                    record.origin,
+                )
+            } else {
+                (
+                    "none".to_owned(),
+                    "absent".to_owned(),
+                    0,
+                    0,
+                    Vec::new(),
+                    "none".to_owned(),
+                    "unknown".to_owned(),
+                )
+            };
+        if invocation.json {
+            emit(json!({
+                "schema_version": 1,
+                "hardening_state": state_name,
+                "origin": origin,
+                "passphrase_presence": presence,
+                "presence_slots": slots,
+                "generation": generation,
+                "rotation": rotation,
+                "legacy_pending": pending,
+            }));
+        } else {
+            emit(json!({
+                "hardening_state": state_name,
+                "passphrase_presence": presence,
+                "presence_slots": slots,
+                "generation": generation,
+                "rotation": rotation,
+                "legacy_pending_n": pending.len(),
+            }));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    #[cfg(target_os = "macos")]
+    let built = engine()
+        .with_crypto(Arc::new(symvault_hk::AgeCrypto::shipping()))
+        // HK5 owns the OS Touch ID sheet; no silent approval is available.
+        .with_prompt(Arc::new(symvault_hk::protocol::NoPrompt))
+        // HK4 owns the gate MAC and the ValueGate approvals.
+        .with_gate(Arc::new(symvault_hk::UnavailableGateSeal))
+        .with_approval(Arc::new(NoApproval));
+
+    #[cfg(target_os = "macos")]
+    {
+        dispatch_on(built, invocation, vault)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (invocation, vault);
+        engine()?;
+        unreachable!()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_on(
+    built: MigrationEngine<SecurityKeychain>,
+    invocation: &Invocation,
+    vault: &std::path::Path,
+) -> HkResult<ExitCode> {
+    let input = MigrationInput {
+        vault: vault.to_path_buf(),
+        kind: invocation.kind,
+        helper_registered: false, // HK5 wires the signed helper registration
+        user_passphrase: None,
+    };
+    let result = match invocation.verb {
+        Verb::Migrate if invocation.passphrase_presence => {
+            built.repair_presence(&input).map(|report| {
+                json!({
+                    "schema_version": 1,
+                    "state": report.state.as_str(),
+                    "passphrase_presence": report.passphrase_presence.as_str(),
+                    "generation": report.generation,
+                    "legacy_pending": report.legacy_pending,
+                })
+            })
+        }
+        Verb::Migrate => built
+            .with_passphrase(Arc::new(TtyPassphrase::new()))
+            .run(input)
+            .map(|report| {
+                json!({
+                    "schema_version": 1,
+                    "state": report.state.as_str(),
+                    "origin": report.origin,
+                    "identity_source": report.identity_source,
+                    "passphrase_source": report.passphrase_source,
+                    "passphrase_presence": report.passphrase_presence.as_str(),
+                    "migration_prompts": report.migration_prompts,
+                    "legacy_pending": report.legacy_pending,
+                })
+            }),
+        Verb::VerifyPresence => built
+            .verify_presence(vault, invocation.kind, invocation.recover)
+            .map(|summary| json!({"schema_version": 1, "ok": true, "summary": summary})),
+        Verb::ForgetPassphrase => built
+            .forget_passphrase(vault)
+            .map(|()| json!({"schema_version": 1, "ok": true, "passphrase_presence": "absent"})),
+        Verb::PurgeLegacy => {
+            let name = invocation.item.as_deref().unwrap_or_default();
+            if !invocation.confirm {
+                return Err(HkError::new(symvault_hk::Code::ApprovalDenied));
+            }
+            built
+                .purge_legacy(vault, name)
+                .map(|()| json!({"schema_version": 1, "ok": true, "item": name}))
+        }
+        Verb::Status | Verb::Help => unreachable!("handled before the keychain is opened"),
+    };
+    let document = result?;
+    emit(document);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_usage() {
+    let _ = io::stdout().write_all(
+        b"Symaira Vault hardening (hidden; see docs/access-approval.md)\n\n\
+Usage:\n\
+  symvault hardening status [--json]\n\
+  symvault hardening migrate [--passphrase-presence] [--json]\n\
+  symvault hardening verify-presence [--recover] [--json]\n\
+  symvault hardening forget-passphrase [--json]\n\
+  symvault hardening purge-legacy --item <name> --confirm [--json]\n\n\
+--vault-kind main|agent selects the vault kind (default main).\n\
+All answers are value-free. The gate MAC (HK4), the approvals and the OS\n\
+presence prompt (HK5) are fail-closed in this slice.\n",
+    );
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::*;
+
+    fn argv(words: &[&str]) -> Vec<OsString> {
+        std::iter::once(OsString::from("symvault"))
+            .chain(words.iter().map(OsString::from))
+            .collect()
+    }
+
+    #[test]
+    fn parsing_keeps_the_root_vault_flag_and_all_repair_flags() {
+        let args = argv(&[
+            "--vault",
+            "/fixture/vault",
+            "hardening",
+            "migrate",
+            "--passphrase-presence",
+            "--json",
+        ]);
+        let words: Vec<&str> = args[1..].iter().map_while(|w| w.to_str()).collect();
+        let index = words.iter().position(|w| *w == "hardening").unwrap();
+        let mut reordered = words[index + 1..].to_vec();
+        reordered.extend_from_slice(&words[..index]);
+        let parsed = parse(&reordered).unwrap();
+        assert_eq!(parsed.verb, Verb::Migrate);
+        assert_eq!(parsed.vault, Some(PathBuf::from("/fixture/vault")));
+        assert!(parsed.passphrase_presence);
+        assert!(parsed.json);
+    }
+
+    #[test]
+    fn unrelated_argv_is_not_intercepted() {
+        assert!(intercept(&argv(&["list"])).is_none());
+        assert!(intercept(&argv(&["access", "status"])).is_none());
+    }
+}

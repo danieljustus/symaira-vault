@@ -106,6 +106,7 @@ mod edit_commands;
 mod export_commands;
 mod file_commands;
 mod grant_commands;
+mod hardening_commands;
 mod help_commands;
 mod history_commands;
 mod identity_error;
@@ -1563,6 +1564,12 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
     // Go handlers so a malformed value such as `--version` is not interpreted
     // as a root flag. The group remains absent from help/completion/man pages.
     if let Some(code) = access_commands::intercept(&args) {
+        return code;
+    }
+    // The hidden HK3 hardening group owns its argv and its value-free JSON
+    // envelopes; it is intercepted before clap for the same reason as
+    // `access` (frozen help/completion surfaces stay byte-identical).
+    if let Some(code) = hardening_commands::intercept(&args) {
         return code;
     }
     if let Some(index) = completion_protocol::request_index(&args) {

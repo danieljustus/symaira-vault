@@ -561,17 +561,99 @@ impl<B: KeychainBackend> PresenceStore<B> {
 /// Best-effort memory lock for secret buffers (§4.2.5). The macOS adapter uses
 /// `mlock`; other platforms keep their existing behaviour.
 #[cfg(target_os = "macos")]
-fn lock_memory(bytes: &mut [u8]) {
+pub(crate) fn lock_memory(bytes: &mut [u8]) {
     crate::macos::mlock_buffer(bytes);
 }
 
 #[cfg(not(target_os = "macos"))]
-fn lock_memory(_bytes: &mut [u8]) {}
+pub(crate) fn lock_memory(_bytes: &mut [u8]) {}
 
 /// Wipes a secret buffer after use. `Zeroizing` performs the wipe on drop;
 /// this helper makes the call site explicit in audit reviews.
 pub fn zeroize_secret(mut buffer: Zeroizing<Vec<u8>>) {
     buffer.zeroize();
+}
+
+/// Fresh random bytes for wrap/gate keys and session markers (§4.1, §4.5).
+pub fn random_bytes(length: usize) -> HkResult<Zeroizing<Vec<u8>>> {
+    let mut bytes = vec![0_u8; length];
+    fill(&mut bytes).map_err(|_| HkError::new(Code::Io))?;
+    Ok(Zeroizing::new(bytes))
+}
+
+impl<B: KeychainBackend> PresenceStore<B> {
+    /// Writes one resolved DP item. Used by HK3's bootstrap for every target;
+    /// target names come only from the state record's own deletion list.
+    pub fn write_item(&self, item: &ItemRef, value: &[u8]) -> HkResult<()> {
+        self.backend.write(item, value)
+    }
+
+    /// Reads one resolved DP item with an explicit presence context.
+    pub fn read_item(
+        &self,
+        item: &ItemRef,
+        context: KeychainContext,
+    ) -> HkResult<Zeroizing<Vec<u8>>> {
+        self.backend.read(item, context)
+    }
+
+    /// Encrypts an identity under the named presence-free wrap item (agent
+    /// vault, §4.4.5a). The nonce/AAD layout is the same as `identity-cache`.
+    pub fn encrypt_under(
+        &self,
+        key_item: &ItemRef,
+        identity: &[u8],
+        context: KeychainContext,
+    ) -> HkResult<Vec<u8>> {
+        let wrap = self.backend.read(key_item, context)?;
+        let key =
+            aes_gcm::Key::<Aes256Gcm>::try_from(&wrap[..]).map_err(|_| HkError::new(Code::Io))?;
+        let cipher = Aes256Gcm::new(&key);
+        let mut nonce_bytes = [0_u8; 12];
+        fill(&mut nonce_bytes).map_err(|_| HkError::new(Code::Io))?;
+        let nonce = Nonce::try_from(&nonce_bytes[..]).map_err(|_| HkError::new(Code::Io))?;
+        let ciphertext = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: identity,
+                    aad: b"symvault-identity-cache-v1",
+                },
+            )
+            .map_err(|_| HkError::new(Code::Io))?;
+        let mut result = Vec::with_capacity(12 + ciphertext.len());
+        result.extend_from_slice(&nonce_bytes);
+        result.extend_from_slice(&ciphertext);
+        Ok(result)
+    }
+
+    /// Decrypts a cache written by [`Self::encrypt_under`].
+    pub fn decrypt_under(
+        &self,
+        key_item: &ItemRef,
+        blob: &[u8],
+        context: KeychainContext,
+    ) -> HkResult<Zeroizing<Vec<u8>>> {
+        if blob.len() < 12 {
+            return Err(HkError::new(Code::Io));
+        }
+        let wrap = self.backend.read(key_item, context)?;
+        let key =
+            aes_gcm::Key::<Aes256Gcm>::try_from(&wrap[..]).map_err(|_| HkError::new(Code::Io))?;
+        let cipher = Aes256Gcm::new(&key);
+        let nonce = Nonce::try_from(&blob[..12]).map_err(|_| HkError::new(Code::Io))?;
+        let mut plaintext = cipher
+            .decrypt(
+                &nonce,
+                Payload {
+                    msg: &blob[12..],
+                    aad: b"symvault-identity-cache-v1",
+                },
+            )
+            .map_err(|_| HkError::new(Code::Io))?;
+        lock_memory(&mut plaintext);
+        Ok(Zeroizing::new(plaintext))
+    }
 }
 
 /// Counter used by deterministic test fixtures; not part of the protocol.

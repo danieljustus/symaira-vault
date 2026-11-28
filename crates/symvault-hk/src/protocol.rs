@@ -240,6 +240,13 @@ impl GateMacVerifier for UnavailableGate {
     }
 }
 
+/// HK3 terminal-state policy for the helper. The helper reads the record at
+/// every operation; `status` and `lock` stay available for repair.
+pub trait HkStatePolicy: Send + Sync {
+    /// Returns `Ok(())` if the operation may proceed, else a typed refusal.
+    fn check(&self, vault: &Path, operation: &str) -> HkResult<()>;
+}
+
 /// Presence decision seam. The production helper supplies the OS prompt;
 /// tests supply a deterministic grant/refusal.
 pub trait PresencePrompt: Send + Sync {
@@ -263,6 +270,7 @@ pub struct HelperService<B: KeychainBackend, G: GateMacVerifier> {
     gate: G,
     prompt: Arc<dyn PresencePrompt>,
     crypto: Arc<dyn IdentityCrypto>,
+    state_policy: Option<Arc<dyn HkStatePolicy>>,
 }
 
 impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
@@ -281,7 +289,15 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
             gate,
             prompt,
             crypto,
+            state_policy: None,
         }
+    }
+
+    /// Installs the HK3 state policy without changing HK2's default behaviour.
+    #[must_use]
+    pub fn with_state_policy(mut self, policy: Arc<dyn HkStatePolicy>) -> Self {
+        self.state_policy = Some(policy);
+        self
     }
 
     /// System-clock constructor for the shipped helper.
@@ -345,6 +361,9 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
             } else {
                 Code::RotationIncomplete
             }));
+        }
+        if let Some(policy) = &self.state_policy {
+            policy.check(&vault, request.op())?;
         }
         match request {
             Request::Status { .. } => {

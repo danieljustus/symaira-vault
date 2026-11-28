@@ -51,6 +51,7 @@ scrypt = "=0.12.0"
 symaira-core-version.workspace = true
 symvault-core.workspace = true
 symvault-gojson = { path = "../symvault-gojson", version = "=0.0.0" }
+symvault-hk = { path = "../symvault-hk", version = "=0.0.0" }
 terminal_size = "=0.4.4"
 time = { version = "=0.3.55", features = ["formatting", "local-offset", "parsing"] }
 symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }

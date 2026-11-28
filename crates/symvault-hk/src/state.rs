@@ -45,6 +45,33 @@ pub enum MigrationState {
     NeedsAttention,
 }
 
+impl VaultKind {
+    /// Stable label used by the state record and canonical gate state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+impl MigrationState {
+    /// Stable label used by status documents.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Prepared => "prepared",
+            Self::Written => "written",
+            Self::Verified => "verified",
+            Self::Cutover => "cutover",
+            Self::Complete => "complete",
+            Self::NeedsAttention => "needs_attention",
+        }
+    }
+}
+
 /// `passphrase_presence` from the same record.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +155,31 @@ pub struct StateRecord {
     pub legacy_pending: Vec<String>,
     #[serde(default)]
     pub legacy_ignored: Vec<String>,
+    /// Metadata-only names of conflicting legacy sources (§4.4.3).
+    #[serde(default)]
+    pub legacy_conflict: Vec<String>,
+    /// Canary kind recorded by P3.5 (`passed`, `failed` or `skipped`).
+    #[serde(default)]
+    pub canary: String,
+    /// Identity source selected in P2 (`L2`, `L4`, `user`, ...).
+    #[serde(default)]
+    pub identity_source: String,
+    /// Passphrase source selected in P3 (`L4`, `user`, `none`, ...).
+    #[serde(default)]
+    pub passphrase_source: String,
+    /// Stable failure codes of this run; never a value or a path to one.
+    #[serde(default)]
+    pub error_codes: Vec<String>,
+    /// Count of one-time foreign-ACL legacy sheets (D15, HK0 Befund 12).
+    #[serde(default)]
+    pub migration_prompts: usize,
+    /// Item names written by this run; the only pre-cutover rollback list.
+    #[serde(default)]
+    pub written_targets: Vec<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
 }
 
 impl Default for StateRecord {
@@ -145,6 +197,15 @@ impl Default for StateRecord {
             last_rotated: None,
             legacy_pending: Vec::new(),
             legacy_ignored: Vec::new(),
+            legacy_conflict: Vec::new(),
+            canary: String::new(),
+            identity_source: String::new(),
+            passphrase_source: String::new(),
+            error_codes: Vec::new(),
+            migration_prompts: 0,
+            written_targets: Vec::new(),
+            created_at: None,
+            updated_at: None,
         }
     }
 }

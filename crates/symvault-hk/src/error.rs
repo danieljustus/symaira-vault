@@ -21,6 +21,18 @@ pub enum Code {
     InteractionNotAllowed,
     /// The HK4 gate MAC implementation is not part of this slice.
     GateSeamUnavailable,
+    /// HK3 requires the protected store before any legacy item is read.
+    HardeningMigrationRequired,
+    /// A legacy item survived P7/P8 and sessions must stay closed.
+    LegacyItemsPending,
+    /// No identity candidate decrypts the live vault (§4.4.3).
+    MigrationUnsupported,
+    /// A prompt occurred on the presence-free agent path (§4.4.5a).
+    UnexpectedPrompt,
+    /// A destructive repair had no approval (§4.4.6).
+    ApprovalDenied,
+    /// An injected step-boundary crash (not a backend failure).
+    FaultInjected,
     /// Rotation canary or verification failed.
     RotationFailed,
     /// Backend or filesystem failure.
@@ -34,9 +46,14 @@ impl Code {
         match self {
             Self::KeychainHardeningUnavailable | Self::RotationInProgress => 5,
             Self::Locked => 4,
-            Self::RotationIncomplete | Self::RotationFailed | Self::Io => 1,
+            Self::RotationIncomplete | Self::RotationFailed | Self::Io | Self::FaultInjected => 1,
             Self::UnknownOperation | Self::NotOffered | Self::GateSeamUnavailable => 9,
-            Self::InteractionNotAllowed => 5,
+            Self::InteractionNotAllowed
+            | Self::HardeningMigrationRequired
+            | Self::UnexpectedPrompt
+            | Self::ApprovalDenied => 5,
+            Self::LegacyItemsPending => 1,
+            Self::MigrationUnsupported => 9,
         }
     }
 
@@ -52,6 +69,12 @@ impl Code {
             Self::NotOffered => "not_offered",
             Self::InteractionNotAllowed => "interaction_not_allowed",
             Self::GateSeamUnavailable => "gate_mac_unavailable",
+            Self::HardeningMigrationRequired => "hardening_migration_required",
+            Self::LegacyItemsPending => "legacy_items_pending",
+            Self::MigrationUnsupported => "migration_unsupported",
+            Self::UnexpectedPrompt => "unexpected_prompt",
+            Self::ApprovalDenied => "approval_denied",
+            Self::FaultInjected => "fault_injected",
             Self::RotationFailed => "rotation_failed",
             Self::Io => "io",
         }
