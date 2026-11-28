@@ -70,6 +70,7 @@ fn repair_operations_stay_reachable_when_another_process_holds_the_rotation_lock
     let held = OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(vault.join(".rotation.lock"))
         .expect("lock file");
     rustix::fs::flock(held.as_fd(), FlockOperation::LockExclusive).expect("hold lock");
@@ -101,6 +102,7 @@ fn recovery_does_not_write_state_while_another_opener_holds_the_vault_lock() {
     let held = OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(vault.join(".lock"))
         .expect("vault lock file");
     rustix::fs::flock(held.as_fd(), FlockOperation::LockExclusive).expect("hold lock");

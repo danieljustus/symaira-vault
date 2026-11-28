@@ -86,6 +86,7 @@ fn completion_is_refused_while_a_rotation_owns_the_vault() {
     let held = OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(sandbox.vault.join(".rotation.lock"))
         .expect("rotation lock");
     rustix::fs::flock(held.as_fd(), FlockOperation::LockExclusive).expect("hold lock");
