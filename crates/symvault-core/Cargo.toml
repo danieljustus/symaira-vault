@@ -33,6 +33,7 @@ yaml-edit = { version = "0.3.5", default-features = false }
 symaira-core-version.workspace = true
 sha1 = "=0.11.0"
 sha2 = "=0.11.1"
+subtle = "=2.6.1"
 regex = "=1.13.1"
 unicode_categories = "=0.1.1"
 # NFKC folding for the reserved `_config/` comparison (review S9/S10 I4): a
