@@ -16,13 +16,29 @@ use crate::{
 };
 
 /// The shipped verifier: reads the DP gate items and uses the HK4 MAC.
-pub struct HkGateMac<B: KeychainBackend>(B);
+pub struct HkGateMac<B: KeychainBackend> {
+    backend: B,
+    agent: bool,
+}
 
 impl<B: KeychainBackend> HkGateMac<B> {
     /// Wraps the presence-free keychain backend used for gate reads.
     #[must_use]
     pub const fn new(backend: B) -> Self {
-        Self(backend)
+        Self {
+            backend,
+            agent: false,
+        }
+    }
+
+    /// The agent vault has no presence items; only its agent gate items are
+    /// read, so an unattended `off` can be verified headlessly (§4.5).
+    #[must_use]
+    pub const fn for_agent(backend: B) -> Self {
+        Self {
+            backend,
+            agent: true,
+        }
     }
 }
 
@@ -66,18 +82,44 @@ pub fn install_gate_material<B: KeychainBackend>(
     )
 }
 
+/// Writes the agent vault's two presence-free gate items (§4.5).
+pub fn install_agent_gate_material<B: KeychainBackend>(
+    backend: &B,
+    vault: &Path,
+    key: &[u8],
+    counter: u64,
+) -> HkResult<()> {
+    backend.write(&ItemRef::new(vault, ItemClass::AgentGateKey), key)?;
+    backend.write(
+        &ItemRef::new(vault, ItemClass::AgentGateCounter),
+        &counter.to_be_bytes(),
+    )
+}
+
 impl<B: KeychainBackend> HkGateMac<B> {
     /// Reads both presence-free items with no grant and no output path.
     fn material(&self, vault: &Path) -> HkResult<(GateMacKey, u64)> {
+        let key_item = ItemRef::new(
+            vault,
+            if self.agent {
+                ItemClass::AgentGateKey
+            } else {
+                ItemClass::GateKey
+            },
+        );
+        let counter_item = ItemRef::new(
+            vault,
+            if self.agent {
+                ItemClass::AgentGateCounter
+            } else {
+                ItemClass::GateCounter
+            },
+        );
         let context = KeychainContext::none();
-        let key = self
-            .0
-            .read(&ItemRef::new(vault, ItemClass::GateKey), context)?;
+        let key = self.backend.read(&key_item, context)?;
         let key =
             GateMacKey::new(key.to_vec()).ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
-        let counter = self
-            .0
-            .read(&ItemRef::new(vault, ItemClass::GateCounter), context)?;
+        let counter = self.backend.read(&counter_item, context)?;
         let counter =
             decode_counter(&counter).ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
         Ok((key, counter))

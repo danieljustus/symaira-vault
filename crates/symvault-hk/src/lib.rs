@@ -21,7 +21,7 @@ pub mod store;
 pub mod macos;
 
 pub use error::{Code, HkError, HkResult};
-pub use gate_mac::{HkGateMac, install_gate_material};
+pub use gate_mac::{HkGateMac, install_agent_gate_material, install_gate_material};
 pub use protocol::{
     NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, Request, RequestEnvelope, Response,
     ResponseEnvelope,

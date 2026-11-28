@@ -7,8 +7,9 @@ use symvault_core::{
     gate::{GateMacKey, GatePlatform, GateState, SealCheck, seal_verdict},
 };
 use symvault_hk::{
-    FakeClock, FakeKeychain, HkGateMac, Request, Response, TestCrypto, install_gate_material,
-    protocol::{HelperService, PresencePrompt},
+    FakeClock, FakeKeychain, HkGateMac, Request, Response, TestCrypto, install_agent_gate_material,
+    install_gate_material,
+    protocol::{GateMacVerifier, HelperService, PresencePrompt},
     vault_id,
 };
 
@@ -120,6 +121,28 @@ fn helper_refuses_noncanonical_states_and_replayed_counters() {
         },
     });
     assert_eq!(checked.response, Response::GateCheck { allowed: false });
+}
+
+#[test]
+fn an_agent_vault_off_verifies_headlessly_without_presence_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path();
+    let backend = FakeKeychain::new();
+    install_agent_gate_material(&backend, vault, KEY, 1).unwrap();
+    let gate = HkGateMac::for_agent(backend.clone());
+    let agent_state = state(vault, 1);
+    let mac = agent_state.seal(&GateMacKey::new(KEY.to_vec()).unwrap());
+    assert!(
+        gate.check(vault, &agent_state.canonical_hex(), &mac)
+            .unwrap()
+    );
+    let reads = backend.reads();
+    assert!(
+        reads
+            .iter()
+            .all(|item| !item.contains("wrap-key") && !item.contains("passphrase")),
+        "headless gate read touched a presence item: {reads:?}"
+    );
 }
 
 #[test]
