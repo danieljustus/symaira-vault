@@ -81,6 +81,10 @@ pub enum SealCheck {
     /// This build has no gate key, so an explicit state cannot be authenticated
     /// (slice S4, before HK4).
     Unavailable,
+    /// DP is authoritative but the presence-free gate key or counter could not
+    /// be read: an explicit `off` resolves to `required` (§4.3, T-HK10) while
+    /// `status`/`doctor` keep the honest `off (unauthenticated)` label.
+    NoMaterial,
 }
 
 impl SealCheck {
@@ -91,6 +95,7 @@ impl SealCheck {
             Self::Verified => "verified",
             Self::Failed => "failed",
             Self::Unavailable => "unavailable",
+            Self::NoMaterial => "no_material",
         }
     }
 }
@@ -150,7 +155,7 @@ impl EffectiveGate {
                 SealCheck::Verified | SealCheck::Unavailable => {
                     (ValueGateState::Off, GateOrigin::Configured)
                 }
-                SealCheck::Failed => (
+                SealCheck::Failed | SealCheck::NoMaterial => (
                     ValueGateState::Required,
                     GateOrigin::RejectedUnauthenticated,
                 ),
@@ -216,6 +221,21 @@ impl EffectiveGate {
         matches!(self.state, ValueGateState::Off)
             && matches!(self.origin, GateOrigin::Configured)
             && matches!(self.seal, SealCheck::Unavailable)
+    }
+
+    /// Whether `status`/`doctor` must still show `off (unauthenticated)`.
+    ///
+    /// `NoMaterial` is fail-closed for policy (`required`) but keeps the S4
+    /// label: the configured `off` is visible without claiming it is trusted.
+    #[must_use]
+    pub const fn shows_unauthenticated_off(self) -> bool {
+        matches!(self.seal, SealCheck::Unavailable | SealCheck::NoMaterial)
+            && self.has_configured_off()
+    }
+
+    const fn has_configured_off(self) -> bool {
+        matches!(self.state, ValueGateState::Off) && matches!(self.origin, GateOrigin::Configured)
+            || matches!(self.origin, GateOrigin::RejectedUnauthenticated)
     }
 
     /// Whether the weaker device-password fallback is allowed.
@@ -404,6 +424,7 @@ mod tests {
         assert_eq!(SealCheck::Verified.as_str(), "verified");
         assert_eq!(SealCheck::Failed.as_str(), "failed");
         assert_eq!(SealCheck::Unavailable.as_str(), "unavailable");
+        assert_eq!(SealCheck::NoMaterial.as_str(), "no_material");
         assert_eq!(GatePlatform::MacOs.as_str(), "macos");
         assert_eq!(GatePlatform::Linux.as_str(), "linux");
         assert_eq!(GatePlatform::Other.as_str(), "other");

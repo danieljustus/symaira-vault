@@ -33,8 +33,8 @@ use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalStateStore, ApprovedCall, EffectiveGate,
     GateApprover, GateAudit, GateAuditRow, GateError, GateMacKey, GateOperation, GatePlatform,
     GateRequest, GateState, LimiterState, Manifest, ManifestSource, OAuthRequest, OsPresence,
-    PromptText, RefusalClass, SealCheck, SubjectKind, ValueGate, seal_verdict as core_seal_verdict,
-    vault_id,
+    PromptText, RefusalClass, SealCheck, SubjectKind, ValueGate, production_seal_verdict,
+    seal_verdict as core_seal_verdict, vault_id,
 };
 use symvault_core::session::{Keyring, gate_counter_item, gate_key_item};
 use symvault_crypto::Identity;
@@ -593,12 +593,14 @@ fn approver_for(target: TtyTarget<'_>, channel: PromptChannel) -> Arc<dyn GateAp
 /// Reads the gate key and the authoritative counter without creating either.
 ///
 /// The item names follow S19's canonical-vault convention; HK3's cutover moves
-/// the same material to the DP `gate-key`/`gate-counter` items (§4.1). Both
-/// reads go through the process's runtime keyring, which is the disposable
-/// in-memory one in every test and CI process.
-fn gate_material(vault: &Path) -> (Option<GateMacKey>, Option<u64>) {
-    let runtime = crate::runtime_session_manager();
-    let Some(keyring) = runtime.keyring.as_deref() else {
+/// the same material to the DP `gate-key`/`gate-counter` items (§4.1). The
+/// keyring is explicit so the shipped verdict can be tested with seeded
+/// material (design §4.3, T-HK10).
+fn gate_material_with(
+    vault: &Path,
+    keyring: Option<&dyn Keyring>,
+) -> (Option<GateMacKey>, Option<u64>) {
+    let Some(keyring) = keyring else {
         return (None, None);
     };
     let canonical = crate::oauth_approval::canonical_vault_string(vault);
@@ -616,9 +618,54 @@ fn gate_material(vault: &Path) -> (Option<GateMacKey>, Option<u64>) {
     (key, counter)
 }
 
+/// Whether HK3's metadata record says the DP store is authoritative (§4.4.6).
+/// A malformed or unreadable record is not evidence of cutover.
+fn dp_authoritative(vault: &Path) -> bool {
+    let state = symvault_hk::read_state(vault)
+        .ok()
+        .flatten()
+        .map(|record| record.state.as_str());
+    symvault_core::gate::dp_authoritative_state(state)
+}
+
 /// Authenticity of one vault's configured gate state (design §4.3).
 #[must_use]
 pub fn gate_seal_verdict(vault: &Path, config: Option<&Config>) -> SealCheck {
+    let runtime = crate::runtime_session_manager();
+    gate_seal_verdict_with(
+        vault,
+        config,
+        runtime
+            .keyring
+            .as_deref()
+            .map(|keyring| keyring as &dyn Keyring),
+        dp_authoritative(vault),
+    )
+}
+
+/// The shared shipped verdict; `dp_authoritative` is supplied by the caller so
+/// the same code can be tested with an injected keyring and state phase.
+#[must_use]
+pub fn gate_seal_verdict_with(
+    vault: &Path,
+    config: Option<&Config>,
+    keyring: Option<&dyn Keyring>,
+    dp_authoritative: bool,
+) -> SealCheck {
+    let (key, counter) = gate_material_with(vault, keyring);
+    let verdict = gate_seal_verdict_material(vault, config, key.as_ref(), counter);
+    production_seal_verdict(verdict, dp_authoritative, GatePlatform::current())
+}
+
+/// The pure verdict over already-read material. Also used by the MCP adapter
+/// through the same core function (I2).
+#[must_use]
+pub fn gate_seal_verdict_material(
+    vault: &Path,
+    config: Option<&Config>,
+    key: Option<&GateMacKey>,
+    counter: Option<u64>,
+) -> SealCheck {
     let Some(security) = config.and_then(|config| config.security.as_ref()) else {
         return core_seal_verdict(
             &GateState {
@@ -640,8 +687,7 @@ pub fn gate_seal_verdict(vault: &Path, config: Option<&Config>) -> SealCheck {
         counter: security.gate().map_or(0, |gate| gate.counter),
     };
     let mac = security.gate().and_then(|gate| gate.mac.as_deref());
-    let (key, counter) = gate_material(vault);
-    core_seal_verdict(&state, mac, key.as_ref(), counter, GatePlatform::current())
+    core_seal_verdict(&state, mac, key, counter, GatePlatform::current())
 }
 
 /// The configured gate state of one vault, resolved for this platform.

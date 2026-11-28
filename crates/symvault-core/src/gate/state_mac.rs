@@ -254,12 +254,48 @@ fn mac(key: &GateMacKey, state: &GateState) -> Option<[u8; 32]> {
     key.gate_state_mac(&state.canonical_bytes())
 }
 
+/// Name of HK3's metadata-only state record (§4.4.2). Readers that do not
+/// depend on the HK crate use this constant plus [`dp_authoritative_state`].
+pub const HK_MIGRATION_STATE_FILE: &str = ".hk-migration.json";
+
+/// Whether the DP store is authoritative in an HK3 state record (§4.4.6).
+/// Before `cutover` the S4 `off (unauthenticated)` label is still the honest
+/// reading of a vault without gate material; after it, missing material fails
+/// closed (design §4.3, T-HK10).
+#[must_use]
+pub fn dp_authoritative_state(state: Option<&str>) -> bool {
+    matches!(state, Some("cutover" | "complete" | "needs_attention"))
+}
+
+/// Upgrades a pure verdict for the shipped wiring.
+///
+/// On macOS a DP-authoritative vault with no readable gate key or counter is
+/// [`SealCheck::NoMaterial`]: the policy resolves to `required` while
+/// `status`/`doctor` keep the `off (unauthenticated)` label. Before cutover the
+/// verdict stays `Unavailable` so the frozen S4 contract is unchanged.
+#[must_use]
+pub const fn production_seal_verdict(
+    verdict: SealCheck,
+    dp_authoritative: bool,
+    platform: GatePlatform,
+) -> SealCheck {
+    if dp_authoritative
+        && matches!(platform, GatePlatform::MacOs)
+        && matches!(verdict, SealCheck::Unavailable)
+    {
+        SealCheck::NoMaterial
+    } else {
+        verdict
+    }
+}
+
 /// The verdict used by policy resolution for an explicit `off`.
 ///
 /// macOS fails closed on a missing/invalid seal when key material exists; in a
 /// process with no gate key at all the verdict stays `Unavailable`, which is
 /// the honest S4/HK2 label (`off (unauthenticated)`). Linux keeps D7: an
-/// explicit `off` without a MAC is honoured exactly as before.
+/// explicit `off` without a MAC is honoured exactly as before. Other platforms
+/// have no approval primitive, so an explicit `off` fails closed (M7).
 #[must_use]
 pub fn seal_verdict(
     state: &GateState,
@@ -275,8 +311,11 @@ pub fn seal_verdict(
             SealCheck::Unavailable
         };
     };
-    if platform != GatePlatform::MacOs {
+    if platform == GatePlatform::Linux {
         return SealCheck::Verified;
+    }
+    if platform != GatePlatform::MacOs {
+        return SealCheck::Failed;
     }
     // Without the authoritative counter there is no replay check, so a claim
     // of `off` cannot be authenticated on macOS (S4's honest label persists).
@@ -344,6 +383,39 @@ mod tests {
         let golden = state();
         let mac = golden.seal(&key());
         assert!(!golden.verify(&key(), &mac, 8));
+    }
+
+    #[test]
+    fn other_platforms_fail_closed_and_missing_material_is_a_production_decision() {
+        let off = state();
+        let key = key();
+        assert_eq!(
+            seal_verdict(&off, None, Some(&key), Some(7), GatePlatform::Other),
+            SealCheck::Failed
+        );
+        assert_eq!(
+            seal_verdict(&off, None, None, None, GatePlatform::Linux),
+            SealCheck::Verified
+        );
+        // The pure verdict keeps S4's label; the shipped wiring upgrades it
+        // only once HK3 says DP is authoritative.
+        assert_eq!(
+            production_seal_verdict(SealCheck::Unavailable, false, GatePlatform::MacOs),
+            SealCheck::Unavailable
+        );
+        assert_eq!(
+            production_seal_verdict(SealCheck::Unavailable, true, GatePlatform::MacOs),
+            SealCheck::NoMaterial
+        );
+        assert_eq!(
+            production_seal_verdict(SealCheck::Unavailable, true, GatePlatform::Linux),
+            SealCheck::Unavailable
+        );
+        assert!(dp_authoritative_state(Some("cutover")));
+        assert!(dp_authoritative_state(Some("complete")));
+        assert!(dp_authoritative_state(Some("needs_attention")));
+        assert!(!dp_authoritative_state(Some("verified")));
+        assert!(!dp_authoritative_state(None));
     }
 
     #[test]
