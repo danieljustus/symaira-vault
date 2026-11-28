@@ -615,7 +615,7 @@ fn gate_item_names(vault: &Path) -> (String, String) {
 /// Frozen process fixtures run on a memory keyring; their verdicts stay
 /// byte-identical even though release DP authority now fails closed (I-5).
 #[cfg(target_os = "macos")]
-fn fixture_backed_gate() -> bool {
+pub(crate) fn fixture_backed_gate() -> bool {
     #[cfg(debug_assertions)]
     {
         std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory")
@@ -624,6 +624,17 @@ fn fixture_backed_gate() -> bool {
     {
         false
     }
+}
+
+/// Whether gate writes and OAuth MAC keys must use DP custody (I-4).
+#[cfg(target_os = "macos")]
+pub(crate) fn dp_custody_active(vault: &Path) -> bool {
+    !fixture_backed_gate() && symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn dp_custody_active(_vault: &Path) -> bool {
+    false
 }
 
 /// Reads the gate key and the authoritative counter without creating either.

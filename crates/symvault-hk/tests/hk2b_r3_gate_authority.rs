@@ -68,6 +68,20 @@ fn a_plain_pre_cutover_vault_is_not_authoritative() {
 }
 
 #[test]
+fn a_dp_counter_write_touches_only_the_counter_item() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let backend = FakeKeychain::new();
+    symvault_hk::write_dp_gate_counter(dir.path(), &backend, 9).expect("counter");
+    assert_eq!(
+        symvault_hk::gate_material_from_dp(dir.path(), &backend).1,
+        Some(9)
+    );
+    assert!(symvault_hk::gate_material_from_dp(dir.path(), &backend)
+        .0
+        .is_none());
+}
+
+#[test]
 fn a_config_gate_is_authoritative() {
     let dir = tempfile::tempdir().expect("tempdir");
     let backend = FakeKeychain::new();

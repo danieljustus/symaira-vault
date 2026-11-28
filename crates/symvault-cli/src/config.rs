@@ -458,15 +458,31 @@ fn set_inner(
     let mut approved_call = None;
     let mut seal_material = None;
     let mut plain_counter = None;
+    // I-4: after cutover the runtime keyring is legacy-only. Sealing and the
+    // counter both move to the DP items; a missing DP key is a refusal, never
+    // a fresh key in the file keychain.
+    let dp_custody = crate::value_gate::dp_custody_active(vault);
     let canonical = crate::oauth_approval::canonical_vault_string(vault);
     let counter_item = gate_counter_item(&canonical);
-    let keyring_counter = keyring
-        .and_then(|keyring| keyring.get(&counter_item).ok())
-        .and_then(|bytes| {
-            let bytes: [u8; 8] = bytes.try_into().ok()?;
-            Some(u64::from_be_bytes(bytes))
-        })
-        .unwrap_or(0);
+    #[cfg(target_os = "macos")]
+    let dp_keyring_counter = if dp_custody {
+        symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain).1
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let dp_keyring_counter = None;
+    let keyring_counter = if dp_custody {
+        dp_keyring_counter.unwrap_or(0)
+    } else {
+        keyring
+            .and_then(|keyring| keyring.get(&counter_item).ok())
+            .and_then(|bytes| {
+                let bytes: [u8; 8] = bytes.try_into().ok()?;
+                Some(u64::from_be_bytes(bytes))
+            })
+            .unwrap_or(0)
+    };
     if let Some(field) = policy_change {
         let config_counter = current
             .as_ref()
@@ -480,11 +496,6 @@ fn set_inner(
             .ok_or_else(|| "the gate counter is exhausted".to_owned())?;
         if let Some((old, new)) = downgrade {
             // Only a seal needs the gate key; a pure tightening does not (N-7).
-            let keyring = keyring.ok_or_else(|| {
-                format!(
-                    "the gate key is unavailable in this process; the {field} change was refused"
-                )
-            })?;
             let request = ApprovalRequest::new(GateOperation::ConfigDowngrade)
                 .subject("config.yaml", SubjectKind::Config, path, bytes.clone())
                 .statement("key", key.as_bytes().to_vec())
@@ -500,14 +511,41 @@ fn set_inner(
                         .into(),
                 );
             }
-            let gate_key = load_or_create_gate_key(keyring, &gate_key_item(&canonical))
-                .map_err(|_| "the vault's gate key could not be read or created".to_owned())?;
+            let gate_key = if dp_custody {
+                #[cfg(target_os = "macos")]
+                {
+                    symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain)
+                        .0
+                        .ok_or_else(|| {
+                            "the protected gate key is unavailable; the change was refused"
+                                .to_owned()
+                        })?
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    unreachable!("DP custody is macOS-only")
+                }
+            } else {
+                let keyring = keyring.ok_or_else(|| {
+                    format!(
+                        "the gate key is unavailable in this process; the {field} change was refused"
+                    )
+                })?;
+                load_or_create_gate_key(keyring, &gate_key_item(&canonical))
+                    .map_err(|_| "the vault's gate key could not be read or created".to_owned())?
+            };
             // `after_approval` increments once: pass the old authoritative
             // counter so the sealed counter is exactly `next`.
-            seal_material = Some((gate_key, next - 1, counter_item, keyring));
+            seal_material = Some((
+                gate_key,
+                next - 1,
+                counter_item.clone(),
+                if dp_custody { None } else { keyring },
+                dp_custody,
+            ));
             approved_call = Some(call);
         } else {
-            plain_counter = Some((next, counter_item, keyring));
+            plain_counter = Some((next, counter_item.clone(), keyring, dp_custody));
         }
     }
 
@@ -540,7 +578,7 @@ fn set_inner(
             .map_err(|error| format!("cannot set {key:?}: {error}"))?,
     }
     let mut sealed_counter = None;
-    if let (Some(call), Some((gate_key, counter, _, _))) = (&approved_call, &seal_material) {
+    if let (Some(call), Some((gate_key, counter, _, _, _))) = (&approved_call, &seal_material) {
         let draft = document.to_string();
         let parsed = Config::load_from_bytes(draft.as_bytes())
             .map_err(|error| format!("cannot seal gate state: {error}"))?;
@@ -603,7 +641,7 @@ fn set_inner(
             )
             .map_err(|error| format!("cannot set security.gate.mac: {error}"))?;
         sealed_counter = Some(sealed.counter());
-    } else if let Some((next, _, _)) = &plain_counter {
+    } else if let Some((next, _, _, _)) = &plain_counter {
         // A tightening still invalidates every older seal (C1): write the new
         // counter but drop the MAC, so the next `off` needs a new approval.
         document
@@ -632,20 +670,40 @@ fn set_inner(
     // command fails closed and a new gated downgrade re-seals at the next
     // counter. The reverse order would leave a current MAC with an old
     // authoritative counter and the command would look like a no-op.
-    if let (Some(counter), Some((_, _, counter_item, keyring))) = (sealed_counter, &seal_material) {
-        keyring
-            .set(counter_item, &counter.to_be_bytes())
+    if let (Some(counter), Some((_, _, _, keyring, dp))) = (sealed_counter, &seal_material) {
+        if *dp {
+            #[cfg(target_os = "macos")]
+            symvault_hk::write_dp_gate_counter(
+                vault,
+                &symvault_hk::macos::SecurityKeychain,
+                counter,
+            )
             .map_err(|_| {
-                "the gate counter could not be persisted; the gate now fails closed".to_owned()
+                "the protected gate counter could not be persisted; the gate now fails closed"
+                    .to_owned()
             })?;
+        } else if let Some(keyring) = keyring {
+            keyring
+                .set(&counter_item, &counter.to_be_bytes())
+                .map_err(|_| {
+                    "the gate counter could not be persisted; the gate now fails closed".to_owned()
+                })?;
+        }
     }
     // A tightening never fails because a headless keyring is absent or its
     // best-effort mirror write fails: the file is the authority and its MAC is
     // dropped, so an older seal cannot be replayed (N-7).
-    if let (Some(counter), Some((_, counter_item, Some(keyring)))) =
-        (sealed_counter, &plain_counter)
-    {
-        let _ = keyring.set(counter_item, &counter.to_be_bytes());
+    if let (Some(counter), Some((_, _, keyring, dp))) = (sealed_counter, &plain_counter) {
+        if *dp {
+            #[cfg(target_os = "macos")]
+            let _ = symvault_hk::write_dp_gate_counter(
+                vault,
+                &symvault_hk::macos::SecurityKeychain,
+                counter,
+            );
+        } else if let Some(keyring) = keyring {
+            let _ = keyring.set(&counter_item, &counter.to_be_bytes());
+        }
     }
     #[cfg(test)]
     if GATE_FAULT_AFTER_COUNTER.with(|flag| flag.replace(false)) {

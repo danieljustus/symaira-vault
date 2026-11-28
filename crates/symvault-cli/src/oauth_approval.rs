@@ -128,6 +128,23 @@ pub(crate) fn gate_mac_key(vault: &Path) -> Result<Arc<GateMacKey>, String> {
         .keyring
         .as_deref()
         .ok_or_else(|| "the approval key is unavailable in this process".to_owned())?;
+    gate_mac_key_for_server(vault, keyring)
+}
+
+/// The key for the long-running MCP server, which already owns a keyring
+/// handle. Uses DP custody after cutover, the legacy item otherwise.
+pub(crate) fn gate_mac_key_for_server(
+    vault: &Path,
+    keyring: &dyn Keyring,
+) -> Result<Arc<GateMacKey>, String> {
+    #[cfg(target_os = "macos")]
+    if crate::value_gate::dp_custody_active(vault) {
+        let (key, _) =
+            symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain);
+        return key
+            .ok_or_else(|| "the protected approval key is unavailable in this process".to_owned())
+            .map(Arc::new);
+    }
     gate_mac_key_from(keyring, vault)
 }
 

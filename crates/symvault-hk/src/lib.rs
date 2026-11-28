@@ -33,6 +33,7 @@ pub use error::{Code, HkError, HkResult, KEYCHAIN_HARDENING_MESSAGE};
 pub use gate_mac::{
     HkGateMac, dp_authoritative, dp_authoritative_for_fixture, dp_authoritative_from_presence,
     gate_material_from_dp, install_agent_gate_material, install_gate_material,
+    write_dp_gate_counter,
 };
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 pub use legacy_adapter::FileLoginKeychainBackend;

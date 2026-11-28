@@ -208,6 +208,31 @@ pub fn gate_material_from_dp<B: KeychainBackend>(
     (key, counter)
 }
 
+/// Writes only the DP counter after a gated `config set` on macOS (I-4).
+/// The gate key is never created here: cutover installs it, and a missing key
+/// fails closed. The runtime keyring is not touched.
+pub fn write_dp_gate_counter<B: KeychainBackend>(
+    vault: &Path,
+    backend: &B,
+    counter: u64,
+) -> HkResult<()> {
+    let agent = read_state(vault)
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.vault_kind == VaultKind::Agent);
+    backend.write(
+        &ItemRef::new(
+            vault,
+            if agent {
+                ItemClass::AgentGateCounter
+            } else {
+                ItemClass::GateCounter
+            },
+        ),
+        &counter.to_be_bytes(),
+    )
+}
+
 /// Writes gate material for disposable backends and the HK3 cutover seam.
 /// Never returns the key; `gate-counter` is an eight-byte big-endian integer.
 pub fn install_gate_material<B: KeychainBackend>(
