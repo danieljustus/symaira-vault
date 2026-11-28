@@ -261,7 +261,7 @@ fn base_query(item: &ItemRef) -> HkResult<Query> {
 /// Production backend. The signed helper and CLI carry the group entitlement;
 /// an unentitled process receives `-34018` and fails closed.
 #[derive(Default)]
-pub(crate) struct SecurityKeychain;
+pub struct SecurityKeychain;
 
 impl KeychainBackend for SecurityKeychain {
     fn read(&self, item: &ItemRef, _context: KeychainContext) -> HkResult<Zeroizing<Vec<u8>>> {

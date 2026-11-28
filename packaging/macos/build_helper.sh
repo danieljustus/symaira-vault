@@ -48,7 +48,7 @@ CMD=("$CLANG" -O2 -Wall -Wextra -Werror -fblocks \
 if [ -n "$RUST_LIB" ]; then
   CMD+=("$RUST_LIB")
 fi
-CMD+=(-framework Foundation -framework Security -o "$OUT")
+CMD+=(-framework Foundation -framework AppKit -framework Security -o "$OUT")
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf '+'

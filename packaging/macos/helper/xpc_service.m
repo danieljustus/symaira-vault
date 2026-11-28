@@ -7,6 +7,7 @@
  * ever consulted. No request can carry a passphrase, wrap key or gate key.
  */
 #import <Foundation/Foundation.h>
+#import <AppKit/NSWorkspace.h>
 #import <xpc/xpc.h>
 #include <stdint.h>
 #include <stdlib.h>
