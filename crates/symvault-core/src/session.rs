@@ -35,6 +35,17 @@ pub fn gate_key_item(vault: &str) -> String {
     format!("symvault:{vault}|{GATE_KEY_ACCOUNT}")
 }
 
+/// The keyring item holding the authoritative gate counter (§4.3), eight
+/// bytes big-endian. The DP `gate-counter` item replaces this seam in HK3's
+/// cutover (§4.1).
+pub const GATE_COUNTER_ACCOUNT: &str = "gate-counter";
+
+/// Item name of the gate counter for one canonical vault path.
+#[must_use]
+pub fn gate_counter_item(vault: &str) -> String {
+    format!("symvault:{vault}|{GATE_COUNTER_ACCOUNT}")
+}
+
 /// The test-only `K_gate` override, `SYMVAULT_TEST_GATE_KEY` as 64 hex
 /// characters (design §5.12.3 note in ADR 0049 row 21).
 ///

@@ -1,0 +1,406 @@
+//! Gate-state MAC and counter (design §4.3, slice HK4).
+//!
+//! `mac = HMAC-SHA-256(K_gate, canonical(vault_id, value_approval,
+//! approval_fallback, counter))`. The canonical encoding is deliberately
+//! explicit and byte-for-byte pinned by a golden vector: a fixed domain tag,
+//! then every field as a four-byte big-endian length followed by its bytes
+//! (the counter is its eight-byte big-endian integer). Length prefixes make
+//! field-boundary confusion impossible. Verification checks the counter
+//! against the authoritative store value and compares tags in constant time.
+
+use std::path::{Component, Path, PathBuf};
+
+use subtle::ConstantTimeEq;
+
+use super::approved::ApprovedCall;
+use super::oauth_flow::GateMacKey;
+use super::operation::GateOperation;
+use super::policy::{GatePlatform, SealCheck};
+use crate::config::{ApprovalFallback, ValueApproval};
+
+/// First 16 hex of SHA-256 over the canonical vault path (§4.1). The lexical
+/// fallback keeps a not-yet-created path stable within one process.
+#[must_use]
+pub fn vault_id(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| lexical_canonical(path));
+    let text = canonical.to_string_lossy();
+    super::sha256_hex(text.as_bytes())[..16].to_owned()
+}
+
+fn lexical_canonical(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    result
+}
+
+/// Domain tag of the gate-state MAC. Changing it invalidates every old MAC.
+pub const GATE_STATE_DOMAIN: &[u8] = b"symvault-gate-state-v1";
+/// Hex-encoded HMAC-SHA-256 tag length.
+pub const GATE_MAC_HEX_LEN: usize = 64;
+
+/// The four gate fields bound by §4.3.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GateState {
+    /// First 16 hex characters of the canonical vault path's SHA-256 (§4.1).
+    pub vault_id: String,
+    /// `security.value_approval`, absent when the key is not written.
+    pub value_approval: Option<ValueApproval>,
+    /// `security.approval_fallback`, absent when the key is not written.
+    pub approval_fallback: Option<ApprovalFallback>,
+    /// `security.gate.counter`, compared with the authoritative counter.
+    pub counter: u64,
+}
+
+fn push_field(out: &mut Vec<u8>, bytes: &[u8]) {
+    let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&length.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn approval_token(value: Option<ValueApproval>) -> &'static [u8] {
+    match value {
+        Some(ValueApproval::Required) => b"required",
+        Some(ValueApproval::Off) => b"off",
+        None => b"-",
+    }
+}
+
+fn fallback_token(value: Option<ApprovalFallback>) -> &'static [u8] {
+    match value {
+        Some(ApprovalFallback::DevicePassword) => b"device_password",
+        Some(ApprovalFallback::None) => b"none",
+        Some(ApprovalFallback::PassphraseTty) => b"passphrase_tty",
+        None => b"-",
+    }
+}
+
+impl GateState {
+    /// The exact bytes signed by `seal` (golden-tested; no YAML involved).
+    #[must_use]
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        push_field(&mut out, GATE_STATE_DOMAIN);
+        push_field(&mut out, self.vault_id.as_bytes());
+        push_field(&mut out, approval_token(self.value_approval));
+        push_field(&mut out, fallback_token(self.approval_fallback));
+        push_field(&mut out, &self.counter.to_be_bytes());
+        out
+    }
+
+    /// Lowercase hex MAC over [`Self::canonical_bytes`].
+    #[must_use]
+    pub fn seal(&self, key: &GateMacKey) -> String {
+        mac(key, self).map_or_else(String::new, |tag| to_hex(&tag))
+    }
+
+    /// True only when the MAC verifies in constant time and `current_counter`
+    /// equals the counter bound into the state (replay protection).
+    #[must_use]
+    pub fn verify(&self, key: &GateMacKey, supplied: &str, current_counter: u64) -> bool {
+        if current_counter != self.counter {
+            return false;
+        }
+        let Some(bytes) = from_hex(supplied) else {
+            return false;
+        };
+        let Some(expected) = mac(key, self) else {
+            return false;
+        };
+        bool::from(bytes.as_slice().ct_eq(&expected))
+    }
+
+    /// Strict parse of the canonical wire form used by `gate_check`/`gate_seal`.
+    /// Anything else (including a bare `off`) is refused.
+    #[must_use]
+    pub fn from_canonical_hex(value: &str) -> Option<Self> {
+        let bytes = from_hex(value)?;
+        let mut cursor = 0_usize;
+        let mut field = || -> Option<Vec<u8>> {
+            let head = bytes.get(cursor..cursor.checked_add(4)?)?;
+            let len = usize::try_from(u32::from_be_bytes(head.try_into().ok()?)).ok()?;
+            cursor = cursor.checked_add(4)?.checked_add(len)?;
+            bytes.get(cursor - len..cursor).map(<[u8]>::to_vec)
+        };
+        if field()? != GATE_STATE_DOMAIN {
+            return None;
+        }
+        let vault_id = String::from_utf8(field()?).ok()?;
+        let approval = field()?;
+        let fallback = field()?;
+        let counter_bytes = field()?;
+        if cursor != bytes.len() || counter_bytes.len() != 8 {
+            return None;
+        }
+        let value_approval = match approval.as_slice() {
+            b"-" => None,
+            b"required" => Some(ValueApproval::Required),
+            b"off" => Some(ValueApproval::Off),
+            _ => return None,
+        };
+        let approval_fallback = match fallback.as_slice() {
+            b"-" => None,
+            b"device_password" => Some(ApprovalFallback::DevicePassword),
+            b"none" => Some(ApprovalFallback::None),
+            b"passphrase_tty" => Some(ApprovalFallback::PassphraseTty),
+            _ => return None,
+        };
+        let counter = u64::from_be_bytes(counter_bytes.try_into().ok()?);
+        Some(Self {
+            vault_id,
+            value_approval,
+            approval_fallback,
+            counter,
+        })
+    }
+
+    /// Canonical wire form for the helper protocol.
+    #[must_use]
+    pub fn canonical_hex(&self) -> String {
+        to_hex(&self.canonical_bytes())
+    }
+}
+
+/// A gate state sealed only after an in-process `config_downgrade` or
+/// `auth_change` approval (§4.2.3). The sole constructor consumes an
+/// [`ApprovedCall`], whose constructor is private to the gate module tree.
+#[derive(Clone, Debug)]
+pub struct ApprovedGateState(GateState);
+
+impl ApprovedGateState {
+    /// Seals `state` after one of the two gated approvals, incrementing the
+    /// counter for this write. `None` for any other approved operation.
+    #[must_use]
+    pub fn after_approval(
+        approved: &ApprovedCall,
+        state: GateState,
+        _key: &GateMacKey,
+    ) -> Option<Self> {
+        if !matches!(
+            approved.operation(),
+            GateOperation::ConfigDowngrade | GateOperation::AuthChange
+        ) {
+            return None;
+        }
+        let state = GateState {
+            counter: state.counter.checked_add(1)?,
+            ..state
+        };
+        Some(Self(state))
+    }
+
+    /// The HK3 migration/bootstrap cutover seam (design §4.4 P6/B6). HK4 does
+    /// not implement migration; the cutover path owns its own authorization
+    /// and calls this to produce exactly one canonical sealed state.
+    #[must_use]
+    pub fn for_cutover(state: GateState, _key: &GateMacKey) -> Self {
+        Self(state)
+    }
+
+    /// The sealed state's canonical wire form (safe to hand to the helper).
+    #[must_use]
+    pub fn canonical_hex(&self) -> String {
+        self.0.canonical_hex()
+    }
+
+    /// The MAC the CLI writes into `security.gate.mac`.
+    #[must_use]
+    pub fn seal(&self, key: &GateMacKey) -> String {
+        self.0.seal(key)
+    }
+
+    /// The counter the CLI writes into `security.gate.counter`.
+    #[must_use]
+    pub const fn counter(&self) -> u64 {
+        self.0.counter
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn from_hex(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let high = char::from(pair[0]).to_digit(16)?;
+            let low = char::from(pair[1]).to_digit(16)?;
+            u8::try_from((high << 4) | low).ok()
+        })
+        .collect()
+}
+
+/// HMAC used by both sealing and verification; constant-time tag comparison
+/// is performed with `subtle`'s `ConstantTimeEq`.
+fn mac(key: &GateMacKey, state: &GateState) -> Option<[u8; 32]> {
+    key.gate_state_mac(&state.canonical_bytes())
+}
+
+/// The verdict used by policy resolution for an explicit `off`.
+///
+/// macOS fails closed on a missing/invalid seal when key material exists; in a
+/// process with no gate key at all the verdict stays `Unavailable`, which is
+/// the honest S4/HK2 label (`off (unauthenticated)`). Linux keeps D7: an
+/// explicit `off` without a MAC is honoured exactly as before.
+#[must_use]
+pub fn seal_verdict(
+    state: &GateState,
+    mac: Option<&str>,
+    key: Option<&GateMacKey>,
+    authoritative_counter: Option<u64>,
+    platform: GatePlatform,
+) -> SealCheck {
+    let Some(key) = key else {
+        return if matches!(platform, GatePlatform::Linux) {
+            SealCheck::Verified
+        } else {
+            SealCheck::Unavailable
+        };
+    };
+    if platform != GatePlatform::MacOs {
+        return SealCheck::Verified;
+    }
+    // Without the authoritative counter there is no replay check, so a claim
+    // of `off` cannot be authenticated on macOS (S4's honest label persists).
+    let Some(counter) = authoritative_counter else {
+        return SealCheck::Unavailable;
+    };
+    let Some(mac) = mac else {
+        return SealCheck::Failed;
+    };
+    if state.verify(key, mac, counter) {
+        SealCheck::Verified
+    } else {
+        SealCheck::Failed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::manifest::ManifestDigest;
+    use super::super::operation::{ApprovalMethod, RequestId};
+    use super::*;
+    use std::time::SystemTime;
+
+    fn key() -> GateMacKey {
+        GateMacKey::new(b"0123456789abcdef0123456789abcdef".to_vec()).expect("key")
+    }
+
+    fn state() -> GateState {
+        GateState {
+            vault_id: "0123456789abcdef".to_owned(),
+            value_approval: Some(ValueApproval::Off),
+            approval_fallback: Some(ApprovalFallback::None),
+            counter: 7,
+        }
+    }
+
+    #[test]
+    fn the_golden_vector_pins_the_canonical_bytes_and_mac() {
+        let expected = "0000001673796d7661756c742d676174652d73746174652d7631\
+0000001030313233343536373839616263646566000000036f6666000000046e6f6e65\
+000000080000000000000007";
+        let expected_mac = "33e84c21b93f2cb2bcd49bc5de60251b5226b667abb049f28dad7b6441c93085";
+        let golden = state();
+        assert_eq!(hex::encode_for_test(&golden.canonical_bytes()), expected);
+        assert_eq!(golden.seal(&key()), expected_mac);
+        assert!(golden.verify(&key(), expected_mac, 7));
+        assert_eq!(golden.canonical_hex(), expected);
+    }
+
+    #[test]
+    fn wrong_key_and_tampered_field_are_rejected() {
+        let golden = state();
+        let mac = golden.seal(&key());
+        let wrong_key = GateMacKey::new(b"ffffffffffffffffffffffffffffffff".to_vec()).unwrap();
+        assert!(!golden.verify(&wrong_key, &mac, 7));
+        let tampered = GateState {
+            approval_fallback: Some(ApprovalFallback::DevicePassword),
+            ..state()
+        };
+        assert!(!tampered.verify(&key(), &mac, 7));
+    }
+
+    #[test]
+    fn a_replayed_mac_fails_against_a_higher_counter() {
+        let golden = state();
+        let mac = golden.seal(&key());
+        assert!(!golden.verify(&key(), &mac, 8));
+    }
+
+    #[test]
+    fn an_agent_vault_off_verifies_without_presence() {
+        let agent = GateState {
+            vault_id: "fedcba9876543210".to_owned(),
+            value_approval: Some(ValueApproval::Off),
+            approval_fallback: Some(ApprovalFallback::None),
+            counter: 1,
+        };
+        let mac = agent.seal(&key());
+        assert!(agent.verify(&key(), &mac, 1));
+    }
+
+    fn approved(operation: GateOperation) -> ApprovedCall {
+        ApprovedCall::new(
+            operation,
+            Vec::new(),
+            ManifestDigest::of(b"manifest"),
+            ApprovalMethod::TouchId,
+            RequestId::generate().expect("request id"),
+            SystemTime::now(),
+        )
+    }
+
+    #[test]
+    fn sealing_requires_a_gated_approval() {
+        let sealed = ApprovedGateState::after_approval(
+            &approved(GateOperation::ConfigDowngrade),
+            state(),
+            &key(),
+        )
+        .expect("downgrade is a gated path");
+        assert_eq!(sealed.counter(), 8);
+        assert!(
+            GateState {
+                counter: 8,
+                ..state()
+            }
+            .verify(&key(), &sealed.seal(&key()), 8)
+        );
+        assert!(
+            ApprovedGateState::after_approval(&approved(GateOperation::Reveal), state(), &key())
+                .is_none()
+        );
+    }
+}
+
+/// Test-only hex helper, kept in a module so production code has no extra
+/// dependency on a formatting crate.
+#[cfg(test)]
+mod hex {
+    pub fn encode_for_test(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+}

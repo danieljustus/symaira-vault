@@ -8,7 +8,14 @@ use std::{
     str::FromStr,
 };
 
+use symvault_core::{
+    config::Config,
+    gate::{ApprovedGateState, GateOperation, GateState, SubjectKind, vault_id},
+    session::{Keyring, gate_counter_item, gate_key_item, load_or_create_gate_key},
+};
+
 /// Why `config get` / `config set` failed.
+#[derive(Debug)]
 pub enum ConfigFailure {
     /// A message printed once, as before.
     Plain(String),
@@ -320,12 +327,123 @@ fn write_scalar(value: &str, key: &str, output: &str) -> Result<(), ConfigFailur
 }
 
 pub fn set(path: &Path, key: &str, value: &str, quiet: bool) -> Result<(), ConfigFailure> {
+    let vault = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let approval = crate::value_gate::FileSubjectApproval::new(vault);
+    let runtime = crate::runtime_session_manager();
+    set_inner(
+        path,
+        key,
+        value,
+        quiet,
+        &approval,
+        runtime
+            .keyring
+            .as_deref()
+            .map(|keyring| keyring as &dyn Keyring),
+    )
+}
+
+/// Which gated security keys change, with their old and new spellings.
+fn gate_change(config: &Config, key: &str, value: &str) -> Option<(String, String)> {
+    use symvault_core::config::{ApprovalFallback, ValueApproval};
+
+    let security = config.security.as_ref();
+    match key {
+        "security.value_approval"
+            if ValueApproval::parse(value) == Some(ValueApproval::Off)
+                && security.and_then(|s| s.value_approval()) != Some(ValueApproval::Off) =>
+        {
+            let old = security
+                .and_then(|s| s.value_approval())
+                .map_or_else(|| "absent".to_owned(), |v| v.as_str().to_owned());
+            Some((old, "off".to_owned()))
+        }
+        "security.approval_fallback"
+            if ApprovalFallback::parse(value) == Some(ApprovalFallback::DevicePassword)
+                && security
+                    .and_then(|s| s.approval_fallback())
+                    .is_some_and(|old| old != ApprovalFallback::DevicePassword) =>
+        {
+            let old = security
+                .and_then(|s| s.approval_fallback())
+                .map_or_else(|| "absent".to_owned(), |v| v.as_str().to_owned());
+            Some((old, "device_password".to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn set_inner(
+    path: &Path,
+    key: &str,
+    value: &str,
+    quiet: bool,
+    approval: &dyn crate::value_gate::ValueApproval,
+    keyring: Option<&dyn Keyring>,
+) -> Result<(), ConfigFailure> {
+    use crate::value_gate::{ApprovalRequest, gate_failure};
     use yaml_edit::path::YamlPath;
 
+    let vault = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if key.starts_with("security.gate") {
+        return Err(
+            "security.gate is written only by a gated config set or the migration cutover".into(),
+        );
+    }
     let bytes = read_config_file(path, true)?;
     go_syntax_gate(&bytes)?;
     let source = std::str::from_utf8(&bytes)
         .map_err(|error| format!("cannot load config: invalid UTF-8: {error}"))?;
+
+    // A downgrade is the only path that may write a gate MAC (design §4.3).
+    // The OS approval precedes every keychain read and every file write.
+    let current = Config::load_from_bytes(&bytes).ok();
+    let downgrade = current
+        .as_ref()
+        .and_then(|config| gate_change(config, key, value));
+    let mut approved_call = None;
+    let mut seal_material = None;
+    if let Some((old, new)) = downgrade {
+        let request = ApprovalRequest::new(GateOperation::ConfigDowngrade)
+            .subject("config.yaml", SubjectKind::Config, path, bytes.clone())
+            .statement("key", key.as_bytes().to_vec())
+            .statement("old", old.into_bytes())
+            .statement("new", new.into_bytes());
+        let call = approval
+            .authorize(&request)
+            .map_err(|error| ConfigFailure::Gate(gate_failure(vault, error)))?;
+        // Compare-and-set: the manifest's config bytes must still be current.
+        if read_config_file(path, true)? != bytes {
+            return Err(
+                "config_changed: config.yaml changed during approval; no gate state was written"
+                    .into(),
+            );
+        }
+        let keyring = keyring.ok_or_else(|| {
+            "the gate key is unavailable in this process; the downgrade was refused".to_owned()
+        })?;
+        let canonical = crate::oauth_approval::canonical_vault_string(vault);
+        let gate_key = load_or_create_gate_key(keyring, &gate_key_item(&canonical))
+            .map_err(|_| "the vault's gate key could not be read or created".to_owned())?;
+        let counter_item = gate_counter_item(&canonical);
+        let counter = keyring
+            .get(&counter_item)
+            .ok()
+            .and_then(|bytes| {
+                let bytes: [u8; 8] = bytes.try_into().ok()?;
+                Some(u64::from_be_bytes(bytes))
+            })
+            .unwrap_or(0);
+        seal_material = Some((gate_key, counter, counter_item, keyring));
+        approved_call = Some(call);
+    }
+
     let file = yaml_edit::YamlFile::from_str(source)
         .map_err(|error| format!("cannot load config: {error}"))?;
     let document = file
@@ -354,6 +472,35 @@ pub fn set(path: &Path, key: &str, value: &str, quiet: bool) -> Result<(), Confi
             .try_set_path(key, node)
             .map_err(|error| format!("cannot set {key:?}: {error}"))?,
     }
+    let mut sealed_counter = None;
+    if let (Some(call), Some((gate_key, counter, _, _))) = (&approved_call, &seal_material) {
+        let draft = document.to_string();
+        let parsed = Config::load_from_bytes(draft.as_bytes())
+            .map_err(|error| format!("cannot seal gate state: {error}"))?;
+        let security = parsed.security.as_ref();
+        let state = GateState {
+            vault_id: vault_id(vault),
+            value_approval: security.and_then(|s| s.value_approval()),
+            approval_fallback: security.and_then(|s| s.approval_fallback()),
+            counter: *counter,
+        };
+        let sealed = ApprovedGateState::after_approval(call, state, gate_key)
+            .ok_or_else(|| "the approval does not permit this gate state".to_owned())?;
+        document
+            .try_set_path(
+                "security.gate.counter",
+                yaml_edit::ScalarValue::parse(sealed.counter().to_string()),
+            )
+            .map_err(|error| format!("cannot set security.gate.counter: {error}"))?;
+        document
+            .try_set_path(
+                "security.gate.mac",
+                yaml_edit::ScalarValue::double_quoted(sealed.seal(gate_key)),
+            )
+            .map_err(|error| format!("cannot set security.gate.mac: {error}"))?;
+        sealed_counter = Some(sealed.counter());
+    }
+
     let mut rendered = document.to_string();
     if let Some(line) = target_line {
         rendered = strip_target_inline_comment(rendered, line);
@@ -364,6 +511,13 @@ pub fn set(path: &Path, key: &str, value: &str, quiet: bool) -> Result<(), Confi
     // Go re-encodes the whole document with a two-space indent.
     let rendered = symvault_core::config_typed::tag_merge_keys(&reindent_two_spaces(&rendered));
     atomic_write(path, rendered.as_bytes())?;
+    if let (Some(counter), Some((_, _, counter_item, keyring))) = (sealed_counter, &seal_material) {
+        keyring
+            .set(counter_item, &counter.to_be_bytes())
+            .map_err(|_| {
+                "the gate counter could not be persisted; the gate now fails closed".to_owned()
+            })?;
+    }
     // Go rejects traversal on its post-write reload, even when Windows
     // resolves the raw rename destination through a parent component.
     if path
@@ -1365,8 +1519,43 @@ mod int_scalar_tests {
 }
 
 #[cfg(test)]
-mod reindent_tests {
-    use super::reindent_two_spaces;
+mod hk4_tests {
+    use super::{reindent_two_spaces, set_inner};
+    use crate::value_gate::FileSubjectApproval;
+    use std::{fs, sync::Arc, time::Duration};
+    use symvault_core::{
+        config::ValueApproval,
+        gate::{
+            ApprovalAvailability, ApprovalDecision, ApprovalMethod, EffectiveGate, GateApprover,
+            GatePlatform, GateState, MemoryApprovalState, PromptText, SealCheck, ValueGate,
+            vault_id,
+        },
+        session::{Keyring, MemoryKeyring, gate_key_item, load_or_create_gate_key},
+    };
+
+    struct GrantApprover;
+    impl GateApprover for GrantApprover {
+        fn availability(&self) -> ApprovalAvailability {
+            ApprovalAvailability::TouchId
+        }
+        fn approve(&self, _: &PromptText, _: Duration, _: bool) -> ApprovalDecision {
+            ApprovalDecision::Granted(ApprovalMethod::TouchId)
+        }
+    }
+
+    fn approving(vault: &std::path::Path) -> FileSubjectApproval {
+        FileSubjectApproval::with_gate(ValueGate::new(
+            EffectiveGate::resolve(
+                Some(ValueApproval::Required),
+                None,
+                GatePlatform::MacOs,
+                SealCheck::Verified,
+            ),
+            Arc::new(GrantApprover),
+            Arc::new(crate::value_gate::AuditSink::new(vault)),
+            Arc::new(MemoryApprovalState::new()),
+        ))
+    }
 
     #[test]
     fn four_space_documents_become_two_space() {
@@ -1396,6 +1585,81 @@ mod reindent_tests {
         assert_eq!(
             reindent_two_spaces("a:\n    # note\n    b: 1\n"),
             "a:\n  # note\n  b: 1\n"
+        );
+    }
+
+    fn vault_with_config() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().expect("temp vault");
+        let config = dir.path().join("config.yaml");
+        fs::write(&config, "security:\n  value_approval: required\n").expect("config");
+        (dir, config)
+    }
+
+    #[test]
+    fn a_gated_downgrade_writes_a_counter_and_a_verifiable_mac() {
+        let (dir, config) = vault_with_config();
+        let keyring = MemoryKeyring::new();
+        set_inner(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .unwrap_or_else(|error| panic!("gated downgrade: {error:?}"));
+        let text = fs::read_to_string(&config).expect("rewritten config");
+        assert!(text.contains("counter: 1"), "{text}");
+        assert!(text.contains("mac: \""), "{text}");
+
+        let loaded = symvault_core::config::Config::load(&config).expect("parse");
+        let security = loaded.security.as_ref().expect("security");
+        let gate = security.gate.as_ref().expect("security.gate");
+        let canonical = crate::oauth_approval::canonical_vault_string(dir.path());
+        let key = load_or_create_gate_key(&keyring, &gate_key_item(&canonical)).expect("key");
+        let state = GateState {
+            vault_id: vault_id(dir.path()),
+            value_approval: Some(ValueApproval::Off),
+            approval_fallback: None,
+            counter: 1,
+        };
+        assert!(state.verify(&key, gate.mac.as_deref().expect("mac"), 1));
+        assert_eq!(
+            keyring
+                .get(&symvault_core::session::gate_counter_item(&canonical))
+                .expect("counter item"),
+            1_u64.to_be_bytes()
+        );
+    }
+
+    #[test]
+    fn a_plain_set_writes_no_gate_state_and_a_direct_gate_edit_is_refused() {
+        let (dir, config) = vault_with_config();
+        let keyring = MemoryKeyring::new();
+        set_inner(
+            &config,
+            "vault.format_version",
+            "2",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .expect("ordinary set");
+        let text = fs::read_to_string(&config).expect("config");
+        assert!(!text.contains("gate:"), "{text}");
+
+        let error = set_inner(
+            &config,
+            "security.gate.mac",
+            "00",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .expect_err("direct gate edit");
+        assert!(
+            format!("{error:?}").contains("security.gate is written only by a gated config set"),
+            "{error:?}"
         );
     }
 }

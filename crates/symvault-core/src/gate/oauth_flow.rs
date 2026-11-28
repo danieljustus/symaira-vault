@@ -73,6 +73,17 @@ impl GateMacKey {
         let key = Zeroizing::new(key.into());
         (!key.is_empty()).then_some(Self(key))
     }
+
+    /// HK4's gate-state MAC: one length-prefixed payload, with the key bytes
+    /// never leaving this type. `pub(crate)` so only gate modules can seal.
+    pub(crate) fn gate_state_mac(&self, canonical: &[u8]) -> Option<[u8; 32]> {
+        let mut signer = Hmac::<Sha256>::new_from_slice(self.0.as_slice()).ok()?;
+        signer.update(canonical);
+        let tag = signer.finalize().into_bytes();
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(&tag);
+        Some(out)
+    }
 }
 
 impl fmt::Debug for GateMacKey {

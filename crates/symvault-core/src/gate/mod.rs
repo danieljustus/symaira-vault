@@ -31,6 +31,7 @@ mod oauth_flow;
 mod operation;
 mod policy;
 mod prompt;
+pub mod state_mac;
 pub mod status;
 mod value;
 mod version;
@@ -69,6 +70,9 @@ pub use policy::{EffectiveGate, GateOrigin, GatePlatform, SealCheck};
 pub use prompt::{
     APP_NAME, MAX_CONTEXT_CHARS, MAX_FIELD_CHARS, MAX_HOST_SUFFIX_CHARS, MAX_NAME_CHARS,
     MAX_PATH_CHARS, PromptRequest, PromptText, Requester, VERIFIED_TEAM_ID, sanitize_display,
+};
+pub use state_mac::{
+    ApprovedGateState, GATE_MAC_HEX_LEN, GATE_STATE_DOMAIN, GateState, seal_verdict, vault_id,
 };
 pub use status::{
     APPROVAL_ID, GateRow, PASSPHRASE_ENV_ID, RowStatus, VALUE_APPROVAL_ID, VALUE_GATE_ID,

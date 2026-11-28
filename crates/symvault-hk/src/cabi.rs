@@ -18,7 +18,8 @@ use std::{
 
 use crate::{
     error::{Code, HkError},
-    protocol::{HelperService, UnavailableGate, decode_request, encode_response},
+    gate_mac::HkGateMac,
+    protocol::{HelperService, decode_request, encode_response},
     session::SystemClock,
 };
 
@@ -27,7 +28,7 @@ type ProductionBackend = crate::macos::SecurityKeychain;
 #[cfg(not(target_os = "macos"))]
 type ProductionBackend = crate::store::FakeKeychain;
 
-type ProductionService = HelperService<ProductionBackend, UnavailableGate>;
+type ProductionService = HelperService<ProductionBackend, HkGateMac<ProductionBackend>>;
 
 /// ABI version; the helper refuses a mismatched staticlib.
 #[unsafe(no_mangle)]
@@ -43,7 +44,7 @@ pub extern "C" fn svk_service_new(vault_root: *const c_char) -> *mut c_void {
     crate::macos::harden_process();
     let service = ProductionService::new(
         ProductionBackend::default(),
-        UnavailableGate,
+        HkGateMac::new(ProductionBackend::default()),
         Arc::new(crate::protocol::NoPrompt),
         Arc::new(crate::rotation::AgeCrypto::shipping()),
         Arc::new(SystemClock),

@@ -190,6 +190,19 @@ pub struct SecurityConfig {
     /// `security.approval_fallback`: `device_password | none | passphrase_tty`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_fallback: Option<ApprovalFallback>,
+    /// `security.gate`: the counter and the gate-state MAC (design §4.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<GateConfig>,
+}
+
+/// `security.gate: {counter, mac}` — the authenticated gate state (§4.3).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GateConfig {
+    /// Monotonic counter, compared with the authoritative `gate-counter` item.
+    pub counter: u64,
+    /// Lowercase hex HMAC-SHA-256 tag, absent when no gate state was sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 /// `security.value_approval` (design §5.2).
@@ -337,6 +350,12 @@ impl SecurityConfig {
     #[must_use]
     pub const fn approval_fallback(&self) -> Option<ApprovalFallback> {
         self.approval_fallback
+    }
+
+    /// `security.gate` — the counter and MAC of the sealed gate state.
+    #[must_use]
+    pub const fn gate(&self) -> Option<&GateConfig> {
+        self.gate.as_ref()
     }
 }
 
@@ -1281,17 +1300,23 @@ impl Config {
             config.logging = Some(parse_logging(v)?);
         }
         let (gate_value_approval, gate_approval_fallback) = parse_gate_keys(bytes, warnings);
+        let gate_state = parse_gate_config(bytes);
         if let Some(v) = root.get(key("security")).filter(|v| !v.is_null()) {
             let mut security = parse_security(v)?;
             security.value_approval = gate_value_approval;
             security.approval_fallback = gate_approval_fallback;
+            security.gate = gate_state;
             config.security = Some(security);
-        } else if gate_value_approval.is_some() || gate_approval_fallback.is_some() {
+        } else if gate_value_approval.is_some()
+            || gate_approval_fallback.is_some()
+            || gate_state.is_some()
+        {
             // A section the Go tree dropped entirely (for example a `security`
             // mapping written only with V1 keys) still carries the gate state.
             config.security = Some(SecurityConfig {
                 value_approval: gate_value_approval,
                 approval_fallback: gate_approval_fallback,
+                gate: gate_state,
                 ..SecurityConfig::default()
             });
         }
@@ -2629,6 +2654,26 @@ fn parse_security(value: &serde_yaml_ng::Value) -> Result<SecurityConfig, Config
     Ok(out)
 }
 
+/// Reads `security.gate` straight from the first document (§4.3). Like the
+/// other V1 gate keys it is not a Go config field.
+fn parse_gate_config(bytes: &[u8]) -> Option<GateConfig> {
+    let Ok(document) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(bytes) else {
+        return None;
+    };
+    let security = document.as_mapping()?.get(key("security"))?.as_mapping()?;
+    let gate = security.get(key("gate"))?.as_mapping()?;
+    let counter = gate.get(key("counter"))?.as_u64()?;
+    let mac = gate
+        .get(key("mac"))
+        .and_then(serde_yaml_ng::Value::as_str)
+        .filter(|value| {
+            value.len() == crate::gate::GATE_MAC_HEX_LEN
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .map(str::to_owned);
+    Some(GateConfig { counter, mac })
+}
+
 /// Reads the V1 gate keys straight from the first document.
 ///
 /// `security.value_approval` and `security.approval_fallback` are **not** fields
@@ -3410,6 +3455,16 @@ fn write_security(out: &mut String, v: &SecurityConfig) {
     if let Some(fallback) = v.approval_fallback {
         out.push_str(&format!("    approval_fallback: {}\n", fallback.as_str()));
     }
+    if let Some(gate) = &v.gate {
+        out.push_str("    gate:\n");
+        out.push_str(&format!("        counter: {}\n", gate.counter));
+        if let Some(mac) = gate.mac.as_deref().filter(|value| {
+            value.len() == crate::gate::GATE_MAC_HEX_LEN
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            out.push_str(&format!("        mac: \"{mac}\"\n"));
+        }
+    }
 }
 fn write_scan_patterns(out: &mut String, patterns: &[ScanPattern]) -> Result<(), ConfigError> {
     out.push_str("scan_patterns:\n");
@@ -3553,6 +3608,34 @@ mod tests {
                 "{source} -> {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn the_gate_block_round_trips_without_inventing_an_absent_one() {
+        let mac = "33e84c21b93f2cb2bcd49bc5de60251b5226b667abb049f28dad7b6441c93085";
+        let source = format!(
+            "security:\n  value_approval: off\n  gate:\n    counter: 3\n    mac: \"{mac}\"\n"
+        );
+        let config = load(&source);
+        let gate = config
+            .security
+            .as_ref()
+            .expect("security")
+            .gate()
+            .expect("security.gate");
+        assert_eq!(gate.counter, 3);
+        assert_eq!(gate.mac.as_deref(), Some(mac));
+        let rendered = String::from_utf8(config.to_yaml_bytes().expect("render")).expect("utf-8");
+        assert!(rendered.contains("        counter: 3\n"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("        mac: \"{mac}\"\n")),
+            "{rendered}"
+        );
+
+        let plain = load("security:\n  value_approval: required\n");
+        assert!(plain.security.as_ref().expect("security").gate().is_none());
+        let rendered = String::from_utf8(plain.to_yaml_bytes().expect("render")).expect("utf-8");
+        assert!(!rendered.contains("gate:"), "{rendered}");
     }
 
     #[test]

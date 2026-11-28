@@ -227,7 +227,9 @@ pub trait GateMacVerifier: Send + Sync {
     fn seal(&self, vault: &Path, state: &str) -> HkResult<String>;
 }
 
-/// Fail-closed production default: HK4 has not shipped the MAC yet.
+/// Fail-closed test verifier: HK4's shipped helper uses
+/// [`crate::gate_mac::HkGateMac`]; this type remains for the explicit
+/// unavailable seam and its frozen contract test.
 pub struct UnavailableGate;
 
 impl GateMacVerifier for UnavailableGate {

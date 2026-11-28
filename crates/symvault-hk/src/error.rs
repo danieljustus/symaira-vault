@@ -33,6 +33,8 @@ pub enum Code {
     ApprovalDenied,
     /// An injected step-boundary crash (not a backend failure).
     FaultInjected,
+    /// A gate state that is not the canonical HK4 wire form.
+    GateStateInvalid,
     /// Rotation canary or verification failed.
     RotationFailed,
     /// Backend or filesystem failure.
@@ -54,6 +56,7 @@ impl Code {
             | Self::ApprovalDenied => 5,
             Self::LegacyItemsPending => 1,
             Self::MigrationUnsupported => 9,
+            Self::GateStateInvalid => 1,
         }
     }
 
@@ -75,6 +78,7 @@ impl Code {
             Self::UnexpectedPrompt => "unexpected_prompt",
             Self::ApprovalDenied => "approval_denied",
             Self::FaultInjected => "fault_injected",
+            Self::GateStateInvalid => "gate_state_invalid",
             Self::RotationFailed => "rotation_failed",
             Self::Io => "io",
         }
