@@ -354,7 +354,8 @@ pub fn run(
         let dp_key = {
             let fixture = cfg!(debug_assertions)
                 && std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory");
-            if !fixture && symvault_hk::dp_authoritative(root, &symvault_hk::macos::SecurityKeychain)
+            if !fixture
+                && symvault_hk::dp_authoritative(root, &symvault_hk::macos::SecurityKeychain)
             {
                 symvault_hk::gate_material_from_dp(root, &symvault_hk::macos::SecurityKeychain).0
             } else {
@@ -366,8 +367,9 @@ pub fn run(
         let gate_key = match dp_key {
             Some(key) => std::sync::Arc::new(key),
             None => std::sync::Arc::new(
-                symvault_core::session::load_or_create_gate_key(keyring, &gate_item)
-                    .map_err(|error| format!("MCP HTTP: prepare the OAuth approval key: {error}"))?,
+                symvault_core::session::load_or_create_gate_key(keyring, &gate_item).map_err(
+                    |error| format!("MCP HTTP: prepare the OAuth approval key: {error}"),
+                )?,
             ),
         };
         http_options.gate_key = Some(gate_key);

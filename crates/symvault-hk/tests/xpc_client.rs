@@ -124,9 +124,9 @@ fn helper_registration_is_a_seam_not_a_hardcoded_false() {
     let calls = Mutex::new(0);
     struct Counting<'a>(&'a Mutex<u32>);
     impl HelperRegistration for Counting<'_> {
-        fn is_registered(&self) -> bool {
+        fn status(&self) -> symvault_hk::HelperStatus {
             *self.0.lock().unwrap() += 1;
-            true
+            symvault_hk::HelperStatus::Enabled
         }
     }
     assert!(symvault_hk::registered(&Counting(&calls)));

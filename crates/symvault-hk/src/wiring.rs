@@ -58,7 +58,10 @@ pub fn state_under_lock(vault: &Path) -> HkResult<Option<StateRecord>> {
 /// An undecidable/currently-owned rotation overrides the state record for the
 /// decision, but never replaces the record itself: `doctor` and the repair
 /// verbs must still see the real migration state (§4.2.10d, §4.4.6).
-fn state_for_recovery(recovery: &RecoveryOutcome, state: Option<StateRecord>) -> Option<StateRecord> {
+fn state_for_recovery(
+    recovery: &RecoveryOutcome,
+    state: Option<StateRecord>,
+) -> Option<StateRecord> {
     let (marker, phase) = match recovery {
         RecoveryOutcome::InProgress => (RotationState::InProgress, None),
         RecoveryOutcome::Incomplete { phase } => (RotationState::Incomplete, Some(phase.as_str())),

@@ -300,13 +300,18 @@ pub(crate) fn bootstrap_after_init(vault: &Path, passphrase: &Zeroizing<Vec<u8>>
         user_passphrase: Some(passphrase.clone()),
     })?;
     if report.state != MigrationState::Complete {
-        return Err(HkError::new(symvault_hk::Code::KeychainHardeningUnavailable));
+        return Err(HkError::new(
+            symvault_hk::Code::KeychainHardeningUnavailable,
+        ));
     }
     Ok(())
 }
 
 #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
-pub(crate) fn bootstrap_after_init(_vault: &Path, _passphrase: &Zeroizing<Vec<u8>>) -> HkResult<()> {
+pub(crate) fn bootstrap_after_init(
+    _vault: &Path,
+    _passphrase: &Zeroizing<Vec<u8>>,
+) -> HkResult<()> {
     Ok(())
 }
 

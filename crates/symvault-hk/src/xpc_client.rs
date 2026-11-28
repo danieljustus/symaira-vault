@@ -18,8 +18,19 @@ use crate::{
     protocol::{PROTOCOL_VERSION, Request, RequestEnvelope, Response, ResponseEnvelope},
 };
 
+/// Helper launchd plist from `packaging/macos/` (ADR 0057).
+pub const HELPER_PLIST_NAME: &str = "com.symaira.symvault.helper.plist";
 /// The one Mach service name, matching the helper's launchd plist.
 pub const HELPER_MACH_SERVICE: &str = "com.symaira.symvault.helper.xpc";
+/// The helper's code-signing requirement, pinned to ADR 0057's identifier and
+/// Developer ID markers (§4.2.4).
+pub const HELPER_PEER_REQUIREMENT: &str = concat!(
+    "anchor apple generic and ",
+    "certificate 1[field.1.2.840.113635.100.6.2.6] exists and ",
+    "certificate leaf[field.1.2.840.113635.100.6.1.13] exists and ",
+    "certificate leaf[subject.OU] = \"M4744F3TAA\" and ",
+    "identifier \"com.symaira.symvault.helper\""
+);
 /// Default wait for a helper reply.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -224,10 +235,41 @@ impl XpcTransport for RecordingTransport {
     }
 }
 
+/// Helper registration status from `SMAppService.Status` (probe-verified raw
+/// values: 0 notRegistered, 1 enabled, 2 requiresApproval, 3 notFound).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HelperStatus {
+    NotRegistered,
+    Enabled,
+    RequiresApproval,
+    NotFound,
+}
+
+impl HelperStatus {
+    #[must_use]
+    pub const fn is_registered(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRegistered => "not_registered",
+            Self::Enabled => "enabled",
+            Self::RequiresApproval => "requires_approval",
+            Self::NotFound => "not_found",
+        }
+    }
+}
+
 /// Helper registration status through a seam: the CLI asks SMAppService, tests
 /// supply a fixed answer. No test registers a real launchd job.
 pub trait HelperRegistration: Send + Sync {
-    fn is_registered(&self) -> bool;
+    fn status(&self) -> HelperStatus;
+
+    fn is_registered(&self) -> bool {
+        self.status().is_registered()
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -241,7 +283,22 @@ impl FixedHelperRegistration {
 
 #[cfg(debug_assertions)]
 impl HelperRegistration for FixedHelperRegistration {
-    fn is_registered(&self) -> bool {
+    fn status(&self) -> HelperStatus {
+        if self.0 {
+            HelperStatus::Enabled
+        } else {
+            HelperStatus::NotRegistered
+        }
+    }
+}
+
+/// A test seam that can express the distinct `requiresApproval` state (I-7).
+#[cfg(debug_assertions)]
+pub struct FixedHelperStatus(pub HelperStatus);
+
+#[cfg(debug_assertions)]
+impl HelperRegistration for FixedHelperStatus {
+    fn status(&self) -> HelperStatus {
         self.0
     }
 }
@@ -250,27 +307,54 @@ pub fn registered(probe: &dyn HelperRegistration) -> bool {
     probe.is_registered()
 }
 
-/// Release macOS helper status from `SMAppService.mainAppService.status`.
-/// Status 2 is `enabled`; other values are unregistered or need approval.
+/// The distinct status, so a helper awaiting approval is never reported as
+/// registered (I-7).
+pub fn helper_status(probe: &dyn HelperRegistration) -> HelperStatus {
+    probe.status()
+}
+
+/// Release macOS helper status: `SMAppService.agent(plistName:)` (the helper
+/// is a LaunchAgent, not the main app's login item). Raw values are probe
+/// verified against MacOSX27.2.sdk (I-7).
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 pub struct SystemHelperRegistration;
 
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 impl HelperRegistration for SystemHelperRegistration {
-    fn is_registered(&self) -> bool {
+    fn status(&self) -> HelperStatus {
         use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+        let name = std::ffi::CString::new(HELPER_PLIST_NAME).expect("literal plist name");
+        let plist: Retained<AnyObject> = unsafe {
+            msg_send![
+                class!(NSString),
+                stringWithUTF8String: name.as_ptr()
+            ]
+        };
         let service: Retained<AnyObject> =
-            unsafe { msg_send![class!(SMAppService), mainAppService] };
-        let status: i64 = unsafe { msg_send![&*service, status] };
-        status == 2
+            unsafe { msg_send![class!(SMAppService), agentServiceWithPlistName: &*plist] };
+        let raw: isize = unsafe { msg_send![&*service, status] };
+        match raw {
+            0 => HelperStatus::NotRegistered,
+            1 => HelperStatus::Enabled,
+            2 => HelperStatus::RequiresApproval,
+            _ => HelperStatus::NotFound,
+        }
     }
 }
 
-/// Release macOS: status 2 (enabled) means the helper is registered.
+/// Release macOS: only `enabled` means the helper is registered; a helper that
+/// awaits approval is reported distinctly (I-7).
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 #[must_use]
 pub fn system_helper_registered() -> bool {
     registered(&SystemHelperRegistration)
+}
+
+/// The distinct status for diagnostics/doctor output.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+#[must_use]
+pub fn system_helper_status() -> HelperStatus {
+    helper_status(&SystemHelperRegistration)
 }
 
 /// Debug and non-macOS builds never query launchd.
@@ -302,6 +386,12 @@ impl XpcTransport for MachTransport {
                 connection: *mut c_void,
                 message: *mut c_void,
             ) -> *mut c_void;
+            fn xpc_connection_set_event_handler(connection: *mut c_void, handler: *const c_void);
+            fn xpc_connection_set_peer_code_signing_requirement(
+                connection: *mut c_void,
+                requirement: *const c_char,
+            );
+            fn xpc_connection_resume(connection: *mut c_void);
             fn xpc_dictionary_create(
                 keys: *const *const c_void,
                 values: *const *const c_void,
@@ -319,15 +409,18 @@ impl XpcTransport for MachTransport {
             fn xpc_release(object: *mut c_void);
         }
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel::<HkResult<Zeroizing<String>>>();
         let service_text = service.to_owned();
-        let request_copy = request_json.to_owned();
+        let request_copy = Zeroizing::new(request_json.to_owned());
         std::thread::spawn(move || {
+            use block2::RcBlock;
             // SAFETY: the C strings are created and kept alive inside this
             // worker until the synchronous reply returns.
             let result = unsafe {
                 let service_name = CString::new(service_text).expect("valid service");
-                let request_text = CString::new(request_copy).expect("valid request");
+                let request_text = CString::new(request_copy.as_str()).expect("valid request");
+                let requirement =
+                    CString::new(HELPER_PEER_REQUIREMENT).expect("literal requirement");
                 let key = CString::new("request").expect("literal key");
                 let reply_key = CString::new("reply").expect("literal key");
                 let connection = xpc_connection_create_mach_service(
@@ -338,6 +431,18 @@ impl XpcTransport for MachTransport {
                 if connection.is_null() {
                     Err(HkError::new(Code::KeychainHardeningUnavailable))
                 } else {
+                    // I-8: a mach-service connection starts suspended. Install
+                    // an event handler and the helper's peer requirement before
+                    // resuming, otherwise the sync call never completes.
+                    let handler = RcBlock::new(|_event: *mut c_void| {});
+                    let handler_ptr =
+                        (&*handler as *const block2::Block<dyn Fn(*mut c_void)>).cast::<c_void>();
+                    xpc_connection_set_peer_code_signing_requirement(
+                        connection,
+                        requirement.as_ptr(),
+                    );
+                    xpc_connection_set_event_handler(connection, handler_ptr);
+                    xpc_connection_resume(connection);
                     let message = xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0);
                     xpc_dictionary_set_string(message, key.as_ptr(), request_text.as_ptr());
                     let answer = xpc_connection_send_message_with_reply_sync(connection, message);
@@ -350,7 +455,7 @@ impl XpcTransport for MachTransport {
                         } else {
                             std::ffi::CStr::from_ptr(text)
                                 .to_str()
-                                .map(str::to_owned)
+                                .map(|value| Zeroizing::new(value.to_owned()))
                                 .map_err(|_| HkError::new(Code::UnknownOperation))
                         }
                     };
@@ -367,5 +472,6 @@ impl XpcTransport for MachTransport {
         receiver
             .recv_timeout(timeout)
             .map_err(|_| HkError::new(Code::Io))?
+            .map(|reply| reply.to_string())
     }
 }

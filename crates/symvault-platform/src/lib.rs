@@ -55,6 +55,8 @@ mod ios_shim;
 #[allow(unsafe_code)]
 mod local_auth;
 #[cfg(target_os = "macos")]
+pub use local_auth::{PresenceDecision, evaluate_presence};
+#[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 mod macos_keychain;

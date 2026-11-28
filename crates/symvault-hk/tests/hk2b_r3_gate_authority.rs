@@ -2,7 +2,7 @@
 //! must never let a hand-edited, unsealed `off` be honoured.
 
 use symvault_hk::{
-    Code, FakeKeychain, ItemClass, ItemRef, KeychainContext, KeychainBackend, MigrationState,
+    Code, FakeKeychain, ItemClass, ItemRef, KeychainBackend, KeychainContext, MigrationState,
     StateRecord, VaultKind, dp_authoritative, write_state,
 };
 
@@ -30,7 +30,10 @@ impl KeychainBackend for FailingExists {
 #[test]
 fn a_backend_error_is_authoritative_and_fails_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
-    assert!(dp_authoritative(dir.path(), &FailingExists(FakeKeychain::new())));
+    assert!(dp_authoritative(
+        dir.path(),
+        &FailingExists(FakeKeychain::new())
+    ));
 }
 
 #[test]
@@ -76,9 +79,11 @@ fn a_dp_counter_write_touches_only_the_counter_item() {
         symvault_hk::gate_material_from_dp(dir.path(), &backend).1,
         Some(9)
     );
-    assert!(symvault_hk::gate_material_from_dp(dir.path(), &backend)
-        .0
-        .is_none());
+    assert!(
+        symvault_hk::gate_material_from_dp(dir.path(), &backend)
+            .0
+            .is_none()
+    );
 }
 
 #[test]

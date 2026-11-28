@@ -54,6 +54,53 @@ fn ns_string(value: &str) -> Retained<AnyObject> {
     unsafe { msg_send![class!(NSString), stringWithUTF8String: value.as_ptr()] }
 }
 
+/// The outcome of one presence evaluation, mapped from SDK `LAError` codes.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresenceDecision {
+    Approved,
+    /// Cancel/userCancel/systemCancel/appCancel (and a failed or timed-out
+    /// attempt): one denial, no retry loop.
+    Denied,
+    /// Lockout, not-enrolled, no passcode or no evaluable policy.
+    Unavailable,
+}
+
+/// Runs the documented reply-block form once with a bounded wait and maps the
+/// SDK's negative `LAError.code` values (verified against MacOSX27.2.sdk).
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn evaluate_presence(reason: &str, timeout: Duration) -> PresenceDecision {
+    match evaluate(POLICY_BIOMETRICS, reason, timeout) {
+        PolicyOutcome::Authenticated => PresenceDecision::Approved,
+        PolicyOutcome::Rejected { code } => {
+            const USER_CANCEL: i64 = -2;
+            const USER_FALLBACK: i64 = -3;
+            const SYSTEM_CANCEL: i64 = -4;
+            const PASSCODE_NOT_SET: i64 = -5;
+            const BIOMETRY_NOT_AVAILABLE: i64 = -6;
+            const BIOMETRY_NOT_ENROLLED: i64 = -7;
+            const BIOMETRY_LOCKOUT: i64 = -8;
+            const APP_CANCEL: i64 = -9;
+            const INVALID_CONTEXT: i64 = -10;
+            const NOT_INTERACTIVE: i64 = -1004;
+            match code {
+                -1 | USER_CANCEL | USER_FALLBACK | SYSTEM_CANCEL | APP_CANCEL | INVALID_CONTEXT => {
+                    PresenceDecision::Denied
+                }
+                PASSCODE_NOT_SET
+                | BIOMETRY_NOT_AVAILABLE
+                | BIOMETRY_NOT_ENROLLED
+                | BIOMETRY_LOCKOUT
+                | NOT_INTERACTIVE => PresenceDecision::Unavailable,
+                _ => PresenceDecision::Unavailable,
+            }
+        }
+        PolicyOutcome::TimedOut => PresenceDecision::Denied,
+        PolicyOutcome::NotEvaluable => PresenceDecision::Unavailable,
+    }
+}
+
 /// `canEvaluatePolicy:error:` — documented as non-interactive.
 pub(crate) fn can_evaluate(policy: isize) -> bool {
     autoreleasepool(|_| {

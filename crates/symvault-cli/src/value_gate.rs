@@ -629,7 +629,8 @@ pub(crate) fn fixture_backed_gate() -> bool {
 /// Whether gate writes and OAuth MAC keys must use DP custody (I-4).
 #[cfg(target_os = "macos")]
 pub(crate) fn dp_custody_active(vault: &Path) -> bool {
-    !fixture_backed_gate() && symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain)
+    !fixture_backed_gate()
+        && symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -652,7 +653,9 @@ fn gate_material_with(
     // Frozen process fixtures keep their pinned legacy verdict (see
     // `dp_authoritative` below); a release binary has no fixture path.
     #[cfg(target_os = "macos")]
-    if !fixture_backed_gate() && symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain) {
+    if !fixture_backed_gate()
+        && symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain)
+    {
         return symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain);
     }
     let Some(keyring) = keyring else {

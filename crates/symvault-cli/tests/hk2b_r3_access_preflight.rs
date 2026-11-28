@@ -133,7 +133,11 @@ fn verb_args(verb: &str) -> Vec<&'static str> {
 fn assert_refused(output: &Output, code: &str, exit: i32, verb: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(exit), "{verb}: {stderr}\n{stdout}");
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "{verb}: {stderr}\n{stdout}"
+    );
     assert!(stderr.is_empty(), "{verb}: unexpected stderr {stderr}");
     let json: serde_json::Value =
         serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{verb}: {e}: {stdout}"));
@@ -146,7 +150,12 @@ fn assert_refused(output: &Output, code: &str, exit: i32, verb: &str) {
 fn every_access_verb_refuses_a_pre_cutover_vault_before_reading_values() {
     let sandbox = Sandbox::new("prepared", "");
     for verb in VERBS {
-        assert_refused(&sandbox.run(&verb_args(verb)), "hardening_migration_required", 5, verb);
+        assert_refused(
+            &sandbox.run(&verb_args(verb)),
+            "hardening_migration_required",
+            5,
+            verb,
+        );
     }
 }
 
@@ -160,7 +169,12 @@ fn every_access_verb_refuses_while_a_rotation_owns_the_vault() {
         .expect("rotation lock");
     rustix::fs::flock(held.as_fd(), FlockOperation::LockExclusive).expect("hold lock");
     for verb in VERBS {
-        assert_refused(&sandbox.run(&verb_args(verb)), "rotation_in_progress", 5, verb);
+        assert_refused(
+            &sandbox.run(&verb_args(verb)),
+            "rotation_in_progress",
+            5,
+            verb,
+        );
     }
     drop(held);
 }
@@ -169,7 +183,12 @@ fn every_access_verb_refuses_while_a_rotation_owns_the_vault() {
 fn every_access_verb_refuses_a_cutover_vault_with_legacy_items_pending() {
     let sandbox = Sandbox::new("cutover", ",\"legacy_pending\":[\"L4\"]");
     for verb in VERBS {
-        assert_refused(&sandbox.run(&verb_args(verb)), "legacy_items_pending", 1, verb);
+        assert_refused(
+            &sandbox.run(&verb_args(verb)),
+            "legacy_items_pending",
+            1,
+            verb,
+        );
     }
 }
 

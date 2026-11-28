@@ -44,7 +44,13 @@ impl Sandbox {
         let mut command = Command::new(binary());
         command
             .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", std::env::var("PATH").unwrap_or_default()))
+            .env(
+                "PATH",
+                format!(
+                    "{}:/usr/bin:/bin",
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join("config"))
             .env("XDG_DATA_HOME", self.home.join("data"))
@@ -83,18 +89,10 @@ fn a_fresh_vault_can_be_initialized_with_the_preflight_enforced() {
 #[test]
 fn help_completion_and_version_are_exempt_on_an_unmigrated_vault() {
     let sandbox = Sandbox::new(Some("prepared"));
-    for args in [
-        vec!["--help"],
-        vec!["version"],
-        vec!["completion", "bash"],
-    ] {
+    for args in [vec!["--help"], vec!["version"], vec!["completion", "bash"]] {
         let output = sandbox.run(&args, false);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{args:?}: {stderr}"
-        );
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
         assert!(
             !stderr.contains("hardening_migration_required"),
             "{args:?}: {stderr}"

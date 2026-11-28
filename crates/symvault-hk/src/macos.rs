@@ -14,11 +14,7 @@ use core_foundation_sys::{
     },
     string::{CFStringCreateWithBytes, CFStringRef, kCFStringEncodingUTF8},
 };
-use objc2::{
-    class, msg_send,
-    rc::{Retained, autoreleasepool},
-    runtime::{AnyObject, Bool},
-};
+use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 use std::{
     ffi::{CString, c_void},
     ptr,
@@ -256,34 +252,18 @@ impl PresencePrompt for MacOsPresencePrompt {
 }
 
 fn evaluate_policy(reason: &str) -> bool {
-    autoreleasepool(|_| {
-        let context = presence_context(reason);
-        let mut error: *mut AnyObject = ptr::null_mut();
-        // SAFETY: the synchronous `evaluatePolicy:localizedReason:error:`
-        // form shows exactly one system sheet and returns after the human
-        // answers. Cancel/deny are error returns, mapped to `false` below.
-        let ns_reason: Retained<AnyObject> = unsafe {
-            msg_send![
-                class!(NSString),
-                stringWithUTF8String: CString::new(reason.replace('\0', ""))
-                    .expect("NUL removed")
-                    .as_ptr()
-            ]
-        };
-        let ok: Bool = unsafe {
-            msg_send![
-                &*context,
-                evaluatePolicy: 1_isize,
-                localizedReason: &*ns_reason,
-                error: &mut error as *mut *mut AnyObject
-            ]
-        };
-        // `error:` returns an autoreleased NSError; the pool releases it. We only
-        // use its existence to map a cancel/deny to `false`.
-        let _ = error;
-        ok.as_bool()
-    })
+    // The synchronous `evaluatePolicy:localizedReason:error:` selector does
+    // not exist on the installed SDK (probe output in hk2b-r3/apple-probes).
+    // Reuse the platform's reply-block call with a bounded wait and the SDK's
+    // LAError code mapping; no sheet is left pending after a timeout.
+    symvault_platform::evaluate_presence(
+        reason,
+        std::time::Duration::from_secs(DEFAULT_PRESENCE_TIMEOUT_SECS),
+    ) == symvault_platform::PresenceDecision::Approved
 }
+
+/// One prompt may wait for a human answer (§6.1's default prompt timeout).
+const DEFAULT_PRESENCE_TIMEOUT_SECS: u64 = 60;
 
 fn base_query(item: &ItemRef) -> HkResult<Query> {
     let mut query = Query::new();

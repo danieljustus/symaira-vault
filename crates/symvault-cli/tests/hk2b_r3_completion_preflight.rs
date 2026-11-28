@@ -71,7 +71,12 @@ impl Sandbox {
 fn completion_is_refused_before_entries_are_listed_pre_cutover() {
     let sandbox = Sandbox::new("prepared");
     let output = sandbox.run();
-    assert_eq!(output.status.code(), Some(5), "{:?}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(output.stdout.is_empty(), "no candidates on refusal");
 }
 
@@ -85,7 +90,12 @@ fn completion_is_refused_while_a_rotation_owns_the_vault() {
         .expect("rotation lock");
     rustix::fs::flock(held.as_fd(), FlockOperation::LockExclusive).expect("hold lock");
     let output = sandbox.run();
-    assert_eq!(output.status.code(), Some(5), "{:?}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(output.stdout.is_empty(), "no candidates on refusal");
     drop(held);
 }
@@ -94,5 +104,10 @@ fn completion_is_refused_while_a_rotation_owns_the_vault() {
 fn completion_still_works_on_a_completed_vault() {
     let sandbox = Sandbox::new("complete");
     let output = sandbox.run();
-    assert_eq!(output.status.code(), Some(0), "{:?}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

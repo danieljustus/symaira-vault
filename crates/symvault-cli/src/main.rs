@@ -8050,7 +8050,10 @@ mod hk2b_r3_operation_tests {
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        assert_eq!(from_clap, from_table, "the typed table must cover clap exactly");
+        assert_eq!(
+            from_clap, from_table,
+            "the typed table must cover clap exactly"
+        );
         assert!(
             COMMAND_OPERATIONS
                 .iter()
