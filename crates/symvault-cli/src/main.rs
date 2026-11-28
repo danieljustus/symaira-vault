@@ -106,6 +106,7 @@ mod edit_commands;
 mod export_commands;
 mod file_commands;
 mod grant_commands;
+mod hardened_rotation;
 mod hardening_commands;
 mod help_commands;
 mod history_commands;
@@ -3920,6 +3921,35 @@ fn run_auth_rotate_passphrase(
     yes: bool,
     quiet: bool,
 ) -> ExitCode {
+    // Decision B: on a macOS build with a DP backend, a completed vault uses
+    // the HK2 R0–R9 engine; a partially migrated vault refuses; every other
+    // vault keeps the shipping Go-compatible path below unchanged.
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(vault) = resolve_vault_quiet(explicit_vault, profile) {
+            let state = symvault_hk::read_state(&vault).unwrap_or(None);
+            match hardened_rotation::rotation_branch(
+                state.as_ref(),
+                cfg!(target_os = "macos"),
+                hardened_rotation::hardening_platform(),
+            ) {
+                hardened_rotation::RotationBranch::Refuse => {
+                    return hk_refusal(symvault_hk::HkError::new(
+                        symvault_hk::Code::HardeningMigrationRequired,
+                    ));
+                }
+                hardened_rotation::RotationBranch::Hardened => {
+                    return hardened_rotation::run_cli(
+                        &vault,
+                        state.expect("hardened branch requires a state record"),
+                        yes,
+                        quiet,
+                    );
+                }
+                hardened_rotation::RotationBranch::Legacy => {}
+            }
+        }
+    }
     let result = (|| {
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
