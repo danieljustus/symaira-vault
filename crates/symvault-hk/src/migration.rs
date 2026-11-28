@@ -990,12 +990,21 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         self.fault.after(step)
     }
 
-    fn rollback(&self, vault: &Path, state: &StateRecord) {
-        for class in if state.vault_kind == VaultKind::Agent {
+    fn rollback(&self, vault: &Path, state: &StateRecord, generation_at_start: u64) {
+        // M-F: the journal names the *spare* slot, which can be either 1 or 2.
+        // Both classes are enumerated so an exactly-named written target is
+        // removed whichever slot the run used; the active slot is never in
+        // `written_targets` of that run.
+        let mut classes = if state.vault_kind == VaultKind::Agent {
             agent_targets()
         } else {
-            main_targets()
-        } {
+            let mut classes = main_targets();
+            classes.push(ItemClass::PassphraseSlot(2));
+            classes
+        };
+        classes.sort_by_key(|class| format!("{class:?}"));
+        classes.dedup();
+        for class in classes {
             let item = ItemRef::new(vault, class);
             if state.written_targets.contains(&item.account) {
                 let _ = self.backend.delete(&item);
@@ -1011,7 +1020,13 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         clean.active_slot = None;
         clean.presence_slots = 0;
         clean.passphrase_presence = PassphrasePresence::Absent;
-        clean.generation = clean.generation.saturating_sub(1);
+        // M-I: only undo a generation bump made by *this* run; a resumed run
+        // that failed before P3.5 must not decrement an older generation.
+        clean.generation = if state.generation > generation_at_start {
+            state.generation.saturating_sub(1)
+        } else {
+            state.generation
+        };
         let _ = write_state(vault, &clean);
     }
 
@@ -1282,6 +1297,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         }
 
         let mut state = read_state(&input.vault)?.unwrap_or_default();
+        let generation_at_start = state.generation;
         state.vault_kind = input.kind;
         // No hidden prompt before P3: a legacy source or the passphrase
         // supplied by `init` may already be sufficient (review M-2). The
@@ -1359,7 +1375,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         let result = self.prepare(&effective, &mut state, &relevant, prompts_at_start);
         if let Err(error) = result {
             if error.code() != Code::FaultInjected && state.state != MigrationState::Cutover {
-                self.rollback(&input.vault, &state);
+                self.rollback(&input.vault, &state, generation_at_start);
             }
             return Err(error);
         }
@@ -2119,32 +2135,13 @@ fn decode_legacy_wrap_key(raw: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     Some(decoded)
 }
 
-/// Standard base64 decoder for the fields written by the shipping session
-/// manager. No external crate is needed and every intermediate is zeroized by
-/// the caller's `Zeroizing` wrapper.
+/// Canonical standard base64 decoder for the fields written by the shipping
+/// session manager (M-H). `base64::STANDARD` rejects non-canonical padding
+/// bits and trailing bytes after `=`, both accepted by the old hand-rolled
+/// decoder. `Zeroizing` wrappers at the call sites wipe the decoded bytes.
 fn b64_decode(input: &[u8]) -> Option<Vec<u8>> {
-    let mut accumulator = 0_u32;
-    let mut bits = 0_u32;
-    let mut output = Vec::with_capacity(input.len().saturating_mul(3) / 4);
-    for byte in input {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            b' ' | b'\r' | b'\n' | b'\t' => continue,
-            _ => return None,
-        };
-        accumulator = (accumulator << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            output.push((accumulator >> bits) as u8);
-        }
-    }
-    Some(output)
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(input).ok()
 }
 
 /// Decrypts a base64 `{encrypted_*, nonce}` field under the legacy wrap key.
@@ -2186,3 +2183,115 @@ fn legacy_identity(raw: &[u8], key: Option<&Zeroizing<Vec<u8>>>) -> Option<Zeroi
 
 /// Stable service constant for legacy item addresses.
 pub const LEGACY_SERVICE: &str = SERVICE;
+
+#[cfg(test)]
+mod hk2b_rollback_tests {
+    use super::*;
+
+    fn seeded() -> (tempfile::TempDir, FakeKeychain, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = dir.path().to_path_buf();
+        let backend = FakeKeychain::new();
+        for slot in [1, 2] {
+            backend
+                .write(
+                    &ItemRef::new(&vault, ItemClass::PassphraseSlot(slot)),
+                    format!("slot-{slot}").as_bytes(),
+                )
+                .expect("seed slot");
+        }
+        (dir, backend, vault)
+    }
+
+    #[test]
+    fn base64_decoding_is_canonical_and_rejects_non_canonical_padding_bits() {
+        assert_eq!(b64_decode(b"YQ==").as_deref(), Some(&b"a"[..]));
+        // `YR==` has non-zero trailing padding bits; Go's encoder never emits
+        // it and the canonical decoder must refuse it (M-H).
+        assert_eq!(b64_decode(b"YR=="), None);
+        assert_eq!(b64_decode(b"YQ==\n"), None);
+    }
+
+    #[test]
+    fn rollback_deletes_exactly_the_named_spare_slot_two_and_keeps_slot_one() {
+        let (_dir, backend, vault) = seeded();
+        let spare = ItemRef::new(&vault, ItemClass::PassphraseSlot(2));
+        let active = ItemRef::new(&vault, ItemClass::PassphraseSlot(1));
+        let state = StateRecord {
+            written_targets: vec![spare.account.clone()],
+            active_slot: Some(1),
+            presence_slots: 2,
+            passphrase_presence: PassphrasePresence::Migrated,
+            ..StateRecord::default()
+        };
+        MigrationEngine::new(backend.clone()).rollback(&vault, &state, state.generation);
+        assert!(
+            !backend.exists(&spare).expect("slot metadata"),
+            "the journal-named spare slot must be deleted"
+        );
+        assert_eq!(
+            backend
+                .read(&active, KeychainContext::granted())
+                .expect("the active slot survives")
+                .as_slice(),
+            b"slot-1"
+        );
+    }
+
+    #[test]
+    fn rollback_deletes_exactly_the_named_spare_slot_one_and_keeps_slot_two() {
+        let (_dir, backend, vault) = seeded();
+        let spare = ItemRef::new(&vault, ItemClass::PassphraseSlot(1));
+        let active = ItemRef::new(&vault, ItemClass::PassphraseSlot(2));
+        let state = StateRecord {
+            written_targets: vec![spare.account.clone()],
+            active_slot: Some(2),
+            presence_slots: 2,
+            passphrase_presence: PassphrasePresence::Migrated,
+            ..StateRecord::default()
+        };
+        MigrationEngine::new(backend.clone()).rollback(&vault, &state, state.generation);
+        assert!(!backend.exists(&spare).expect("slot metadata"));
+        assert_eq!(
+            backend
+                .read(&active, KeychainContext::granted())
+                .expect("the active slot survives")
+                .as_slice(),
+            b"slot-2"
+        );
+    }
+
+    #[test]
+    fn rollback_never_decrements_a_generation_the_run_did_not_bump() {
+        let (_dir, backend, vault) = seeded();
+        let state = StateRecord {
+            generation: 7,
+            ..StateRecord::default()
+        };
+        MigrationEngine::new(backend).rollback(&vault, &state, 7);
+        assert_eq!(
+            read_state(&vault)
+                .expect("state")
+                .expect("record")
+                .generation,
+            7
+        );
+    }
+
+    #[test]
+    fn rollback_decrements_a_generation_bumped_by_the_run_exactly_once() {
+        let (_dir, backend, vault) = seeded();
+        let state = StateRecord {
+            generation: 8,
+            ..StateRecord::default()
+        };
+        MigrationEngine::new(backend).rollback(&vault, &state, 7);
+        assert_eq!(
+            read_state(&vault)
+                .expect("state")
+                .expect("record")
+                .generation,
+            7
+        );
+    }
+}
