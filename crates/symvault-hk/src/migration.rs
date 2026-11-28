@@ -535,6 +535,32 @@ impl DestructiveApproval for NoApproval {
     }
 }
 
+/// One ValueGate grant callback: operation and item to a boolean decision.
+pub type ApprovalCallback = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// A `DestructiveApproval` backed by a real HK4 ValueGate decision. The
+/// closure returns the gate's grant for exactly one operation/item pair;
+/// anything outside `auth_change` / `hardening_purge` is refused.
+pub struct ValueGateApproval {
+    approve: ApprovalCallback,
+}
+
+impl ValueGateApproval {
+    #[must_use]
+    pub fn new(approve: ApprovalCallback) -> Self {
+        Self { approve }
+    }
+}
+
+impl DestructiveApproval for ValueGateApproval {
+    fn approve(&self, operation: &str, item: &str) -> bool {
+        match operation {
+            "auth_change" | "hardening_purge" => (self.approve)(operation, item),
+            _ => false,
+        }
+    }
+}
+
 /// Ends open sessions at P1/B1 before any legacy read (§4.4.4, §4.4.5).
 /// HK5 wires the HK2 `SessionManager::lock(vault)` here; the engine does not
 /// own session state, so the default is a no-op and never fabricates a lock.

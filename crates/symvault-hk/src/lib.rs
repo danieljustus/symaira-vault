@@ -10,6 +10,8 @@
 pub mod cabi;
 pub mod error;
 pub mod gate_mac;
+#[allow(unsafe_code)]
+pub mod legacy_adapter;
 pub mod migration;
 pub mod protocol;
 pub mod release_gate;
@@ -30,13 +32,19 @@ pub use gate_mac::{
     HkGateMac, dp_authoritative, dp_authoritative_from_presence, gate_material_from_dp,
     install_agent_gate_material, install_gate_material,
 };
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+pub use legacy_adapter::FileLoginKeychainBackend;
+#[cfg(debug_assertions)]
+pub use legacy_adapter::MemoryLegacyBackend;
+pub use legacy_adapter::{LegacyBackend, SecurityLegacyKeychain};
 pub use migration::{
     CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain, GateCutoverSeal,
     Hk2GateSeal, IdentityCanary, LegacyId, LegacyInventory, LegacyItem, LegacyKeychain,
     LegacyReader, MigrationEngine, MigrationInput, MigrationReport, NoApproval, NoFault,
     NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS, RecipientsCanary, SealedCutover,
-    SessionTerminator, StatePolicy, StepFault, StoreCanary, UnavailableGateSeal, agent_targets,
-    command_decision, cutover_state, doctor_failure, doctor_failure_with_items, main_targets,
+    SessionTerminator, StatePolicy, StepFault, StoreCanary, UnavailableGateSeal, ValueGateApproval,
+    agent_targets, command_decision, cutover_state, doctor_failure, doctor_failure_with_items,
+    main_targets,
 };
 pub use protocol::{
     GateMacVerifier, HelperService, NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, PresencePrompt,

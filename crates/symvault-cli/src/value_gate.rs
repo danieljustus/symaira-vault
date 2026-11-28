@@ -781,6 +781,16 @@ pub fn passphrase_env_present() -> bool {
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
+/// The gate used by HK3's destructive-approval adapter. It shares the vault's
+/// resolved policy, audit sink and limiter with every other CLI gate.
+#[cfg(target_os = "macos")]
+pub(crate) fn hardening_gate(vault: &Path) -> ValueGate {
+    assemble_gate(
+        vault,
+        approver_for(TtyTarget::Files(vault), PromptChannel::Stderr),
+    )
+}
+
 /// Builds the ordinary CLI gate with the production seams.
 fn build_gate(vault: &Path, target: TtyTarget<'_>) -> ValueGate {
     #[cfg(test)]

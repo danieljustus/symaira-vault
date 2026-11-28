@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use symvault_hk::{
-    HkError, HkResult, MigrationEngine, MigrationInput, NoApproval, PassphraseSource, VaultKind,
+    HkError, HkResult, MigrationEngine, MigrationInput, PassphraseSource, VaultKind,
 };
 use zeroize::Zeroizing;
 
@@ -273,7 +273,17 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
     Ok(invocation)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+fn engine() -> MigrationEngine<SecurityKeychain> {
+    use symvault_hk::{FileLoginKeychainBackend, SecurityLegacyKeychain};
+    let home = std::env::var("HOME").unwrap_or_default();
+    let keychain = std::path::Path::new(&home).join("Library/Keychains/login.keychain-db");
+    MigrationEngine::new(SecurityKeychain).with_legacy_keychain(Arc::new(
+        SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(keychain)),
+    ))
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn engine() -> MigrationEngine<SecurityKeychain> {
     MigrationEngine::new(SecurityKeychain)
 }
@@ -360,13 +370,14 @@ fn dispatch(invocation: &Invocation, vault: &std::path::Path) -> HkResult<ExitCo
     }
 
     #[cfg(target_os = "macos")]
+    // The cutover seal uses HK4's real DP gate key and the ValueGate grants
+    // destructive repair. Without a gate the engine's default stays fail-closed.
     let built = engine()
         .with_crypto(Arc::new(symvault_hk::AgeCrypto::shipping()))
         // HK5 owns the OS Touch ID sheet; no silent approval is available.
         .with_prompt(Arc::new(symvault_hk::protocol::NoPrompt))
-        // HK4 owns the gate MAC and the ValueGate approvals.
-        .with_gate(Arc::new(symvault_hk::UnavailableGateSeal))
-        .with_approval(Arc::new(NoApproval));
+        .with_gate(Arc::new(symvault_hk::Hk2GateSeal::new(SecurityKeychain)))
+        .with_approval(Arc::new(crate::hk_value_gate::approval(vault)));
 
     #[cfg(target_os = "macos")]
     {
