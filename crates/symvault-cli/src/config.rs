@@ -443,27 +443,10 @@ fn set_inner(
     let source = std::str::from_utf8(&bytes)
         .map_err(|error| format!("cannot load config: invalid UTF-8: {error}"))?;
 
-    // A downgrade is the only path that may write a gate MAC (design §4.3).
-    // The OS approval precedes every keychain read and every file write.
+    // A hand-edited, unsealed `off` is never blessed: only a seal attempt can
+    // fail on it (the prior-state check below). An unrelated set or a purely
+    // tightening change must still work; both drop any stale MAC (N-7).
     let current = Config::load_from_bytes(&bytes).ok();
-    if current
-        .as_ref()
-        .and_then(|config| config.security.as_ref())
-        .is_some_and(|security| {
-            security.value_approval() == Some(symvault_core::config::ValueApproval::Off)
-                && security
-                    .gate()
-                    .and_then(|gate| gate.mac.as_deref())
-                    .is_none()
-        })
-    {
-        // I4: an unsealed `off` in the file is a hand edit. Do not show a
-        // sheet for an unrelated change and then bless that edit.
-        return Err(
-            "cannot seal an unauthenticated state: the configured off has no gate MAC".into(),
-        );
-    }
-    // Every change of a gate-policy key advances the counter and drops any
     // stale MAC, including a tightening (C1, design §4.3). Only a weakening
     // needs an OS approval; the counter bump itself never does.
     let policy_change = current
@@ -475,20 +458,16 @@ fn set_inner(
     let mut approved_call = None;
     let mut seal_material = None;
     let mut plain_counter = None;
+    let canonical = crate::oauth_approval::canonical_vault_string(vault);
+    let counter_item = gate_counter_item(&canonical);
+    let keyring_counter = keyring
+        .and_then(|keyring| keyring.get(&counter_item).ok())
+        .and_then(|bytes| {
+            let bytes: [u8; 8] = bytes.try_into().ok()?;
+            Some(u64::from_be_bytes(bytes))
+        })
+        .unwrap_or(0);
     if let Some(field) = policy_change {
-        let keyring = keyring.ok_or_else(|| {
-            format!("the gate key is unavailable in this process; the {field} change was refused")
-        })?;
-        let canonical = crate::oauth_approval::canonical_vault_string(vault);
-        let counter_item = gate_counter_item(&canonical);
-        let keyring_counter = keyring
-            .get(&counter_item)
-            .ok()
-            .and_then(|bytes| {
-                let bytes: [u8; 8] = bytes.try_into().ok()?;
-                Some(u64::from_be_bytes(bytes))
-            })
-            .unwrap_or(0);
         let config_counter = current
             .as_ref()
             .and_then(|config| config.security.as_ref())
@@ -500,6 +479,12 @@ fn set_inner(
             .checked_add(1)
             .ok_or_else(|| "the gate counter is exhausted".to_owned())?;
         if let Some((old, new)) = downgrade {
+            // Only a seal needs the gate key; a pure tightening does not (N-7).
+            let keyring = keyring.ok_or_else(|| {
+                format!(
+                    "the gate key is unavailable in this process; the {field} change was refused"
+                )
+            })?;
             let request = ApprovalRequest::new(GateOperation::ConfigDowngrade)
                 .subject("config.yaml", SubjectKind::Config, path, bytes.clone())
                 .statement("key", key.as_bytes().to_vec())
@@ -654,12 +639,13 @@ fn set_inner(
                 "the gate counter could not be persisted; the gate now fails closed".to_owned()
             })?;
     }
-    if let (Some(counter), Some((_, counter_item, keyring))) = (sealed_counter, &plain_counter) {
-        keyring
-            .set(counter_item, &counter.to_be_bytes())
-            .map_err(|_| {
-                "the gate counter could not be persisted; the gate now fails closed".to_owned()
-            })?;
+    // A tightening never fails because a headless keyring is absent or its
+    // best-effort mirror write fails: the file is the authority and its MAC is
+    // dropped, so an older seal cannot be replayed (N-7).
+    if let (Some(counter), Some((_, counter_item, Some(keyring)))) =
+        (sealed_counter, &plain_counter)
+    {
+        let _ = keyring.set(counter_item, &counter.to_be_bytes());
     }
     #[cfg(test)]
     if GATE_FAULT_AFTER_COUNTER.with(|flag| flag.replace(false)) {
@@ -2177,5 +2163,151 @@ mod hk4_tests {
             format!("{error:?}").contains("security.gate is written only by a gated config set"),
             "{error:?}"
         );
+    }
+
+    /// A keyring whose writes fail, to prove that a tightening persists the
+    /// config even when the best-effort counter mirror cannot be written.
+    struct WriteFailingKeyring(MemoryKeyring);
+    impl Keyring for WriteFailingKeyring {
+        fn get(&self, key: &str) -> Result<Vec<u8>, symvault_core::session::SessionError> {
+            self.0.get(key)
+        }
+        fn set(&self, _: &str, _: &[u8]) -> Result<(), symvault_core::session::SessionError> {
+            Err(symvault_core::session::SessionError::Keyring(
+                "injected keyring write failure".to_owned(),
+            ))
+        }
+        fn delete(&self, key: &str) -> Result<(), symvault_core::session::SessionError> {
+            self.0.delete(key)
+        }
+    }
+
+    #[test]
+    fn an_unsealed_off_never_blocks_an_unrelated_or_tightening_set() {
+        let (dir, config) = vault_with_config();
+        fs::write(
+            &config,
+            "# a hand-edited unauthenticated off\ncustom:\n  hint: keep me\nsecurity:\n  value_approval: off\n",
+        )
+        .expect("unsealed config");
+
+        set_inner(
+            &config,
+            "vault.format_version",
+            "2",
+            true,
+            &approving(dir.path()),
+            None,
+        )
+        .expect("an unrelated set must succeed on an unsealed off");
+        set_inner(
+            &config,
+            "security.value_approval",
+            "required",
+            true,
+            &approving(dir.path()),
+            None,
+        )
+        .expect("tightening must succeed on an unsealed off without a keyring");
+
+        let text = fs::read_to_string(&config).expect("config");
+        let loaded = symvault_core::config::Config::load(&config).expect("parse");
+        assert_eq!(
+            loaded.security.as_ref().and_then(|s| s.value_approval()),
+            Some(ValueApproval::Required)
+        );
+        assert!(
+            loaded
+                .security
+                .as_ref()
+                .and_then(|s| s.gate())
+                .is_some_and(|gate| gate.mac.is_none()),
+            "the stale seal must stay absent: {text}"
+        );
+        assert_eq!(
+            loaded
+                .security
+                .as_ref()
+                .and_then(|s| s.gate())
+                .expect("counter")
+                .counter,
+            1,
+            "the tightening must still bump the counter: {text}"
+        );
+    }
+
+    #[test]
+    fn tightening_a_sealed_off_succeeds_without_a_keyring() {
+        let (dir, config) = vault_with_config();
+        let keyring = MemoryKeyring::new();
+        let canonical = crate::oauth_approval::canonical_vault_string(dir.path());
+        let key = load_or_create_gate_key(&keyring, &gate_key_item(&canonical)).expect("key");
+        keyring
+            .set(
+                &symvault_core::session::gate_counter_item(&canonical),
+                &5_u64.to_be_bytes(),
+            )
+            .expect("counter");
+        let state = GateState {
+            vault_id: vault_id(dir.path()),
+            value_approval: Some(ValueApproval::Off),
+            approval_fallback: None,
+            counter: 5,
+        };
+        fs::write(
+            &config,
+            format!(
+                "security:\n  value_approval: off\n  gate:\n    counter: 5\n    mac: \"{}\"\n",
+                approved_mac(&state, &key)
+            ),
+        )
+        .expect("sealed config");
+
+        set_inner(
+            &config,
+            "security.value_approval",
+            "required",
+            true,
+            &approving(dir.path()),
+            None,
+        )
+        .expect("a pure tightening must not need the gate keyring");
+
+        let loaded = symvault_core::config::Config::load(&config).expect("parse");
+        let gate = loaded
+            .security
+            .and_then(|s| s.gate().cloned())
+            .expect("counter is still written");
+        assert_eq!(gate.counter, 6);
+        assert!(gate.mac.is_none(), "a stale seal must be dropped");
+    }
+
+    #[test]
+    fn a_failed_keyring_counter_write_does_not_lose_a_tightening() {
+        let (dir, config) = vault_with_config();
+        let keyring = WriteFailingKeyring(MemoryKeyring::new());
+        fs::write(
+            &config,
+            "security:\n  value_approval: off\n  gate:\n    counter: 9\n",
+        )
+        .expect("unsealed config");
+
+        set_inner(
+            &config,
+            "security.value_approval",
+            "required",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .expect("the config write must survive a best-effort keyring failure");
+
+        let loaded = symvault_core::config::Config::load(&config).expect("parse");
+        let gate = loaded
+            .security
+            .and_then(|s| s.gate().cloned())
+            .expect("counter");
+        assert_eq!(gate.counter, 10);
+        assert!(gate.mac.is_none());
     }
 }
