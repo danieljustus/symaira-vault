@@ -5,6 +5,8 @@
 //! from Daniel's vault is touched.
 use std::{fs, sync::Arc};
 
+use zeroize::Zeroizing;
+
 use symvault_hk::{
     FakeClock, FakeKeychain, Fault, IdentityCrypto, Journal, KeychainBackend, Phase,
     RecoveryOutcome, RotationEngine, RotationInput, RotationReport, RotationState, SlotMode,
@@ -35,11 +37,19 @@ fn all_phases() -> [Phase; 8] {
 fn scenario(mode: SlotMode, phase: Phase) -> (tempfile::TempDir, FakeKeychain) {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeKeychain::new();
+    // Impossible combinations in the C-table are normalised: `migrated` always
+    // writes a slot (`slot_written`) and `absent|declined` always skips it.
+    let phase = match (mode, phase) {
+        (SlotMode::Migrated, Phase::SlotSkipped) => Phase::SlotWritten,
+        (SlotMode::Absent | SlotMode::Declined, Phase::SlotWritten) => Phase::SlotSkipped,
+        _ => phase,
+    };
     let mut state = StateRecord {
         generation: 5,
         passphrase_presence: match mode {
             SlotMode::Migrated => symvault_hk::PassphrasePresence::Migrated,
-            _ => symvault_hk::PassphrasePresence::Absent,
+            SlotMode::Absent => symvault_hk::PassphrasePresence::Absent,
+            SlotMode::Declined => symvault_hk::PassphrasePresence::Declined,
         },
         presence_slots: u8::from(mode == SlotMode::Migrated),
         active_slot: (mode == SlotMode::Migrated).then_some(1),
@@ -70,7 +80,8 @@ fn scenario(mode: SlotMode, phase: Phase) -> (tempfile::TempDir, FakeKeychain) {
         journal.canary = symvault_hk::rotation::Canary::Passed;
         fs::write(dir.path().join("identity.age"), b"NEW").unwrap();
         fs::write(dir.path().join("identity.age.prev"), b"OLD").unwrap();
-    } else {
+    } else if phase != Phase::Begun {
+        // R1 journals before R2 writes `.new`; a `begun` scenario has neither.
         fs::write(dir.path().join("identity.age.new"), b"NEW").unwrap();
         if phase == Phase::PrevKept {
             fs::write(dir.path().join("identity.age.prev"), b"OLD").unwrap();
@@ -79,7 +90,11 @@ fn scenario(mode: SlotMode, phase: Phase) -> (tempfile::TempDir, FakeKeychain) {
     if mode == SlotMode::Migrated {
         if matches!(
             phase,
-            Phase::SlotWritten | Phase::Published | Phase::Flipped | Phase::Verified
+            Phase::SlotWritten
+                | Phase::PrevKept
+                | Phase::Published
+                | Phase::Flipped
+                | Phase::Verified
         ) {
             let slot =
                 symvault_hk::ItemRef::new(dir.path(), symvault_hk::ItemClass::PassphraseSlot(2));
@@ -175,6 +190,9 @@ fn crash_inside_the_publication_rename_is_decided_by_digest() {
 fn identity_age_absent_uses_the_new_or_prev_digest_c10() {
     for mode in all_modes() {
         let (dir, backend) = scenario(mode, Phase::PrevKept);
+        let mut journal = symvault_hk::read_journal(dir.path()).unwrap().unwrap();
+        journal.canary = symvault_hk::rotation::Canary::Passed;
+        write_journal(dir.path(), &journal).unwrap();
         fs::remove_file(dir.path().join("identity.age")).unwrap();
         let outcome = symvault_hk::recover(dir.path(), &backend).unwrap();
         assert_eq!(
@@ -254,10 +272,12 @@ fn full_rotation_r0_to_r7_completes_in_all_slot_modes() {
         }
         fs::write(dir.path().join("identity.age"), b"OLD-IDENTITY").unwrap();
         let state = StateRecord {
-            passphrase_presence: if mode == SlotMode::Migrated {
-                symvault_hk::PassphrasePresence::Migrated
-            } else {
-                symvault_hk::PassphrasePresence::Absent
+            active_slot: (mode == SlotMode::Migrated).then_some(1),
+            presence_slots: u8::from(mode == SlotMode::Migrated),
+            passphrase_presence: match mode {
+                SlotMode::Migrated => symvault_hk::PassphrasePresence::Migrated,
+                SlotMode::Absent => symvault_hk::PassphrasePresence::Absent,
+                SlotMode::Declined => symvault_hk::PassphrasePresence::Declined,
             },
             ..StateRecord::default()
         };
@@ -266,8 +286,8 @@ fn full_rotation_r0_to_r7_completes_in_all_slot_modes() {
         let report = engine
             .rotate(RotationInput {
                 vault: dir.path().to_owned(),
-                identity: b"NEW-IDENTITY".to_vec(),
-                new_passphrase: b"a-brand-new-passphrase".to_vec(),
+                identity: Zeroizing::new(b"NEW-IDENTITY".to_vec()),
+                new_passphrase: Zeroizing::new(b"a-brand-new-passphrase".to_vec()),
                 slot_mode: mode,
                 old_slot: (mode == SlotMode::Migrated).then_some(1),
                 spare_slot: (mode == SlotMode::Migrated).then_some(2),
@@ -316,4 +336,137 @@ fn age_crypto_seam_can_encrypt_and_decrypt_a_real_identity() {
     let recovered = crypto.decrypt(&envelope, b"a-real-passphrase").unwrap();
     assert_eq!(recovered, text.as_bytes());
     assert!(crypto.decrypt(&envelope, b"wrong-passphrase").is_err());
+}
+
+// C-1: a kill inside the R5 rename leaves phase `prev_kept` but the live file
+// already holds the NEW ciphertext. The digest, not the phase, decides.
+#[test]
+fn prev_kept_with_a_published_live_file_rolls_forward_in_all_slot_modes() {
+    for mode in all_modes() {
+        let (dir, backend) = scenario(mode, Phase::PrevKept);
+        // After the R5 rename there is no separate `.new` file left.
+        fs::remove_file(dir.path().join("identity.age.new")).unwrap();
+        fs::write(dir.path().join("identity.age"), b"NEW").unwrap();
+        let mut journal = symvault_hk::read_journal(dir.path()).unwrap().unwrap();
+        journal.canary = symvault_hk::rotation::Canary::Passed;
+        write_journal(dir.path(), &journal).unwrap();
+
+        let outcome = symvault_hk::recover(dir.path(), &backend).unwrap();
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Complete {
+                postcheck_required: mode == SlotMode::Migrated
+            },
+            "{mode:?}"
+        );
+        assert_eq!(fs::read(dir.path().join("identity.age")).unwrap(), b"NEW");
+        assert!(!dir.path().join("identity.age.prev").exists(), "{mode:?}");
+        assert!(!dir.path().join("identity.age.new").exists(), "{mode:?}");
+        let state = symvault_hk::read_state(dir.path()).unwrap().unwrap();
+        assert_eq!(state.generation, 6, "{mode:?}");
+        assert_eq!(state.rotation.state, RotationState::None, "{mode:?}");
+        assert_eq!(
+            state.active_slot,
+            (mode == SlotMode::Migrated).then_some(2),
+            "{mode:?}"
+        );
+        if mode == SlotMode::Migrated {
+            let spare =
+                symvault_hk::ItemRef::new(dir.path(), symvault_hk::ItemClass::PassphraseSlot(2));
+            let old =
+                symvault_hk::ItemRef::new(dir.path(), symvault_hk::ItemClass::PassphraseSlot(1));
+            assert!(
+                backend.exists(&spare).unwrap(),
+                "spare is the new active slot"
+            );
+            assert!(!backend.exists(&old).unwrap(), "old slot retired");
+        }
+    }
+}
+
+// I-1: every rollback arm deletes the journal-named spare and keeps the old
+// slot, including the window where the slot was written but R4 has not run.
+#[test]
+fn rollback_removes_the_written_spare_but_keeps_the_old_slot() {
+    for (phase, prepare) in [
+        (Phase::SlotWritten, true),
+        (Phase::PrevKept, true),
+        (Phase::Staged, false),
+    ] {
+        let (dir, backend) = scenario(SlotMode::Migrated, phase);
+        let spare =
+            symvault_hk::ItemRef::new(dir.path(), symvault_hk::ItemClass::PassphraseSlot(2));
+        let old = symvault_hk::ItemRef::new(dir.path(), symvault_hk::ItemClass::PassphraseSlot(1));
+        // `prepare` models a slot write whose journal phase was not yet written.
+        if prepare {
+            assert!(backend.exists(&spare).unwrap(), "{phase:?}");
+        }
+        let outcome = symvault_hk::recover(dir.path(), &backend).unwrap();
+        assert_eq!(outcome, RecoveryOutcome::RolledBack, "{phase:?}");
+        assert!(
+            !backend.exists(&spare).unwrap(),
+            "spare removed for {phase:?}"
+        );
+        assert!(backend.exists(&old).unwrap(), "old slot survives {phase:?}");
+        let state = symvault_hk::read_state(dir.path()).unwrap().unwrap();
+        assert_eq!(state.active_slot, Some(1), "{phase:?}");
+        assert_eq!(state.generation, 5, "{phase:?}");
+        assert_eq!(fs::read(dir.path().join("identity.age")).unwrap(), b"OLD");
+    }
+}
+
+// I-4: C10 must honour phase/canary/state, and roll-forward must not bump the
+// generation twice when the crash was between the R6 state and journal writes.
+#[test]
+fn c10_arms_respect_phase_and_canary() {
+    for mode in all_modes() {
+        // Neither canary nor phase permits publication from `staged`.
+        let (dir, backend) = scenario(mode, Phase::Staged);
+        fs::remove_file(dir.path().join("identity.age")).unwrap();
+        let outcome = symvault_hk::recover(dir.path(), &backend).unwrap();
+        assert!(
+            matches!(outcome, RecoveryOutcome::Incomplete { .. }),
+            "{mode:?}: staged with pending canary"
+        );
+        assert!(!dir.path().join("identity.age").exists(), "{mode:?}");
+
+        // `.prev` is not authoritative after the pointer was flipped.
+        let (dir, backend) = scenario(mode, Phase::Flipped);
+        fs::remove_file(dir.path().join("identity.age")).unwrap();
+        fs::write(dir.path().join("identity.age.new"), b"CORRUPT").unwrap();
+        let outcome = symvault_hk::recover(dir.path(), &backend).unwrap();
+        assert!(
+            matches!(outcome, RecoveryOutcome::Incomplete { .. }),
+            "{mode:?}: flipped cannot roll back from .prev"
+        );
+        assert!(!dir.path().join("identity.age").exists(), "{mode:?}");
+    }
+}
+
+#[test]
+fn crash_between_r6_state_write_and_journal_bumps_generation_once() {
+    for mode in all_modes() {
+        let (dir, backend) = scenario(mode, Phase::Published);
+        let mut state = symvault_hk::read_state(dir.path()).unwrap().unwrap();
+        state.generation = 6;
+        if mode == SlotMode::Migrated {
+            state.active_slot = Some(2);
+        }
+        write_state(dir.path(), &state).unwrap();
+        let outcome = symvault_hk::recover(dir.path(), &backend).unwrap();
+        assert_eq!(
+            outcome,
+            RecoveryOutcome::Complete {
+                postcheck_required: mode == SlotMode::Migrated
+            },
+            "{mode:?}"
+        );
+        let final_state = symvault_hk::read_state(dir.path()).unwrap().unwrap();
+        assert_eq!(final_state.generation, 6, "{mode:?}: exactly one bump");
+        assert_eq!(
+            final_state.active_slot,
+            (mode == SlotMode::Migrated).then_some(2),
+            "{mode:?}"
+        );
+    }
 }

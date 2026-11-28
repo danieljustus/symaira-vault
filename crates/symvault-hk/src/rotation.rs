@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::{Code, HkError, HkResult},
-    session::Clock,
+    session::{Clock, SystemClock},
     state::{
         PassphrasePresence, RotationState, StateRecord, atomic_write, read_state, write_state,
     },
@@ -75,6 +75,25 @@ impl Phase {
             Self::Flipped => "flipped",
             Self::Verified => "verified",
         }
+    }
+
+    /// Monotonic R1–R7 phase order, used to gate digest-driven recovery.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Begun => 0,
+            Self::Staged => 1,
+            Self::SlotWritten | Self::SlotSkipped => 2,
+            Self::PrevKept => 3,
+            Self::Published => 4,
+            Self::Flipped => 5,
+            Self::Verified => 6,
+        }
+    }
+
+    /// Whether this phase is at or after `other` in the R1–R7 sequence.
+    #[must_use]
+    pub const fn at_or_after(self, other: Self) -> bool {
+        self.rank() >= other.rank()
     }
 }
 
@@ -250,9 +269,9 @@ pub struct RotationInput {
     /// Vault directory.
     pub vault: PathBuf,
     /// Fresh in-memory age identity string.
-    pub identity: Vec<u8>,
+    pub identity: Zeroizing<Vec<u8>>,
     /// New passphrase, typed by a human (min 12 is the CLI's check).
-    pub new_passphrase: Vec<u8>,
+    pub new_passphrase: Zeroizing<Vec<u8>>,
     /// Slot mode from the state record.
     pub slot_mode: SlotMode,
     /// Active slot before rotation, if any.
@@ -260,6 +279,11 @@ pub struct RotationInput {
     /// Spare slot named by the journal for `migrated`.
     pub spare_slot: Option<u8>,
 }
+
+/// Fault-injection hook called after each R1–R7 step. Production engines have
+/// none; tests inject `Code::FaultInjected` to model a kill at that exact
+/// boundary and then run real startup recovery.
+pub type FaultHook = dyn Fn(&str) -> HkResult<()> + Send + Sync;
 
 /// Terminal report of a rotation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -296,10 +320,19 @@ pub enum RecoveryOutcome {
     },
 }
 
-/// Exclusive lock with a bounded acquisition deadline.
+/// `flock`-based exclusive lock with a bounded acquisition deadline. The file
+/// is never unlinked while the lock is held: another opener must see the same
+/// inode. A successful recovery/cleanup retires the file for removal on drop,
+/// after the unlock (§4.2.10b).
 struct FileLock {
     file: fs::File,
+    unlink_path: Option<PathBuf>,
 }
+
+/// `O_NOFOLLOW` has the same value on macOS and Linux; a symlinked lock must
+/// never redirect the rotator into a file outside the vault (M-7).
+#[cfg(unix)]
+const LOCK_NOFOLLOW: i32 = 0x2_0000;
 
 impl FileLock {
     fn acquire(path: &Path) -> HkResult<Self> {
@@ -307,7 +340,12 @@ impl FileLock {
         let deadline = Instant::now() + LOCK_DEADLINE;
         loop {
             match flock(file.as_fd(), FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(Self { file }),
+                Ok(()) => {
+                    return Ok(Self {
+                        file,
+                        unlink_path: None,
+                    });
+                }
                 Err(error) if error == Errno::WOULDBLOCK || error == Errno::AGAIN => {
                     if Instant::now() >= deadline {
                         return Err(HkError::new(Code::RotationInProgress));
@@ -322,10 +360,19 @@ impl FileLock {
     fn try_acquire(path: &Path) -> HkResult<Option<Self>> {
         let file = open_lock_file(path)?;
         match flock(file.as_fd(), FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(Self { file })),
+            Ok(()) => Ok(Some(Self {
+                file,
+                unlink_path: None,
+            })),
             Err(error) if error == Errno::WOULDBLOCK || error == Errno::AGAIN => Ok(None),
             Err(_) => Err(HkError::new(Code::Io)),
         }
+    }
+
+    /// Removes the lock file when this guard is dropped, i.e. after its flock
+    /// has been released. Never unlinks a lock another process may hold.
+    fn retire(&mut self, path: &Path) {
+        self.unlink_path = Some(path.to_owned());
     }
 }
 
@@ -333,13 +380,19 @@ fn open_lock_file(path: &Path) -> HkResult<fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true);
     #[cfg(unix)]
-    options.mode(0o600);
+    {
+        options.mode(0o600);
+        options.custom_flags(LOCK_NOFOLLOW);
+    }
     Ok(options.open(path)?)
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = flock(self.file.as_fd(), FlockOperation::Unlock);
+        if let Some(path) = &self.unlink_path {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -367,8 +420,53 @@ fn digest(bytes: &[u8]) -> String {
     symvault_core::gate::sha256_hex(bytes)
 }
 
+/// UTC RFC 3339-like timestamp from the injected clock's Unix milliseconds.
+/// Metadata only; `clock-<ms>` labels were not timestamps (M-8).
 fn stable_now(clock: &dyn Clock) -> String {
-    format!("clock-{}", clock.now_ms())
+    format_unix_ms(clock.now_ms())
+}
+
+fn format_unix_ms(millis: u128) -> String {
+    let seconds = i64::try_from(millis / 1000).unwrap_or(i64::MAX);
+    let fraction = millis % 1000;
+    let days = seconds.div_euclid(86_400);
+    let second_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{fraction:03}Z",
+        second_of_day / 3600,
+        second_of_day / 60 % 60,
+        second_of_day % 60
+    )
+}
+
+/// Howard Hinnant's proleptic-Gregorian conversion, days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    (year + i64::from(month <= 2), month, day)
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::format_unix_ms;
+
+    #[test]
+    fn unix_zero_and_a_known_instant_are_real_timestamps() {
+        assert_eq!(format_unix_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            format_unix_ms(1_700_006_400_000),
+            "2023-11-15T00:00:00.000Z"
+        );
+    }
 }
 
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
@@ -400,38 +498,87 @@ fn live_digest(vault: &Path, name: &str) -> Option<String> {
     fs::read(vault.join(name)).ok().map(|bytes| digest(&bytes))
 }
 
-fn journal_contradiction<B: KeychainBackend>(vault: &Path, journal: &Journal, backend: &B) -> bool {
+/// Validity rule of §4.2.10c: a journal is metadata-only, internally coherent
+/// and consistent with the state record. A forged journal must not be able to
+/// name the live slot as the spare and make recovery delete it.
+fn journal_valid<B: KeychainBackend>(
+    vault: &Path,
+    journal: &Journal,
+    state: &StateRecord,
+    backend: &B,
+) -> bool {
     if journal.schema_version != JOURNAL_SCHEMA {
-        return true;
+        return false;
     }
-    if matches!(
-        journal.phase,
-        Phase::Published | Phase::Flipped | Phase::Verified
-    ) && journal.canary != Canary::Passed
+    let slots = [journal.old_slot, journal.spare_slot].into_iter().flatten();
+    if slots.clone().any(|slot| slot == 0 || slot > 2)
+        || (journal.old_slot.is_some() && journal.old_slot == journal.spare_slot)
     {
-        return true;
+        return false;
     }
-    if journal.slot_mode == SlotMode::Migrated
-        && matches!(
-            journal.phase,
-            Phase::Published | Phase::Flipped | Phase::Verified
-        )
+    let expected_presence = match journal.slot_mode {
+        SlotMode::Migrated => PassphrasePresence::Migrated,
+        SlotMode::Absent => PassphrasePresence::Absent,
+        SlotMode::Declined => PassphrasePresence::Declined,
+    };
+    if state.passphrase_presence != expected_presence {
+        return false;
+    }
+    if journal.slot_mode != SlotMode::Migrated
+        && (journal.old_slot.is_some()
+            || journal.spare_slot.is_some()
+            || state.active_slot.is_some())
     {
+        return false;
+    }
+    if journal.slot_mode == SlotMode::Migrated {
         let Some(spare) = journal.spare_slot else {
-            return true;
+            return false;
         };
-        let item = ItemRef::new(vault, ItemClass::PassphraseSlot(spare));
-        return !backend.exists(&item).unwrap_or(false);
+        if journal.old_slot.is_none() {
+            return false;
+        }
+        if !journal.phase.at_or_after(Phase::Flipped) && state.active_slot != journal.old_slot {
+            // The R6 state write may precede the R6 journal write by one crash.
+            if state.generation != journal.generation.saturating_add(1)
+                || state.active_slot != Some(spare)
+            {
+                return false;
+            }
+        }
+        if journal.phase.at_or_after(Phase::Flipped) && state.active_slot != Some(spare) {
+            return false;
+        }
+        if journal.phase.at_or_after(Phase::SlotWritten)
+            && !backend
+                .exists(&ItemRef::new(vault, ItemClass::PassphraseSlot(spare)))
+                .unwrap_or(false)
+        {
+            return false;
+        }
     }
-    false
+    if journal.phase.at_or_after(Phase::Published) && journal.canary != Canary::Passed {
+        return false;
+    }
+    if journal.phase.at_or_after(Phase::Staged)
+        && !journal
+            .new_digest
+            .as_deref()
+            .is_some_and(|value| value.len() == 64)
+    {
+        return false;
+    }
+    true
 }
 
 fn rollback_outcome<B: KeychainBackend>(
     vault: &Path,
     journal: &Journal,
     store: &PresenceStore<B>,
+    state: &StateRecord,
+    lock: &mut FileLock,
 ) -> HkResult<RecoveryOutcome> {
-    rollback(vault, journal, store)?;
+    rollback(vault, journal, store, state, lock)?;
     Ok(RecoveryOutcome::RolledBack)
 }
 
@@ -445,45 +592,76 @@ fn mark_incomplete(vault: &Path, phase: &str) -> HkResult<RecoveryOutcome> {
     })
 }
 
+/// Records an R8 postcheck failure without ever marking the rotation
+/// `incomplete`: the rotation itself is complete and repairable (§4.2.10c R8).
+pub fn mark_postcheck_failed(vault: &Path, reason: &str) -> HkResult<()> {
+    let mut state = read_state(vault)?.unwrap_or_default();
+    state.rotation.state = RotationState::PostcheckFailed;
+    state.rotation.phase = reason.chars().take(64).collect();
+    state.rotation.at = Some(stable_now(&SystemClock));
+    write_state(vault, &state)
+}
+
 fn rollback<B: KeychainBackend>(
     vault: &Path,
     journal: &Journal,
     store: &PresenceStore<B>,
+    state: &StateRecord,
+    lock: &mut FileLock,
 ) -> HkResult<()> {
     remove_if_present(&vault.join(NEW_FILE))?;
     remove_if_present(&vault.join(PREV_FILE))?;
-    if journal.phase == Phase::SlotWritten
-        && journal.slot_mode == SlotMode::Migrated
+    // C3/C4/C5-old: the spare is journal-named from R1 onwards. Delete it on
+    // every rollback arm, but never delete the state record's active slot.
+    if journal.slot_mode == SlotMode::Migrated
         && let Some(spare) = journal.spare_slot
+        && state.active_slot != Some(spare)
     {
         store.delete_slot(vault, spare)?;
     }
-    let mut state = read_state(vault)?.unwrap_or_default();
+    let mut state = state.clone();
     state.clear_marker();
     write_state(vault, &state)?;
     remove_if_present(&vault.join(JOURNAL_FILE))?;
-    remove_if_present(&vault.join(ROTATION_LOCK))?;
+    lock.retire(&vault.join(ROTATION_LOCK));
     sync_directory(vault);
     Ok(())
 }
 
-/// R7 cleanup: an idempotent delete-if-present list.
+/// R7 cleanup: an idempotent delete-if-present list. `hook` is `None` in
+/// recovery and a fault injector in engine tests (I-10).
 fn cleanup<B: KeychainBackend>(
     vault: &Path,
     journal: &Journal,
     store: &PresenceStore<B>,
+    state: &StateRecord,
+    lock: &mut FileLock,
+    hook: Option<&FaultHook>,
 ) -> HkResult<()> {
     if journal.slot_mode == SlotMode::Migrated
         && let Some(old) = journal.old_slot
+        && state.active_slot != Some(old)
     {
         store.delete_slot(vault, old)?;
+        if let Some(hook) = hook {
+            hook("cleanup-old-slot")?;
+        }
     }
     remove_if_present(&vault.join(PREV_FILE))?;
-    let mut state = read_state(vault)?.unwrap_or_default();
+    if let Some(hook) = hook {
+        hook("cleanup-prev")?;
+    }
+    let mut state = state.clone();
     state.clear_marker();
     write_state(vault, &state)?;
+    if let Some(hook) = hook {
+        hook("cleanup-marker")?;
+    }
     remove_if_present(&vault.join(JOURNAL_FILE))?;
-    remove_if_present(&vault.join(ROTATION_LOCK))?;
+    if let Some(hook) = hook {
+        hook("cleanup-journal")?;
+    }
+    lock.retire(&vault.join(ROTATION_LOCK));
     sync_directory(vault);
     Ok(())
 }
@@ -492,82 +670,116 @@ fn roll_forward<B: KeychainBackend>(
     vault: &Path,
     journal: &Journal,
     store: &PresenceStore<B>,
+    state: &StateRecord,
+    lock: &mut FileLock,
 ) -> HkResult<RecoveryOutcome> {
-    let mut state = read_state(vault)?.unwrap_or_default();
-    state.generation = state.generation.saturating_add(1);
+    let mut next = state.clone();
+    // The journal holds the pre-rotation generation. A crash after the R6 state
+    // write but before the R6 journal write must not bump it a second time.
+    next.generation = if journal.phase.at_or_after(Phase::Flipped) {
+        state.generation
+    } else {
+        journal.generation.saturating_add(1)
+    };
     if journal.slot_mode == SlotMode::Migrated {
-        state.active_slot = journal.spare_slot;
-        state.passphrase_presence = PassphrasePresence::Migrated;
-        state.presence_slots = 1;
+        next.active_slot = journal.spare_slot;
+        next.passphrase_presence = PassphrasePresence::Migrated;
+        next.presence_slots = 1;
     }
-    write_state(vault, &state)?;
+    write_state(vault, &next)?;
+    sync_directory(vault);
     let mut verified = journal.clone();
     verified.phase = Phase::Verified;
     write_journal(vault, &verified)?;
-    cleanup(vault, &verified, store)?;
+    cleanup(vault, &verified, store, &next, lock, None)?;
     Ok(RecoveryOutcome::Complete {
         postcheck_required: journal.slot_mode == SlotMode::Migrated,
     })
 }
 
 /// Startup recovery for every prefix C0–C11. Never decrypts, never prompts.
+/// The lock is taken before the journal is read; both are re-read under it so
+/// a rotator that finishes between the two cannot be acted on twice.
 pub fn recover<B: KeychainBackend>(vault: &Path, backend: &B) -> HkResult<RecoveryOutcome> {
-    let Some(journal) = read_journal(vault)? else {
-        return Ok(RecoveryOutcome::None);
-    };
-    let Some(_lock) = FileLock::try_acquire(&vault.join(ROTATION_LOCK))? else {
+    let lock_path = vault.join(ROTATION_LOCK);
+    let Some(mut lock) = FileLock::try_acquire(&lock_path)? else {
         return Ok(RecoveryOutcome::InProgress);
     };
-    if journal_contradiction(vault, &journal, backend) {
+    let Some(journal) = read_journal(vault)? else {
+        // M-3: a marker without a journal is a stale in-progress record, not a
+        // permanent refusal. R1 always writes the journal before the marker.
+        if let Some(mut state) = read_state(vault)?
+            && state.rotation.state == RotationState::InProgress
+        {
+            state.clear_marker();
+            write_state(vault, &state)?;
+        }
+        return Ok(RecoveryOutcome::None);
+    };
+    let state = read_state(vault)?.unwrap_or_default();
+    if !journal_valid(vault, &journal, &state, backend) {
         return mark_incomplete(vault, journal.phase.as_str());
     }
     let store = PresenceStore::new(backend);
-    let new_digest = journal.new_digest.clone().unwrap_or_default();
     let have_new = vault.join(NEW_FILE).exists();
     let have_prev = vault.join(PREV_FILE).exists();
 
-    // C10: `identity.age` absent (the r7 hole). The digest decides, never a
-    // timestamp. Each arm is gated on an exact digest match.
-    if !vault.join(IDENTITY_FILE).exists() {
-        if have_new && live_digest(vault, NEW_FILE).as_deref() == Some(new_digest.as_str()) {
+    // C10: `identity.age` absent (the r7 hole). Both arms need a phase that can
+    // have removed the live file, an exact digest match and a passed canary.
+    if !vault.join(IDENTITY_FILE).exists() && !journal.phase.at_or_after(Phase::Flipped) {
+        if have_new
+            && journal.phase.at_or_after(Phase::PrevKept)
+            && journal.canary == Canary::Passed
+            && live_digest(vault, NEW_FILE).as_deref() == journal.new_digest.as_deref()
+        {
             fs::rename(vault.join(NEW_FILE), vault.join(IDENTITY_FILE))?;
             sync_directory(vault);
-            return roll_forward(vault, &journal, &store);
+            return roll_forward(vault, &journal, &store, &state, &mut lock);
         }
         if have_prev
+            && journal.phase.at_or_after(Phase::PrevKept)
             && live_digest(vault, PREV_FILE).as_deref() == Some(journal.old_digest.as_str())
         {
             fs::rename(vault.join(PREV_FILE), vault.join(IDENTITY_FILE))?;
             sync_directory(vault);
-            return rollback_outcome(vault, &journal, &store);
+            return rollback_outcome(vault, &journal, &store, &state, &mut lock);
         }
         return mark_incomplete(vault, journal.phase.as_str());
     }
 
+    let live = live_digest(vault, IDENTITY_FILE);
     match journal.phase {
-        Phase::Begun if !have_new => rollback_outcome(vault, &journal, &store),
         Phase::Begun
         | Phase::Staged
         | Phase::SlotWritten
         | Phase::SlotSkipped
-        | Phase::PrevKept => rollback_outcome(vault, &journal, &store),
-        // C5: the digest decides between old and new, never a timestamp.
-        Phase::Published => {
-            if live_digest(vault, IDENTITY_FILE).as_deref() == Some(new_digest.as_str()) {
-                roll_forward(vault, &journal, &store)
-            } else if live_digest(vault, IDENTITY_FILE).as_deref()
-                == Some(journal.old_digest.as_str())
+        | Phase::PrevKept => {
+            // C5: from R4 onwards the digest of the live file decides, never
+            // the journal phase. A NEW digest here is a kill inside R5.
+            if live.as_deref() == journal.new_digest.as_deref()
+                && journal.phase.at_or_after(Phase::PrevKept)
             {
-                rollback_outcome(vault, &journal, &store)
+                roll_forward(vault, &journal, &store, &state, &mut lock)
+            } else if live.as_deref() == Some(journal.old_digest.as_str()) {
+                rollback_outcome(vault, &journal, &store, &state, &mut lock)
+            } else {
+                mark_incomplete(vault, journal.phase.as_str())
+            }
+        }
+        Phase::Published => {
+            if live.as_deref() == journal.new_digest.as_deref() {
+                roll_forward(vault, &journal, &store, &state, &mut lock)
+            } else if live.as_deref() == Some(journal.old_digest.as_str()) {
+                rollback_outcome(vault, &journal, &store, &state, &mut lock)
             } else {
                 mark_incomplete(vault, journal.phase.as_str())
             }
         }
         Phase::Flipped | Phase::Verified => {
-            if live_digest(vault, IDENTITY_FILE).as_deref() != Some(new_digest.as_str()) {
+            if live.as_deref() != journal.new_digest.as_deref() {
                 return mark_incomplete(vault, journal.phase.as_str());
             }
-            cleanup(vault, &journal, &store)?;
+            cleanup(vault, &journal, &store, &state, &mut lock, None)?;
             Ok(RecoveryOutcome::Complete {
                 postcheck_required: journal.slot_mode == SlotMode::Migrated,
             })
@@ -585,6 +797,34 @@ pub struct RotationEngine<B: KeychainBackend, C: IdentityCrypto> {
     store: PresenceStore<B>,
     crypto: C,
     clock: Arc<dyn Clock>,
+    fault: Option<Arc<FaultHook>>,
+    session_end: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// R0 inputs must agree with the state record read under both locks. A forged
+/// or stale `old_slot`/`spare_slot` otherwise overwrites the live passphrase.
+fn input_valid(input: &RotationInput, state: &StateRecord) -> bool {
+    match input.slot_mode {
+        SlotMode::Migrated => {
+            state.passphrase_presence == PassphrasePresence::Migrated
+                && input
+                    .old_slot
+                    .is_some_and(|slot| Some(slot) == state.active_slot)
+                && input.spare_slot.is_some_and(|slot| (1..=2).contains(&slot))
+                && input.old_slot != input.spare_slot
+        }
+        SlotMode::Absent | SlotMode::Declined => {
+            let expected = if input.slot_mode == SlotMode::Absent {
+                PassphrasePresence::Absent
+            } else {
+                PassphrasePresence::Declined
+            };
+            state.passphrase_presence == expected
+                && state.active_slot.is_none()
+                && input.old_slot.is_none()
+                && input.spare_slot.is_none()
+        }
+    }
 }
 
 impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
@@ -595,14 +835,38 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
             store: PresenceStore::new(backend),
             crypto,
             clock,
+            fault: None,
+            session_end: None,
+        }
+    }
+
+    /// Installs a step-boundary fault hook for deterministic crash tests.
+    #[must_use]
+    pub fn with_fault_hook(mut self, hook: Arc<FaultHook>) -> Self {
+        self.fault = Some(hook);
+        self
+    }
+
+    /// Installs the R1 "end every session" hook (§4.2.10b). Production wiring
+    /// belongs to the CLI slice; the seam and its test belong here.
+    #[must_use]
+    pub fn with_session_end_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.session_end = Some(hook);
+        self
+    }
+
+    fn checkpoint(&self, label: &str) -> HkResult<()> {
+        match &self.fault {
+            Some(hook) => hook(label),
+            None => Ok(()),
         }
     }
 
     /// Runs R0–R7. R8/R9 are the CLI's postcheck/report steps (§4.2.10c).
     pub fn rotate(&self, input: RotationInput) -> HkResult<RotationReport> {
         let vault = &input.vault;
-        let state = read_state(vault)?.unwrap_or_default();
-        if state.rotation.state != RotationState::None
+        let early = read_state(vault)?.unwrap_or_default();
+        if early.rotation.state != RotationState::None
             || vault.join(JOURNAL_FILE).exists()
             || vault.join(NEW_FILE).exists()
         {
@@ -612,8 +876,18 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
         let result = {
             // Both locks are dropped before any rollback recovery runs.
             let _write_lock = FileLock::acquire(&vault.join(VAULT_LOCK))?;
-            let _rotation_lock = FileLock::acquire(&vault.join(ROTATION_LOCK))?;
-            self.rotate_locked(&input, &state)
+            let mut rotation_lock = FileLock::acquire(&vault.join(ROTATION_LOCK))?;
+            // Re-read under the locks: a concurrent state change must not be
+            // overwritten by a stale R0 clone (I-5).
+            let state = read_state(vault)?.unwrap_or_default();
+            if state.rotation.state != RotationState::None
+                || vault.join(JOURNAL_FILE).exists()
+                || vault.join(NEW_FILE).exists()
+                || !input_valid(&input, &state)
+            {
+                return Err(HkError::new(Code::RotationFailed));
+            }
+            self.rotate_locked(&input, &state, &mut rotation_lock)
         };
         if result.is_err() {
             // Journal-driven rollback; never decrypts and never prompts.
@@ -626,9 +900,12 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
         &self,
         input: &RotationInput,
         state: &StateRecord,
+        lock: &mut FileLock,
     ) -> HkResult<RotationReport> {
         let vault = &input.vault;
-        let old_bytes = fs::read(vault.join(IDENTITY_FILE)).map_err(|_| HkError::new(Code::Io))?;
+        let old_bytes = Zeroizing::new(
+            fs::read(vault.join(IDENTITY_FILE)).map_err(|_| HkError::new(Code::Io))?,
+        );
         let old_digest = digest(&old_bytes);
         let recipient = self.crypto.recipient(&input.identity)?;
         let at = stable_now(self.clock.as_ref());
@@ -647,17 +924,23 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
         let mut marker = state.clone();
         marker.mark_in_progress(journal.phase.as_str(), stable_now(self.clock.as_ref()));
         write_state(vault, &marker)?;
+        if let Some(end_sessions) = &self.session_end {
+            end_sessions();
+        }
+        self.checkpoint("begun")?;
 
         // R2: stage and canary against the in-memory identity from R0.
-        let new_bytes = self
-            .crypto
-            .encrypt(&input.identity, &input.new_passphrase)?;
+        let new_bytes = Zeroizing::new(
+            self.crypto
+                .encrypt(&input.identity, &input.new_passphrase)?,
+        );
         atomic_write(&vault.join(NEW_FILE), &new_bytes)?;
         journal.phase = Phase::Staged;
         journal.new_digest = Some(digest(&new_bytes));
         write_journal(vault, &journal)?;
-        let roundtrip = self.crypto.decrypt(&new_bytes, &input.new_passphrase)?;
-        let canary_ok = constant_time_equal(&roundtrip, &input.identity)
+        self.checkpoint("staged")?;
+        let roundtrip = Zeroizing::new(self.crypto.decrypt(&new_bytes, &input.new_passphrase)?);
+        let canary_ok = constant_time_equal(roundtrip.as_slice(), input.identity.as_slice())
             && constant_time_equal(
                 self.crypto.recipient(&roundtrip)?.as_bytes(),
                 recipient.as_bytes(),
@@ -667,6 +950,7 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
         }
         journal.canary = Canary::Passed;
         write_journal(vault, &journal)?;
+        self.checkpoint("staged-canary")?;
 
         // R3: at most one presence-slot write; absent|declined writes none.
         if input.slot_mode == SlotMode::Migrated {
@@ -679,6 +963,7 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
             journal.phase = Phase::SlotSkipped;
         }
         write_journal(vault, &journal)?;
+        self.checkpoint("slot")?;
 
         // R4: preserve the old identity and verify its digest.
         atomic_write(&vault.join(PREV_FILE), &old_bytes)?;
@@ -687,24 +972,30 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
         }
         journal.phase = Phase::PrevKept;
         write_journal(vault, &journal)?;
+        self.checkpoint("prev")?;
 
         // R5: one atomic publication rename; no interval without identity.age.
         fs::rename(vault.join(NEW_FILE), vault.join(IDENTITY_FILE))?;
         sync_directory(vault);
         journal.phase = Phase::Published;
         write_journal(vault, &journal)?;
+        self.checkpoint("published")?;
 
-        // R6: one atomic state write.
-        let mut flipped = marker;
-        flipped.generation = flipped.generation.saturating_add(1);
+        // R6: one atomic state write, then its journal entry. The journal
+        // retains the pre-rotation generation for idempotent recovery.
+        let mut flipped = state.clone();
+        flipped.generation = journal.generation.saturating_add(1);
         if input.slot_mode == SlotMode::Migrated {
             flipped.active_slot = input.spare_slot;
             flipped.passphrase_presence = PassphrasePresence::Migrated;
             flipped.presence_slots = 1;
         }
         write_state(vault, &flipped)?;
+        sync_directory(vault);
+        self.checkpoint("flipped-state")?;
         journal.phase = Phase::Flipped;
         write_journal(vault, &journal)?;
+        self.checkpoint("flipped")?;
 
         // R7: verify by metadata only, journal `verified`, then cleanup.
         if live_digest(vault, IDENTITY_FILE).as_deref() != journal.new_digest.as_deref()
@@ -714,7 +1005,15 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
         }
         journal.phase = Phase::Verified;
         write_journal(vault, &journal)?;
-        cleanup(vault, &journal, &self.store)?;
+        self.checkpoint("verified")?;
+        cleanup(
+            vault,
+            &journal,
+            &self.store,
+            &flipped,
+            lock,
+            self.fault.as_deref(),
+        )?;
         Ok(RotationReport::Complete {
             generation: flipped.generation,
             postcheck_required: input.slot_mode == SlotMode::Migrated,
