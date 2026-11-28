@@ -23,7 +23,9 @@ engine but is not part of this slice.
   (§4.4.3). A stale L4/L5 can never block identity migration: candidates are
   verified through the P3.5 canary in order, one written slot and one presence
   prompt per candidate, and failures are recorded by stable error code. A
-  declined user entry ends in `needs_attention`, never `complete`.
+  declined user entry ends in `needs_attention`, never `complete`. An agent
+  bootstrap ignores L4/L5/L6, deletes only its own target set and records
+  `origin=fresh` when only ignored items exist (M-7).
 - Every step boundary is fault-injectable (`StepFault`), every target write is
   recorded by item name and rolled back only by that list, P7 deletes one item
   at a time with an absence check, and P8 re-enumerates on **every** run so a

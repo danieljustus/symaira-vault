@@ -1309,6 +1309,50 @@ impl LegacyKeychain for OnceLegacy {
 }
 
 #[test]
+fn agent_ignores_l5_and_l6_without_deleting_or_claiming_legacy_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeKeychain::new();
+    seed(&backend, dir.path(), Combo::L5);
+    let l6 = legacy_items(dir.path())
+        .into_iter()
+        .find(|item| item.id == LegacyId::L6)
+        .unwrap();
+    backend.seed(&l6.item_ref(), b"stale-legacy-presence");
+    let legacy = FakeLegacyKeychain::mirroring(backend.clone());
+    MigrationEngine::new(backend.clone())
+        .with_crypto(Arc::new(TestCrypto))
+        .with_canary(Arc::new(symvault_hk::RecipientsCanary))
+        .with_legacy_keychain(Arc::new(legacy))
+        .with_prompt(Arc::new(Prompt {
+            grants: AtomicUsize::new(0),
+        }))
+        .with_gate(Arc::new(TestGate {
+            calls: AtomicUsize::new(0),
+        }))
+        .with_approval(Arc::new(Approval(true)))
+        .with_passphrase(Arc::new(Fixed::new(PASSPHRASE)))
+        .run(MigrationInput {
+            vault: dir.path().to_path_buf(),
+            kind: VaultKind::Agent,
+            helper_registered: false,
+            user_passphrase: Some(Zeroizing::new(PASSPHRASE.to_vec())),
+        })
+        .unwrap();
+    let state = read_state(dir.path()).unwrap().unwrap();
+    assert_eq!(state.state, MigrationState::Complete);
+    assert_eq!(state.origin, "fresh");
+    assert_eq!(state.legacy_pending, Vec::<String>::new());
+    for id in [LegacyId::L5, LegacyId::L6] {
+        let item = legacy_items(dir.path())
+            .into_iter()
+            .find(|item| item.id == id)
+            .unwrap();
+        assert!(state.legacy_ignored.contains(&item.name()));
+        assert!(backend.exists(&item.item_ref()).unwrap(), "{id:?}");
+    }
+}
+
+#[test]
 fn each_legacy_item_is_read_at_most_once_per_run() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeKeychain::new();

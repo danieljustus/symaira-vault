@@ -1153,7 +1153,10 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         let legacy = self.present(&input.vault)?;
         if input.kind == VaultKind::Agent {
             for item in &legacy {
-                if item.id == LegacyId::L4 && !state.legacy_ignored.contains(&item.name()) {
+                if input.kind == VaultKind::Agent
+                    && matches!(item.id, LegacyId::L4 | LegacyId::L5 | LegacyId::L6)
+                    && !state.legacy_ignored.contains(&item.name())
+                {
                     state.legacy_ignored.push(item.name());
                 }
             }
@@ -1163,13 +1166,19 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         let relevant: Vec<LegacyItem> = legacy
             .iter()
             .filter(|item| {
-                input.kind != VaultKind::Agent || !matches!(item.id, LegacyId::L4 | LegacyId::L5)
+                input.kind != VaultKind::Agent
+                    || !matches!(item.id, LegacyId::L4 | LegacyId::L5 | LegacyId::L6)
             })
             .cloned()
             .collect();
         let prompts_at_start = state.migration_prompts;
         if state.state == MigrationState::None {
-            state.origin = if legacy.is_empty() { "fresh" } else { "legacy" }.to_owned();
+            let has_relevant = if input.kind == VaultKind::Agent {
+                !relevant.is_empty()
+            } else {
+                !legacy.is_empty()
+            };
+            state.origin = if has_relevant { "legacy" } else { "fresh" }.to_owned();
             state.state = MigrationState::Prepared;
             self.save(
                 &input.vault,
