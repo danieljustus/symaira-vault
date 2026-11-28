@@ -54,7 +54,9 @@ hold:
 - **P-B** — The only `symvault` on `PATH` is the supported installed CLI; no old
   binary or self-built copy is reachable by an agent. Detection of a second
   binary and enforcement of a wrapper-only path belong to the pending
-  signing/packaging work.
+  signing/packaging work. The shipped macOS wrapper's code-signing identifier
+  is `com.symaira.symvault` (HK0 step 10, [ADR 0057](adr/0057-hk1-macos-wrapper-identifier.md));
+  `symvault` remains only the command and cask link name.
 - **P-C** — Agents that require unattended access use a dedicated agent vault
   containing only agent credentials, not the main vault.
 - **P-D** — A human actually reads the prompt. Approval fatigue, deceptive UI

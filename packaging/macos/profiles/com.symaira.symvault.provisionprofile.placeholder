@@ -1,0 +1,8 @@
+Placeholder only — not a provisioning profile.
+
+At build time pass the real Developer ID profile path with
+`build_bundle.sh --profile-main PATH --profile-helper PATH`; both profiles are
+copied into the bundle as `Contents/embedded.provisionprofile` and
+`Contents/Library/LoginItems/Symaira Vault Helper.app/Contents/embedded.provisionprofile`.
+The Portal artefacts are App IDs com.symaira.symvault and
+com.symaira.symvault.helper (Team M4744F3TAA). Never commit a real profile.

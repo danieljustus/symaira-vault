@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Test-only: an ad-hoc signature cannot authorise restricted entitlements
+     without a valid provisioning profile (the kernel kills such a binary).
+     Real signing always uses symvault.entitlements / helper.entitlements. -->
+<plist version="1.0"><dict/></plist>

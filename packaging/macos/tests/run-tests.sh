@@ -1,0 +1,93 @@
+#!/bin/bash
+# HK1 packaging script tests. Ad-hoc only: no real identity, no notarisation,
+# no install, no LaunchServices, no keychain access.
+set -euo pipefail
+
+CLI="${1:-}"
+[ -n "$CLI" ] || { echo "usage: run-tests.sh /absolute/path/to/symvault" >&2; exit 2; }
+[ -f "$CLI" ] || { echo "CLI not found: $CLI" >&2; exit 2; }
+
+PKG="$(cd "$(dirname "$0")/.." && pwd)"
+WORK="${SYMVAULT_HK1_TEST_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/symvault-hk1-tests.XXXXXX")}"
+mkdir -p "$WORK"
+info() { printf '\n== %s\n' "$1"; }
+contains() { grep -q -- "$2" "$1" || { printf 'missing %q in %s\n' "$2" "$1" >&2; exit 1; }; }
+
+info "static entitlement check (real signing files)"
+/usr/bin/plutil -extract keychain-access-groups.0 raw -o - "$PKG/entitlements/symvault.entitlements" \
+  | tee "$WORK/ent-main.log"
+contains "$WORK/ent-main.log" 'M4744F3TAA.com.symaira.symvault'
+/usr/bin/plutil -extract keychain-access-groups.0 raw -o - "$PKG/entitlements/helper.entitlements" \
+  | tee "$WORK/ent-helper.log"
+contains "$WORK/ent-helper.log" 'M4744F3TAA.com.symaira.symvault'
+if grep -R -q 'get-task-allow\|disable-library-validation\|allow-dyld-environment-variables' \
+   "$PKG/entitlements"; then
+  echo "forbidden entitlement found in real signing files" >&2; exit 1
+fi
+
+info "dry-run: build_helper.sh"
+bash "$PKG/build_helper.sh" --out "$WORK/dry-symvault-helper" --version 9.9.9 --dry-run \
+  | tee "$WORK/dry-helper.log"
+contains "$WORK/dry-helper.log" 'clang'
+[ ! -e "$WORK/dry-symvault-helper" ]
+
+info "dry-run: build_bundle.sh"
+bash "$PKG/build_bundle.sh" --cli "$CLI" --helper "$WORK/dry-symvault-helper" \
+  --version 9.9.9 --out "$WORK/Symaira Vault.app" --dry-run | tee "$WORK/dry-bundle.log"
+contains "$WORK/dry-bundle.log" 'Info.plist'
+contains "$WORK/dry-bundle.log" 'embedded.provisionprofile'
+[ ! -e "$WORK/Symaira Vault.app" ]
+
+info "dry-run: sign_bundle.sh"
+bash "$PKG/sign_bundle.sh" --app "$WORK/Symaira Vault.app" --identity - --dry-run \
+  | tee "$WORK/dry-sign.log"
+contains "$WORK/dry-sign.log" 'codesign'
+contains "$WORK/dry-sign.log" 'spctl'
+
+info "dry-run: notarize.py (no credentials read)"
+python3 "$PKG/notarize.py" --app "$WORK/Symaira Vault.app" --dry-run | tee "$WORK/dry-notarize.log"
+contains "$WORK/dry-notarize.log" 'notarytool'
+contains "$WORK/dry-notarize.log" 'DRY-RUN'
+
+info "fail-closed: notarize.py without credentials"
+if env -u ASC_API_KEY -u ASC_KEY_ID -u ASC_ISSUER_ID \
+   python3 "$PKG/notarize.py" --app "$WORK/Symaira Vault.app" >"$WORK/no-creds.log" 2>&1; then
+  echo "notarize.py must fail without ASC credentials" >&2; exit 1
+fi
+contains "$WORK/no-creds.log" 'ASC_API_KEY'
+
+info "ad-hoc end-to-end build + sign"
+bash "$PKG/build_helper.sh" --out "$WORK/symvault-helper" --version 0.0.0-test
+APP="$WORK/Symaira Vault.app"
+HELPER_APP="$APP/Contents/Library/LoginItems/Symaira Vault Helper.app"
+bash "$PKG/build_bundle.sh" --cli "$CLI" --helper "$WORK/symvault-helper" \
+  --version 0.0.0-test --out "$APP"
+bash "$PKG/sign_bundle.sh" --app "$APP" --identity - --allow-adhoc | tee "$WORK/sign.log"
+contains "$WORK/sign.log" "identifier ok: com.symaira.symvault"
+
+info "codesign --verify --strict --deep (direct check)"
+/usr/bin/codesign --verify --strict --deep --verbose=2 "$APP" 2>&1 | tee "$WORK/verify.log"
+
+info "helper reports version and bundle location (direct path only)"
+"$HELPER_APP/Contents/MacOS/symvault-helper" | tee "$WORK/helper.log"
+contains "$WORK/helper.log" 'Symaira Vault Helper 0.0.0-test'
+contains "$WORK/helper.log" 'bundle=ok'
+
+info "zip round trip preserves signature"
+/usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$WORK/bundle.zip"
+/usr/bin/ditto -x -k "$WORK/bundle.zip" "$WORK/unpacked"
+/usr/bin/codesign --verify --strict --deep "$WORK/unpacked/Symaira Vault.app"
+
+info "probe through a cask-shaped symlink (Developer ID markers must be reported missing)"
+mkdir -p "$WORK/bin"
+ln -sf "$APP/Contents/MacOS/symvault" "$WORK/bin/symvault"
+if python3 "$PKG/probe_installed.py" --app "$APP" --cli "$WORK/bin/symvault" \
+   --json | tee "$WORK/probe.log"; then
+  echo "ad-hoc bundle must fail the Developer ID probe" >&2; exit 1
+fi
+contains "$WORK/probe.log" 'FAIL app developer_id_markers:'
+contains "$WORK/probe.log" 'FAIL cli developer_id_markers:'
+contains "$WORK/probe.log" 'OK helper identifier:'
+contains "$WORK/probe.log" 'OK cli symlink_resolves_into_bundle:'
+
+echo "PACKAGING TESTS OK: $WORK"

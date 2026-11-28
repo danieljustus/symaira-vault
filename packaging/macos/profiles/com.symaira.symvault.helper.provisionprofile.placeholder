@@ -1,0 +1,5 @@
+Placeholder only — not a provisioning profile.
+
+Helper App ID com.symaira.symvault.helper, Team M4744F3TAA.
+Replaced at build time by `build_bundle.sh --profile-helper PATH`.
+Never commit a real profile.

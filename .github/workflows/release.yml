@@ -742,3 +742,130 @@ jobs:
           brew tap danieljustus/tap
           # Audit the formula; allow failure if tap is not fully set up
           brew audit --strict --formula symvault.rb || true
+
+  macos-wrapper:
+    name: macOS Wrapper (Developer ID, notarised)
+    runs-on: macos-15
+    needs: [rust-gates, release]
+    environment: release
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve release version
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Import Developer ID certificate
+        env:
+          CERTIFICATE_P12: ${{ secrets.CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CERTIFICATE_P12:-}" ]; then
+            echo "::error::CERTIFICATE_P12 is required for wrapper signing."
+            exit 1
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/wrapper-signing.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          CERTIFICATE_PATH="$RUNNER_TEMP/wrapper-certificate.p12"
+          echo -n "$CERTIFICATE_P12" | base64 --decode -o "$CERTIFICATE_PATH"
+          security import "$CERTIFICATE_PATH" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          [ -n "$IDENTITY" ] || { echo "::error::no Developer ID Application identity found"; exit 1; }
+          echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+      - name: Install Developer ID provisioning profiles
+        env:
+          MAIN_PROFILE_B64: ${{ secrets.SYMVAULT_DEV_ID_PROFILE_B64 }}
+          HELPER_PROFILE_B64: ${{ secrets.SYMVAULT_HELPER_DEV_ID_PROFILE_B64 }}
+        run: |
+          set -euo pipefail
+          [ -n "${MAIN_PROFILE_B64:-}" ] && [ -n "${HELPER_PROFILE_B64:-}" ] || {
+            echo "::error::both provisioning-profile secrets are required"; exit 1; }
+          echo "$MAIN_PROFILE_B64" | base64 --decode -o "$RUNNER_TEMP/com.symaira.symvault.provisionprofile"
+          echo "$HELPER_PROFILE_B64" | base64 --decode -o "$RUNNER_TEMP/com.symaira.symvault.helper.provisionprofile"
+          file "$RUNNER_TEMP/"*.provisionprofile
+
+      - name: Build release CLI
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.98.1 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.98.1
+          SYMVAULT_VERSION="$VERSION" \
+            cargo build --release --locked -p symvault-cli --bin symvault
+
+      - name: Assemble wrapper app
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash packaging/macos/build_helper.sh --version "$VERSION" \
+            --out "$RUNNER_TEMP/symvault-helper"
+          bash packaging/macos/build_bundle.sh \
+            --cli target/release/symvault --helper "$RUNNER_TEMP/symvault-helper" \
+            --version "$VERSION" --out "$RUNNER_TEMP/Symaira Vault.app" \
+            --profile-main "$RUNNER_TEMP/com.symaira.symvault.provisionprofile" \
+            --profile-helper "$RUNNER_TEMP/com.symaira.symvault.helper.provisionprofile"
+
+      - name: Sign wrapper inside-out
+        run: |
+          set -euo pipefail
+          bash packaging/macos/sign_bundle.sh \
+            --app "$RUNNER_TEMP/Symaira Vault.app" --identity "$CODESIGN_IDENTITY" \
+            --profile-main "$RUNNER_TEMP/com.symaira.symvault.provisionprofile" \
+            --profile-helper "$RUNNER_TEMP/com.symaira.symvault.helper.provisionprofile"
+
+      - name: Notarize and staple wrapper
+        env:
+          ASC_API_KEY: ${{ secrets.ASC_API_KEY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          python3 packaging/macos/notarize.py --app "$RUNNER_TEMP/Symaira Vault.app" \
+            --zip "$RUNNER_TEMP/Symaira-Vault-notarization.zip"
+
+      - name: Verify signed artefact
+        run: |
+          set -euo pipefail
+          python3 packaging/macos/probe_installed.py \
+            --app "$RUNNER_TEMP/Symaira Vault.app" \
+            --cli "$RUNNER_TEMP/Symaira Vault.app/Contents/MacOS/symvault"
+
+      - name: Package archive and checksum
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ZIP="Symaira-Vault-${VERSION}-macos.zip"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/Symaira Vault.app" "$ZIP"
+          shasum -a 256 "$ZIP" > "$ZIP.sha256"
+          cat "$ZIP.sha256"
+
+      - name: Upload wrapper assets to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" Symaira-Vault-*-macos.zip \
+            Symaira-Vault-*-macos.zip.sha256 --clobber
+
+      - name: Clean up signing material
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+          fi
+          rm -f "$RUNNER_TEMP/"*.provisionprofile "$RUNNER_TEMP/wrapper-certificate.p12"
