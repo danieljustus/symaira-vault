@@ -1593,6 +1593,10 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
             eprintln!("Error: {0}\nError: {0}", refusal.message);
             return ExitCode::from(refusal.code);
         }
+        // I-1: no legacy session read and no `Store::open` on a refused vault.
+        if let Some(code) = completion_protocol::preflight(&args, index) {
+            return code;
+        }
         return completion_protocol::run(&args, index);
     }
     if let Some(code) = completion_commands::go_argument_shapes(&args) {

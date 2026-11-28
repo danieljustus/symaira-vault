@@ -328,6 +328,17 @@ impl AccessError {
         Self::new(error.reason(), error.exit_status(), error.to_string())
     }
 
+    /// A shared preflight refusal: the stable reason and exit class in the
+    /// group's own §6.6 envelope, never on stderr (C-1).
+    fn hk(error: symvault_hk::HkError) -> Self {
+        let message = if error.code() == symvault_hk::Code::KeychainHardeningUnavailable {
+            symvault_hk::KEYCHAIN_HARDENING_MESSAGE.to_owned()
+        } else {
+            error.reason().to_owned()
+        };
+        Self::new(error.reason(), error.exit_code(), message)
+    }
+
     /// A config-secret migration refusal, preserving its typed JSON reason and
     /// the shell status the ordinary commands return.
     fn migration(error: &crate::config_secret_migration::MigrationError) -> Self {
@@ -435,12 +446,8 @@ impl Done {
 }
 
 impl Invocation {
-    /// The table verb this invocation belongs to.
-    ///
-    /// Only the cross-check in this module's tests needs the name, so it is
-    /// compiled for tests alone; it lives on the enum so a new variant cannot
-    /// omit its verb (`every_registered_command_is_dispatched_and_declares_its_capability`).
-    #[cfg(test)]
+    /// The table verb this invocation belongs to. Also names the operation in
+    /// the shared preflight (C-1), so a new variant cannot skip it.
     fn verb(&self) -> &'static str {
         match self {
             Self::Help => "help",
@@ -482,6 +489,21 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     // status). Silence session diagnostics for both migration and dispatch;
     // access reserves stderr even when an allow-listed env passphrase is used.
     crate::session_input::set_quiet(true);
+    // C-1: this group is the primary value-release surface but dispatches its
+    // own argv before the ordinary command preflight. Run the same shared
+    // recovery-first preflight here, before the S18 hook, a session or any
+    // store read. `--help` reads no vault and stays exempt; a refusal uses this
+    // group's one-document JSON envelope with an empty stderr (§6.6).
+    if invocation != Invocation::Help
+        && let Ok(vault) =
+            crate::resolve_vault_quiet(globals.vault.as_deref(), globals.profile.as_deref())
+        && let Err(error) =
+            symvault_hk::product_preflight(&vault, &format!("access {}", invocation.verb()))
+    {
+        let refusal = AccessError::hk(error);
+        refusal.emit();
+        return Some(ExitCode::from(refusal.exit));
+    }
     // The detached clearer is a timer process spawned by an earlier `access
     // copy`, not a user command: re-running the first-command migration hook
     // would make a conflict abort the clear after the copy already started it

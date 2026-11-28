@@ -577,6 +577,28 @@ fn option(args: &[String], name: &str) -> Option<PathBuf> {
     })
 }
 
+/// I-1: completion may only read entries after the same preflight a product
+/// command runs. A refusal yields no candidates and the typed exit class;
+/// an unresolvable vault has no store to protect and stays with the existing
+/// empty-candidates behaviour.
+pub fn preflight(args: &[OsString], index: usize) -> Option<ExitCode> {
+    let globals: Vec<String> = args[1..index]
+        .iter()
+        .filter_map(|a| a.to_str().map(str::to_owned))
+        .collect();
+    let vault = option(&globals, "--vault");
+    let profile = option(&globals, "--profile");
+    let Ok(root) = crate::resolve_vault_quiet(
+        vault.as_deref(),
+        profile.as_deref().and_then(|p| p.to_str()),
+    ) else {
+        return None;
+    };
+    symvault_hk::product_preflight(&root, "__complete")
+        .err()
+        .map(|error| ExitCode::from(error.exit_code()))
+}
+
 fn entry_paths(
     vault: Option<&std::path::Path>,
     profile: Option<&std::path::Path>,
