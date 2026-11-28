@@ -619,6 +619,7 @@ pub(crate) fn fixture_backed_gate() -> bool {
     #[cfg(debug_assertions)]
     {
         std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory")
+            || std::env::var("CI").as_deref() == Ok("1")
     }
     #[cfg(not(debug_assertions))]
     {
