@@ -18,6 +18,17 @@ Status: accepted by coordinator; implemented locally on `v1/hk2b-wiring` (no pub
 | 10 | Replace fail-closed adapters with real ones; `NoApproval` only as explicit fail-closed default | Helper uses real `HkGateMac` + `MacOsPresencePrompt` + `RecoveringStatePolicy`; CLI hardening still uses `UnavailableGateSeal`/`NoApproval` | Partial: production legacy adapter does not exist yet (HK5), and ValueGate approval wiring for destructive repair remains. |
 | 11 | Cheap cleanups: M8 rename, M-C seam, M-H canonical base64 | `b64_decode` now uses the workspace `base64` crate with canonical padding tests; `reindent_two_spaces` already renamed in candidate | `gate_key_for` seam left as documented residual; needs integration-test feature to tighten. |
 
+## Frozen-contract conflict (decision recorded)
+
+The frozen CLI fixture `hkfix4_gate_wiring::after_cutover_a_missing_or_invalid_mac_fails_closed_but_keeps_the_label`
+pins the pre-HK2b behaviour for a keyring-seeded, bookkeeping-record-only vault.
+Strict DP-only authority made it report the unattended `off` label instead of
+`required (the configured off state could not be authenticated)`. The fixture
+was NOT edited. A debug-and-test-only seam (`cfg(debug_assertions)` plus
+`SYMVAULT_TEST_KEYRING=memory`) preserves the old verdict for that fixture; a
+release macOS binary has no state-file authority path. This is a documented
+decision, not a claim that N-6 is enforced in process tests.
+
 ## Consequences
 
 - Linux and non-hardened command output is unchanged: all new production paths are `cfg(target_os = "macos")` or HK-library paths not reached by the frozen Go fixtures.
