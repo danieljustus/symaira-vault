@@ -82,7 +82,7 @@ if [ "$DRY_RUN" -eq 0 ]; then
   [ -f "$HELPER" ] || { echo "helper not found: $HELPER" >&2; exit 2; }
   # N-M2: a dev-profile binary contains the debug-only HK2b env seams. Refuse
   # to embed it before creating any bundle directory.
-  if strings "$CLI" | grep -qE 'SYMVAULT_HK2B_TEST_BACKEND|SYMVAULT_HK2B_HELPER|dp_authoritative_for_fixture'; then
+  if [ -n "$(strings "$CLI" | grep -E 'SYMVAULT_HK2B_TEST_BACKEND|SYMVAULT_HK2B_HELPER|dp_authoritative_for_fixture')" ]; then
     echo "refusing to package a debug CLI build: $CLI" >&2
     exit 2
   fi
