@@ -98,6 +98,20 @@ impl PassphraseSource for TtyPassphrase {
 #[derive(Debug)]
 struct ClapError(String);
 
+impl ClapError {
+    /// Maps an internal parser detail to one fixed, value-free public message.
+    /// The original token is never echoed (review I-8).
+    fn public_message(&self) -> &'static str {
+        match self.0.as_str() {
+            "unknown hardening command" => "unknown hardening command",
+            "unexpected argument" => "unexpected argument",
+            "flag needs a value" => "flag needs a value",
+            "unknown flag" => "unknown flag",
+            _ => "invalid hardening arguments",
+        }
+    }
+}
+
 fn emit(value: serde_json::Value) {
     let _ = writeln!(io::stdout().lock(), "{value}");
 }
@@ -157,10 +171,10 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
     reordered.extend_from_slice(&words[..index]);
     let invocation = match parse(&reordered) {
         Ok(invocation) => invocation,
-        Err(ClapError(_)) => {
+        Err(error) => {
             return Some(failure(
                 "invalid_value",
-                "invalid hardening arguments",
+                error.public_message(),
                 false,
                 None,
             ));
