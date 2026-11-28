@@ -1870,8 +1870,8 @@ mod tests {
     use super::{
         ApprovalRequest, AuditSink, FileSubjectApproval, LimiterFile, PassphraseTtyApprover,
         PromptChannel, TtyTarget, UnavailableApprover, ValueApproval, VaultApproval, approver_for,
-        availability, effective_gate, holds_entries, passphrase_env_present, presence_approver_for,
-        presence_only_policy, refusal_message,
+        availability, effective_gate, gate_seal_verdict_with, holds_entries,
+        passphrase_env_present, presence_approver_for, presence_only_policy, refusal_message,
     };
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1881,6 +1881,7 @@ mod tests {
         Manifest, ManifestSource, ManifestTarget, MemoryApprovalState, NoAudit, PromptText,
         RefusalClass, RequestId, SealCheck, SubjectKind, ValueGate,
     };
+    use symvault_core::session::Keyring;
     use symvault_crypto::Identity;
     use symvault_store::Store;
     use zeroize::Zeroizing;
@@ -1890,6 +1891,110 @@ mod tests {
         let vault = dir.path().to_path_buf();
         std::fs::create_dir_all(vault.join("entries")).expect("entries");
         (dir, vault)
+    }
+
+    fn seeded_keyring(
+        vault: &std::path::Path,
+        key: &[u8],
+        counter: u64,
+    ) -> symvault_core::session::MemoryKeyring {
+        let keyring = symvault_core::session::MemoryKeyring::new();
+        let canonical = crate::oauth_approval::canonical_vault_string(vault);
+        keyring
+            .set(&crate::oauth_approval::gate_key_item(vault), key)
+            .expect("key item");
+        keyring
+            .set(
+                &symvault_core::session::gate_counter_item(&canonical),
+                &counter.to_be_bytes(),
+            )
+            .expect("counter item");
+        keyring
+    }
+
+    fn gated_config(text: &str) -> symvault_core::config::Config {
+        symvault_core::config::Config::load_from_bytes(text.as_bytes()).expect("gated config")
+    }
+
+    #[test]
+    fn shipped_verdict_authenticates_off_and_rejects_absent_stale_and_tampered_seals() {
+        let (_dir, vault) = test_vault();
+        let key =
+            symvault_core::gate::GateMacKey::new(b"cli-gate-key-material".to_vec()).expect("key");
+        let state = symvault_core::gate::GateState {
+            vault_id: symvault_core::gate::vault_id(&vault),
+            value_approval: Some(symvault_core::config::ValueApproval::Off),
+            approval_fallback: None,
+            counter: 7,
+        };
+        let mac = symvault_core::gate::ApprovedGateState::for_cutover(state, &key)
+            .seal()
+            .to_owned();
+        let keyring = seeded_keyring(&vault, b"cli-gate-key-material", 7);
+        let keyring_ref = Some(&keyring as &dyn symvault_core::session::Keyring);
+        let good = gated_config(&format!(
+            "security:\n  value_approval: off\n  gate:\n    counter: 7\n    mac: \"{mac}\"\n"
+        ));
+        let verdict = gate_seal_verdict_with(&vault, Some(&good), keyring_ref, false);
+        assert_eq!(verdict, SealCheck::Verified);
+        let gate = EffectiveGate::resolve(
+            Some(symvault_core::config::ValueApproval::Off),
+            None,
+            GatePlatform::MacOs,
+            verdict,
+        );
+        assert_eq!(gate.state(), symvault_core::gate::ValueGateState::Off);
+        assert_eq!(symvault_core::gate::status::value_gate_label(gate), "off");
+
+        let no_mac = gated_config("security:\n  value_approval: off\n  gate:\n    counter: 7\n");
+        let verdict = gate_seal_verdict_with(&vault, Some(&no_mac), keyring_ref, false);
+        assert_eq!(verdict, SealCheck::Failed);
+        let stale = gated_config(&format!(
+            "security:\n  value_approval: off\n  gate:\n    counter: 6\n    mac: \"{mac}\"\n"
+        ));
+        assert_eq!(
+            gate_seal_verdict_with(&vault, Some(&stale), keyring_ref, false),
+            SealCheck::Failed
+        );
+        let tampered = gated_config(&format!(
+            "security:\n  value_approval: off\n  approval_fallback: device_password\n  gate:\n    counter: 7\n    mac: \"{mac}\"\n"
+        ));
+        assert_eq!(
+            gate_seal_verdict_with(&vault, Some(&tampered), keyring_ref, false),
+            SealCheck::Failed
+        );
+
+        // No material at all: S4's label survives before cutover; after
+        // cutover the effective gate fails closed with the same label.
+        let verdict = gate_seal_verdict_with(&vault, Some(&no_mac), None, false);
+        assert_eq!(verdict, SealCheck::Unavailable);
+        let label = EffectiveGate::resolve(
+            Some(symvault_core::config::ValueApproval::Off),
+            None,
+            GatePlatform::MacOs,
+            verdict,
+        );
+        assert_eq!(label.state(), symvault_core::gate::ValueGateState::Off);
+        assert_eq!(
+            symvault_core::gate::status::value_gate_label(label),
+            "off (unauthenticated)"
+        );
+        let verdict = gate_seal_verdict_with(&vault, Some(&no_mac), None, true);
+        assert_eq!(verdict, SealCheck::NoMaterial);
+        let rejected = EffectiveGate::resolve(
+            Some(symvault_core::config::ValueApproval::Off),
+            None,
+            GatePlatform::MacOs,
+            verdict,
+        );
+        assert_eq!(
+            rejected.state(),
+            symvault_core::gate::ValueGateState::Required
+        );
+        assert_eq!(
+            symvault_core::gate::status::value_gate_row(rejected).message,
+            "off (unauthenticated)"
+        );
     }
 
     /// S19-C1: the policy an OAuth grant is gated by is `required` with the
