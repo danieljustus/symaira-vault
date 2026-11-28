@@ -416,13 +416,19 @@ fn dp_items_are_the_only_custody_after_cutover() {
     let dir = tempfile::tempdir().expect("tempdir");
     let vault = dir.path();
     let backend = FakeKeychain::new();
-    // A hand-written state file claiming `complete` cannot grant authority.
+    // A hand-written state file cannot grant a valid `off`: it only tightens
+    // the verdict to DP-only, where absent material means `required` (I-5).
     std::fs::write(
         vault.join(".hk-migration.json"),
         r#"{"schema_version":3,"state":"complete","vault_kind":"main"}"#,
     )
     .expect("bookkeeping");
-    assert!(!symvault_hk::dp_authoritative(vault, &backend));
+    assert!(symvault_hk::dp_authoritative(vault, &backend));
+    assert!(
+        symvault_hk::gate_material_from_dp(vault, &backend)
+            .0
+            .is_none()
+    );
 
     install_gate_material(&backend, vault, KEY, 4).expect("DP material");
     assert!(symvault_hk::dp_authoritative(vault, &backend));
@@ -439,13 +445,13 @@ fn dp_items_are_the_only_custody_after_cutover() {
     );
     assert!(helper.check(vault, &canonical, &mac).expect("check"));
 
-    // Removing one item revokes authority and the material read. The state
-    // file still says `complete`, proving it is advisory only.
+    // Removing one item keeps DP authority (fail closed) and makes the
+    // material read incomplete: an unsealed `off` can never be honoured.
     let backend = FakeKeychain::new();
     backend
         .write(&ItemRef::new(vault, ItemClass::GateKey), KEY)
         .expect("key only");
-    assert!(!symvault_hk::dp_authoritative(vault, &backend));
+    assert!(symvault_hk::dp_authoritative(vault, &backend));
     assert!(
         symvault_hk::gate_material_from_dp(vault, &backend)
             .0

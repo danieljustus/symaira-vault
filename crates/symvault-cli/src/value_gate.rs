@@ -612,6 +612,20 @@ fn gate_item_names(vault: &Path) -> (String, String) {
     )
 }
 
+/// Frozen process fixtures run on a memory keyring; their verdicts stay
+/// byte-identical even though release DP authority now fails closed (I-5).
+#[cfg(target_os = "macos")]
+fn fixture_backed_gate() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
 /// Reads the gate key and the authoritative counter without creating either.
 ///
 /// The item names follow S19's canonical-vault convention; HK3's cutover moves
@@ -624,8 +638,10 @@ fn gate_material_with(
 ) -> (Option<GateMacKey>, Option<u64>) {
     // After HK3 cutover the DP items are the only custody on macOS. The
     // runtime keyring is legacy-only and must not verify or seal (N-5).
+    // Frozen process fixtures keep their pinned legacy verdict (see
+    // `dp_authoritative` below); a release binary has no fixture path.
     #[cfg(target_os = "macos")]
-    if symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain) {
+    if !fixture_backed_gate() && symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain) {
         return symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain);
     }
     let Some(keyring) = keyring else {
@@ -645,22 +661,21 @@ fn gate_material_with(
 fn dp_authoritative(vault: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
-        if symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain) {
-            return true;
-        }
-        // Frozen process fixtures seed the legacy runtime keyring and a
-        // bookkeeping record. In debug/test builds with the explicit test
-        // keyring they keep their pinned verdict; a release binary has no
-        // state-file authority path at all (N-6).
         #[cfg(debug_assertions)]
-        if std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory") {
+        if fixture_backed_gate() {
+            if symvault_hk::dp_authoritative_for_fixture(
+                vault,
+                &symvault_hk::macos::SecurityKeychain,
+            ) {
+                return true;
+            }
             let state = symvault_hk::read_state(vault)
                 .ok()
                 .flatten()
                 .map(|record| record.state.as_str());
             return symvault_core::gate::dp_authoritative_state(state);
         }
-        false
+        symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain)
     }
     #[cfg(not(target_os = "macos"))]
     {

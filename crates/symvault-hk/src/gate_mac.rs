@@ -105,16 +105,36 @@ impl<B: KeychainBackend> GateMacVerifier for HkGateMac<B> {
     }
 }
 
-/// True when both presence-free DP gate items exist for the vault (main or
-/// agent class). This is the authority signal for HK4's `off` verdict: the
-/// state file is bookkeeping and can never grant authority by itself (N-6).
+/// True when DP custody is in play for this vault. A backend error, a single
+/// present gate item, a cutover-or-later record, or a configured gate all
+/// tighten the verdict to DP-only (I-5). "Authoritative" does not mean "off is
+/// trusted": missing/unreadable material yields `NoMaterial` ⇒ `required`.
 #[must_use]
 pub fn dp_authoritative_from_presence(key: bool, counter: bool) -> bool {
-    key && counter
+    key || counter
+}
+
+fn record_authoritative(vault: &Path) -> bool {
+    read_state(vault).ok().flatten().is_some_and(|record| {
+        matches!(
+            record.state,
+            crate::MigrationState::Cutover
+                | crate::MigrationState::Complete
+                | crate::MigrationState::NeedsAttention
+        )
+    })
+}
+
+fn config_authoritative(vault: &Path) -> bool {
+    symvault_core::config::Config::load(vault.join("config.yaml"))
+        .ok()
+        .and_then(|config| config.security)
+        .and_then(|security| security.gate)
+        .is_some()
 }
 
 /// Reads item existence from the DP backend only; no runtime keyring and no
-/// state-file fallback (decision 2).
+/// unauthenticated `off`. Errors and partial material fail closed.
 #[must_use]
 pub fn dp_authoritative<B: KeychainBackend>(vault: &Path, backend: &B) -> bool {
     let main = (
@@ -125,11 +145,39 @@ pub fn dp_authoritative<B: KeychainBackend>(vault: &Path, backend: &B) -> bool {
         ItemRef::new(vault, ItemClass::AgentGateKey),
         ItemRef::new(vault, ItemClass::AgentGateCounter),
     );
-    [main, agent].iter().any(|(key, counter)| {
-        dp_authoritative_from_presence(
-            backend.exists(key).unwrap_or(false),
-            backend.exists(counter).unwrap_or(false),
-        )
+    for (key, counter) in [main, agent] {
+        let key = backend.exists(&key);
+        let counter = backend.exists(&counter);
+        if key.is_err() || counter.is_err() {
+            return true;
+        }
+        if dp_authoritative_from_presence(
+            key.expect("checked above"),
+            counter.expect("checked above"),
+        ) {
+            return true;
+        }
+    }
+    record_authoritative(vault) || config_authoritative(vault)
+}
+
+/// The legacy fixture reading: only a complete pair of DP items grants
+/// authority. Debug fixture backends use this so frozen verdicts stay
+/// byte-identical; release builds always use [`dp_authoritative`].
+#[must_use]
+pub fn dp_authoritative_for_fixture<B: KeychainBackend>(vault: &Path, backend: &B) -> bool {
+    let pairs = [
+        (
+            ItemRef::new(vault, ItemClass::GateKey),
+            ItemRef::new(vault, ItemClass::GateCounter),
+        ),
+        (
+            ItemRef::new(vault, ItemClass::AgentGateKey),
+            ItemRef::new(vault, ItemClass::AgentGateCounter),
+        ),
+    ];
+    pairs.iter().any(|(key, counter)| {
+        matches!(backend.exists(key), Ok(true)) && matches!(backend.exists(counter), Ok(true))
     })
 }
 

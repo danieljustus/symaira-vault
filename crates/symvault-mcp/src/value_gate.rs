@@ -452,12 +452,26 @@ fn gate_material(vault: &Path) -> (Option<GateMacKey>, Option<u64>) {
     gate_material_with(vault, Some(keyring.as_ref() as &dyn Keyring))
 }
 
+/// Frozen MCP fixtures use the memory backend; keep their DP authority reading
+/// byte-identical while release fails closed (I-5).
+#[cfg(target_os = "macos")]
+fn fixture_backed_gate() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory")
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
 fn gate_material_with(
     vault: &Path,
     keyring: Option<&dyn Keyring>,
 ) -> (Option<GateMacKey>, Option<u64>) {
     #[cfg(target_os = "macos")]
-    if symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain) {
+    if !fixture_backed_gate() && symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain) {
         return symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain);
     }
     let Some(keyring) = keyring else {
@@ -484,7 +498,16 @@ fn gate_material_with(
 /// Whether HK3's metadata record says the DP store is authoritative (§4.4.6).
 fn dp_authoritative(vault: &Path) -> bool {
     #[cfg(target_os = "macos")]
-    return symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain);
+    {
+        #[cfg(debug_assertions)]
+        if fixture_backed_gate() {
+            return symvault_hk::dp_authoritative_for_fixture(
+                vault,
+                &symvault_hk::macos::SecurityKeychain,
+            );
+        }
+        symvault_hk::dp_authoritative(vault, &symvault_hk::macos::SecurityKeychain)
+    }
     #[cfg(not(target_os = "macos"))]
     {
         let state = std::fs::read_to_string(vault.join(HK_MIGRATION_STATE_FILE))
