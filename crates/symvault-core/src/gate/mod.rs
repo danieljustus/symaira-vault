@@ -72,7 +72,7 @@ pub use prompt::{
     MAX_PATH_CHARS, PromptRequest, PromptText, Requester, VERIFIED_TEAM_ID, sanitize_display,
 };
 pub use state_mac::{
-    GATE_MAC_HEX_LEN, GATE_STATE_DOMAIN, ApprovedGateState, GateState, seal_verdict,
+    ApprovedGateState, GATE_MAC_HEX_LEN, GATE_STATE_DOMAIN, GateState, seal_verdict, vault_id,
 };
 pub use status::{
     APPROVAL_ID, GateRow, PASSPHRASE_ENV_ID, RowStatus, VALUE_APPROVAL_ID, VALUE_GATE_ID,

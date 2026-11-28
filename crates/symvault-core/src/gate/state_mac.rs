@@ -8,6 +8,8 @@
 //! field-boundary confusion impossible. Verification checks the counter
 //! against the authoritative store value and compares tags in constant time.
 
+use std::path::{Component, Path, PathBuf};
+
 use subtle::ConstantTimeEq;
 
 use super::approved::ApprovedCall;
@@ -15,6 +17,29 @@ use super::oauth_flow::GateMacKey;
 use super::operation::GateOperation;
 use super::policy::{GatePlatform, SealCheck};
 use crate::config::{ApprovalFallback, ValueApproval};
+
+/// First 16 hex of SHA-256 over the canonical vault path (§4.1). The lexical
+/// fallback keeps a not-yet-created path stable within one process.
+#[must_use]
+pub fn vault_id(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| lexical_canonical(path));
+    let text = canonical.to_string_lossy();
+    super::sha256_hex(text.as_bytes())[..16].to_owned()
+}
+
+fn lexical_canonical(path: &Path) -> PathBuf {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    result
+}
 
 /// Domain tag of the gate-state MAC. Changing it invalidates every old MAC.
 pub const GATE_STATE_DOMAIN: &[u8] = b"symvault-gate-state-v1";
@@ -209,7 +234,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(value: &str) -> Option<Vec<u8>> {
-    if value.len() % 2 != 0 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     value
@@ -253,8 +278,14 @@ pub fn seal_verdict(
     if platform != GatePlatform::MacOs {
         return SealCheck::Verified;
     }
-    let Some(mac) = mac else { return SealCheck::Failed };
-    let counter = authoritative_counter.unwrap_or(state.counter);
+    // Without the authoritative counter there is no replay check, so a claim
+    // of `off` cannot be authenticated on macOS (S4's honest label persists).
+    let Some(counter) = authoritative_counter else {
+        return SealCheck::Unavailable;
+    };
+    let Some(mac) = mac else {
+        return SealCheck::Failed;
+    };
     if state.verify(key, mac, counter) {
         SealCheck::Verified
     } else {
@@ -264,9 +295,9 @@ pub fn seal_verdict(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::manifest::ManifestDigest;
     use super::super::operation::{ApprovalMethod, RequestId};
+    use super::*;
     use std::time::SystemTime;
 
     fn key() -> GateMacKey {
@@ -347,17 +378,17 @@ mod tests {
         )
         .expect("downgrade is a gated path");
         assert_eq!(sealed.counter(), 8);
-        assert!(GateState {
-            counter: 8,
-            ..state()
-        }
-        .verify(&key(), &sealed.seal(&key()), 8));
-        assert!(ApprovedGateState::after_approval(
-            &approved(GateOperation::Reveal),
-            state(),
-            &key()
-        )
-        .is_none());
+        assert!(
+            GateState {
+                counter: 8,
+                ..state()
+            }
+            .verify(&key(), &sealed.seal(&key()), 8)
+        );
+        assert!(
+            ApprovedGateState::after_approval(&approved(GateOperation::Reveal), state(), &key())
+                .is_none()
+        );
     }
 }
 

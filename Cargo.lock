@@ -4064,6 +4064,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha1",
  "sha2 0.11.1",
+ "subtle",
  "symaira-core-version",
  "symvault-gojson",
  "thiserror 2.0.21",

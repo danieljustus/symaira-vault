@@ -2660,10 +2660,7 @@ fn parse_gate_config(bytes: &[u8]) -> Option<GateConfig> {
     let Ok(document) = serde_yaml_ng::from_slice::<serde_yaml_ng::Value>(bytes) else {
         return None;
     };
-    let security = document
-        .as_mapping()?
-        .get(key("security"))?
-        .as_mapping()?;
+    let security = document.as_mapping()?.get(key("security"))?.as_mapping()?;
     let gate = security.get(key("gate"))?.as_mapping()?;
     let counter = gate.get(key("counter"))?.as_u64()?;
     let mac = gate
@@ -3628,15 +3625,16 @@ mod tests {
             .expect("security.gate");
         assert_eq!(gate.counter, 3);
         assert_eq!(gate.mac.as_deref(), Some(mac));
-        let rendered =
-            String::from_utf8(config.to_yaml_bytes().expect("render")).expect("utf-8");
+        let rendered = String::from_utf8(config.to_yaml_bytes().expect("render")).expect("utf-8");
         assert!(rendered.contains("        counter: 3\n"), "{rendered}");
-        assert!(rendered.contains(&format!("        mac: \"{mac}\"\n")), "{rendered}");
+        assert!(
+            rendered.contains(&format!("        mac: \"{mac}\"\n")),
+            "{rendered}"
+        );
 
         let plain = load("security:\n  value_approval: required\n");
         assert!(plain.security.as_ref().expect("security").gate().is_none());
-        let rendered =
-            String::from_utf8(plain.to_yaml_bytes().expect("render")).expect("utf-8");
+        let rendered = String::from_utf8(plain.to_yaml_bytes().expect("render")).expect("utf-8");
         assert!(!rendered.contains("gate:"), "{rendered}");
     }
 

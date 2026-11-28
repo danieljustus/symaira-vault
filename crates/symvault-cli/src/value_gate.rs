@@ -31,10 +31,12 @@ use symvault_core::config::{ApprovalFallback, Config, ValueApproval as ValueAppr
 pub use symvault_core::gate::GrantSubject;
 use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalStateStore, ApprovedCall, EffectiveGate,
-    GateApprover, GateAudit, GateAuditRow, GateError, GateOperation, GatePlatform, GateRequest,
-    LimiterState, Manifest, ManifestSource, OAuthRequest, OsPresence, PromptText, RefusalClass,
-    SealCheck, SubjectKind, ValueGate,
+    GateApprover, GateAudit, GateAuditRow, GateError, GateMacKey, GateOperation, GatePlatform,
+    GateRequest, GateState, LimiterState, Manifest, ManifestSource, OAuthRequest, OsPresence,
+    PromptText, RefusalClass, SealCheck, SubjectKind, ValueGate, seal_verdict as core_seal_verdict,
+    vault_id,
 };
+use symvault_core::session::{Keyring, gate_counter_item, gate_key_item};
 use symvault_crypto::Identity;
 use symvault_store::Store;
 use zeroize::Zeroizing;
@@ -588,14 +590,67 @@ fn approver_for(target: TtyTarget<'_>, channel: PromptChannel) -> Arc<dyn GateAp
     }
 }
 
+/// Reads the gate key and the authoritative counter without creating either.
+///
+/// The item names follow S19's canonical-vault convention; HK3's cutover moves
+/// the same material to the DP `gate-key`/`gate-counter` items (§4.1). Both
+/// reads go through the process's runtime keyring, which is the disposable
+/// in-memory one in every test and CI process.
+fn gate_material(vault: &Path) -> (Option<GateMacKey>, Option<u64>) {
+    let runtime = crate::runtime_session_manager();
+    let Some(keyring) = runtime.keyring.as_deref() else {
+        return (None, None);
+    };
+    let canonical = crate::oauth_approval::canonical_vault_string(vault);
+    let key = keyring
+        .get(&gate_key_item(&canonical))
+        .ok()
+        .and_then(GateMacKey::new);
+    let counter = keyring
+        .get(&gate_counter_item(&canonical))
+        .ok()
+        .and_then(|bytes| {
+            let bytes: [u8; 8] = bytes.try_into().ok()?;
+            Some(u64::from_be_bytes(bytes))
+        });
+    (key, counter)
+}
+
+/// Authenticity of one vault's configured gate state (design §4.3).
+#[must_use]
+pub fn gate_seal_verdict(vault: &Path, config: Option<&Config>) -> SealCheck {
+    let Some(security) = config.and_then(|config| config.security.as_ref()) else {
+        return core_seal_verdict(
+            &GateState {
+                vault_id: vault_id(vault),
+                value_approval: None,
+                approval_fallback: None,
+                counter: 0,
+            },
+            None,
+            None,
+            None,
+            GatePlatform::current(),
+        );
+    };
+    let state = GateState {
+        vault_id: vault_id(vault),
+        value_approval: security.value_approval(),
+        approval_fallback: security.approval_fallback(),
+        counter: security.gate().map_or(0, |gate| gate.counter),
+    };
+    let mac = security.gate().and_then(|gate| gate.mac.as_deref());
+    let (key, counter) = gate_material(vault);
+    core_seal_verdict(&state, mac, key.as_ref(), counter, GatePlatform::current())
+}
+
 /// The configured gate state of one vault, resolved for this platform.
 ///
 /// A config that does not parse is treated as absent, which is `required` on
 /// macOS and `off` on Linux: the fail-closed reading of "invalid ⇒ required"
-/// (§5.2). The gate-state MAC does not exist before slice HK4, so the seal
-/// verdict is [`SealCheck::Unavailable`] and an explicit `off` is reported as
-/// `off (unauthenticated)` by `status` and `doctor` instead of being trusted
-/// silently (§4.3).
+/// (§5.2). The explicit `off` is authenticated by the §4.3 MAC: with key
+/// material present, a missing, stale or invalid MAC resolves to `required`;
+/// with no material at all the S4 label `off (unauthenticated)` stays visible.
 #[must_use]
 pub fn effective_gate(vault: &Path) -> EffectiveGate {
     // Quiet: Go does not load the config again for the gate, so this read must
@@ -606,7 +661,7 @@ pub fn effective_gate(vault: &Path) -> EffectiveGate {
         security.and_then(|security| security.value_approval()),
         security.and_then(|security| security.approval_fallback()),
         GatePlatform::current(),
-        SealCheck::Unavailable,
+        gate_seal_verdict(vault, config.as_ref()),
     )
 }
 

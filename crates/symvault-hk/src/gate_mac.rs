@@ -70,7 +70,9 @@ impl<B: KeychainBackend> HkGateMac<B> {
     /// Reads both presence-free items with no grant and no output path.
     fn material(&self, vault: &Path) -> HkResult<(GateMacKey, u64)> {
         let context = KeychainContext::none();
-        let key = self.0.read(&ItemRef::new(vault, ItemClass::GateKey), context)?;
+        let key = self
+            .0
+            .read(&ItemRef::new(vault, ItemClass::GateKey), context)?;
         let key =
             GateMacKey::new(key.to_vec()).ok_or_else(|| HkError::new(Code::GateStateInvalid))?;
         let counter = self

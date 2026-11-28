@@ -1,14 +1,15 @@
 //! HK4 helper handlers: real HMAC, counter and canonical-state refusal (§4.3).
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use symvault_core::{
     config::{ApprovalFallback, ValueApproval},
     gate::{GateMacKey, GatePlatform, GateState, SealCheck, seal_verdict},
 };
 use symvault_hk::{
-    FakeClock, FakeKeychain, HkGateMac, Request, Response, TestCrypto,
-    install_gate_material, protocol::{HelperService, PresencePrompt}, vault_id,
+    FakeClock, FakeKeychain, HkGateMac, Request, Response, TestCrypto, install_gate_material,
+    protocol::{HelperService, PresencePrompt},
+    vault_id,
 };
 
 const KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
@@ -39,7 +40,7 @@ fn service(backend: FakeKeychain) -> HelperService<FakeKeychain, HkGateMac<FakeK
     )
 }
 
-fn request(vault: &PathBuf, mac: bool) -> Request {
+fn request(vault: &std::path::Path, mac: bool) -> Request {
     let encoded = state(vault, 4).canonical_hex();
     if mac {
         Request::GateCheck {
@@ -71,7 +72,10 @@ fn helper_seals_and_checks_a_canonical_gate_state() {
         Response::GateSeal { mac } => mac,
         other => panic!("expected a seal: {other:?}"),
     };
-    assert_eq!(mac, state(&vault, 4).seal(&GateMacKey::new(KEY.to_vec()).unwrap()));
+    assert_eq!(
+        mac,
+        state(&vault, 4).seal(&GateMacKey::new(KEY.to_vec()).unwrap())
+    );
     let checked = helper.dispatch(symvault_hk::RequestEnvelope {
         version: 1,
         request: request(&vault, true),
