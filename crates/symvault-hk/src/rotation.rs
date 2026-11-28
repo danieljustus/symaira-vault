@@ -321,12 +321,12 @@ pub enum RecoveryOutcome {
 /// file is permanent metadata: it is never unlinked. An opener that raced a
 /// previous holder must always land on the same inode, so exclusion cannot be
 /// defeated by a stale fd plus an unlink/recreate (N-2).
-struct FileLock {
-    file: fs::File,
+pub(crate) struct FileLock {
+    pub(crate) file: fs::File,
 }
 
 impl FileLock {
-    fn acquire(path: &Path) -> HkResult<Self> {
+    pub(crate) fn acquire(path: &Path) -> HkResult<Self> {
         let file = open_lock_file(path)?;
         let deadline = Instant::now() + LOCK_DEADLINE;
         loop {
@@ -683,7 +683,10 @@ pub fn recover<B: KeychainBackend>(vault: &Path, backend: &B) -> HkResult<Recove
     let Some(journal) = read_journal(vault)? else {
         // M-3: a marker without a journal is a stale in-progress record, not a
         // permanent refusal. R1 always writes the journal before the marker.
-        if let Some(mut state) = read_state(vault)?
+        // A corrupt record cannot carry a trustworthy marker, but it must not
+        // prevent `status`/`lock`/repair from being answered (M-D). Strict
+        // callers still fail on their own locked state read.
+        if let Some(mut state) = read_state(vault).ok().flatten()
             && state.rotation.state == RotationState::InProgress
         {
             state.clear_marker();

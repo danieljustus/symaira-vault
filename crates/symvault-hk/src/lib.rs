@@ -16,6 +16,7 @@ pub mod rotation;
 pub mod session;
 pub mod state;
 pub mod store;
+pub mod wiring;
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -63,4 +64,7 @@ pub use store::{
     SERVICE,
     WRAP_KEY_LEN,
     vault_id,
+};
+pub use wiring::{
+    PreflightPolicy, RecoveringStatePolicy, StartupPreflight, preflight, refusal, state_under_lock,
 };
