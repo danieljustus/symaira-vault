@@ -5,15 +5,12 @@
 //! lock. Only the two presence-slot items may be touched in Keychain.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 
 use rustix::fs::{FlockOperation, flock};
 use rustix::io::Errno;
@@ -320,19 +317,13 @@ pub enum RecoveryOutcome {
     },
 }
 
-/// `flock`-based exclusive lock with a bounded acquisition deadline. The file
-/// is never unlinked while the lock is held: another opener must see the same
-/// inode. A successful recovery/cleanup retires the file for removal on drop,
-/// after the unlock (§4.2.10b).
+/// `flock`-based exclusive lock with a bounded acquisition deadline. The lock
+/// file is permanent metadata: it is never unlinked. An opener that raced a
+/// previous holder must always land on the same inode, so exclusion cannot be
+/// defeated by a stale fd plus an unlink/recreate (N-2).
 struct FileLock {
     file: fs::File,
-    unlink_path: Option<PathBuf>,
 }
-
-/// `O_NOFOLLOW` has the same value on macOS and Linux; a symlinked lock must
-/// never redirect the rotator into a file outside the vault (M-7).
-#[cfg(unix)]
-const LOCK_NOFOLLOW: i32 = 0x2_0000;
 
 impl FileLock {
     fn acquire(path: &Path) -> HkResult<Self> {
@@ -341,10 +332,7 @@ impl FileLock {
         loop {
             match flock(file.as_fd(), FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => {
-                    return Ok(Self {
-                        file,
-                        unlink_path: None,
-                    });
+                    return Ok(Self { file });
                 }
                 Err(error) if error == Errno::WOULDBLOCK || error == Errno::AGAIN => {
                     if Instant::now() >= deadline {
@@ -360,39 +348,35 @@ impl FileLock {
     fn try_acquire(path: &Path) -> HkResult<Option<Self>> {
         let file = open_lock_file(path)?;
         match flock(file.as_fd(), FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(Self {
-                file,
-                unlink_path: None,
-            })),
+            Ok(()) => Ok(Some(Self { file })),
             Err(error) if error == Errno::WOULDBLOCK || error == Errno::AGAIN => Ok(None),
             Err(_) => Err(HkError::new(Code::Io)),
         }
     }
-
-    /// Removes the lock file when this guard is dropped, i.e. after its flock
-    /// has been released. Never unlinks a lock another process may hold.
-    fn retire(&mut self, path: &Path) {
-        self.unlink_path = Some(path.to_owned());
-    }
 }
 
+/// Opens a 0600 lock with the platform's real `O_NOFOLLOW`: a symlink must
+/// fail rather than redirect the lock outside the vault (M-7).
 fn open_lock_file(path: &Path) -> HkResult<fs::File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true);
     #[cfg(unix)]
     {
-        options.mode(0o600);
-        options.custom_flags(LOCK_NOFOLLOW);
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let owned =
+            openat(CWD, path, flags, Mode::from(0o600)).map_err(|_| HkError::new(Code::Io))?;
+        Ok(fs::File::from(owned))
     }
-    Ok(options.open(path)?)
+    #[cfg(not(unix))]
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create(true);
+        Ok(options.open(path)?)
+    }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = flock(self.file.as_fd(), FlockOperation::Unlock);
-        if let Some(path) = &self.unlink_path {
-            let _ = fs::remove_file(path);
-        }
     }
 }
 
@@ -598,7 +582,8 @@ fn rollback<B: KeychainBackend>(
     journal: &Journal,
     store: &PresenceStore<B>,
     state: &StateRecord,
-    lock: &mut FileLock,
+    // Kept as a parameter so callers must hold the guard for the whole write.
+    _lock: &mut FileLock,
 ) -> HkResult<()> {
     remove_if_present(&vault.join(NEW_FILE))?;
     remove_if_present(&vault.join(PREV_FILE))?;
@@ -614,7 +599,6 @@ fn rollback<B: KeychainBackend>(
     state.clear_marker();
     write_state(vault, &state)?;
     remove_if_present(&vault.join(JOURNAL_FILE))?;
-    lock.retire(&vault.join(ROTATION_LOCK));
     sync_directory(vault);
     Ok(())
 }
@@ -626,7 +610,8 @@ fn cleanup<B: KeychainBackend>(
     journal: &Journal,
     store: &PresenceStore<B>,
     state: &StateRecord,
-    lock: &mut FileLock,
+    // Kept as a parameter so callers must hold the guard for the whole write.
+    _lock: &mut FileLock,
     hook: Option<&FaultHook>,
 ) -> HkResult<()> {
     if journal.slot_mode == SlotMode::Migrated
@@ -652,7 +637,6 @@ fn cleanup<B: KeychainBackend>(
     if let Some(hook) = hook {
         hook("cleanup-journal")?;
     }
-    lock.retire(&vault.join(ROTATION_LOCK));
     sync_directory(vault);
     Ok(())
 }
@@ -705,7 +689,6 @@ pub fn recover<B: KeychainBackend>(vault: &Path, backend: &B) -> HkResult<Recove
             state.clear_marker();
             write_state(vault, &state)?;
         }
-        lock.retire(&lock_path);
         sync_directory(vault);
         return Ok(RecoveryOutcome::None);
     };
@@ -1035,6 +1018,56 @@ mod timestamp_tests {
         assert!(
             year >= 2024,
             "a monotonic session clock must never be formatted as an epoch date: {stamp}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::{FileLock, ROTATION_LOCK, RecoveryOutcome, recover};
+    use crate::store::FakeKeychain;
+    use rustix::fs::FlockOperation;
+    use std::{fs::OpenOptions, os::fd::AsFd};
+
+    #[test]
+    fn recovery_never_unlinks_a_lock_another_opener_may_hold() {
+        let dir = tempfile::tempdir().expect("temp vault");
+        let path = dir.path().join(ROTATION_LOCK);
+        // This opener gets its fd BEFORE recovery takes and releases the lock.
+        let preopened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)
+            .expect("pre-opened lock");
+
+        let outcome = recover(dir.path(), &FakeKeychain::new()).expect("recover");
+        assert_eq!(outcome, RecoveryOutcome::None);
+        assert!(
+            path.exists(),
+            "a completed recovery must not unlink the lock"
+        );
+
+        rustix::fs::flock(preopened.as_fd(), FlockOperation::NonBlockingLockExclusive)
+            .expect("pre-opened fd can be locked");
+        assert!(
+            FileLock::try_acquire(&path).expect("try_acquire").is_none(),
+            "exclusion must hold on the same inode after recovery"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_rotation_lock_is_refused() {
+        let dir = tempfile::tempdir().expect("temp vault");
+        let outside = dir.path().join("outside.lock");
+        std::fs::write(&outside, b"").expect("outside file");
+        std::os::unix::fs::symlink(&outside, dir.path().join(ROTATION_LOCK))
+            .expect("symlinked lock");
+
+        assert!(
+            FileLock::acquire(&dir.path().join(ROTATION_LOCK)).is_err(),
+            "O_NOFOLLOW must refuse a lock path that leaves the vault"
         );
     }
 }

@@ -128,8 +128,8 @@ fn every_crash_prefix_recovers_to_one_decided_outcome_in_all_slot_modes() {
                 "{mode:?} {phase:?}"
             );
             assert!(
-                !dir.path().join(".rotation.lock").exists(),
-                "{mode:?} {phase:?}"
+                dir.path().join(".rotation.lock").exists(),
+                "the lock inode must survive recovery: {mode:?} {phase:?}"
             );
             assert!(
                 !dir.path().join("identity.age.new").exists(),
@@ -315,7 +315,10 @@ fn full_rotation_r0_to_r7_completes_in_all_slot_modes() {
             b"NEW-IDENTITY"
         );
         assert!(!dir.path().join(".rotation.json").exists());
-        assert!(!dir.path().join(".rotation.lock").exists());
+        assert!(
+            dir.path().join(".rotation.lock").exists(),
+            "the lock inode must survive R7 cleanup"
+        );
         let final_state = symvault_hk::read_state(dir.path()).unwrap().unwrap();
         assert_eq!(final_state.rotation.state, RotationState::None);
         assert_eq!(final_state.generation, 1);
@@ -568,16 +571,11 @@ fn engine_fault_at_every_phase_recovers_to_one_decided_outcome() {
                 RecoveryOutcome::None,
                 "{label}: recovery settled"
             );
-            let residue = [
-                ".rotation.json",
-                ".rotation.lock",
-                "identity.age.new",
-                "identity.age.prev",
-            ]
-            .iter()
-            .filter(|name| dir.path().join(name).exists())
-            .copied()
-            .collect::<Vec<_>>();
+            let residue = [".rotation.json", "identity.age.new", "identity.age.prev"]
+                .iter()
+                .filter(|name| dir.path().join(name).exists())
+                .copied()
+                .collect::<Vec<_>>();
             assert!(residue.is_empty(), "{label}: residue {residue:?}");
             let final_state = symvault_hk::read_state(dir.path()).unwrap().unwrap();
             assert_eq!(final_state.rotation.state, RotationState::None, "{label}");
