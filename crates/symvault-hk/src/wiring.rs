@@ -101,6 +101,77 @@ pub fn preflight<B: KeychainBackend>(
     })
 }
 
+/// Backend selection for a shipped product entry point (decision A).
+///
+/// `NoOp` is the defined behaviour on Linux and on the debug-only fixture
+/// backend used by the frozen replays: the command chain stays byte-identical
+/// because nothing is read, locked or written. `Enforced` runs recovery, the
+/// locked state read and `command_decision` before any store is opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreflightMode {
+    NoOp,
+    Enforced,
+}
+
+/// Runs the product preflight with an explicit backend and mode. The seams are
+/// injected so the selection itself can be tested without a real keychain.
+pub fn product_preflight_with<B: KeychainBackend>(
+    vault: &Path,
+    operation: &str,
+    backend: &B,
+    mode: PreflightMode,
+) -> HkResult<Option<StartupPreflight>> {
+    match mode {
+        PreflightMode::NoOp => Ok(None),
+        PreflightMode::Enforced => {
+            preflight(vault, operation, backend, PreflightPolicy::Tolerant).map(Some)
+        }
+    }
+}
+
+/// The production selection. Debug builds only enforce the preflight when a
+/// test explicitly requests the in-memory fixture backend; every other debug
+/// command (including all frozen Go replays) is a no-op. Release macOS builds
+/// enforce it with the data-protection backend; Linux has no hardening.
+#[cfg(not(target_os = "macos"))]
+pub fn product_preflight(vault: &Path, operation: &str) -> HkResult<Option<StartupPreflight>> {
+    let _ = (vault, operation);
+    Ok(None)
+}
+
+/// See the Linux counterpart: the debug fixture override is compiled out of
+/// release builds, so a signed CLI always uses the DP backend.
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub fn product_preflight(vault: &Path, operation: &str) -> HkResult<Option<StartupPreflight>> {
+    if std::env::var("SYMVAULT_HK2B_PREFLIGHT").as_deref() == Ok("memory") {
+        product_preflight_with(
+            vault,
+            operation,
+            &crate::store::FakeKeychain::new(),
+            PreflightMode::Enforced,
+        )
+    } else {
+        product_preflight_with(
+            vault,
+            operation,
+            &crate::store::FakeKeychain::new(),
+            PreflightMode::NoOp,
+        )
+    }
+}
+
+/// Release macOS: one preflight in front of every product command, session
+/// request and FFI export, using the same DP backend as the helper.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+pub fn product_preflight(vault: &Path, operation: &str) -> HkResult<Option<StartupPreflight>> {
+    product_preflight_with(
+        vault,
+        operation,
+        &crate::macos::SecurityKeychain,
+        PreflightMode::Enforced,
+    )
+}
+
 /// The production helper's policy: it performs the same preflight on every
 /// request instead of reading a cached state record.
 pub struct RecoveringStatePolicy<B: KeychainBackend> {

@@ -83,6 +83,9 @@ pub fn run_locked_stdio(root: &Path) -> Result<(), String> {
             ..ToolListConfig::default()
         },
     );
+    handler.set_request_preflight(Arc::new(HkRequestPreflight {
+        root: root.to_path_buf(),
+    }));
     let stdin = io::stdin();
     let stdout = io::stdout();
     let result = run_stdio_until(
@@ -968,6 +971,20 @@ fn identity_from_secret(secret: &SecretBytes) -> Result<Identity, String> {
         .map_err(|error| format!("restore unlocked vault identity: {error}"))
 }
 
+/// Decision A: the production MCP handler preflights every request on the
+/// vault it was opened for. Failures are stable value-free reason strings.
+struct HkRequestPreflight {
+    root: PathBuf,
+}
+
+impl symvault_mcp::RequestPreflight for HkRequestPreflight {
+    fn check(&self, operation: &str) -> Result<(), String> {
+        symvault_hk::product_preflight(&self.root, &format!("mcp:{operation}"))
+            .map(|_| ())
+            .map_err(|error| error.reason().to_owned())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_handler(
     root: &Path,
@@ -1036,6 +1053,9 @@ fn build_handler(
     }
     let mut handler =
         ProtocolHandler::with_tool_call_runtime("symaira", "1.0.0", Arc::new(runtime));
+    handler.set_request_preflight(Arc::new(HkRequestPreflight {
+        root: root.to_path_buf(),
+    }));
     handler.set_tool_list_config(tool_list_config(profile, secure_input_capable(transport)));
     Ok(handler)
 }

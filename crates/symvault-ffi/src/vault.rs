@@ -156,6 +156,7 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
     if passphrase.is_empty() {
         return Err("passphrase is empty".to_owned());
     }
+    crate::preflight::check(dir, "init_vault")?;
     symvault_sync::data_safety::install();
     // InitVault overwrites identity.age and config.yaml of an existing Go vault:
     // that is a mutation, so such a vault is backed up (and marked) first.
@@ -272,6 +273,7 @@ fn validate_entry_path(path: &str) -> R<()> {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn write_entry_json(dir: &str, path: &str, json: &str, id_text: &str) -> R<()> {
+    crate::preflight::check(dir, "write_entry_json")?;
     let identity =
         validate_identity(id_text).map_err(|reason| format!("validate identity: {reason}"))?;
     // Scrubbed on drop, so every early return below leaves no plaintext.
@@ -300,6 +302,7 @@ pub(crate) fn write_entry_json(dir: &str, path: &str, json: &str, id_text: &str)
 }
 
 pub(crate) fn list_entries_json(dir: &str, prefix: &str, id_text: &str) -> R<String> {
+    crate::preflight::check(dir, "list_entries_json")?;
     let identity =
         validate_identity(id_text).map_err(|reason| format!("validate identity: {reason}"))?;
     let prefix_filter = |paths: Vec<String>| -> R<String> {
@@ -348,6 +351,7 @@ pub(crate) fn list_entries_json(dir: &str, prefix: &str, id_text: &str) -> R<Str
     reason = "authenticates manifest ciphertext and returns a boolean, never plaintext"
 )]
 pub(crate) fn verify_manifest(dir: &str, id_text: &str) -> R<bool> {
+    crate::preflight::check(dir, "verify_manifest")?;
     let identity =
         validate_identity(id_text).map_err(|reason| format!("validate identity: {reason}"))?;
     let manifest = Path::new(dir).join("manifest.age");

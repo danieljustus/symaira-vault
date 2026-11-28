@@ -26,6 +26,9 @@ symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }
 symvault-crypto = { path = "../symvault-crypto", version = "=0.0.0" }
 symvault-gojson = { path = "../symvault-gojson", version = "=0.0.0" }
 symvault-store = { path = "../symvault-store", version = "=0.0.0" }
+# Decision A: every vault-touching FFI export shares the recovery-first
+# preflight. No-op on Linux and frozen fixture backends.
+symvault-hk = { path = "../symvault-hk", version = "=0.0.0" }
 # D1 data-safety gate: the pre-mutation backup guard lives in symvault-sync.
 symvault-sync = { path = "../symvault-sync", version = "=0.0.0" }
 # Diagnostics only: the Go bridge surfaces age's exact error texts, and the

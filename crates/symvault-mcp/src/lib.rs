@@ -128,6 +128,23 @@ pub const SERVER_INSTRUCTIONS: &str = concat!(
     "read it before giving up. See docs/agent-integration.md for the full recipe and a runner-profile example."
 );
 
+/// Decision A: a value-free preflight applied to every MCP request before the
+/// dispatcher opens a runtime. The production CLI supplies the HK preflight;
+/// frozen protocol fixtures keep the no-op default.
+pub trait RequestPreflight: Send + Sync {
+    /// Returns `Ok(())` when the request may be dispatched, else a stable code.
+    fn check(&self, operation: &str) -> Result<(), String>;
+}
+
+/// Explicit no-op seam used by fixtures and library-only callers.
+pub struct NoRequestPreflight;
+
+impl RequestPreflight for NoRequestPreflight {
+    fn check(&self, _operation: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// A JSON-RPC 2.0 message. Field order matches the Go oracle's struct.
 ///
 /// Serialize only: decoding goes through [`envelope::decode`], which applies
@@ -466,6 +483,8 @@ pub struct ProtocolHandler {
     /// `entry.TokenID`). `None` for stdio and the legacy bearer.
     token_id: Option<String>,
     request_context: RequestContext,
+    /// Decision A: recovery-first preflight applied to every request.
+    request_preflight: std::sync::Arc<dyn RequestPreflight>,
 }
 
 impl ProtocolHandler {
@@ -480,6 +499,7 @@ impl ProtocolHandler {
             token_registry_hash: None,
             token_id: None,
             request_context: RequestContext::default(),
+            request_preflight: std::sync::Arc::new(NoRequestPreflight),
         }
     }
 
@@ -500,6 +520,7 @@ impl ProtocolHandler {
             token_registry_hash: None,
             token_id: None,
             request_context: RequestContext::default(),
+            request_preflight: std::sync::Arc::new(NoRequestPreflight),
         }
     }
 
@@ -521,6 +542,7 @@ impl ProtocolHandler {
             token_registry_hash: None,
             token_id: None,
             request_context: RequestContext::default(),
+            request_preflight: std::sync::Arc::new(NoRequestPreflight),
         }
     }
 
@@ -600,6 +622,12 @@ impl ProtocolHandler {
         self.token_id = (!id.is_empty()).then(|| id.to_owned());
     }
 
+    /// Installs the shared recovery-first preflight for every request. The
+    /// no-op fixture seam is [`NoRequestPreflight`].
+    pub fn set_request_preflight(&mut self, preflight: std::sync::Arc<dyn RequestPreflight>) {
+        self.request_preflight = preflight;
+    }
+
     /// Set context on this session, never on its shared application runtime.
     pub fn set_request_context(&mut self, context: RequestContext) {
         self.request_context = context;
@@ -618,6 +646,7 @@ impl ProtocolHandler {
             token_registry_hash: self.token_registry_hash.clone(),
             token_id: self.token_id.clone(),
             request_context: RequestContext::default(),
+            request_preflight: self.request_preflight.clone(),
         }
     }
 
@@ -631,6 +660,18 @@ impl ProtocolHandler {
     pub fn handle_message(&mut self, msg: &Message) -> Result<Option<Message>, Error> {
         if msg.is_response() {
             return Ok(None);
+        }
+        // Decision A: the preflight runs before any runtime is touched. It is
+        // a defined no-op for library fixtures and non-hardened backends.
+        if msg.is_request()
+            && let Err(reason) = self.request_preflight.check(&msg.method)
+        {
+            return Ok(Some(Message::error_response(
+                msg.id.clone(),
+                error_code::SERVER_ERROR,
+                &reason,
+                None,
+            )));
         }
         match msg.method.as_str() {
             "initialize" => self.handle_initialize(msg).map(Some),

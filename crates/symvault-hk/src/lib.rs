@@ -22,7 +22,7 @@ pub mod wiring;
 #[allow(unsafe_code)]
 pub mod macos;
 
-pub use error::{Code, HkError, HkResult};
+pub use error::{Code, HkError, HkResult, KEYCHAIN_HARDENING_MESSAGE};
 pub use gate_mac::{
     HkGateMac, dp_authoritative, dp_authoritative_from_presence, gate_material_from_dp,
     install_agent_gate_material, install_gate_material,
@@ -69,5 +69,6 @@ pub use store::{
     vault_id,
 };
 pub use wiring::{
-    PreflightPolicy, RecoveringStatePolicy, StartupPreflight, preflight, refusal, state_under_lock,
+    PreflightMode, PreflightPolicy, RecoveringStatePolicy, StartupPreflight, preflight,
+    product_preflight, product_preflight_with, refusal, state_under_lock,
 };

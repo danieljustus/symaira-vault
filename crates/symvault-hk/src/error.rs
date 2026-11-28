@@ -90,6 +90,9 @@ impl Code {
     }
 }
 
+/// Stable message for §4.2.6: no wrapper or no working DP probe.
+pub const KEYCHAIN_HARDENING_MESSAGE: &str = "Symaira Vault needs the Symaira Vault cask; this command cannot use the protected store. No legacy session is used.";
+
 /// One HK2 failure. The message is a fixed sentence; values never enter it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HkError {

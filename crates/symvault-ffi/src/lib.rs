@@ -31,6 +31,7 @@ compile_error!(
 pub mod api;
 mod gotext;
 mod marshal;
+mod preflight;
 pub mod value;
 mod vault;
 

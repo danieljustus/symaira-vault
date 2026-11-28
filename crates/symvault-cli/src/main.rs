@@ -1618,6 +1618,19 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
     session_input::set_quiet(cli.quiet);
     session_input::set_no_pipe_warning(cli._no_pipe_warning);
 
+    // Decision A: every product command runs the shared recovery-first
+    // preflight before the config-secret hook, a store or a session is opened.
+    // The selection is a defined no-op on Linux and on frozen CLI fixtures;
+    // a release macOS binary enforces it with the DP backend (§4.2.10b).
+    if let Some(command) = cli.command.as_ref()
+        && let Ok(vault) = resolve_vault_quiet(cli.vault.as_deref(), cli._profile.as_deref())
+    {
+        let operation = product_operation(command);
+        if let Err(error) = symvault_hk::product_preflight(&vault, &operation) {
+            return hk_refusal(error);
+        }
+    }
+
     // Design §5.9.2: eligible commands check config-secret migration before
     // resolving command configuration or asking for value approval. A journal
     // evidence conflict (exit 9) stops without writes. A G2 target conflict
@@ -6892,6 +6905,31 @@ pub(crate) fn require_initialized(vault: &Path) -> Result<(), String> {
     } else {
         Err("vault not initialized. Run 'symvault init' first".to_owned())
     }
+}
+
+/// Stable lowercase command name for the HK decision table. Only the top-level
+/// variant matters: nested subcommands are generic product operations.
+fn product_operation(command: &Command) -> String {
+    let debug = format!("{command:?}");
+    debug
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Value-free refusal for a preflight decision (§4.2.10b, §4.2.6).
+fn hk_refusal(error: symvault_hk::HkError) -> ExitCode {
+    if error.code() == symvault_hk::Code::KeychainHardeningUnavailable {
+        let _ = writeln!(
+            io::stderr(),
+            "Error: {}",
+            symvault_hk::KEYCHAIN_HARDENING_MESSAGE
+        );
+    } else {
+        let _ = writeln!(io::stderr(), "Error: {}", error.reason());
+    }
+    ExitCode::from(error.exit_code())
 }
 
 fn parse_vault_flag(value: &str) -> Result<PathBuf, std::convert::Infallible> {

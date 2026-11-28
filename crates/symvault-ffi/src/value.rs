@@ -770,6 +770,8 @@ pub fn entry_metadata_json(
     entry_path: &str,
     identity_text: &str,
 ) -> Result<String, FfiError> {
+    crate::preflight::check(vault_dir, "entry_metadata_json")
+        .map_err(|reason| FfiError::new(FfiErrorCode::VaultUnavailable, reason))?;
     let identity = identity_of(identity_text)?;
     let store = open_store(vault_dir, &identity)?;
     // One read, not two: the token and the field view are taken from the same
@@ -984,6 +986,8 @@ pub fn read_value_json_at(
     identity_text: &str,
     options: ReadOptions,
 ) -> Result<Zeroizing<String>, FfiError> {
+    crate::preflight::check(vault_dir, "read_value_json")
+        .map_err(|reason| FfiError::new(FfiErrorCode::VaultUnavailable, reason))?;
     let ReadOptions { timeout, now_unix } = options;
     // (0) The system background observer is installed before this call reads
     // any application state or generation (design §7.5.2a): a transition that
