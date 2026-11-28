@@ -11,10 +11,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use symvault_core::config::Config;
+#[cfg(any(test, debug_assertions))]
+use symvault_hk::FakeKeychain;
 use symvault_hk::{
-    AgeCrypto, Code, FakeKeychain, HkError, HkResult, IdentityCrypto, KeychainBackend,
-    MigrationState, RotationEngine, RotationInput, RotationReport, RotationState, StateRecord,
-    SystemClock, mark_postcheck_failed,
+    AgeCrypto, Code, HkError, HkResult, IdentityCrypto, KeychainBackend, MigrationState,
+    RotationEngine, RotationInput, RotationReport, RotationState, StateRecord, SystemClock,
+    mark_postcheck_failed,
 };
 use zeroize::Zeroizing;
 
@@ -237,6 +239,7 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
             }
             Ok(())
         });
+        #[cfg(debug_assertions)]
         let report = if debug_backend_override() {
             let backend = FakeKeychain::new();
             run_hardened(input, &backend, end_sessions, postcheck)
@@ -244,6 +247,14 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
             let backend = symvault_hk::macos::SecurityKeychain;
             run_hardened(input, &backend, end_sessions, postcheck)
         }
+        .map_err(|error| error.reason().to_owned())?;
+        #[cfg(not(debug_assertions))]
+        let report = run_hardened(
+            input,
+            &symvault_hk::macos::SecurityKeychain,
+            end_sessions,
+            postcheck,
+        )
         .map_err(|error| error.reason().to_owned())?;
         if !quiet {
             match report {

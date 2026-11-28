@@ -376,7 +376,7 @@ impl XpcTransport for MachTransport {
     fn call(&self, service: &str, request_json: &str, timeout: Duration) -> HkResult<String> {
         use std::ffi::{CString, c_char, c_void};
 
-        #[link(name = "xpc", kind = "dylib")]
+        // XPC symbols are part of libSystem on macOS; no separate -lxpc exists.
         unsafe extern "C" {
             fn xpc_connection_create_mach_service(
                 name: *const c_char,
