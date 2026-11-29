@@ -736,12 +736,27 @@ mod hk2b_r4_keychain_path_tests {
             return;
         }
         let executable = std::env::current_exe().expect("test binary");
-        let status = std::process::Command::new(executable)
+        let output = std::process::Command::new(executable)
             .env(CHILD, "1")
             .env("HOME", DECOY)
             .args(["--exact", TEST_NAME, "--nocapture"])
-            .status()
+            .output()
             .expect("spawn HOME decoy child");
-        assert!(status.success(), "the HOME-decoy child test failed");
+        let transcript = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "the HOME-decoy child test failed: {transcript}"
+        );
+        // R6-M2: exit 0 alone would also be produced by a child that matched
+        // zero tests after a rename. Require the child to report the exact
+        // test and one passing test before trusting its decoy assertions.
+        assert!(
+            transcript.contains(TEST_NAME),
+            "the HOME-decoy child did not run {TEST_NAME}: {transcript}"
+        );
+        assert!(
+            transcript.contains("1 passed"),
+            "the HOME-decoy child did not run exactly one test: {transcript}"
+        );
     }
 }

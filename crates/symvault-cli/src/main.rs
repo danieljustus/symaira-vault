@@ -4425,9 +4425,11 @@ pub fn init_create_and_bootstrap(
                 let identity = vault_commands::initialize_locked(vault, &lock, secret)?;
                 // No recipient file is written: Go `init` does not create one,
                 // and the frozen process recordings reject extra files. Fresh
-                // bootstrap uses `NewVaultCanary`, which authenticates the
-                // just-written identity.age after `identity_from_passphrase`
-                // decrypts it with this passphrase.
+                // bootstrap uses `NewVaultCanary`, which only verifies that
+                // identity.age is readable and non-empty, parses as an identity
+                // and yields a non-empty recipient after
+                // `identity_from_passphrase` decrypts it with this passphrase;
+                // it is not an authentication of the envelope.
                 identity
             };
             Ok(identity)
