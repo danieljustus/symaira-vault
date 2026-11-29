@@ -155,11 +155,12 @@ fn clipboard_clear_is_exempt_because_it_reads_no_vault() {
     assert_eq!(json["schema_version"], 1, "{stdout}");
     assert_eq!(json["error"]["code"], "not_initialized", "{stdout}");
     // Positive control: the same vault really is blocked for value verbs.
+    // `status` is state-only/exempt, so a value verb must serve as control.
     assert_refused(
-        &sandbox.run(&verb_args("status")),
+        &sandbox.run(&verb_args("fields")),
         "hardening_migration_required",
         5,
-        "status control",
+        "fields control",
     );
 }
 
@@ -230,13 +231,6 @@ fn a_completed_vault_reaches_the_command_body() {
     assert_eq!(json["schema_version"], 1, "{stdout}");
     assert!(
         json.get("error").is_none(),
-        "a clear must succeed: {stdout}"
-    );
-    // Positive control: the same vault really is blocked for value verbs.
-    assert_refused(
-        &sandbox.run(&verb_args("status")),
-        "hardening_migration_required",
-        5,
-        "status control",
+        "a completed vault must reach the command body: {stdout}"
     );
 }
