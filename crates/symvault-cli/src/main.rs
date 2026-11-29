@@ -329,6 +329,10 @@ enum Command {
         vault_dir: Option<PathBuf>,
         #[arg(long, default_value = "ask")]
         auth: String,
+        /// §4.4.5a: hidden kind selector. `~/.symvault-agent` is detected
+        /// automatically; this flag makes any other agent path explicit.
+        #[arg(long, hide = true, value_parser = ["main", "agent"])]
+        vault_kind: Option<String>,
     },
     /// Interactive setup wizard for Symaira Vault.
     Setup {
@@ -1789,11 +1793,16 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
             keep_on_error,
             no_resume,
         ),
-        Some(Command::Init { vault_dir, auth }) => run_init(
+        Some(Command::Init {
+            vault_dir,
+            auth,
+            vault_kind,
+        }) => run_init(
             cli.vault.as_deref(),
             cli._profile.as_deref(),
             vault_dir.as_deref(),
             &auth,
+            vault_kind.as_deref(),
             cli.quiet,
         ),
         Some(Command::Add {
@@ -4453,11 +4462,32 @@ pub fn init_create_and_bootstrap(
     )
 }
 
+/// §5.7 / §4.4.5a: `symvault init ~/.symvault-agent` creates an agent vault
+/// without an extra flag. An explicit hidden flag wins for any other path.
+fn init_vault_kind(vault: &Path, explicit: Option<&str>) -> symvault_hk::VaultKind {
+    match explicit {
+        Some("agent") => symvault_hk::VaultKind::Agent,
+        Some("main") => symvault_hk::VaultKind::Main,
+        _ => {
+            let agent = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".symvault-agent"))
+                .is_some_and(|expected| vault == expected);
+            if agent {
+                symvault_hk::VaultKind::Agent
+            } else {
+                symvault_hk::VaultKind::Main
+            }
+        }
+    }
+}
+
 fn run_init(
     explicit_vault: Option<&Path>,
     profile: Option<&str>,
     positional_vault: Option<&Path>,
     auth: &str,
+    vault_kind: Option<&str>,
     quiet: bool,
 ) -> ExitCode {
     let result = (|| {
@@ -4472,14 +4502,16 @@ fn run_init(
         } else {
             resolve_vault(None, profile)?
         };
+        let kind = init_vault_kind(&vault, vault_kind);
         if vault.join("config.yaml").is_file() {
             return Err(format!("vault already initialized at {}", vault.display()));
         }
-        // N-M9: the helper must be resolvable before any identity is written.
-        // A missing SMAppService class or unapproved helper now refuses with a
-        // typed, non-panicking error and leaves no half-created vault.
+        // N-M9: the helper must be resolvable before any identity is written,
+        // except for an agent vault (§4.4.5a B0: no helper dependency).
         #[cfg(all(target_os = "macos", not(debug_assertions)))]
-        crate::hk_xpc::require_helper_registered().map_err(|error| error.reason().to_owned())?;
+        if kind != symvault_hk::VaultKind::Agent {
+            crate::hk_xpc::require_helper_registered().map_err(|error| error.reason().to_owned())?;
+        }
         let passphrase = init_passphrase()?;
         if passphrase.len() < 12 {
             return Err("passphrase must be at least 12 characters".to_owned());
@@ -4489,9 +4521,10 @@ fn run_init(
         // takes the same `.lock` with a second open file description, which
         // self-deadlocks for 30 s if the creation guard is still held (N-C1).
         let identity = init_create_and_bootstrap(&vault, &secret, |path| {
-            hardening_commands::bootstrap_after_init(
+            hardening_commands::bootstrap_after_init_kind(
                 path,
                 &Zeroizing::new(passphrase.as_bytes().to_vec()),
+                kind,
             )
         })?;
         let repository = GitRepository::init(&vault)
@@ -8161,6 +8194,7 @@ mod hk2b_r3_operation_tests {
 
 #[cfg(test)]
 mod hk2b_r4_init_tests {
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
     use std::thread;
@@ -8169,15 +8203,18 @@ mod hk2b_r4_init_tests {
     use symvault_crypto::SecretBytes;
     use symvault_hk::{
         AgeCrypto, BootstrapBackend, DestructiveApproval, FakeLegacyKeychain, Hk2GateSeal,
-        MigrationEngine, MigrationState, NewVaultCanary, PresencePrompt, SessionTerminator,
-        install_gate_material, read_state, store::FakeKeychain,
+        KeychainBackend, MigrationEngine, MigrationState, NewVaultCanary, PresencePrompt,
+        SessionTerminator, install_gate_material, read_state, store::FakeKeychain,
     };
     use symvault_store::VaultWriteLock;
     use zeroize::Zeroizing;
 
     use clap::Parser;
 
-    use super::{init_create_and_bootstrap, preflight_exempt, preflight_exempt_without_vault};
+    use super::{
+        init_create_and_bootstrap, init_vault_kind, preflight_exempt,
+        preflight_exempt_without_vault,
+    };
 
     const PASSPHRASE: &[u8] = b"a-long-synthetic-init-passphrase";
 
@@ -8308,5 +8345,78 @@ mod hk2b_r4_init_tests {
         assert_eq!(record.state, MigrationState::Complete);
         assert_eq!(record.origin, "fresh");
         assert!(sessions.0.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn init_kind_detects_the_documented_agent_path_and_the_flag_wins() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
+        let agent = home.join(".symvault-agent");
+        let main = home.join(".symvault");
+        assert_eq!(
+            init_vault_kind(&agent, None),
+            symvault_hk::VaultKind::Agent
+        );
+        assert_eq!(init_vault_kind(&main, None), symvault_hk::VaultKind::Main);
+        assert_eq!(
+            init_vault_kind(&agent, Some("main")),
+            symvault_hk::VaultKind::Main
+        );
+        assert_eq!(
+            init_vault_kind(&main, Some("agent")),
+            symvault_hk::VaultKind::Agent
+        );
+    }
+
+    #[test]
+    fn agent_bootstrap_via_init_function_creates_only_agent_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = FakeKeychain::new();
+        symvault_hk::install_agent_gate_material(&backend, dir.path(), &[9u8; 32], 0).unwrap();
+        let backend_for_engine = backend.clone();
+        let result = init_create_and_bootstrap(dir.path(), &SecretBytes::new(PASSPHRASE), |path| {
+            let engine = MigrationEngine::new(backend_for_engine.clone())
+                .with_crypto(Arc::new(AgeCrypto::shipping()))
+                .with_canary(Arc::new(NewVaultCanary))
+                .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(
+                    backend_for_engine.clone(),
+                )))
+                .with_prompt(Arc::new(Grant))
+                .with_gate(Arc::new(Hk2GateSeal::new(backend_for_engine.clone())))
+                .with_approval(Arc::new(Approve));
+            symvault_hk::bootstrap_after_init_kind_with(
+                path,
+                &Zeroizing::new(PASSPHRASE.to_vec()),
+                BootstrapBackend::Engine(engine),
+                false,
+                symvault_hk::VaultKind::Agent,
+            )
+        });
+        assert!(result.is_ok(), "{}", result.unwrap_err());
+        let record = read_state(dir.path()).unwrap().unwrap();
+        assert_eq!(record.state, MigrationState::Complete);
+        assert_eq!(record.vault_kind, symvault_hk::VaultKind::Agent);
+        for class in symvault_hk::agent_targets() {
+            assert!(
+                backend
+                    .exists(&symvault_hk::store::ItemRef::new(dir.path(), class))
+                    .unwrap(),
+                "missing agent item {class:?}"
+            );
+        }
+        for class in [
+            symvault_hk::store::ItemClass::WrapKey,
+            symvault_hk::store::ItemClass::IdentityCache,
+            symvault_hk::store::ItemClass::GateKey,
+            symvault_hk::store::ItemClass::GateCounter,
+            symvault_hk::store::ItemClass::PassphraseSlot(1),
+        ] {
+            assert!(
+                !backend
+                    .exists(&symvault_hk::store::ItemRef::new(dir.path(), class))
+                    .unwrap(),
+                "main item created for an agent vault: {class:?}"
+            );
+        }
+        assert_eq!(backend.prompts(), 0, "an agent bootstrap never prompts");
     }
 }

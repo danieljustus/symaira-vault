@@ -319,42 +319,55 @@ fn wired_engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
 /// `init`. The same shared HK function runs in tests with injected fakes;
 /// frozen debug process fixtures use the explicit no-op backend selection.
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
-pub(crate) fn bootstrap_after_init(vault: &Path, passphrase: &Zeroizing<Vec<u8>>) -> HkResult<()> {
-    let helper = crate::hk_xpc::require_helper_registered()?;
+pub(crate) fn bootstrap_after_init_kind(
+    vault: &Path,
+    passphrase: &Zeroizing<Vec<u8>>,
+    kind: VaultKind,
+) -> HkResult<()> {
+    // §4.4.5a B0: an agent vault neither needs nor contacts the helper.
+    let helper = if kind == VaultKind::Agent {
+        false
+    } else {
+        crate::hk_xpc::require_helper_registered()?
+    };
     let engine = wired_engine(
         engine()?,
         SecurityKeychain,
         vault,
         Arc::new(symvault_hk::NewVaultCanary),
     );
-    symvault_hk::bootstrap_after_init_with(
+    symvault_hk::bootstrap_after_init_kind_with(
         vault,
         passphrase,
         symvault_hk::BootstrapBackend::Engine(engine),
         helper,
+        kind,
     )
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]
-pub(crate) fn bootstrap_after_init(
+pub(crate) fn bootstrap_after_init_kind(
     _vault: &Path,
     _passphrase: &Zeroizing<Vec<u8>>,
+    _kind: VaultKind,
 ) -> HkResult<()> {
     // Frozen Go-oracle fixtures run in debug with a memory keyring. They must
     // stay byte-identical; the release path itself is covered by the shared
-    // `bootstrap_after_init_with` tests with injected fakes.
-    symvault_hk::bootstrap_after_init_with::<symvault_hk::store::FakeKeychain>(
+    // `bootstrap_after_init_kind_with` tests with injected fakes.
+    symvault_hk::bootstrap_after_init_kind_with::<symvault_hk::store::FakeKeychain>(
         _vault,
         _passphrase,
         symvault_hk::BootstrapBackend::Fixture,
         false,
+        _kind,
     )
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn bootstrap_after_init(
+pub(crate) fn bootstrap_after_init_kind(
     _vault: &Path,
     _passphrase: &Zeroizing<Vec<u8>>,
+    _kind: VaultKind,
 ) -> HkResult<()> {
     Ok(())
 }

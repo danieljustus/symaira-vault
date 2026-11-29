@@ -32,6 +32,25 @@ pub fn bootstrap_after_init_with<B: KeychainBackend + 'static>(
     backend: BootstrapBackend<B>,
     helper_registered: bool,
 ) -> HkResult<()> {
+    bootstrap_after_init_kind_with(
+        vault,
+        passphrase,
+        backend,
+        helper_registered,
+        VaultKind::Main,
+    )
+}
+
+/// §4.4.5a: the same B0–B8 flow with a vault kind. An agent vault needs no
+/// helper and never writes a presence item; the engine selects its target set
+/// from `kind` and seals `off` with the agent item names.
+pub fn bootstrap_after_init_kind_with<B: KeychainBackend + 'static>(
+    vault: &Path,
+    passphrase: &Zeroizing<Vec<u8>>,
+    backend: BootstrapBackend<B>,
+    helper_registered: bool,
+    kind: VaultKind,
+) -> HkResult<()> {
     #[cfg(debug_assertions)]
     let BootstrapBackend::Engine(engine) = backend else {
         return Ok(());
@@ -40,7 +59,7 @@ pub fn bootstrap_after_init_with<B: KeychainBackend + 'static>(
     let BootstrapBackend::Engine(engine) = backend;
     let report = engine.run(MigrationInput {
         vault: vault.to_path_buf(),
-        kind: VaultKind::Main,
+        kind,
         helper_registered,
         user_passphrase: Some(passphrase.clone()),
     })?;

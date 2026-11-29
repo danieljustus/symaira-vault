@@ -31,7 +31,9 @@ pub use macos::MacOsPresencePrompt;
 #[allow(unsafe_code)]
 pub mod macos;
 
-pub use bootstrap::{BootstrapBackend, bootstrap_after_init_with};
+pub use bootstrap::{
+    BootstrapBackend, bootstrap_after_init_kind_with, bootstrap_after_init_with,
+};
 pub use creation::{create_and_bootstrap, delete_gate_material, rollback_fresh_vault_files};
 pub use error::{Code, HkError, HkResult, KEYCHAIN_HARDENING_MESSAGE};
 #[cfg(debug_assertions)]
