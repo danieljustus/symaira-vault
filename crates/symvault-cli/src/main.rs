@@ -8418,5 +8418,24 @@ mod hk2b_r4_init_tests {
             );
         }
         assert_eq!(backend.prompts(), 0, "an agent bootstrap never prompts");
+        let allowed = [
+            "agent-wrap-key",
+            "agent-identity-cache",
+            "agent-session",
+            "agent-gate-key",
+            "agent-gate-counter",
+        ];
+        for name in backend.writes() {
+            assert!(
+                name == "probe" || allowed.iter().any(|suffix| name.ends_with(suffix)),
+                "unexpected item written by agent bootstrap: {name}"
+            );
+        }
+        for suffix in allowed {
+            assert!(
+                backend.writes().iter().any(|name| name.ends_with(suffix)),
+                "agent bootstrap did not write {suffix}"
+            );
+        }
     }
 }
