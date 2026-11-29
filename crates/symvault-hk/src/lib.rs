@@ -9,6 +9,7 @@
 pub mod bootstrap;
 #[allow(unsafe_code)]
 pub mod cabi;
+pub mod creation;
 pub mod error;
 pub mod gate_mac;
 #[allow(unsafe_code)]
@@ -31,6 +32,7 @@ pub use macos::MacOsPresencePrompt;
 pub mod macos;
 
 pub use bootstrap::{BootstrapBackend, bootstrap_after_init_with};
+pub use creation::{create_and_bootstrap, delete_gate_material, rollback_fresh_vault_files};
 pub use error::{Code, HkError, HkResult, KEYCHAIN_HARDENING_MESSAGE};
 #[cfg(debug_assertions)]
 pub use gate_mac::dp_authoritative_for_fixture;
@@ -39,10 +41,10 @@ pub use gate_mac::{
     gate_material_from_dp, install_agent_gate_material, install_gate_material,
     write_dp_gate_counter,
 };
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
-pub use legacy_adapter::FileLoginKeychainBackend;
 #[cfg(any(debug_assertions, test))]
 pub use legacy_adapter::MemoryLegacyBackend;
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+pub use legacy_adapter::{FileLoginKeychainBackend, login_keychain_path};
 pub use legacy_adapter::{LegacyBackend, SecurityLegacyKeychain};
 pub use migration::{
     ApprovalValues, CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain,

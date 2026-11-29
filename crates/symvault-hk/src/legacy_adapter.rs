@@ -153,6 +153,34 @@ impl LegacyBackend for MemoryLegacyBackend {
     }
 }
 
+/// The file login keychain of the current account comes from the passwd
+/// database, never from `$HOME` (R4-M7 shared with the CLI). Release-only and
+/// used by both CLI and FFI production adapters.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+#[allow(unsafe_code)]
+mod account_home {
+    pub(super) fn current() -> Option<String> {
+        // SAFETY: getuid/getpwuid are read-only and process-scoped; the
+        // returned static record stays valid for the process lifetime.
+        let record = unsafe { libc::getpwuid(libc::getuid()) };
+        if record.is_null() {
+            return None;
+        }
+        unsafe { std::ffi::CStr::from_ptr((*record).pw_dir) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    }
+}
+
+/// See `account_home`; no test calls this (tests inject a keychain path).
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+pub fn login_keychain_path() -> HkResult<std::path::PathBuf> {
+    let home =
+        account_home::current().ok_or_else(|| HkError::new(Code::KeychainHardeningUnavailable))?;
+    Ok(std::path::Path::new(&home).join("Library/Keychains/login.keychain-db"))
+}
+
 /// Release macOS backend over `SecItemCopyMatching` / `SecItemDelete` on the
 /// **file-based login keychain** (not the Data Protection keychain used by the
 /// hardened DP backend). The keychain path is explicit; no default keychain

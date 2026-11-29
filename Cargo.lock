@@ -4133,6 +4133,7 @@ dependencies = [
  "block2",
  "core-foundation-sys",
  "getrandom 0.4.3",
+ "libc",
  "objc2",
  "rustix",
  "serde",

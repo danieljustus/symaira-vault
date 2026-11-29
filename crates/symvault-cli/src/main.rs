@@ -4414,30 +4414,33 @@ pub fn init_create_and_bootstrap(
     secret: &SecretBytes,
     bootstrap: impl FnOnce(&Path) -> symvault_hk::HkResult<()>,
 ) -> Result<symvault_crypto::Identity, String> {
-    let identity = {
-        let lock = vault_commands::lock_for_init(vault)?;
-        let identity = vault_commands::initialize_locked(vault, &lock, secret)?;
-        // No recipient file is written: Go `init` does not create one, and the
-        // frozen process recordings reject extra files. Fresh bootstrap uses
-        // `NewVaultCanary`, which authenticates the just-written identity.age
-        // after `identity_from_passphrase` decrypts it with this passphrase.
-        identity
-    };
-    if let Err(error) = bootstrap(vault) {
-        for name in [
-            "config.yaml",
-            "identity.age",
-            symvault_hk::STATE_FILE,
-            "recipients.txt",
-            "manifest.age",
-            symvault_store::data_safety::MARKER_FILE,
-        ] {
-            let _ = std::fs::remove_file(vault.join(name));
-        }
-        let _ = std::fs::remove_dir(vault.join("entries"));
-        return Err(error.reason().to_owned());
-    }
-    Ok(identity)
+    symvault_hk::create_and_bootstrap(
+        vault,
+        || {
+            let identity = {
+                let lock = vault_commands::lock_for_init(vault)?;
+                let identity = vault_commands::initialize_locked(vault, &lock, secret)?;
+                // No recipient file is written: Go `init` does not create one,
+                // and the frozen process recordings reject extra files. Fresh
+                // bootstrap uses `NewVaultCanary`, which authenticates the
+                // just-written identity.age after `identity_from_passphrase`
+                // decrypts it with this passphrase.
+                identity
+            };
+            Ok(identity)
+        },
+        |path| bootstrap(path).map_err(|error| error.reason().to_owned()),
+        |path| {
+            // R4-M3: a failure after cutover can leave DP gate items while the
+            // state record is removed by the shared file rollback. Clean them
+            // in the same envelope. Debug builds have no real keychain here;
+            // the keychain cleanup itself is covered by HK creation tests.
+            #[cfg(all(target_os = "macos", not(debug_assertions)))]
+            symvault_hk::delete_gate_material(&symvault_hk::macos::SecurityKeychain, path);
+            #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+            let _ = path;
+        },
+    )
 }
 
 fn run_init(

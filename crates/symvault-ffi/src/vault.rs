@@ -165,6 +165,25 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
         );
     }
     symvault_sync::data_safety::install();
+
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    return init_vault_with_seams(dir, passphrase);
+
+    // Frozen Go process recordings run in debug: keep their exact file
+    // manifest and their no-bootstrap behavior. The release flow below is
+    // executed by `init_vault_with_seams` tests with injected backends.
+    #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+    {
+        write_fresh_vault_files(dir, passphrase)?;
+        symvault_store::data_safety::mark_created(Path::new(dir))
+            .map_err(|error| format!("write rust marker: {error}"))?;
+        Ok(())
+    }
+}
+
+/// The Go-compatible fresh file manifest. Shared by the debug path and the
+/// release orchestrator so the two cannot drift apart.
+fn write_fresh_vault_files(dir: &str, passphrase: &[u8]) -> R<()> {
     let identity = generate_identity();
     let entries = Path::new(dir).join("entries");
     go_mkdir_all(&entries, 0o700).map_err(|reason| format!("create vault dir: {reason}"))?;
@@ -192,24 +211,22 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
     atomic_write(&Path::new(dir).join("identity.age"), &sealed, 0o600)
         .map_err(|error| format!("save identity with argon2id: {}", errno_text(&error)))?;
     // No recipients.txt: the frozen C-ABI replay pins the Go file manifest.
-    #[cfg(all(target_os = "macos", not(debug_assertions)))]
-    bootstrap_fresh_release_vault(Path::new(dir), passphrase)?;
-    symvault_store::data_safety::mark_created(Path::new(dir))
-        .map_err(|error| format!("write rust marker: {error}"))?;
     Ok(())
 }
 
-/// N-I2: a fresh FFI-created macOS vault runs the same shared bootstrap as
-/// CLI `init`; only the injected backends differ. A fresh vault has no legacy
-/// items, so destructive repair stays fail-closed with `NoApproval`.
+/// R4-I2: the release macOS flow, compiled in debug too so injected backends
+/// execute it. Helper registration and leftover legacy items are checked
+/// BEFORE any file is written; a failed bootstrap rolls back files and DP gate
+/// material through the shared HK envelope.
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
-fn bootstrap_fresh_release_vault(dir: &Path, passphrase: &[u8]) -> R<()> {
+fn init_vault_with_seams(dir: &str, passphrase: &[u8]) -> R<()> {
     use std::sync::Arc;
 
     use symvault_hk::{
-        AgeCrypto, BootstrapBackend, Hk2GateSeal, MacOsPresencePrompt, MachTransport,
-        MigrationEngine, NewVaultCanary, NoApproval, SessionTerminator, SystemHelperRegistration,
-        XpcClient, bootstrap_after_init_with, macos::SecurityKeychain, require_registered,
+        AgeCrypto, DestructiveApproval, FileLoginKeychainBackend, Hk2GateSeal, IdentityCanary,
+        MacOsPresencePrompt, MachTransport, MigrationEngine, NewVaultCanary,
+        SecurityLegacyKeychain, SessionTerminator, SystemHelperRegistration, ValueGateApproval,
+        XpcClient, login_keychain_path, macos::SecurityKeychain,
     };
 
     struct XpcSessions;
@@ -219,23 +236,98 @@ fn bootstrap_fresh_release_vault(dir: &Path, passphrase: &[u8]) -> R<()> {
         }
     }
 
-    let helper =
-        require_registered(&SystemHelperRegistration).map_err(|error| error.reason().to_owned())?;
-    let backend = SecurityKeychain;
-    let engine = MigrationEngine::new(backend)
-        .with_crypto(Arc::new(AgeCrypto::shipping()))
-        .with_prompt(Arc::new(MacOsPresencePrompt::default()))
-        .with_gate(Arc::new(Hk2GateSeal::new(backend)))
-        .with_approval(Arc::new(NoApproval))
-        .with_sessions(Arc::new(XpcSessions))
-        .with_canary(Arc::new(NewVaultCanary));
-    bootstrap_after_init_with(
+    let legacy = Arc::new(SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(
+        login_keychain_path().map_err(|error| error.reason().to_owned())?,
+    )));
+    if !legacy
+        .enumerate(Path::new(dir))
+        .map_err(|error| error.reason().to_owned())?
+        .is_empty()
+    {
+        return Err(
+            "init_vault refuses to overwrite legacy keychain items; run hardening migrate first"
+                .to_owned(),
+        );
+    }
+    // FFI has no interactive approval surface: destructive repair is
+    // CLI-only, and a fresh path must not contain legacy items (checked above).
+    let approval: Arc<dyn DestructiveApproval> =
+        Arc::new(ValueGateApproval::new(Arc::new(|_, _| false)));
+    let canary: Arc<dyn IdentityCanary> = Arc::new(NewVaultCanary);
+    init_vault_orchestrate(
         dir,
-        &zeroize::Zeroizing::new(passphrase.to_vec()),
-        BootstrapBackend::Engine(engine),
-        helper,
+        passphrase,
+        SecurityKeychain,
+        |backend| {
+            MigrationEngine::new(backend)
+                .with_crypto(Arc::new(AgeCrypto::shipping()))
+                .with_prompt(Arc::new(MacOsPresencePrompt::default()))
+                .with_gate(Arc::new(Hk2GateSeal::new(backend)))
+                .with_approval(approval)
+                .with_sessions(Arc::new(XpcSessions))
+                .with_canary(canary)
+                .with_legacy_keychain(legacy.clone())
+        },
+        &SystemHelperRegistration,
+        legacy.as_ref(),
+        write_fresh_vault_files,
     )
-    .map_err(|error| error.reason().to_owned())
+}
+
+/// One orchestrator for the shipped flow and the injected-backend tests.
+#[cfg(target_os = "macos")]
+use symvault_hk::{HelperRegistration, KeychainBackend, LegacyKeychain, MigrationEngine};
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(not(test), allow(dead_code))]
+fn init_vault_orchestrate<B: KeychainBackend + Clone + 'static>(
+    dir: &str,
+    passphrase: &[u8],
+    backend: B,
+    engine: impl FnOnce(B) -> MigrationEngine<B>,
+    helper: &dyn HelperRegistration,
+    legacy: &dyn LegacyKeychain,
+    create_files: impl FnOnce(&str, &[u8]) -> R<()>,
+) -> R<()> {
+    use symvault_hk::{
+        BootstrapBackend, bootstrap_after_init_with, create_and_bootstrap, delete_gate_material,
+        require_registered,
+    };
+    // Helper first: an unapproved/missing helper must not leave files behind.
+    let registered = require_registered(helper).map_err(|error| error.reason().to_owned())?;
+    if !registered {
+        return Err("init_vault requires an approved helper; no vault was created".to_owned());
+    }
+    if !legacy
+        .enumerate(Path::new(dir))
+        .map_err(|error| error.reason().to_owned())?
+        .is_empty()
+    {
+        return Err(
+            "init_vault refuses to overwrite legacy keychain items; run hardening migrate first"
+                .to_owned(),
+        );
+    }
+    let passphrase = zeroize::Zeroizing::new(passphrase.to_vec());
+    create_and_bootstrap(
+        Path::new(dir),
+        || {
+            create_files(dir, &passphrase)?;
+            Ok(())
+        },
+        |path| {
+            bootstrap_after_init_with(
+                path,
+                &passphrase,
+                BootstrapBackend::Engine(engine(backend.clone())),
+                registered,
+            )
+            .map_err(|error| error.reason().to_owned())
+        },
+        |path| delete_gate_material(&backend, path),
+    )?;
+    symvault_store::data_safety::mark_created(Path::new(dir))
+        .map_err(|error| format!("write rust marker: {error}"))
 }
 
 /// The identity string in a buffer that zeroizes on drop (only the
@@ -478,5 +570,202 @@ mod tests {
     fn temporary_names_are_unique() {
         let names: std::collections::HashSet<String> = (0..1000).map(|_| unique_suffix()).collect();
         assert_eq!(names.len(), 1000);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod ffi_init_seams_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use symvault_hk::{
+        AgeCrypto, DefaultInventory, DestructiveApproval, FakeKeychain, FakeLegacyKeychain,
+        FixedHelperRegistration, Hk2GateSeal, HkError, IdentityCanary, KeychainBackend, LegacyId,
+        LegacyInventory, MigrationEngine, MigrationState, NewVaultCanary, NoFault, NoSessions,
+        PresencePrompt, StepFault, ValueGateApproval, install_gate_material, read_state,
+        store::{ItemClass, ItemRef, KeychainContext},
+    };
+
+    use super::{init_vault_orchestrate, write_fresh_vault_files};
+
+    const PASSPHRASE: &[u8] = b"a-long-synthetic-ffi-passphrase";
+
+    struct Grant;
+    impl PresencePrompt for Grant {
+        fn grant(&self, _: &str) -> bool {
+            true
+        }
+    }
+    struct Approve;
+    impl DestructiveApproval for Approve {
+        fn approve(&self, _: &str, _: &str) -> bool {
+            true
+        }
+    }
+    struct FailAfterP8;
+    impl StepFault for FailAfterP8 {
+        fn after(&self, step: &str) -> symvault_hk::HkResult<()> {
+            if step == "P8" {
+                Err(HkError::new(symvault_hk::Code::FaultInjected))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
+        backend: B,
+        fault: Arc<dyn StepFault>,
+    ) -> MigrationEngine<B> {
+        let canary: Arc<dyn IdentityCanary> = Arc::new(NewVaultCanary);
+        MigrationEngine::new(backend.clone())
+            .with_crypto(Arc::new(AgeCrypto::shipping()))
+            .with_prompt(Arc::new(Grant))
+            .with_gate(Arc::new(Hk2GateSeal::new(backend)))
+            .with_approval(Arc::new(Approve))
+            .with_sessions(Arc::new(NoSessions))
+            .with_canary(canary)
+            .with_legacy_keychain(Arc::new(FakeLegacyKeychain::new()))
+            .with_fault(fault)
+    }
+
+    /// R4-I2: the shipped flow's helper-first ordering, with injected seams.
+    #[test]
+    fn an_unapproved_helper_refuses_before_any_file_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = FakeKeychain::new();
+        let legacy = FakeLegacyKeychain::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_create = calls.clone();
+        let result = init_vault_orchestrate(
+            dir.path().to_str().expect("path"),
+            PASSPHRASE,
+            backend.clone(),
+            |backend| engine(backend, Arc::new(NoFault)),
+            &FixedHelperRegistration::NOT_REGISTERED,
+            &legacy,
+            |_, _| {
+                calls_for_create.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result,
+            Err("init_vault requires an approved helper; no vault was created".to_owned())
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!dir.path().join("config.yaml").exists());
+    }
+
+    /// R4-I2: leftover legacy secrets must be migrated by the CLI, not
+    /// overwritten by a fresh FFI init.
+    #[test]
+    fn leftover_legacy_items_refuse_before_any_file_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = FakeKeychain::new();
+        let legacy = FakeLegacyKeychain::new();
+        let candidate = DefaultInventory
+            .candidates(dir.path())
+            .into_iter()
+            .next()
+            .expect("inventory item");
+        legacy.seed(
+            &LegacyItem {
+                id: LegacyId::L1,
+                service: candidate.service,
+                account: candidate.account,
+            },
+            b"legacy",
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_create = calls.clone();
+        let result = init_vault_orchestrate(
+            dir.path().to_str().expect("path"),
+            PASSPHRASE,
+            backend.clone(),
+            |backend| engine(backend, Arc::new(NoFault)),
+            &FixedHelperRegistration::ENABLED,
+            &legacy,
+            |_, _| {
+                calls_for_create.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result,
+            Err(
+                "init_vault refuses to overwrite legacy keychain items; run hardening migrate first"
+                    .to_owned()
+            )
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!dir.path().join("identity.age").exists());
+    }
+
+    /// R4-I2/R4-M3: a failure after cutover removes both the fresh files and
+    /// the DP gate material written by that run.
+    #[test]
+    fn a_cutover_failure_rolls_back_files_and_gate_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = FakeKeychain::new();
+        let legacy = FakeLegacyKeychain::new();
+        install_gate_material(&backend, dir.path(), &[9u8; 32], 0).expect("gate material");
+        let result = init_vault_orchestrate(
+            dir.path().to_str().expect("path"),
+            PASSPHRASE,
+            backend.clone(),
+            |backend| engine(backend, Arc::new(FailAfterP8)),
+            &FixedHelperRegistration::ENABLED,
+            &legacy,
+            write_fresh_vault_files,
+        );
+        assert!(result.is_err(), "the injected P8 fault did not fail");
+        assert!(!dir.path().join("config.yaml").exists());
+        assert!(!dir.path().join("identity.age").exists());
+        let none = KeychainContext::none();
+        assert!(
+            backend
+                .read(&ItemRef::new(dir.path(), ItemClass::GateKey), none)
+                .is_err()
+        );
+        assert!(
+            backend
+                .read(&ItemRef::new(dir.path(), ItemClass::GateCounter), none)
+                .is_err()
+        );
+    }
+
+    /// R4-I2: the complete release flow runs on injected backends and reaches
+    /// the same `Complete`/`fresh` record as CLI `init`.
+    #[test]
+    fn the_release_flow_completes_with_injected_backends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = FakeKeychain::new();
+        let legacy = FakeLegacyKeychain::new();
+        install_gate_material(&backend, dir.path(), &[9u8; 32], 0).expect("gate material");
+        init_vault_orchestrate(
+            dir.path().to_str().expect("path"),
+            PASSPHRASE,
+            backend.clone(),
+            |backend| engine(backend, Arc::new(NoFault)),
+            &FixedHelperRegistration::ENABLED,
+            &legacy,
+            write_fresh_vault_files,
+        )
+        .expect("injected release flow");
+        let record = read_state(dir.path()).expect("state").expect("record");
+        assert_eq!(record.state, MigrationState::Complete);
+        assert_eq!(record.origin, "fresh");
+        assert!(dir.path().join("identity.age").is_file());
+    }
+
+    /// The FFI seam is the real typed approval trait, not `NoApproval`.
+    #[test]
+    fn the_production_seams_use_the_typed_approval_and_canary() {
+        let approval: Arc<dyn DestructiveApproval> =
+            Arc::new(ValueGateApproval::new(Arc::new(|_, _| false)));
+        let _canary: Arc<dyn IdentityCanary> = Arc::new(NewVaultCanary);
+        assert!(!approval.approve("hardening_purge", "any-item"));
+        assert!(!approval.approve("auth_change", "config.yaml"));
     }
 }

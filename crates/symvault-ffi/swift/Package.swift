@@ -61,6 +61,9 @@ var linkerSettings: [LinkerSetting] = [
     .linkedFramework("CoreFoundation"),
     .linkedFramework("Foundation"),
     .linkedFramework("LocalAuthentication"),
+    // R4-I2: the static archive cannot carry Rust #[link(kind="framework")]
+    // attributes; macOS init_vault resolves SMAppService at run time.
+    .linkedFramework("ServiceManagement", .when(platforms: [.macOS])),
     .linkedFramework("UIKit", .when(platforms: [.iOS])),
 ]
 let cTarget: Target

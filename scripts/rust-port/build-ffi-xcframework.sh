@@ -203,12 +203,20 @@ mkdir -p "$linkdir"
 # presence path lives behind, not only the ABI-version constant.
 cat > "$linkdir/main.c" <<'EOF'
 #include "symvault_ffi.h"
+#include <TargetConditionals.h>
+#include <objc/runtime.h>
 int main(void) {
     int32_t (*read_value)(const uint8_t *, size_t, const uint8_t *, size_t,
                           const uint8_t *, size_t, const uint8_t *, size_t,
                           const uint8_t *, size_t, SvBuf *, SvBuf *) =
         symvault_read_value_json;
-    return (read_value == 0) ? 1 : (int)symvault_ffi_abi_version();
+    if (read_value == 0) return 1;
+    /* R4-I2: a static archive does not carry Rust framework link attributes.
+       Resolve the class the release init_vault bootstrap needs at run time. */
+#if TARGET_OS_OSX
+    if (objc_getClass("SMAppService") == NULL) return 3;
+#endif
+    return symvault_ffi_abi_version() == 2 ? 0 : 4;
 }
 EOF
 keep=()
@@ -222,7 +230,7 @@ link_slice() { # <slice id> <target triple> <sdk> <framework...>
   for name in "$@"; do frameworks+=(-framework "$name"); done
   exe="$linkdir/link-$id"
   xcrun clang -O2 -I "$headers" -target "$tgt" -isysroot "$(xcrun --sdk "$sdk" --show-sdk-path)" \
-    "$linkdir/main.c" "$framework/$id/libsymvault_ffi.a" -liconv "${frameworks[@]}" \
+    "$linkdir/main.c" "$framework/$id/libsymvault_ffi.a" -liconv -lobjc "${frameworks[@]}" \
     -Wl,-dead_strip "${keep[@]}" -o "$exe"
   printf 'LINKED %-27s %12d bytes (%s, %d exports kept, -dead_strip, %d frameworks; %s)\n' \
     "$id" "$(stat -f %z "$exe")" "$tgt" "${#keep[@]}" "$#" \
@@ -231,7 +239,11 @@ link_slice() { # <slice id> <target triple> <sdk> <framework...>
 # The framework set each platform actually needs: every one of them is
 # referenced by `symvault-platform`'s presence code. UIKit is iOS-only.
 link_slice macos-arm64 arm64-apple-macos13 macosx \
-  Security CoreFoundation Foundation LocalAuthentication
+  Security CoreFoundation Foundation LocalAuthentication ServiceManagement
+# The macOS smoke binary is executable on this host: run it, so a missing
+# ServiceManagement load command is a build failure rather than a note.
+"$linkdir/link-macos-arm64"
+echo "LINKED macos-arm64 runtime probe: SMAppService resolved"
 link_slice ios-arm64 arm64-apple-ios16.0 iphoneos \
   Security CoreFoundation Foundation LocalAuthentication UIKit
 link_slice ios-arm64-simulator arm64-apple-ios16.0-simulator iphonesimulator \
