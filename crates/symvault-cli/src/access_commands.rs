@@ -1232,28 +1232,73 @@ fn unlock(vault: &Path) -> Result<symvault_crypto::Identity, AccessError> {
     })
 }
 
+/// HK3: the hardening block of `access status`, derived from the state record.
+/// A vault without a record stays `unavailable` with an unknown origin; it must
+/// never claim a fresh or migrated state (§4.4.2).
+fn status_hardening(vault: &Path) -> (HardeningStatus, String, KeychainStatusJson) {
+    match symvault_hk::read_state(vault).ok().flatten() {
+        Some(record) => {
+            let hardening = match record.state {
+                symvault_hk::MigrationState::Complete => HardeningStatus::Ok,
+                symvault_hk::MigrationState::NeedsAttention => HardeningStatus::NeedsAttention,
+                symvault_hk::MigrationState::None => HardeningStatus::Unavailable,
+                symvault_hk::MigrationState::Prepared
+                | symvault_hk::MigrationState::Written
+                | symvault_hk::MigrationState::Verified
+                | symvault_hk::MigrationState::Cutover => HardeningStatus::Migrating,
+            };
+            let presence = match record.passphrase_presence {
+                symvault_hk::PassphrasePresence::Migrated => PassphrasePresence::Migrated,
+                symvault_hk::PassphrasePresence::Absent => PassphrasePresence::Absent,
+                symvault_hk::PassphrasePresence::Declined => PassphrasePresence::Declined,
+            };
+            let rotation = match record.rotation.state {
+                symvault_hk::RotationState::None => RotationState::None,
+                symvault_hk::RotationState::InProgress => RotationState::InProgress,
+                symvault_hk::RotationState::Incomplete => RotationState::Incomplete,
+                symvault_hk::RotationState::PostcheckFailed => RotationState::PostcheckFailed,
+            };
+            (
+                hardening,
+                record.state.as_str().to_owned(),
+                KeychainStatusJson {
+                    hardening,
+                    origin: record.origin,
+                    passphrase_presence: presence,
+                    presence_slots: record.presence_slots,
+                    generation: record.generation,
+                    rotation,
+                    legacy_pending: record.legacy_pending.len(),
+                },
+            )
+        }
+        None => (
+            HardeningStatus::Unavailable,
+            "none".to_owned(),
+            KeychainStatusJson {
+                hardening: HardeningStatus::Unavailable,
+                origin: "unknown".to_owned(),
+                passphrase_presence: PassphrasePresence::Absent,
+                presence_slots: 0,
+                generation: 0,
+                rotation: RotationState::None,
+                legacy_pending: 0,
+            },
+        ),
+    }
+}
+
 /// The value-free `access status` document (§6.6, design §7.4 D1).
 /// Its capabilities are derived from [`ACCESS_COMMANDS`], the same table
 /// that controls which verbs the parser accepts.
 fn run_status(globals: &Globals) -> Result<Done, AccessError> {
     let vault = resolve(globals)?;
     let gate = value_gate::effective_gate(&vault);
-    // Slice HK3 replaces this block with the state record's values (§4.4.2);
-    // until then the only honest report is "no hardening state exists": the
-    // block names that, rather than claiming a fresh or a migrated vault.
-    let keychain = KeychainStatusJson {
-        hardening: HardeningStatus::Unavailable,
-        origin: "unknown".to_owned(),
-        passphrase_presence: PassphrasePresence::Absent,
-        presence_slots: 0,
-        generation: 0,
-        rotation: RotationState::None,
-        legacy_pending: 0,
-    };
+    let (hardening, hardening_state, keychain) = status_hardening(&vault);
     let mut document = symvault_core::gate::status::status_document(
         gate,
         || value_gate::availability().0,
-        "unavailable",
+        hardening_state,
         capabilities(),
         keychain,
     );
@@ -2981,7 +3026,7 @@ mod tests {
         ACCESS_COMMANDS, AccessCommand, AccessError, ClearSelector, CopySeams, CopyTarget, Done,
         Globals, Invocation, TOTP_FIELD, USAGE, apply_set_locked, capabilities, clear_record,
         command_for, command_index, copied_scalar, copy_to_pasteboard, emit_write_receipt,
-        parse_access, validate_commands, write_migration_scalar,
+        parse_access, status_hardening, validate_commands, write_migration_scalar,
     };
     use crate::access_clipboard::{
         ClearerSpawner, CopyClock, CopyIdSource, CopyLedger, CopyRecord, CopySleeper, FileLedger,
@@ -3077,6 +3122,32 @@ mod tests {
             ],
             other => panic!("the command table names {other:?} without a sample argv"),
         }
+    }
+
+    #[test]
+    fn status_hardening_comes_from_the_state_record() {
+        let dir = tempfile::tempdir().expect("vault dir");
+        let empty = status_hardening(dir.path());
+        assert_eq!(empty.0, symvault_core::gate::HardeningStatus::Unavailable);
+        assert_eq!(empty.1, "none");
+        assert_eq!(empty.2.origin, "unknown");
+
+        symvault_hk::write_state(
+            dir.path(),
+            &symvault_hk::StateRecord {
+                vault_kind: symvault_hk::VaultKind::Agent,
+                state: symvault_hk::MigrationState::Complete,
+                origin: "fresh".to_owned(),
+                presence_slots: 0,
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("agent state record");
+        let (hardening, state, keychain) = status_hardening(dir.path());
+        assert_eq!(hardening, symvault_core::gate::HardeningStatus::Ok);
+        assert_eq!(state, "complete");
+        assert_eq!(keychain.hardening, hardening);
+        assert_eq!(keychain.origin, "fresh");
     }
 
     #[test]
