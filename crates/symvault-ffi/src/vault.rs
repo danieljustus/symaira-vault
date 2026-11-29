@@ -285,6 +285,13 @@ fn locked_fresh_write(
     passphrase: &[u8],
     create_files: impl FnOnce(&InitTarget, &[u8]) -> R<()>,
 ) -> R<()> {
+    // Materialise the caller's spelling too: Go's `MkdirAll` on the raw path
+    // creates intermediate components (e.g. the `x` in `x/../vault`), which
+    // makes that spelling resolve to the same directory as `root`. Files are
+    // still written only through `root`; the symlink-before-`..` case was
+    // already refused by `resolve_init_target`.
+    go_mkdir_all(Path::new(&target.requested), 0o700)
+        .map_err(|reason| format!("create vault dir: {reason}"))?;
     // The same Go-shaped directory creation as the frozen writer, so an
     // obstructed parent keeps Go's exact diagnostic instead of the os error
     // from `std::fs::create_dir_all`.
