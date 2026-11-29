@@ -1,6 +1,6 @@
 //! The hidden `access` command group (design §6, §10.1 rows S8, S9 and S10).
 //!
-//! `symvault access status|fields|reveal|totp|copy|set|create|clipboard-clear`
+//! `symvault access status|fields|reveal|totp|copy|set|create|migrate|clipboard-clear`
 //! is the machine-facing value surface: one process per operation, one approval
 //! per released value, a compare-and-set version token and a JSON document
 //! (`schema_version: 1`) for every answer, including the refusals.
@@ -168,11 +168,17 @@ const ACCESS_COMMANDS: &[AccessCommand] = &[
         verb: "create",
         capabilities: &[Capability::Create],
     },
+    AccessCommand {
+        verb: "migrate",
+        capabilities: &[],
+    },
 ];
 
-/// Verbs that inspect or clear state without releasing a value. Only these
-/// may have a table row without a capability ([`validate_commands`]).
-const STATE_ONLY_VERBS: &[&str] = &["status", "clipboard-clear"];
+/// Verbs that inspect or clear state without releasing a value, plus `migrate`:
+/// a one-shot copy into a separate vault that no Desktop capability control
+/// advertises. Only these may have a table row without a capability
+/// ([`validate_commands`]).
+const STATE_ONLY_VERBS: &[&str] = &["status", "clipboard-clear", "migrate"];
 
 #[cfg(test)]
 pub(crate) fn registered_verbs() -> impl Iterator<Item = &'static str> {
@@ -230,6 +236,7 @@ Usage:
   symvault access set    <path> --field <name> --expect-version <tok> [--json]
   symvault access set    <path> --field <name> --clear --expect-version <tok> [--json]
   symvault access create <path> [--type <name>] [--tags <a,b>] [--expires-at <ts>] [--json]
+  symvault --vault <main> access migrate <path> --field <name> --expect-version <tok> --to <agent-dir> --to-path <path> [--json]
 
 Every released value needs one approval at this Mac and one process per
 operation. --expect-version is the `version` token `access fields` prints.
@@ -430,6 +437,13 @@ enum Invocation {
         tags: Vec<String>,
         expires_at: Option<String>,
     },
+    Migrate {
+        path: String,
+        field: String,
+        expect_version: VersionToken,
+        to: PathBuf,
+        to_path: String,
+    },
 }
 
 /// What a verb reports once it has written its answer.
@@ -459,6 +473,7 @@ impl Invocation {
             Self::ClipboardClear { .. } => "clipboard-clear",
             Self::Set { .. } => "set",
             Self::Create { .. } => "create",
+            Self::Migrate { .. } => "migrate",
         }
     }
 }
@@ -608,6 +623,20 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
             &tags,
             expires_at.as_deref(),
         ),
+        Invocation::Migrate {
+            path,
+            field,
+            expect_version,
+            to,
+            to_path,
+        } => run_migrate(
+            &globals,
+            &path,
+            &field,
+            expect_version,
+            &to,
+            &to_path,
+        ),
     };
     Some(match result {
         Ok(done) => ExitCode::from(done.0),
@@ -704,6 +733,8 @@ struct Flags {
     secret_type: Option<String>,
     tags: Option<String>,
     expires_at: Option<String>,
+    to: Option<String>,
+    to_path: Option<String>,
     /// Canonical names of the flags that appeared, so a verb can refuse the ones
     /// it does not take and name the first offender (`--field`, …).
     given: Vec<&'static str>,
@@ -824,6 +855,14 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
                 "expires-at" => {
                     flags.note("--expires-at");
                     flags.expires_at = Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "to" => {
+                    flags.note("--to");
+                    flags.to = Some(take_value(tail, &mut index, inline, name)?.to_owned());
+                }
+                "to-path" => {
+                    flags.note("--to-path");
+                    flags.to_path = Some(take_value(tail, &mut index, inline, name)?.to_owned());
                 }
                 other => {
                     return Err(AccessError::invalid(format!("unknown flag: --{other}")));
@@ -987,6 +1026,23 @@ fn parse(tail: &[&str]) -> Result<(Globals, Invocation), AccessError> {
                         .as_deref()
                         .map(checked_expiry)
                         .transpose()?,
+                },
+            ))
+        }
+        "migrate" => {
+            reject_unexpected(positionals.len(), 1, "migrate")?;
+            flags.only(
+                "migrate",
+                &["--field", "--expect-version", "--to", "--to-path"],
+            )?;
+            Ok((
+                globals,
+                Invocation::Migrate {
+                    path: checked_path(positionals[0])?,
+                    field: required_field(flags.field.as_deref())?,
+                    expect_version: required_version(flags.expect_version.as_deref())?,
+                    to: PathBuf::from(required(flags.to.as_deref(), "--to")?),
+                    to_path: checked_path(required(flags.to_path.as_deref(), "--to-path")?)?,
                 },
             ))
         }
@@ -2252,6 +2308,197 @@ fn run_create_with(
     )
 }
 
+/// `access migrate` (design §6.1, §6.9, §10.1 row S14).
+///
+/// One scalar travels in memory from the approved source snapshot to a
+/// compare-and-set write in a second vault. No value appears in argv, the
+/// environment, stdin or stdout; the receipt names paths and fields only.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "release one approved scalar into a second vault without printing it"
+)]
+fn run_migrate(
+    globals: &Globals,
+    path: &str,
+    field_name: &str,
+    expect_version: VersionToken,
+    to: &Path,
+    to_path: &str,
+) -> Result<Done, AccessError> {
+    // First fallible step: an RNG failure must not follow a source release.
+    let req_id = RequestId::generate()
+        .map_err(|error| AccessError::new("random_unavailable", 1, error.to_string()))?;
+    if symvault_core::config_secrets::is_reserved_entry_path(to_path) {
+        return Err(AccessError::reserved(to_path));
+    }
+    let source_vault = resolve(globals)?;
+    require_initialized(&source_vault)?;
+    check_availability(&source_vault)?;
+    let identity = unlock(&source_vault)?;
+    let source_store = open_store(&source_vault, &identity)?;
+
+    // Structural check and source version comparison happen before the prompt
+    // (§6.9 steps 1–2). One snapshot supplies both, so a concurrent writer
+    // cannot move the token between them.
+    let (token, snapshot) = source_store
+        .entry_snapshot(path, &identity)
+        .map_err(AccessError::from_store)?;
+    if token != expect_version {
+        return Err(AccessError::gate(GateError::EntryChanged));
+    }
+    let attachment = snapshot.secret_metadata.attachments.contains_key(field_name);
+    let Some(value) = snapshot.data.get(field_name).map(|v| v.expose_secret()) else {
+        return Err(AccessError::new(
+            "field_not_found",
+            2,
+            format!("entry {path} has no field {field_name:?}"),
+        ));
+    };
+    let kind = symvault_core::metadata::field_kind(value, attachment);
+    if field::check(Some(kind), FieldAccess::RevealScalar).is_err() {
+        return Err(AccessError::new(
+            "migration_unsupported",
+            9,
+            format!("field {field_name:?} has kind {kind:?}; only scalar strings migrate"),
+        ));
+    }
+    let serde_json::Value::String(text) = value else {
+        return Err(AccessError::new(
+            "migration_unsupported",
+            9,
+            format!("field {field_name:?} is not a scalar string"),
+        ));
+    };
+    let planned = Zeroizing::new(text.clone());
+    if planned.contains('\0') {
+        return Err(AccessError::invalid(
+            "the migrated field contains a NUL byte",
+        ));
+    }
+
+    // One approval of the source field, then a re-read of the approved bytes.
+    let request = value_gate::ApprovalRequest::single(GateOperation::Migrate, path)
+        .path(path)
+        .field(field_name);
+    let approval = value_gate::VaultApproval::for_access(&source_vault, &source_store, &identity, None);
+    let call = approval
+        .authorize(&request)
+        .map_err(|error| AccessError::from_gate(&source_vault, error))?;
+    bind_expect_version(&call, path, expect_version)?;
+    let released = source_store
+        .release(&call, path, &identity)
+        .map_err(AccessError::from_store)?;
+    let scalar = copied_scalar(&source_vault, &released, field_name)?;
+    if scalar.as_str() != planned.as_str() {
+        return Err(AccessError::gate(GateError::EntryChanged));
+    }
+    approval
+        .released(&call)
+        .map_err(|error| AccessError::from_gate(&source_vault, error))?;
+    let approval_id = call.request().as_str().to_owned();
+
+    // The target is a different vault: its own identity and its own write
+    // lock. An existing target field is compare-and-set against the token
+    // observed before the write; an absent target entry is created with the
+    // one scalar field (§6.9 steps 4–6).
+    require_initialized(to)?;
+    let target_identity = unlock(to)?;
+    let target_store = open_store(to, &target_identity)?;
+    let target_version = target_store
+        .ciphertext(to_path, &target_identity)
+        .map_err(AccessError::from_store)?
+        .map(|bytes| VersionToken::from_ciphertext(&bytes));
+    let outcome = target_store
+        .with_write_lock(|store| {
+            write_migration_scalar(
+                store,
+                &target_identity,
+                to_path,
+                field_name,
+                &scalar,
+                target_version,
+            )
+        })
+        .map_err(|error| AccessError::new("write_failed", 1, error.to_string()))??;
+    emit_migrate_receipt(
+        globals,
+        path,
+        to_path,
+        field_name,
+        &outcome,
+        &req_id,
+        &approval_id,
+    )
+}
+
+/// The compare-and-set target write of one migration, under the target's lock.
+/// `None` means the target path does not exist and is created with one field.
+fn write_migration_scalar(
+    store: &Store,
+    identity: &symvault_crypto::Identity,
+    to_path: &str,
+    field_name: &str,
+    scalar: &Zeroizing<String>,
+    target_version: Option<VersionToken>,
+) -> Result<Result<WriteOutcome, AccessError>, StoreError> {
+    match target_version {
+        Some(version) => apply_set_locked(
+            store,
+            identity,
+            to_path,
+            field_name,
+            Some(scalar),
+            version,
+        ),
+        None => {
+            let data = BTreeMap::from([(field_name.to_owned(), scalar.clone())]);
+            apply_create_locked(store, identity, to_path, &data, "custom", &[], None)
+        }
+    }
+}
+
+/// The value-free receipt of one migration (§6.9 step 5).
+fn emit_migrate_receipt(
+    globals: &Globals,
+    source_path: &str,
+    target_path: &str,
+    field_name: &str,
+    outcome: &WriteOutcome,
+    req_id: &RequestId,
+    approval_id: &str,
+) -> Result<Done, AccessError> {
+    let exit = u8::from(!outcome.verified);
+    if globals.json {
+        let document = json!({
+            "schema_version": 1,
+            "path": source_path,
+            "to_path": target_path,
+            "field": field_name,
+            "version": outcome.version.as_hex(),
+            "verified": outcome.verified,
+            "field_count": outcome.field_count,
+            "req_id": req_id.as_str(),
+            "approval_req_id": approval_id,
+        });
+        print_json(&document.to_string());
+        return Ok(Done(exit));
+    }
+    let mut out = io::stdout().lock();
+    for (key, value) in [
+        ("path", source_path),
+        ("to_path", target_path),
+        ("field", field_name),
+        ("version", outcome.version.as_hex().as_str()),
+        ("verified", if outcome.verified { "true" } else { "false" }),
+        ("field_count", &outcome.field_count.to_string()),
+        ("req_id", req_id.as_str()),
+        ("approval_req_id", approval_id),
+    ] {
+        writeln!(out, "{key}\t{value}").map_err(write_error)?;
+    }
+    Ok(Done(exit))
+}
+
 /// The receipt of one write. `verified: false` still prints the receipt and
 /// exits `1` (design §6.7): the receipt *is* the answer, so no second document
 /// may follow it.
@@ -2740,8 +2987,9 @@ fn write_error(error: io::Error) -> AccessError {
 mod tests {
     use super::{
         ACCESS_COMMANDS, AccessCommand, AccessError, ClearSelector, CopySeams, CopyTarget, Done,
-        Globals, Invocation, TOTP_FIELD, USAGE, capabilities, clear_record, command_for,
-        command_index, copy_to_pasteboard, emit_write_receipt, parse_access, validate_commands,
+        Globals, Invocation, TOTP_FIELD, USAGE, apply_set_locked, capabilities, clear_record,
+        command_for, command_index, copied_scalar, copy_to_pasteboard, emit_write_receipt,
+        parse_access, validate_commands, write_migration_scalar,
     };
     use crate::access_clipboard::{
         ClearerSpawner, CopyClock, CopyIdSource, CopyLedger, CopyRecord, CopySleeper, FileLedger,
@@ -2760,11 +3008,13 @@ mod tests {
         WriteReceiptJson,
     };
     use symvault_core::platform::{PlatformError, PlatformErrorKind};
+    use symvault_crypto::{SecretBytes, encrypt_identity_scrypt, generate_identity};
     use symvault_platform::ConcealedPasteboard;
     use symvault_platform::concealed_clipboard::{
         PasteboardClear, PasteboardWrite, PasteboardWriteFailure,
     };
     use symvault_store::{Entry, Store};
+    use zeroize::Zeroizing;
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
@@ -2809,6 +3059,21 @@ mod tests {
                 token,
             ],
             "clipboard-clear" => vec!["symvault", "access", "clipboard-clear"],
+            "migrate" => vec![
+                "symvault",
+                "--vault=/main",
+                "access",
+                "migrate",
+                "entries/github.token",
+                "--field",
+                "password",
+                "--expect-version",
+                token,
+                "--to",
+                "/agent",
+                "--to-path",
+                "entries/github.token",
+            ],
             "create" => vec!["symvault", "access", "create", "entries/github.token"],
             "totp" => vec![
                 "symvault",
@@ -2820,6 +3085,137 @@ mod tests {
             ],
             other => panic!("the command table names {other:?} without a sample argv"),
         }
+    }
+
+    #[test]
+    fn migrate_parses_source_target_and_version() {
+        let (globals, invocation) = parsed(&sample_argv("migrate"));
+        assert_eq!(globals.vault.as_deref(), Some(Path::new("/main")));
+        assert_eq!(
+            invocation,
+            Invocation::Migrate {
+                path: "entries/github.token".to_owned(),
+                field: "password".to_owned(),
+                expect_version: VersionToken::parse("0123456789abcdef").expect("token"),
+                to: PathBuf::from("/agent"),
+                to_path: "entries/github.token".to_owned(),
+            }
+        );
+        assert!(USAGE.contains("access migrate"));
+    }
+
+    #[test]
+    fn migration_writes_one_field_byte_exactly_and_refuses_a_stale_target_token() {
+        let source = tempfile::tempdir().expect("source dir");
+        let target = tempfile::tempdir().expect("target dir");
+        let identity = generate_identity();
+        let text = "first\r\nZweite Zeile ✓   ";
+        for dir in [source.path(), target.path()] {
+            std::fs::write(dir.join("config.yaml"), "vault:\n  format_version: 2\n")
+                .expect("minimal config");
+            let encrypted = encrypt_identity_scrypt(
+                &identity,
+                &SecretBytes::new(b"unit-test-passphrase"),
+                10,
+            )
+            .expect("identity envelope");
+            std::fs::write(dir.join("identity.age"), encrypted).expect("identity.age");
+            std::fs::create_dir_all(dir.join("entries")).expect("entries dir");
+        }
+        let source_store = Store::open(
+            symvault_store::data_safety::test_support_pre_marked(source.path()),
+            &identity,
+        )
+        .expect("source store");
+        source_store
+            .write_new_entry(
+                "migration/source",
+                &Entry {
+                    data: std::collections::BTreeMap::from([(
+                        "password".to_owned(),
+                        serde_json::json!(text),
+                    )])
+                    .into(),
+                    ..Entry::default()
+                },
+                &identity,
+            )
+            .expect("source entry");
+        let (_, source_entry) = source_store
+            .entry_snapshot("migration/source", &identity)
+            .expect("snapshot");
+        let scalar = copied_scalar(source.path(), &source_entry, "password").expect("scalar");
+
+        let target_store = Store::open(
+            symvault_store::data_safety::test_support_pre_marked(target.path()),
+            &identity,
+        )
+        .expect("target store");
+        let outcome = target_store
+            .with_write_lock(|store| {
+                write_migration_scalar(
+                    store,
+                    &identity,
+                    "migration/target",
+                    "password",
+                    &scalar,
+                    None,
+                )
+            })
+            .expect("write lock")
+            .expect("create target");
+        assert!(outcome.verified, "the write verifies by re-read");
+        let stored = target_store
+            .get("migration/target", &identity)
+            .expect("read target");
+        assert_eq!(
+            stored.data["password"].expose_secret(),
+            &serde_json::json!(text),
+            "LF, CRLF, trailing whitespace and Unicode survive byte for byte"
+        );
+        let stale = outcome.version;
+
+        let current = VersionToken::from_ciphertext(
+            &target_store
+                .ciphertext("migration/target", &identity)
+                .expect("ciphertext")
+                .expect("present"),
+        );
+        target_store
+            .with_write_lock(|store| {
+                apply_set_locked(
+                    store,
+                    &identity,
+                    "migration/target",
+                    "password",
+                    Some(&Zeroizing::new("changed".to_owned())),
+                    current,
+                )
+            })
+            .expect("write lock")
+            .expect("change target");
+        let refused = target_store
+            .with_write_lock(|store| {
+                write_migration_scalar(
+                    store,
+                    &identity,
+                    "migration/target",
+                    "password",
+                    &scalar,
+                    Some(stale),
+                )
+            })
+            .expect("write lock")
+            .expect_err("a stale target token must refuse");
+        assert_eq!(refused.code, "entry_changed");
+        let after = target_store
+            .get("migration/target", &identity)
+            .expect("read target after refusal");
+        assert_eq!(
+            after.data["password"].expose_secret(),
+            &serde_json::json!("changed"),
+            "a refusal before the target write leaves the target unchanged"
+        );
     }
 
     fn parsed(words: &[&str]) -> (Globals, Invocation) {
