@@ -4510,7 +4510,8 @@ fn run_init(
         // except for an agent vault (§4.4.5a B0: no helper dependency).
         #[cfg(all(target_os = "macos", not(debug_assertions)))]
         if kind != symvault_hk::VaultKind::Agent {
-            crate::hk_xpc::require_helper_registered().map_err(|error| error.reason().to_owned())?;
+            crate::hk_xpc::require_helper_registered()
+                .map_err(|error| error.reason().to_owned())?;
         }
         let passphrase = init_passphrase()?;
         if passphrase.len() < 12 {
@@ -8352,10 +8353,7 @@ mod hk2b_r4_init_tests {
         let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
         let agent = home.join(".symvault-agent");
         let main = home.join(".symvault");
-        assert_eq!(
-            init_vault_kind(&agent, None),
-            symvault_hk::VaultKind::Agent
-        );
+        assert_eq!(init_vault_kind(&agent, None), symvault_hk::VaultKind::Agent);
         assert_eq!(init_vault_kind(&main, None), symvault_hk::VaultKind::Main);
         assert_eq!(
             init_vault_kind(&agent, Some("main")),

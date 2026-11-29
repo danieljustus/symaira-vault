@@ -4098,7 +4098,11 @@ mod tests {
         let result = check_agent_legacy_presence(tmp.path(), &DoctorOptions::default());
         assert_eq!(result.status, Status::Warn);
         assert!(result.message.contains(name));
-        assert!(result.hint.is_some_and(|hint| hint.contains("purge-legacy")));
+        assert!(
+            result
+                .hint
+                .is_some_and(|hint| hint.contains("purge-legacy"))
+        );
 
         symvault_hk::write_state(
             tmp.path(),

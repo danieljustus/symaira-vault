@@ -538,8 +538,34 @@ environments and MCP launchers. The agent vault has its own DP items
 works headlessly. After cutover its `off` is sealed with a gate MAC that needs
 no presence. The MCP HTTP server uses the DP `K_gate` and refuses a value
 operation without it; a release macOS build has no runtime-keyring fallback.
-`access migrate` copies one field at a time, byte-exact, with an approval per
-field. `symvault hardening <verb> --vault-kind agent` selects the agent vault for
+`symvault config set security.value_approval off` refuses a vault whose HK state
+says `main`, or the canonical `~/.symvault` path; create a separate agent vault
+instead.
+
+Create and fill the agent vault once, from an interactive shell:
+
+```
+symvault init ~/.symvault-agent
+symvault --vault ~/.symvault-agent config set security.value_approval off
+symvault --vault ~/.symvault-agent access status          # value_gate: off
+symvault access fields <path>                             # on the main vault
+symvault --vault ~/.symvault access migrate <path> --field <name> \
+  --expect-version <token> --to ~/.symvault-agent --to-path <path>
+```
+
+`access migrate` prompts once on the main vault, re-hashes the approved source
+bytes, and writes only that one scalar into the target with compare-and-set. It
+refuses object, TOTP, attachment and array fields with `migration_unsupported`,
+and a NUL byte with `invalid_value`. LF, CRLF, trailing whitespace and Unicode
+are preserved byte for byte; a stale target version leaves the target unchanged.
+The receipt names paths and fields, never the value. The agent session follows
+the same eight-hour maximum as the main vault (`unlock --ttl 8h`, no idle lock).
+
+A left-behind `symvault-biometric:<agent-path>` item is recorded as
+`legacy_ignored` by `init` and reported by `symvault doctor` as
+`legacy_presence_item_present`; it is never read.
+
+`symvault hardening <verb> --vault-kind agent` selects the agent vault for
 the hidden hardening group (a root flag before `hardening` also works).
 
 > **Pending (HK5 / H1)** — The Hermes launcher cutover, removing the

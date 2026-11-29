@@ -629,14 +629,7 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
             expect_version,
             to,
             to_path,
-        } => run_migrate(
-            &globals,
-            &path,
-            &field,
-            expect_version,
-            &to,
-            &to_path,
-        ),
+        } => run_migrate(&globals, &path, &field, expect_version, &to, &to_path),
     };
     Some(match result {
         Ok(done) => ExitCode::from(done.0),
@@ -2346,7 +2339,10 @@ fn run_migrate(
     if token != expect_version {
         return Err(AccessError::gate(GateError::EntryChanged));
     }
-    let attachment = snapshot.secret_metadata.attachments.contains_key(field_name);
+    let attachment = snapshot
+        .secret_metadata
+        .attachments
+        .contains_key(field_name);
     let Some(value) = snapshot.data.get(field_name).map(|v| v.expose_secret()) else {
         return Err(AccessError::new(
             "field_not_found",
@@ -2380,7 +2376,8 @@ fn run_migrate(
     let request = value_gate::ApprovalRequest::single(GateOperation::Migrate, path)
         .path(path)
         .field(field_name);
-    let approval = value_gate::VaultApproval::for_access(&source_vault, &source_store, &identity, None);
+    let approval =
+        value_gate::VaultApproval::for_access(&source_vault, &source_store, &identity, None);
     let call = approval
         .authorize(&request)
         .map_err(|error| AccessError::from_gate(&source_vault, error))?;
@@ -2442,14 +2439,9 @@ fn write_migration_scalar(
     target_version: Option<VersionToken>,
 ) -> Result<Result<WriteOutcome, AccessError>, StoreError> {
     match target_version {
-        Some(version) => apply_set_locked(
-            store,
-            identity,
-            to_path,
-            field_name,
-            Some(scalar),
-            version,
-        ),
+        Some(version) => {
+            apply_set_locked(store, identity, to_path, field_name, Some(scalar), version)
+        }
         None => {
             let data = BTreeMap::from([(field_name.to_owned(), scalar.clone())]);
             apply_create_locked(store, identity, to_path, &data, "custom", &[], None)
@@ -3113,12 +3105,9 @@ mod tests {
         for dir in [source.path(), target.path()] {
             std::fs::write(dir.join("config.yaml"), "vault:\n  format_version: 2\n")
                 .expect("minimal config");
-            let encrypted = encrypt_identity_scrypt(
-                &identity,
-                &SecretBytes::new(b"unit-test-passphrase"),
-                10,
-            )
-            .expect("identity envelope");
+            let encrypted =
+                encrypt_identity_scrypt(&identity, &SecretBytes::new(b"unit-test-passphrase"), 10)
+                    .expect("identity envelope");
             std::fs::write(dir.join("identity.age"), encrypted).expect("identity.age");
             std::fs::create_dir_all(dir.join("entries")).expect("entries dir");
         }
