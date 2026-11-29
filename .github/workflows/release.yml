@@ -215,25 +215,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Open Homebrew tap pull request
-        # Tap main is PR-protected; publish on branch symvault-<version> and open a PR.
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          VERSION="${TAG#v}"
-          BRANCH="symvault-${VERSION}"
-          TAP="$RUNNER_TEMP/homebrew-tap"
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/danieljustus/homebrew-tap.git" "$TAP"
-          scripts/homebrew-formula.sh "$VERSION" "dist/symaira-vault_${VERSION}_checksums.txt" > "$TAP/Formula/symvault.rb"
-          git -C "$TAP" switch -c "$BRANCH"
-          git -C "$TAP" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -am "Brew formula update for symvault version ${TAG}"
-          git -C "$TAP" push --force origin "$BRANCH"
-          gh pr view "$BRANCH" --repo danieljustus/homebrew-tap >/dev/null 2>&1 ||
-            gh pr create --repo danieljustus/homebrew-tap --base main --head "$BRANCH" \
-              --title "Brew formula update for symvault version ${TAG}" \
-              --body "Automated update from danieljustus/symaira-vault release ${TAG}."
+      # Formula/symvault.rb is retired for the 0.26.0 train: a bare Cellar
+      # binary cannot satisfy design §4.2.6/§10.2 item 8. The signed wrapper
+      # cask is published by the macos-wrapper job below; Linux CLI archives
+      # stay as plain .goreleaser.yml tar.gz release assets.
 
       - name: Notarize macOS binaries
         if: steps.signing.outputs.signed == 'true'
@@ -707,41 +692,44 @@ jobs:
   smoke-test-homebrew:
     name: Smoke Test (Homebrew tap)
     runs-on: macos-latest
-    needs: [release]
+    # The cask branch is created by macos-wrapper after the signed zip upload.
+    needs: [release, macos-wrapper]
     steps:
       - name: Get release tag
         id: tag
         run: echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch Homebrew formula
+      - name: Fetch Homebrew cask from the release PR branch
         run: |
-          # GoReleaser publishes on the PR branch symvault-<version> (tap main is PR-protected).
+          # Tap main is PR-protected; the wrapper cask is published on branch
+          # symvault-cask-<version> by the macos-wrapper job.
           TAG="${{ steps.tag.outputs.tag }}"
-          curl -fsSL "https://raw.githubusercontent.com/danieljustus/homebrew-tap/symvault-${TAG#v}/Formula/symvault.rb" -o symvault.rb
+          curl -fsSL "https://raw.githubusercontent.com/danieljustus/homebrew-tap/symvault-cask-${TAG#v}/Casks/symvault.rb" -o symvault.rb
 
-      - name: Verify formula exists and has correct version
+      - name: Verify cask exists and has correct version
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
           VERSION="${TAG#v}"
           if [ ! -s symvault.rb ]; then
-            echo "Homebrew formula not found or empty"
+            echo "Homebrew cask not found or empty"
             exit 1
           fi
-          # No `version` line (strict tap audit rejects it); Homebrew scans it from the URL.
-          if ! grep -q "releases/download/v${VERSION}/symaira-vault_${VERSION}_" symvault.rb; then
-            echo "Version mismatch: expected ${VERSION} in formula URLs"
-            exit 1
-          fi
+          grep -q '^cask "symvault" do' symvault.rb || {
+            echo "Cask token mismatch: expected symvault"; exit 1; }
+          grep -q "version \"${VERSION}\"" symvault.rb || {
+            echo "Version mismatch: expected ${VERSION} in cask"; exit 1; }
+          grep -q "Symaira-Vault-${VERSION}-macos.zip" symvault.rb || {
+            echo "Asset mismatch: expected the signed wrapper zip"; exit 1; }
+          grep -q 'depends_on macos: :sonoma' symvault.rb || {
+            echo "macOS floor mismatch: expected symbol form :sonoma"; exit 1; }
 
-      - name: Validate formula syntax
-        run: |
-          ruby -c symvault.rb
+      - name: Validate cask syntax
+        run: ruby -c symvault.rb
 
-      - name: Smoke test - formula audit
+      - name: Smoke test - cask audit
         run: |
           brew tap danieljustus/tap
-          # Audit the formula; allow failure if tap is not fully set up
-          brew audit --strict --formula symvault.rb || true
+          brew audit --strict --cask symvault.rb || true
 
   macos-wrapper:
     name: macOS Wrapper (Developer ID, notarised)
@@ -784,17 +772,29 @@ jobs:
           echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
           echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
-      - name: Install Developer ID provisioning profiles
-        env:
-          MAIN_PROFILE_B64: ${{ secrets.SYMVAULT_DEV_ID_PROFILE_B64 }}
-          HELPER_PROFILE_B64: ${{ secrets.SYMVAULT_HELPER_DEV_ID_PROFILE_B64 }}
+      - name: Verify committed Developer ID provisioning profiles
         run: |
           set -euo pipefail
-          [ -n "${MAIN_PROFILE_B64:-}" ] && [ -n "${HELPER_PROFILE_B64:-}" ] || {
-            echo "::error::both provisioning-profile secrets are required"; exit 1; }
-          echo "$MAIN_PROFILE_B64" | base64 --decode -o "$RUNNER_TEMP/com.symaira.symvault.provisionprofile"
-          echo "$HELPER_PROFILE_B64" | base64 --decode -o "$RUNNER_TEMP/com.symaira.symvault.helper.provisionprofile"
-          file "$RUNNER_TEMP/"*.provisionprofile
+          # The real Developer ID profiles are committed in the repo (CMS
+          # signed data, no private key). Secrets with the same names are not
+          # configured on the repo; fail closed if the files are absent/tampered.
+          MAIN="$GITHUB_WORKSPACE/packaging/macos/profiles/com.symaira.symvault.provisionprofile"
+          HELPER="$GITHUB_WORKSPACE/packaging/macos/profiles/com.symaira.symvault.helper.provisionprofile"
+          for profile in "$MAIN" "$HELPER"; do
+            [ -f "$profile" ] || { echo "::error::missing provisioning profile $profile"; exit 1; }
+            decoded="$(security cms -D -i "$profile")" || {
+              echo "::error::unreadable provisioning profile $profile"; exit 1; }
+            echo "$decoded" | grep -q 'M4744F3TAA' || {
+              echo "::error::profile $profile has no team M4744F3TAA"; exit 1; }
+            if echo "$decoded" | grep -q 'PRIVATE KEY'; then
+              echo "::error::profile $profile contains a private key"; exit 1
+            fi
+            expiry="$(echo "$decoded" | plutil -extract ExpirationDate raw -o - -)"
+            python3 -c 'import datetime,sys; datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")) > datetime.datetime.now(datetime.timezone.utc) or sys.exit("expired profile")' "$expiry"
+            echo "profile ok: ${profile##*/} expires $expiry"
+          done
+          echo "PROFILE_MAIN=$MAIN" >> "$GITHUB_ENV"
+          echo "PROFILE_HELPER=$HELPER" >> "$GITHUB_ENV"
 
       - name: Build release CLI
         env:
@@ -816,22 +816,24 @@ jobs:
           bash packaging/macos/build_bundle.sh \
             --cli target/release/symvault --helper "$RUNNER_TEMP/symvault-helper" \
             --version "$VERSION" --out "$RUNNER_TEMP/Symaira Vault.app" \
-            --profile-main "$RUNNER_TEMP/com.symaira.symvault.provisionprofile" \
-            --profile-helper "$RUNNER_TEMP/com.symaira.symvault.helper.provisionprofile"
+            --profile-main "$PROFILE_MAIN" \
+            --profile-helper "$PROFILE_HELPER"
 
       - name: Sign wrapper inside-out
         run: |
           set -euo pipefail
           bash packaging/macos/sign_bundle.sh \
             --app "$RUNNER_TEMP/Symaira Vault.app" --identity "$CODESIGN_IDENTITY" \
-            --profile-main "$RUNNER_TEMP/com.symaira.symvault.provisionprofile" \
-            --profile-helper "$RUNNER_TEMP/com.symaira.symvault.helper.provisionprofile"
+            --profile-main "$PROFILE_MAIN" \
+            --profile-helper "$PROFILE_HELPER"
 
       - name: Notarize and staple wrapper
         env:
-          ASC_API_KEY: ${{ secrets.ASC_API_KEY }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          # The repo has NOTARY_* secrets, not ASC_*; map explicitly so
+          # notarize.py's fail-closed ASC_* contract is unchanged.
+          ASC_API_KEY: ${{ secrets.NOTARY_API_KEY }}
+          ASC_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER }}
         run: |
           set -euo pipefail
           python3 packaging/macos/notarize.py --app "$RUNNER_TEMP/Symaira Vault.app" \
@@ -861,6 +863,45 @@ jobs:
           set -euo pipefail
           gh release upload "$GITHUB_REF_NAME" Symaira-Vault-*-macos.zip \
             Symaira-Vault-*-macos.zip.sha256 --clobber
+
+      - name: Open Homebrew cask pull request
+        # Tap main is PR-protected: publish on symvault-cask-<version> and open
+        # a PR. This is the only step holding the tap-write token.
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          BRANCH="symvault-cask-${VERSION}"
+          TAP="$RUNNER_TEMP/homebrew-tap-cask"
+          SHA="$(awk '{print $1}' "Symaira-Vault-${VERSION}-macos.zip.sha256")"
+          [ "${#SHA}" -eq 64 ] || { echo "::error::invalid cask checksum"; exit 1; }
+          git clone --depth 1 https://github.com/danieljustus/homebrew-tap.git "$TAP"
+          git -C "$TAP" switch -c "$BRANCH"
+          bash scripts/homebrew-cask.sh "$VERSION" "$SHA" > "$TAP/Casks/symvault.rb"
+          ruby -c "$TAP/Casks/symvault.rb"
+          # Formula/symvault.rb installed a bare binary (design §10.2 item 8);
+          # Casks/symvault.rb installs the signed wrapper instead. The
+          # tap_migrations entry makes `brew update` migrate existing installs.
+          git -C "$TAP" rm -q --ignore-unmatch Formula/symvault.rb
+          TAP="$TAP" python3 - <<'PY'
+          import json, os, pathlib
+          path = pathlib.Path(os.environ["TAP"]) / "tap_migrations.json"
+          data = json.loads(path.read_text()) if path.is_file() else {}
+          data["symvault"] = "danieljustus/tap/symvault"
+          path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+          PY
+          git -C "$TAP" add Casks/symvault.rb tap_migrations.json
+          if ! git -C "$TAP" diff --cached --quiet; then
+            git -C "$TAP" -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "symvault ${VERSION}: replace bare formula with signed wrapper cask"
+          fi
+          git -C "$TAP" push --force origin "$BRANCH"
+          gh pr view "$BRANCH" --repo danieljustus/homebrew-tap >/dev/null 2>&1 ||
+            gh pr create --repo danieljustus/homebrew-tap --base main --head "$BRANCH" \
+              --title "symvault ${VERSION}: signed wrapper cask" \
+              --body "Automated cask migration from danieljustus/symaira-vault ${GITHUB_REF_NAME}."
 
       - name: Clean up signing material
         if: always()

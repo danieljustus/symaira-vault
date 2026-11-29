@@ -33,6 +33,17 @@ and team, and contain no `get-task-allow` and no runtime exceptions.
 an ad-hoc signature cannot authorise restricted entitlements without a valid
 profile and the kernel kills such a binary at exec.
 
+The two real Developer ID provisioning profiles are committed in
+`packaging/macos/profiles/*.provisionprofile` (CMS-signed metadata for team
+`M4744F3TAA`, no private key; both expire 2044-11-18). The
+`*.provisionprofile.placeholder` files remain the ad-hoc/local fallback only.
+The release workflow verifies the committed profiles (team, no private key,
+unexpired) before embedding them; no profile secret is needed on the repo.
+`scripts/homebrew-cask.sh` renders `Casks/symvault.rb` from the HK1 draft for
+the signed/notarised zip; `Formula/symvault.rb` in the tap is retired in favour
+of the cask (design §10.2 item 8), while Linux CLI tar.gz archives stay as
+plain GitHub release assets.
+
 ## Local ad-hoc test (safe)
 
 From the repository root, with a release CLI already built:
