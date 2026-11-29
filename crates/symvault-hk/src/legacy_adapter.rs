@@ -840,7 +840,7 @@ mod tests {
         let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
         let home = account_home::current().expect("account home");
         let login = login_keychain_path_from_home(&home);
-        let listed = PathBuf::from("/Library/Keychains/fake-search-list.keychain-db");
+        let listed = std::path::PathBuf::from("/Library/Keychains/fake-search-list.keychain-db");
         assert_disposable_keychain_path(&listed, &root, &login, &[listed]);
     }
 }
