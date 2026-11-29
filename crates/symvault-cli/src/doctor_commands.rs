@@ -3418,13 +3418,15 @@ fn check_session_idle_lock(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorRe
 /// name only, never a value, and points at `hardening purge-legacy`.
 fn check_agent_legacy_presence(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     let Some(record) = symvault_hk::read_state(vault_dir).ok().flatten() else {
-        return DoctorResult::new(
+        let mut clean = DoctorResult::new(
             "security.agent_legacy_presence",
             "legacy_presence_item_present",
             Status::Ok,
             "no agent vault state",
             false,
         );
+        clean.omit_when_ok = true;
+        return clean;
     };
     if record.vault_kind == symvault_hk::VaultKind::Agent
         && let Some(name) = record
@@ -3444,13 +3446,15 @@ fn check_agent_legacy_presence(vault_dir: &Path, _opts: &DoctorOptions) -> Docto
         );
         return result;
     }
-    DoctorResult::new(
+    let mut clean = DoctorResult::new(
         "security.agent_legacy_presence",
         "legacy_presence_item_present",
         Status::Ok,
         "none",
         false,
-    )
+    );
+    clean.omit_when_ok = true;
+    clean
 }
 
 /// Maps one gate row onto a doctor result.
