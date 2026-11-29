@@ -4284,7 +4284,6 @@ mod tests {
                 "security.value_approval",
                 "security.value_gate",
                 "security.approval",
-                "security.agent_legacy_presence",
             ]
         );
     }
@@ -4349,7 +4348,6 @@ mod tests {
                 "security.value_approval",
                 "security.value_gate",
                 "security.approval",
-                "security.agent_legacy_presence",
             ]
         );
     }
