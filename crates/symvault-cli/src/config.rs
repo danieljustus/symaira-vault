@@ -405,6 +405,30 @@ fn gate_change(config: &Config, key: &str, value: &str) -> Option<(String, Strin
     }
 }
 
+/// §5.7 / S14: an `off` gate is intended for the separate agent vault.
+/// A vault whose HK state record says `main`, or the canonical main vault
+/// path, is refused before any approval or config write. Vaults without a
+/// state record keep the historical config behaviour for legacy fixtures.
+fn refuse_off_on_main_vault(vault: &Path, key: &str, value: &str) -> Result<(), ConfigFailure> {
+    if key == "security.value_approval" && value.eq_ignore_ascii_case("off") {
+        let recorded_main = symvault_hk::read_state(vault)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.vault_kind == symvault_hk::VaultKind::Main);
+        let canonical_main = env::var_os("HOME")
+            .map(PathBuf::from)
+            .is_some_and(|home| vault == home.join(".symvault"));
+        if recorded_main || canonical_main {
+            return Err(ConfigFailure::Plain(
+                "security.value_approval: off is allowed only on an agent vault; \
+                 use a separate vault created with `symvault init ~/.symvault-agent`"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn set_inner(
     path: &Path,
     key: &str,
@@ -420,6 +444,7 @@ fn set_inner(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    refuse_off_on_main_vault(vault, key, value)?;
     // M2: the counter read-modify-write, the approval's re-read compare and
     // both persisted writes share the vault's cross-process write lock.
     let _gate_lock = if matches!(
@@ -1712,7 +1737,7 @@ mod int_scalar_tests {
 
 #[cfg(test)]
 mod hk4_tests {
-    use super::{reindent_two_spaces, set_inner};
+    use super::{ConfigFailure, reindent_two_spaces, set_inner};
     use crate::value_gate::FileSubjectApproval;
     use std::{fs, sync::Arc, time::Duration};
     use symvault_core::{
@@ -2371,5 +2396,61 @@ mod hk4_tests {
             .expect("counter");
         assert_eq!(gate.counter, 10);
         assert!(gate.mac.is_none());
+    }
+
+    #[test]
+    fn value_approval_off_is_refused_on_a_main_vault() {
+        let (dir, config) = vault_with_config();
+        symvault_hk::write_state(
+            dir.path(),
+            &symvault_hk::StateRecord {
+                state: symvault_hk::MigrationState::Complete,
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("main state record");
+        let before = fs::read(&config).expect("config before");
+        let error = set_inner(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &approving(dir.path()),
+            None,
+        )
+        .expect_err("a main vault must not become unattended");
+        assert!(matches!(error, ConfigFailure::Plain(_)));
+        assert!(format!("{error:?}").contains("only on an agent vault"));
+        assert_eq!(fs::read(&config).expect("config after"), before);
+    }
+
+    #[test]
+    fn value_approval_off_is_allowed_on_an_agent_vault() {
+        let (dir, config) = vault_with_config();
+        symvault_hk::write_state(
+            dir.path(),
+            &symvault_hk::StateRecord {
+                vault_kind: symvault_hk::VaultKind::Agent,
+                state: symvault_hk::MigrationState::Complete,
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("agent state record");
+        let keyring = MemoryKeyring::new();
+        set_inner(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &approving(dir.path()),
+            Some(&keyring),
+        )
+        .expect("an agent vault may be unattended");
+        let text = fs::read_to_string(&config).expect("rewritten config");
+        assert!(
+            text.contains("value_approval: \"off\"") || text.contains("value_approval: off"),
+            "{text}"
+        );
+        assert!(text.contains("mac: \""), "{text}");
     }
 }
