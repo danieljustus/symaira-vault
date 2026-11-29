@@ -163,9 +163,11 @@ Coordinator decisions recorded here; every fix has an executed receipt in
   replay helper and Swift replay read that shared file. `NewVaultCanary` is
   accepted as a documented deviation from design §4.4.3: the identity used for
   bootstrap was produced by decrypting `identity.age` with the user's typed
-  passphrase and is verified again by the passphrase canary. Limits: it proves
-  freshness of that envelope/identity pair, not an independent second
-  ciphertext or writer authentication; legacy vaults still use `StoreCanary`.
+  passphrase and is verified again by the passphrase canary. The canary itself
+  checks exactly three things: `identity.age` can be read and is non-empty, the
+  supplied identity bytes parse, and `crypto.recipient(identity)` yields a
+  non-empty recipient. It does not prove writer authenticity or a second
+  independent ciphertext; legacy vaults still use `StoreCanary`.
 - **R4-M1..M8** — dead XPC marker removed (invalid/interrupted peers are labelled
   `connection_lost`, setter failures `peer_rejected`); tautological tests replaced
   with value assertions and positive controls; rollback deletes DP gate items
@@ -176,3 +178,43 @@ Coordinator decisions recorded here; every fix has an executed receipt in
 - **Release-only path table**, gate receipts and remaining HK5/HK6 work are in
   the round-5 handoff README; the invariant remains one flow with injected
   seams, but the three engine builders are named explicitly.
+
+## Round 6 (round-5 re-review closure, local commits only)
+
+The receipts and the finding → commit map are in
+`evidence/.../v1/hk2b-r6/README.md`. No push, release, signing, install or
+GitHub write. Frozen fixture bytes are unchanged in this round.
+
+- **R5-I1 — the hygiene symbol check sees local symbols.** The gate uses
+  `nm -j` on an unstripped release binary, refuses empty captures, and requires
+  `MacOsPresencePrompt` in the SAME capture as a positive control. `NoPrompt`
+  is no longer forbidden: it is the fail-closed default prompt of
+  `MigrationEngine::new`, present in the shipped release CLI by design. The
+  self-test plants forbidden names and feeds real `nm -j` output of a tiny
+  compiled binary through the same predicate.
+- **R5-M1 — CF ownership is RAII.** `build_query` opens the keychain before
+  creating CF values and releases both on every error path; a release-only test
+  checks the retain count through an injected opener.
+- **R5-M2/M3 — creation entrypoints.** `init <dir>` preflights the positional
+  target, not the resolved `--vault`. The FFI freshness check and its writes
+  share one `.lock` critical section that ends before the engine takes the
+  same lock. A failed marker write after a complete bootstrap is not reported
+  as a failed init.
+- **R5-M4/M5 — one path spelling and one builder.** CLI and FFI share
+  `login_keychain_path_from_home`; the shipped engine builder is exercised by
+  test on injected backends, and the keychain-path test gives the child process
+  a real decoy `HOME`. Legacy enumeration runs once per FFI flow.
+- **R5-M6 — receipts.** Round-6 receipts are bound to the final committed HEAD.
+  Stale round-5 probe paths are not repeated as current evidence; the helper
+  source compiles (`probes/xpc-compile.log`), and an XCFramework build remains
+  an HK5 signed-host gate.
+- **R5-M7 — divergence ledger wording.** The frozen `known-divergences.json`
+  bytes are not edited in this round. The top-level "does not reproduce yet"
+  phrase is historical wording predating the two permanent decision entries;
+  those entries are identified by their `approval` field and documented here.
+  A fixture-byte edit would require `FROZEN.sha256` regeneration, which this
+  round's constraints exclude.
+- **R5-M8/M9 — gates and cleanup reporting.** Gates 12–14 are repository make
+  targets (`release-hygiene`, `legacy-keychain-check`, `ffi-link-check`) and a
+  macOS-only main/schedule workflow; no PR-required gate was added. Failed DP
+  gate deletions are named in the rollback error instead of being discarded.
