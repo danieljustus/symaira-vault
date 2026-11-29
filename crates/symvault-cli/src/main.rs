@@ -1570,7 +1570,8 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
         // debug build cannot contain it. The packaging guard requires it and
         // refuses any CLI that presents only debug-only seams.
         std::hint::black_box("SYMVAULT_RELEASE_PROFILE_GUARD_V1");
-        if let Err(error) = symvault_hk::assert_production_ready(&symvault_hk::macos::SecurityKeychain)
+        if let Err(error) =
+            symvault_hk::assert_production_ready(&symvault_hk::macos::SecurityKeychain)
         {
             return hk_refusal(error);
         }

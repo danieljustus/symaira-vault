@@ -41,7 +41,7 @@ pub use gate_mac::{
 };
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 pub use legacy_adapter::FileLoginKeychainBackend;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 pub use legacy_adapter::MemoryLegacyBackend;
 pub use legacy_adapter::{LegacyBackend, SecurityLegacyKeychain};
 pub use migration::{

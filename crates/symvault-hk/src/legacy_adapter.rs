@@ -3,12 +3,12 @@
 //! backend, and a release macOS build uses the file-based login keychain
 //! (Security framework). No test in this crate opens a real keychain.
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 use std::collections::BTreeMap;
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 use std::ffi::CString;
 use std::path::Path;
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 use std::sync::Mutex;
 
 use zeroize::Zeroizing;
@@ -105,13 +105,13 @@ fn decode_provider_value(value: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Debug-only backend; no release binary contains it.
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 #[derive(Default)]
 pub struct MemoryLegacyBackend {
     items: Mutex<BTreeMap<(String, String), Vec<u8>>>,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 impl MemoryLegacyBackend {
     #[must_use]
     pub fn new() -> Self {
@@ -126,7 +126,7 @@ impl MemoryLegacyBackend {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 impl LegacyBackend for MemoryLegacyBackend {
     fn contains(&self, service: &str, account: &str) -> HkResult<bool> {
         Ok(self
@@ -218,7 +218,10 @@ fn build_query(
     use core_foundation_sys::{
         array::{CFArrayCreate, kCFTypeArrayCallBacks},
         base::{CFRelease, kCFAllocatorDefault},
-        dictionary::{CFDictionaryAddValue, CFDictionaryCreateMutable},
+        dictionary::{
+            CFDictionaryAddValue, CFDictionaryCreateMutable, kCFTypeDictionaryKeyCallBacks,
+            kCFTypeDictionaryValueCallBacks,
+        },
         string::{CFStringCreateWithCString, kCFStringEncodingUTF8},
     };
     let mut owned = Vec::new();
@@ -238,12 +241,49 @@ fn build_query(
             Ok(string)
         }
     };
-    // SAFETY: the dictionary has no retained keys/values until we add them;
-    // C strings and CFStrings stay owned by this function until SecItem returns.
+    // R4-C1: all fallible conversions happen before the query exists, so
+    // there is no error path that can leak it.
+    let service_value = text(service)?;
+    let account_value = text(account)?;
+    let keychain_path = CString::new(backend.keychain.to_string_lossy().as_bytes())
+        .map_err(|_| HkError::new(Code::Io))?;
+    let mut keychain: *mut std::ffi::c_void = std::ptr::null_mut();
+    if unsafe { SecKeychainOpen(keychain_path.as_ptr(), &mut keychain) } != 0 || keychain.is_null()
+    {
+        return Err(HkError::new(Code::Io));
+    }
+    // I-9: `kSecMatchSearchList` takes SecKeychainRef values, not path strings.
+    // The array retains `keychain` until the dictionary retains the array; the
+    // caller still owns one keychain reference and releases it after the call.
+    let values: [*const std::ffi::c_void; 1] = [keychain.cast_const()];
+    let search_list = unsafe {
+        CFArrayCreate(
+            kCFAllocatorDefault,
+            values.as_ptr(),
+            1,
+            &kCFTypeArrayCallBacks,
+        )
+    };
+    if search_list.is_null() {
+        unsafe { CFRelease(keychain) };
+        return Err(HkError::new(Code::Io));
+    }
+    // SAFETY: the type callbacks make the dictionary retain every key and
+    // value added below. Null callbacks left dangling pointers after our
+    // releases, which crashed `SecItemCopyMatching` (R4-C1, SIGSEGV red log).
     let query = unsafe {
-        CFDictionaryCreateMutable(kCFAllocatorDefault, 0, std::ptr::null(), std::ptr::null())
+        CFDictionaryCreateMutable(
+            kCFAllocatorDefault,
+            0,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )
     };
     if query.is_null() {
+        unsafe {
+            CFRelease(search_list.cast());
+            CFRelease(keychain);
+        }
         return Err(HkError::new(Code::Io));
     }
     let (class_key, class_value) = unsafe { (kSecClass, kSecClassGenericPassword) };
@@ -256,54 +296,23 @@ fn build_query(
             kSecMatchSearchList,
         )
     };
-    let service_value = text(service)?;
-    let account_value = text(account)?;
-    // I-9: `kSecUseKeychain` expects a SecKeychainRef, not a path string.
-    // Open the explicit file keychain and pass it through `kSecMatchSearchList`;
-    // the deprecated attribute is not used.
-    let keychain_path = CString::new(backend.keychain.to_string_lossy().as_bytes())
-        .map_err(|_| HkError::new(Code::Io))?;
-    let mut keychain: *mut std::ffi::c_void = std::ptr::null_mut();
-    if unsafe { SecKeychainOpen(keychain_path.as_ptr(), &mut keychain) } != 0 || keychain.is_null()
-    {
-        unsafe { CFRelease(query.cast()) };
-        return Err(HkError::new(Code::Io));
-    }
-    let values: [*const std::ffi::c_void; 1] = [keychain.cast_const()];
-    let search_list = unsafe {
-        CFArrayCreate(
-            kCFAllocatorDefault,
-            values.as_ptr(),
-            1,
-            &kCFTypeArrayCallBacks,
-        )
-    };
-    if search_list.is_null() {
-        unsafe {
-            CFRelease(query.cast());
-            CFRelease(keychain);
-        }
-        return Err(HkError::new(Code::Io));
-    }
     let void = |pointer: core_foundation_sys::string::CFStringRef| pointer.cast();
     unsafe {
         CFDictionaryAddValue(query, void(class_key), void(class_value));
         CFDictionaryAddValue(query, void(service_key), void(service_value));
         CFDictionaryAddValue(query, void(account_key), void(account_value));
-        CFDictionaryAddValue(
-            query,
-            void(search_list_key),
-            search_list.cast::<std::ffi::c_void>(),
-        );
-        // N-M11: the dictionary retains its keys and values; our own
-        // CFString wrappers must be released once the copy is made.
+        CFDictionaryAddValue(query, void(search_list_key), search_list.cast());
+        // Balanced: the retaining dictionary owns its own copies from here.
         CFRelease(service_value.cast());
         CFRelease(account_value.cast());
         CFRelease(search_list.cast());
         if return_data {
             CFDictionaryAddValue(query, void(match_key), void(limit_key));
-            let true_value = core_foundation_sys::number::kCFBooleanTrue;
-            CFDictionaryAddValue(query, void(data_key), true_value.cast());
+            CFDictionaryAddValue(
+                query,
+                void(data_key),
+                core_foundation_sys::number::kCFBooleanTrue.cast(),
+            );
         }
     }
     Ok((query, owned, keychain))
@@ -508,5 +517,149 @@ mod tests {
     fn one_failed_existence_probe_fails_enumeration_closed() {
         let keychain = SecurityLegacyKeychain::new(FailingBackend);
         assert!(keychain.enumerate(Path::new("/vault")).is_err());
+    }
+}
+
+/// R4-C1: the release backend is the only code that builds a Security query.
+/// Debug tests replace it with `MemoryLegacyBackend`, so this test runs only
+/// in a release test build (`cargo test --release -p symvault-hk`). It uses a
+/// disposable file keychain created by `security create-keychain` with an
+/// explicit `-k` for every item; it never reads the login keychain, the search
+/// list, the real helper or `~/.symvault`.
+#[cfg(all(test, target_os = "macos", not(debug_assertions)))]
+mod release_keychain_tests {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use super::{FileLoginKeychainBackend, LegacyBackend, SecurityLegacyKeychain};
+    use crate::migration::{
+        DefaultInventory, LegacyId, LegacyInventory, LegacyItem, LegacyKeychain,
+    };
+
+    const ACCOUNT: &str = "identity";
+    const PASSWORD: &[u8] = b"go-keyring-base64:a2cyYjVyNQ==";
+
+    struct DisposableKeychain {
+        root: tempfile::TempDir,
+        path: PathBuf,
+        password: String,
+    }
+
+    impl DisposableKeychain {
+        fn new(service: &str) -> Self {
+            let root = tempfile::tempdir().expect("tempdir");
+            let path = root.path().join("t.keychain-db");
+            let password = format!(
+                "hk2b-r5-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            );
+            let created = Command::new("security")
+                .args(["create-keychain", "-p", &password])
+                .arg(&path)
+                .status()
+                .expect("security create-keychain");
+            assert!(created.success(), "create-keychain failed");
+            let unlocked = Command::new("security")
+                .args(["unlock-keychain", "-p", &password])
+                .arg(&path)
+                .status()
+                .expect("security unlock-keychain");
+            assert!(unlocked.success(), "unlock-keychain failed");
+            let added = Command::new("security")
+                .args([
+                    "add-generic-password",
+                    "-A",
+                    "-s",
+                    service,
+                    "-a",
+                    ACCOUNT,
+                    "-w",
+                ])
+                .arg(std::str::from_utf8(PASSWORD).expect("password text"))
+                // macOS `security add-generic-password` takes the keychain as
+                // a positional argument (there is no -k option); this keeps
+                // the item out of the default keychain and search list.
+                .arg(&path)
+                .status()
+                .expect("security add-generic-password");
+            assert!(added.success(), "add-generic-password failed");
+            Self {
+                root,
+                path,
+                password,
+            }
+        }
+    }
+
+    impl Drop for DisposableKeychain {
+        fn drop(&mut self) {
+            let _ = Command::new("security")
+                .args(["delete-keychain"])
+                .arg(&self.path)
+                .status();
+            let _ = &self.password;
+            let _ = &self.root;
+        }
+    }
+
+    /// 200 query iterations on the shipped CF construction: with NULL
+    /// dictionary callbacks and released values this segfaults in
+    /// `SecItemCopyMatching`; retaining callbacks make all 200 find the item.
+    #[test]
+    fn file_login_keychain_backend_executes_200_rounds_on_a_disposable_keychain() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let vault = root.path().join("hk2b-r5-disposable-vault");
+        std::fs::create_dir_all(&vault).expect("vault dir");
+        let service = format!(
+            "symvault:{}",
+            std::fs::canonicalize(&vault)
+                .expect("canonical vault")
+                .display()
+        );
+        let keychain = DisposableKeychain::new(&service);
+        let backend = FileLoginKeychainBackend::new(keychain.path.clone());
+        let item = LegacyItem {
+            id: LegacyId::L2,
+            service: service.clone(),
+            account: ACCOUNT.to_owned(),
+        };
+        for round in 0..200 {
+            assert!(
+                backend.contains(&service, ACCOUNT).expect("contains"),
+                "round {round}: shipped query did not find the disposable item"
+            );
+            let value = backend.read(&service, ACCOUNT).expect("read");
+            assert_eq!(value, PASSWORD, "round {round}: wrong bytes");
+        }
+        let enumerator =
+            SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(keychain.path.clone()));
+        let inventory = DefaultInventory.candidates(&vault);
+        assert!(
+            inventory
+                .iter()
+                .any(|candidate| candidate.service == item.service
+                    && candidate.account == item.account),
+            "the item is outside the shipped inventory"
+        );
+        assert!(
+            enumerator
+                .enumerate(&vault)
+                .expect("enumerate")
+                .iter()
+                .any(|found| found.service == item.service && found.account == item.account),
+            "enumerate missed the item"
+        );
+        assert!(enumerator.read(&item).is_some(), "adapter read failed");
+        assert!(enumerator.delete(&item), "adapter delete failed");
+        assert!(
+            !backend
+                .contains(&service, ACCOUNT)
+                .expect("post-delete contains"),
+            "the deleted item is still present"
+        );
     }
 }
