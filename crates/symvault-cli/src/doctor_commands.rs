@@ -3426,25 +3426,23 @@ fn check_agent_legacy_presence(vault_dir: &Path, _opts: &DoctorOptions) -> Docto
             false,
         );
     };
-    if record.vault_kind == symvault_hk::VaultKind::Agent {
-        if let Some(name) = record
+    if record.vault_kind == symvault_hk::VaultKind::Agent
+        && let Some(name) = record
             .legacy_ignored
             .iter()
             .find(|name| name.starts_with("symvault-biometric:"))
-        {
-            let mut result = DoctorResult::new(
-                "security.agent_legacy_presence",
-                "legacy_presence_item_present",
-                Status::Warn,
-                format!("agent vault has an ignored legacy presence item: {name}"),
-                false,
-            );
-            result.hint = Some(
-                "remove it with `symvault hardening purge-legacy --item <name> --confirm`"
-                    .to_owned(),
-            );
-            return result;
-        }
+    {
+        let mut result = DoctorResult::new(
+            "security.agent_legacy_presence",
+            "legacy_presence_item_present",
+            Status::Warn,
+            format!("agent vault has an ignored legacy presence item: {name}"),
+            false,
+        );
+        result.hint = Some(
+            "remove it with `symvault hardening purge-legacy --item <name> --confirm`".to_owned(),
+        );
+        return result;
     }
     DoctorResult::new(
         "security.agent_legacy_presence",

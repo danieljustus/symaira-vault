@@ -2,6 +2,7 @@ file	function	reason
 crates/symvault-cli/src/access_commands.rs	apply_create_locked	verify the new entry using encrypted read-back, without output
 crates/symvault-cli/src/access_commands.rs	apply_set_locked	verify the locked write using encrypted read-back, without output
 crates/symvault-cli/src/access_commands.rs	copied_scalar	materialize only the scalar selected by the approved concealed copy
+crates/symvault-cli/src/access_commands.rs	run_migrate	release one approved scalar into a second vault without printing it
 crates/symvault-cli/src/access_commands.rs	run_reveal	reveal one scalar after a verified approval
 crates/symvault-cli/src/access_commands.rs	run_totp	generate one code after a verified approval; never print the seed
 crates/symvault-cli/src/config_secret_migration.rs	env_identity_without_healing	resolve an env-supplied identity without healing or entry reads

@@ -1294,7 +1294,7 @@ fn status_hardening(vault: &Path) -> (HardeningStatus, String, KeychainStatusJso
 fn run_status(globals: &Globals) -> Result<Done, AccessError> {
     let vault = resolve(globals)?;
     let gate = value_gate::effective_gate(&vault);
-    let (hardening, hardening_state, keychain) = status_hardening(&vault);
+    let (_hardening, hardening_state, keychain) = status_hardening(&vault);
     let mut document = symvault_core::gate::status::status_document(
         gate,
         || value_gate::availability().0,
