@@ -71,8 +71,6 @@ pub enum PresenceDecision {
     Unavailable,
 }
 
-/// Runs the documented reply-block form once with a bounded wait and maps the
-/// SDK's negative `LAError.code` values (verified against MacOSX27.2.sdk).
 /// Maps one SDK reply to the stable decision and says whether policy 2 may be
 /// tried. A shown sheet that was refused by the human is final; only an
 /// unusable sensor (or a policy that cannot be evaluated at all) retries.
@@ -112,8 +110,20 @@ fn policy_outcome(outcome: PolicyOutcome) -> (PresenceDecision, bool) {
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn evaluate_presence(reason: &str, timeout: Duration) -> PresenceDecision {
+    evaluate_presence_with(reason, timeout, evaluate)
+}
+
+/// The retry/sequence logic behind [`evaluate_presence`], with the evaluator
+/// injected so the two-stage policy order and the shared deadline are
+/// executable in a test without raising a real Touch ID sheet (R4-M6).
+#[cfg(target_os = "macos")]
+fn evaluate_presence_with(
+    reason: &str,
+    timeout: Duration,
+    evaluator: impl Fn(isize, &str, Duration) -> PolicyOutcome,
+) -> PresenceDecision {
     let started = std::time::Instant::now();
-    let first = policy_outcome(evaluate(POLICY_BIOMETRICS, reason, timeout));
+    let first = policy_outcome(evaluator(POLICY_BIOMETRICS, reason, timeout));
     if !first.1 {
         return first.0;
     }
@@ -123,11 +133,13 @@ pub fn evaluate_presence(reason: &str, timeout: Duration) -> PresenceDecision {
     if remaining.is_zero() {
         return PresenceDecision::Denied;
     }
-    policy_outcome(evaluate(POLICY_DEVICE_OWNER, reason, remaining)).0
+    policy_outcome(evaluator(POLICY_DEVICE_OWNER, reason, remaining)).0
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod presence_policy_tests {
+    use std::time::Duration;
+
     use super::{PolicyOutcome, PresenceDecision, policy_outcome};
 
     #[test]
@@ -156,6 +168,64 @@ mod presence_policy_tests {
             policy_outcome(PolicyOutcome::TimedOut),
             (PresenceDecision::Denied, false)
         );
+    }
+
+    /// R4-M6: the sequence itself, not just the outcome mapping. A biometrics
+    /// success must never raise a second sheet; an unusable sensor gets exactly
+    /// one fallback with policy 2 and the remaining (not a fresh) deadline.
+    #[test]
+    fn a_biometric_grant_does_not_raise_a_second_sheet() {
+        let calls = std::cell::Cell::new(0);
+        let decision =
+            super::evaluate_presence_with("reason", Duration::from_secs(30), |policy, _, _| {
+                calls.set(calls.get() + 1);
+                assert_eq!(policy, super::POLICY_BIOMETRICS);
+                PolicyOutcome::Authenticated
+            });
+        assert_eq!(decision, PresenceDecision::Approved);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn an_unusable_sensor_retries_once_with_policy_two_and_a_shorter_deadline() {
+        let policies = std::cell::RefCell::new(Vec::new());
+        let decision = super::evaluate_presence_with(
+            "reason",
+            Duration::from_secs(30),
+            |policy, _, timeout| {
+                policies.borrow_mut().push((policy, timeout));
+                if policy == super::POLICY_BIOMETRICS {
+                    PolicyOutcome::Rejected { code: -6 }
+                } else {
+                    PolicyOutcome::Authenticated
+                }
+            },
+        );
+        assert_eq!(decision, PresenceDecision::Approved);
+        let policies = policies.borrow();
+        assert_eq!(policies.len(), 2, "expected one fallback sheet");
+        assert_eq!(policies[0].0, super::POLICY_BIOMETRICS);
+        assert_eq!(policies[0].1, Duration::from_secs(30));
+        assert_eq!(policies[1].0, super::POLICY_DEVICE_OWNER);
+        assert!(policies[1].1 <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn an_expired_shared_deadline_denies_without_a_second_sheet() {
+        let calls = std::cell::Cell::new(0);
+        let decision = super::evaluate_presence_with(
+            "reason",
+            Duration::from_millis(1),
+            |policy, _, timeout| {
+                calls.set(calls.get() + 1);
+                assert_eq!(policy, super::POLICY_BIOMETRICS);
+                assert_eq!(timeout, Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(5));
+                PolicyOutcome::Rejected { code: -6 }
+            },
+        );
+        assert_eq!(decision, PresenceDecision::Denied);
+        assert_eq!(calls.get(), 1);
     }
 }
 

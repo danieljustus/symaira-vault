@@ -581,8 +581,9 @@ mod ffi_init_seams_tests {
     use symvault_hk::{
         AgeCrypto, DefaultInventory, DestructiveApproval, FakeKeychain, FakeLegacyKeychain,
         FixedHelperRegistration, Hk2GateSeal, HkError, IdentityCanary, KeychainBackend, LegacyId,
-        LegacyInventory, MigrationEngine, MigrationState, NewVaultCanary, NoFault, NoSessions,
-        PresencePrompt, StepFault, ValueGateApproval, install_gate_material, read_state,
+        LegacyInventory, LegacyItem, MigrationEngine, MigrationState, NewVaultCanary, NoFault,
+        NoSessions, PresencePrompt, StepFault, ValueGateApproval, install_gate_material,
+        read_state,
         store::{ItemClass, ItemRef, KeychainContext},
     };
 

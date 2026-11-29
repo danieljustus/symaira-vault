@@ -137,8 +137,20 @@ fn static_profile_completion_is_not_blocked_by_the_vault_decision() {
         .output()
         .expect("run symvault");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "static completion: {stderr}");
     assert!(
         !stderr.contains("hardening_migration_required"),
         "static completion was refused: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(':') && !stdout.contains("hardening_migration_required"),
+        "expected a completion directive, got: {stdout}"
+    );
+    // Positive control: a dynamic entry lookup on this same vault IS refused.
+    assert_eq!(
+        sandbox.run().status.code(),
+        Some(5),
+        "entry lookup was not preflighted"
     );
 }

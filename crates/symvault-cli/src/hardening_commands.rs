@@ -285,7 +285,11 @@ fn wired_engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
 ) -> MigrationEngine<B> {
     use std::sync::Arc;
 
-    use symvault_hk::{Hk2GateSeal, MacOsPresencePrompt, PresencePrompt, SessionTerminator};
+    #[cfg(not(debug_assertions))]
+    use symvault_hk::MacOsPresencePrompt;
+    #[cfg(debug_assertions)]
+    use symvault_hk::NoPrompt;
+    use symvault_hk::{Hk2GateSeal, PresencePrompt, SessionTerminator};
 
     struct XpcSessions;
     impl SessionTerminator for XpcSessions {
@@ -294,8 +298,17 @@ fn wired_engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
         }
     }
 
+    // R4-M5: a debug `hardening migrate` must never construct an LAContext:
+    // frozen process tests and developer runs must not raise a Touch ID sheet.
+    // The release profile uses the real prompt; the shared engine and all its
+    // other seams stay identical.
+    #[cfg(debug_assertions)]
+    let prompt: Arc<dyn PresencePrompt> = Arc::new(NoPrompt);
+    #[cfg(not(debug_assertions))]
+    let prompt: Arc<dyn PresencePrompt> = Arc::new(MacOsPresencePrompt::default());
+
     base.with_crypto(Arc::new(AgeCrypto::shipping()))
-        .with_prompt(Arc::new(MacOsPresencePrompt::default()) as Arc<dyn PresencePrompt>)
+        .with_prompt(prompt)
         .with_gate(Arc::new(Hk2GateSeal::new(backend)))
         .with_approval(Arc::new(crate::hk_value_gate::approval(vault)))
         .with_sessions(Arc::new(XpcSessions))
@@ -692,19 +705,25 @@ mod parse_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod hk2b_r4_keychain_path_tests {
-    use super::login_keychain_path_for;
+    use super::{login_keychain_path, login_keychain_path_for};
 
     #[test]
     fn legacy_keychain_uses_the_account_database_not_home() {
-        // N-M7: a decoy HOME in a test process must not redirect the file
-        // keychain search list. The function ignores the override.
-        let decoy = "/tmp/hk2b-r4-decoy-home";
-        let path = login_keychain_path_for(Some(decoy)).expect("passwd home");
-        assert!(
-            !path.starts_with(decoy),
-            "the legacy keychain path followed HOME: {}",
-            path.display()
+        // R4-M2: mutate the only argument the production call could honor and
+        // compare against the passwd-database home directly. A function that
+        // started using the override (or $HOME) would fail both assertions.
+        let decoy = "/tmp/hk2b-r5-decoy-home";
+        let overridden = login_keychain_path_for(Some(decoy)).expect("passwd home");
+        let production = login_keychain_path().expect("production home");
+        let expected = super::account_home::current().expect("account home");
+        assert_eq!(
+            overridden, production,
+            "the override changed the keychain path"
         );
-        assert!(path.ends_with("Library/Keychains/login.keychain-db"));
+        assert_eq!(
+            overridden,
+            std::path::Path::new(&expected).join("Library/Keychains/login.keychain-db")
+        );
+        assert!(!overridden.starts_with(decoy));
     }
 }

@@ -145,9 +145,21 @@ fn clipboard_clear_is_exempt_because_it_reads_no_vault() {
     let sandbox = Sandbox::new("prepared", "");
     let output = sandbox.run(&verb_args("clipboard-clear"));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        !stdout.contains("hardening_migration_required"),
-        "clipboard-clear ran a vault preflight: {stdout}"
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // With no config.yaml this is an uninitialised vault, not a preflight
+    // refusal. A global preflight would return hardening_migration_required
+    // (exit 5) instead, so the exact code and text matter here.
+    assert_eq!(output.status.code(), Some(3), "{stderr}\n{stdout}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON document");
+    assert_eq!(json["schema_version"], 1, "{stdout}");
+    assert_eq!(json["error"]["code"], "not_initialized", "{stdout}");
+    // Positive control: the same vault really is blocked for value verbs.
+    assert_refused(
+        &sandbox.run(&verb_args("status")),
+        "hardening_migration_required",
+        5,
+        "status control",
     );
 }
 
@@ -211,8 +223,20 @@ fn a_completed_vault_reaches_the_command_body() {
     let sandbox = Sandbox::new("complete", "");
     let output = sandbox.run(&["access", "status", "--json"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}\n{stdout}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON document");
+    assert_eq!(json["schema_version"], 1, "{stdout}");
     assert!(
-        !stdout.contains("hardening_migration_required"),
-        "completed vault must pass the preflight: {stdout}"
+        json.get("error").is_none(),
+        "a clear must succeed: {stdout}"
+    );
+    // Positive control: the same vault really is blocked for value verbs.
+    assert_refused(
+        &sandbox.run(&verb_args("status")),
+        "hardening_migration_required",
+        5,
+        "status control",
     );
 }

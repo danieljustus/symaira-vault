@@ -66,15 +66,25 @@ acceptance, real login-keychain reads and launchd registration remain HK5.
 
 ## Round 4 (release-only path closure, local commits only)
 
+> **Round-5 correction:** the release-only claims below were reviewed against
+> executed evidence in `hk2b-r4-review/review.md`. The bootstrap really is one
+> function, but the engine has **three** builders (`init`, FFI `init_vault`,
+> `hardening migrate`), the CLI fresh-target exemption was unconditional
+> (R4-I1), the helper `peer_rejected` marker was dead (R4-M1), the CF callbacks
+> were non-retaining (R4-C1), the keychain-path test was tautological
+> (R4-M2) and the hygiene greps could pass on a missing marker (R4-I3).
+> The affected bullets are preserved as history and superseded by Round 5.
+
 - **B0–B8 bootstrap is one function.** `symvault_hk::bootstrap_after_init_with`
   is called by CLI `init`, FFI `init_vault` (fresh macOS vaults) and the
   regression tests. Only the injected backend, prompt, approval, session
   terminator and helper answer differ; no `#[cfg(not(debug_assertions))]`
   twin owns the flow. The creation `.lock` is dropped before the engine takes
   the same lock (N-C1); a failed bootstrap removes the fresh artifacts.
-- **`init` and `hardening migrate` share `wired_engine`.** Both use the real
-  presence prompt, DP gate seal, ValueGate approval and XPC session end
-  (N-I4/N-15/HK3 I-9/M-2).
+- **`init` and `hardening migrate` share the same seams, not one builder.** As
+  originally claimed they both used the real presence prompt, DP gate seal,
+  ValueGate approval and XPC session end (N-I4/N-15/HK3 I-9/M-2); Round 5
+  keeps those seams and makes the three builders explicit.
 - **Helper lookup fails closed.** ServiceManagement is linked into the release
   binary (`otool -L` receipt); `SMAppService` is resolved with `AnyClass::get`
   and a missing class maps to `KeychainHardeningUnavailable`. The XPC peer
@@ -89,25 +99,80 @@ acceptance, real login-keychain reads and launchd registration remain HK5.
   to overwrite an existing vault instead of marking-and-clobbering (N-I2). The
   frozen Go recordings keep their old bytes; the two re-init cases are pinned
   as security divergences in the Rust replay helper with a dedicated test that
-  fails if Rust converges back to overwriting.
+  fails if Rust converges back to overwriting. **Corrected in Round 5:** the
+  CLI exemption was still unconditional; the shared divergences now live in
+  `known-divergences.json` and are read by Rust and the Swift replay.
 - **Fresh-vault canary.** Writing `recipients.txt` during `init` to satisfy the
   legacy `StoreCanary` changed the file manifest that frozen CLI and C-ABI
   recordings compare. Fresh bootstrap instead selects `NewVaultCanary`: the
   passphrase-derived identity has already decrypted `identity.age`; the canary
   checks a fresh envelope and a parseable identity without a new file.
   `hardening migrate` still uses `StoreCanary` for legacy vaults.
-- **Minor fixes:** L4/L5 legacy values stay raw bytes (N-M1); the release
-  receipt is SHA-bound with `nm` on an unstripped build and `strings`/`otool`
-  on the shipped binary, and `build_bundle.sh` refuses a debug CLI (N-M2);
-  `access clipboard-clear` is exempt while an unresolvable vault refuses
-  (N-M4); the README states 48 operations (N-M5); a rejected helper peer is
-  logged on the invalid-connection event (N-M6); the legacy keychain path
-  comes from the account database, not `$HOME` (N-M7); presence falls back
-  once to `deviceOwnerAuthentication` only when biometrics is unusable
-  (N-M8); `__complete` preflights only entry lookups (N-M10); CFString
-  wrappers and XPC reply strings are released/zeroized (N-M11/M-12).
+- **Minor fixes (as claimed in round 4, corrected in round 5):** L4/L5 legacy
+  values stay raw bytes (N-M1); the release receipt is SHA-bound with `nm` on
+  an unstripped build and `strings`/`otool` on the shipped binary, and
+  `build_bundle.sh` refuses a debug CLI (N-M2 — the original guard used
+  `grep -q` under `pipefail` and could pass on a debug binary); `access
+  clipboard-clear` is exempt while an unresolvable vault refuses (N-M4); the
+  README states 48 operations (N-M5); a rejected helper peer was *claimed*
+  logged (N-M6 — the marker was unreachable, removed in R4-M1); the legacy
+  keychain path comes from the account database, not `$HOME` (N-M7 — the
+  original test never changed `HOME` and was tautological); presence falls
+  back once to `deviceOwnerAuthentication` only when biometrics is unusable
+  (N-M8 — sequencing is now covered by `presence_policy_tests`); `__complete`
+  preflights only entry lookups (N-M10); CFString wrappers and XPC reply strings
+  were *claimed* released/zeroized (N-M11 — the CF callbacks were non-retaining,
+  fixed and executed 200 times in R4-C1).
 - **Still open by design:** B0–B8 remains a record-admission rule with no DP
   cross-check (M-5 accepted); signed helper/launchd, real keychain and Touch
   ID device checks remain HK5; release notes, migration guide and man/completion
   wording remain HK6. CString copies in the XPC transport are not zeroized —
   the claim is limited to the transport reply wrapper.
+
+## Round 5 (round-4 re-review closure, local commits only)
+
+Coordinator decisions recorded here; every fix has an executed receipt in
+`evidence/.../v1/hk2b-r5/README.md`.
+
+- **R4-C1 (Critical) — real legacy adapter executed.** CFDictionary/CFArray are
+  built with the retaining `kCFType*CallBacks`, and every retained object is
+  released on success and error. The macOS-only test drives the production
+  adapter against a disposable `security create-keychain` file, adds an item
+  with `security add-generic-password -A`, runs 200 create/enumerate cycles and
+  deletes the keychain. It never uses the login keychain, search list or
+  `~/.symvault`; gate 13 runs it on the committed HEAD.
+- **R4-I1 — fresh-target rule through real dispatch.** `Init`, `Setup` and
+  `Restore` no longer bypass admission unconditionally; the single decision
+  function is reached from `main.rs` and covered by CLI process tests, including
+  a pre-HK vault and a rotation lock.
+- **R4-I2 — FFI bootstrap parity.** `build-ffi-xcframework.sh` and
+  `Package.swift` link ServiceManagement on macOS; the FFI XCFramework was
+  built locally (rc 0) and a C probe resolved `SMAppService`. `symvault_init_vault`
+  now uses the same creation envelope as the CLI: leftover legacy items are
+  refused before any file is written, the helper is checked first, gate material
+  is installed through the shared bootstrap, and a failure removes gate items
+  plus fresh files. The destructive approval remains CLI-only by design.
+- **R4-I3 — guards that can fail.** Release hygiene and FFI link guards capture
+  command output before matching, refuse empty captures, and self-test with a
+  planted bad sample. The earlier `strings | grep -q` SIGPIPE mask is gone.
+- **R4-I4 — shared divergence record and canary decision.** FFI re-init refusal
+  is accepted on **all** platforms, including iOS: silent overwrite risks
+  data-loss and beats frozen-overwrite compatibility. Both re-init cases are
+  recorded in `testdata/port/ffi/known-divergences.json` with approval
+  `coordinator 2026-11-29, ADR 0060 round 5 (data-loss protection)`; the Rust
+  replay helper and Swift replay read that shared file. `NewVaultCanary` is
+  accepted as a documented deviation from design §4.4.3: the identity used for
+  bootstrap was produced by decrypting `identity.age` with the user's typed
+  passphrase and is verified again by the passphrase canary. Limits: it proves
+  freshness of that envelope/identity pair, not an independent second
+  ciphertext or writer authentication; legacy vaults still use `StoreCanary`.
+- **R4-M1..M8** — dead XPC marker removed (invalid/interrupted peers are labelled
+  `connection_lost`, setter failures `peer_rejected`); tautological tests replaced
+  with value assertions and positive controls; rollback deletes DP gate items
+  written after cutover before removing fresh files; debug `hardening migrate`
+  uses `NoPrompt` so frozen process tests never construct an LAContext while the
+  release profile keeps `MacOsPresencePrompt`; `presence_policy_tests` pins the
+  biometric → device-owner sequencing and deadline; ADR/README claims corrected.
+- **Release-only path table**, gate receipts and remaining HK5/HK6 work are in
+  the round-5 handoff README; the invariant remains one flow with injected
+  seams, but the three engine builders are named explicitly.

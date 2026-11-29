@@ -56,8 +56,8 @@ pub use migration::{
     doctor_failure, doctor_failure_with_items, main_targets, set_auth_change_values,
 };
 pub use protocol::{
-    GateMacVerifier, HelperService, NOT_OFFERED, PROMPT_REASON, PROTOCOL_VERSION, PresencePrompt,
-    Request, RequestEnvelope, Response, ResponseEnvelope, UnavailableGate,
+    GateMacVerifier, HelperService, NOT_OFFERED, NoPrompt, PROMPT_REASON, PROTOCOL_VERSION,
+    PresencePrompt, Request, RequestEnvelope, Response, ResponseEnvelope, UnavailableGate,
 };
 #[cfg(target_os = "macos")]
 pub use release_gate::assert_production_ready;

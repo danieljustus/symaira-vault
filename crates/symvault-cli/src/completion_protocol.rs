@@ -577,10 +577,6 @@ fn option(args: &[String], name: &str) -> Option<PathBuf> {
     })
 }
 
-/// I-1: completion may only read entries after the same preflight a product
-/// command runs. A refusal yields no candidates and the typed exit class;
-/// an unresolvable vault has no store to protect and stays with the existing
-/// empty-candidates behaviour.
 /// N-M10: only dynamic entry lookups touch the vault. Static flag/profile
 /// candidate lists stay available on a blocked vault; the same production
 /// `complete()` resolver decides which dynamic source would be consulted.
@@ -606,6 +602,10 @@ fn requests_entries(args: &[OsString], index: usize) -> bool {
     entry_lookup
 }
 
+/// I-1: completion may only read entries after the same preflight a product
+/// command runs. A refusal yields no candidates and the typed exit class;
+/// an unresolvable vault has no store to protect and keeps the historical
+/// empty-candidates behaviour.
 pub fn preflight(args: &[OsString], index: usize) -> Option<ExitCode> {
     if !requests_entries(args, index) {
         return None;

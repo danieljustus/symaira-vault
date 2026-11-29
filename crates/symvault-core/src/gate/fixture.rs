@@ -5,6 +5,14 @@
 //! function selects that legacy fixture authority; a release binary always
 //! returns `false`, so no runtime binary can downgrade DP custody.
 
+/// The release arm, factored out so a test can assert the value directly
+/// instead of merely calling the debug arm (R4-M2).
+#[cfg(target_os = "macos")]
+#[must_use]
+pub const fn no_fixture_authority() -> bool {
+    false
+}
+
 /// Whether this process is a frozen fixture run. Release builds always return
 /// `false`; only debug assertions enable the switch.
 #[cfg(target_os = "macos")]
@@ -17,7 +25,7 @@ pub fn fixture_backed_gate() -> bool {
     }
     #[cfg(not(debug_assertions))]
     {
-        false
+        no_fixture_authority()
     }
 }
 
@@ -29,12 +37,18 @@ pub const fn fixture_backed_gate() -> bool {
 
 #[cfg(all(test, target_os = "macos", debug_assertions))]
 mod tests {
-    use super::fixture_backed_gate;
+    #[cfg(target_os = "macos")]
+    use super::{fixture_backed_gate, no_fixture_authority};
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn release_binary_has_no_fixture_authority() {
-        // In a debug test the function merely reports the process markers;
-        // the release arm is a constant false and is covered by gate 12.
+    fn release_fixture_authority_is_a_declared_false() {
+        assert!(
+            !no_fixture_authority(),
+            "release must never gain fixture authority"
+        );
+        // The debug arm is exercised by the process-level frozen fixtures;
+        // this test pins the value the release arm returns, not the call alone.
         let _ = fixture_backed_gate();
     }
 }
