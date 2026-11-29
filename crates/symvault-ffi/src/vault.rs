@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use symvault_core::config::Config;
 use symvault_crypto::{
@@ -149,6 +149,72 @@ fn go_read_error(path: &Path, error: &io::Error) -> String {
 // InitVault
 // ---------------------------------------------------------------------------
 
+/// The one directory an init touches. `requested` is kept only for the frozen
+/// Go `vaultDir` config text; every filesystem operation uses `root` (R6-I1).
+#[derive(Debug)]
+struct InitTarget {
+    requested: String,
+    root: PathBuf,
+}
+
+/// Resolve the target before taking the lock: canonicalise each component that
+/// already exists and append the rest, so different spellings of one directory
+/// share a lock. Refuse a symlink followed by `..`: POSIX follows the link
+/// while `filepath.Clean` collapses the pair, so those spellings name
+/// different directories (R6-I1). The result has no `..` and no user-owned
+/// symlink components, which is what `VaultWriteLock::acquire` requires.
+fn resolve_init_target(dir: &str) -> R<InitTarget> {
+    let requested = Path::new(dir);
+    let absolute = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("getwd: {}", errno_text(&error)))?
+            .join(requested)
+    };
+    let mut root = PathBuf::new();
+    let mut last_was_symlink = false;
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                root.push(component.as_os_str());
+                last_was_symlink = false;
+            }
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                let candidate = root.join(part);
+                last_was_symlink = candidate
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_symlink());
+                root = if candidate.symlink_metadata().is_ok() {
+                    candidate
+                        .canonicalize()
+                        .map_err(|error| format!("resolve: {}", errno_text(&error)))?
+                } else {
+                    candidate
+                };
+            }
+            Component::ParentDir => {
+                if last_was_symlink {
+                    return Err(format!(
+                        "init_vault refuses a symbolic link before `..` in {dir}"
+                    ));
+                }
+                if !root.pop() {
+                    return Err(format!(
+                        "init_vault refuses to leave the filesystem root: {dir}"
+                    ));
+                }
+                last_was_symlink = false;
+            }
+        }
+    }
+    Ok(InitTarget {
+        requested: dir.to_owned(),
+        root,
+    })
+}
+
 pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
     if dir.is_empty() {
         return Err("vaultDir is empty".to_owned());
@@ -158,25 +224,28 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
     }
     crate::preflight::check(dir, "init_vault")?;
     symvault_sync::data_safety::install();
+    let target = resolve_init_target(dir)?;
 
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
-    return init_vault_with_seams(dir, passphrase);
+    return init_vault_with_seams(&target, passphrase);
 
     // Frozen Go process recordings run in debug: keep their exact file
     // manifest and their no-bootstrap behavior. The release flow below is
     // executed by `init_vault_with_seams` tests with injected backends.
     #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
     {
-        locked_fresh_write(dir, passphrase, write_fresh_vault_files)?;
-        finish_creation(dir)
+        locked_fresh_write(&target, passphrase, write_fresh_vault_files)?;
+        finish_creation(&target)
     }
 }
 
 /// The Go-compatible fresh file manifest. Shared by the debug path and the
-/// release orchestrator so the two cannot drift apart.
-fn write_fresh_vault_files(dir: &str, passphrase: &[u8]) -> R<()> {
+/// release orchestrator so the two cannot drift apart. Files go through the
+/// resolved `root`; only the recorded `vaultDir` text keeps the caller's
+/// spelling (Go's `filepath.Clean` does not rewrite that string).
+fn write_fresh_vault_files(target: &InitTarget, passphrase: &[u8]) -> R<()> {
     let identity = generate_identity();
-    let entries = Path::new(dir).join("entries");
+    let entries = target.root.join("entries");
     go_mkdir_all(&entries, 0o700).map_err(|reason| format!("create vault dir: {reason}"))?;
     let config = symvault_gojson::yaml::to_string(&symvault_gojson::yaml::Node::Map(vec![
         (
@@ -188,10 +257,10 @@ fn write_fresh_vault_files(dir: &str, passphrase: &[u8]) -> R<()> {
         ),
         (
             "vaultDir".to_owned(),
-            symvault_gojson::yaml::Node::Str(dir.to_owned()),
+            symvault_gojson::yaml::Node::Str(target.requested.clone()),
         ),
     ]));
-    atomic_write(&config_path(dir), config.as_bytes(), 0o600)
+    atomic_write(&target.root.join("config.yaml"), config.as_bytes(), 0o600)
         .map_err(|error| format!("write config: {}", errno_text(&error)))?;
     let sealed = encrypt_identity_argon2id(
         &identity,
@@ -199,29 +268,10 @@ fn write_fresh_vault_files(dir: &str, passphrase: &[u8]) -> R<()> {
         Argon2idParams::default(),
     )
     .map_err(|error| format!("save identity with argon2id: {error}"))?;
-    atomic_write(&Path::new(dir).join("identity.age"), &sealed, 0o600)
+    atomic_write(&target.root.join("identity.age"), &sealed, 0o600)
         .map_err(|error| format!("save identity with argon2id: {}", errno_text(&error)))?;
     // No recipients.txt: the frozen C-ABI replay pins the Go file manifest.
     Ok(())
-}
-
-/// Lexical `x/../vault` → `vault` for the LOCK ROOT ONLY. The original `dir`
-/// string is still passed to `create_files`, so the frozen `vaultDir` config
-/// text stays byte-identical (Go's `filepath.Clean` does not rewrite it).
-fn lock_root(dir: &str) -> PathBuf {
-    let mut root = PathBuf::new();
-    for component in Path::new(dir).components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !root.pop() {
-                    root.push("..");
-                }
-            }
-            other => root.push(other.as_os_str()),
-        }
-    }
-    root
 }
 
 /// The freshness check, the write and the lock belong to one critical section.
@@ -231,50 +281,66 @@ fn lock_root(dir: &str) -> PathBuf {
 /// `identity.age` (R5-M3). No keychain, helper, launchd or `~/.symvault` read
 /// occurs here.
 fn locked_fresh_write(
-    dir: &str,
+    target: &InitTarget,
     passphrase: &[u8],
-    create_files: impl FnOnce(&str, &[u8]) -> R<()>,
+    create_files: impl FnOnce(&InitTarget, &[u8]) -> R<()>,
 ) -> R<()> {
-    let root = lock_root(dir);
     // The same Go-shaped directory creation as the frozen writer, so an
     // obstructed parent keeps Go's exact diagnostic instead of the os error
     // from `std::fs::create_dir_all`.
-    go_mkdir_all(&root, 0o700).map_err(|reason| format!("create vault dir: {reason}"))?;
-    let lock = symvault_store::VaultWriteLock::acquire(&root)
+    go_mkdir_all(&target.root, 0o700).map_err(|reason| format!("create vault dir: {reason}"))?;
+    let lock = symvault_store::VaultWriteLock::acquire(&target.root)
         .map_err(|error| format!("cannot lock the vault: {error}"))?;
-    if !symvault_hk::is_fresh_target(&root) {
+    // Fail closed if the resolved directory changed under us: the lock must
+    // guard exactly the path the writer uses, not a second spelling of it.
+    if lock.root() != target.root {
+        return Err("vault directory changed while locking it".to_owned());
+    }
+    if !symvault_hk::is_fresh_target(lock.root()) {
         return Err(
             "init_vault refuses to overwrite an existing vault; migrate it first".to_owned(),
         );
     }
-    create_files(dir, passphrase)?;
+    create_files(target, passphrase)?;
     drop(lock);
     Ok(())
 }
 
-/// A completed vault is already usable: a failed marker write must not turn a
-/// successful bootstrap into an error and must not make a retry necessary.
-fn creation_is_complete(vault: &Path) -> bool {
-    matches!(
-        symvault_hk::read_state(vault),
-        Ok(Some(record)) if record.state == symvault_hk::MigrationState::Complete
-    ) && vault.join("identity.age").is_file()
+/// A fully written vault is usable even when the marker write failed. On the
+/// macOS release flow the `Complete` record proves it; debug and iOS never
+/// write that record, so the complete Go file set is the proof there (R6-M3).
+fn creation_is_complete(target: &InitTarget) -> bool {
+    if !["identity.age", "config.yaml"]
+        .iter()
+        .all(|name| target.root.join(name).is_file())
+    {
+        return false;
+    }
+    match symvault_hk::read_state(&target.root) {
+        Ok(Some(record)) => record.state == symvault_hk::MigrationState::Complete,
+        Ok(None) => true,
+        Err(_) => false,
+    }
 }
 
-fn finish_creation_with(dir: &str, mark: impl FnOnce(&Path) -> Result<(), String>) -> R<()> {
-    match mark(Path::new(dir)) {
+fn finish_creation_with(
+    target: &InitTarget,
+    mark: impl FnOnce(&Path) -> Result<(), String>,
+) -> R<()> {
+    match mark(&target.root) {
         Ok(()) => Ok(()),
-        Err(_) if creation_is_complete(Path::new(dir)) => {
-            // R5-M3: the state record and the identity are complete; the marker
-            // is a bookkeeping detail later operations can backfill.
+        Err(_) if creation_is_complete(target) => {
+            // R5-M3/R6-M3: the marker is bookkeeping, not the criterion for a
+            // finished vault. A later `ensure_marker` takes a backup before
+            // the next write and marks then; it is not a silent backfill.
             Ok(())
         }
         Err(error) => Err(format!("write rust marker: {error}")),
     }
 }
 
-fn finish_creation(dir: &str) -> R<()> {
-    finish_creation_with(dir, |path| {
+fn finish_creation(target: &InitTarget) -> R<()> {
+    finish_creation_with(target, |path| {
         symvault_store::data_safety::mark_created(path).map_err(|error| error.to_string())
     })
 }
@@ -284,7 +350,7 @@ fn finish_creation(dir: &str) -> R<()> {
 /// BEFORE any file is written; a failed bootstrap rolls back files and DP gate
 /// material through the shared HK envelope.
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
-fn init_vault_with_seams(dir: &str, passphrase: &[u8]) -> R<()> {
+fn init_vault_with_seams(target: &InitTarget, passphrase: &[u8]) -> R<()> {
     use symvault_hk::{
         FileLoginKeychainBackend, MacOsPresencePrompt, MachTransport, SecurityLegacyKeychain,
         SessionTerminator, SystemHelperRegistration, XpcClient, login_keychain_path,
@@ -304,7 +370,7 @@ fn init_vault_with_seams(dir: &str, passphrase: &[u8]) -> R<()> {
         FileLoginKeychainBackend::new(login_keychain_path().map_err(|e| e.reason().to_owned())?),
     ));
     init_vault_orchestrate(
-        dir,
+        target,
         passphrase,
         SecurityKeychain,
         |backend| {
@@ -370,26 +436,34 @@ fn shipping_canary() -> Arc<dyn IdentityCanary> {
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)] // seams are explicit: engine, helper, legacy, writer, finisher
 fn init_vault_orchestrate<B: KeychainBackend + Clone + 'static>(
-    dir: &str,
+    target: &InitTarget,
     passphrase: &[u8],
     backend: B,
     engine: impl FnOnce(B) -> MigrationEngine<B>,
     helper: &dyn HelperRegistration,
     legacy: &dyn LegacyKeychain,
-    create_files: impl FnOnce(&str, &[u8]) -> R<()>,
-    finish: impl FnOnce(&str) -> R<()>,
+    create_files: impl FnOnce(&InitTarget, &[u8]) -> R<()>,
+    finish: impl FnOnce(&InitTarget) -> R<()>,
 ) -> R<()> {
     use symvault_hk::{
         BootstrapBackend, bootstrap_after_init_with, create_and_bootstrap, delete_gate_material,
         require_registered,
     };
+    // R6-M6: refuse an existing vault before any helper or keychain probe.
+    // This unlocked check is cheap and value-free; the authoritative one is
+    // repeated under the write lock in `locked_fresh_write`.
+    if !symvault_hk::is_fresh_target(&target.root) {
+        return Err(
+            "init_vault refuses to overwrite an existing vault; migrate it first".to_owned(),
+        );
+    }
     // Helper first: an unapproved/missing helper must not leave files behind.
     let registered = require_registered(helper).map_err(|error| error.reason().to_owned())?;
     if !registered {
         return Err("init_vault requires an approved helper; no vault was created".to_owned());
     }
     if !legacy
-        .enumerate(Path::new(dir))
+        .enumerate(&target.root)
         .map_err(|error| error.reason().to_owned())?
         .is_empty()
     {
@@ -400,8 +474,8 @@ fn init_vault_orchestrate<B: KeychainBackend + Clone + 'static>(
     }
     let passphrase = zeroize::Zeroizing::new(passphrase.to_vec());
     create_and_bootstrap(
-        Path::new(dir),
-        || locked_fresh_write(dir, &passphrase, create_files),
+        &target.root,
+        || locked_fresh_write(target, &passphrase, create_files),
         |path| {
             bootstrap_after_init_with(
                 path,
@@ -413,7 +487,7 @@ fn init_vault_orchestrate<B: KeychainBackend + Clone + 'static>(
         },
         |path| delete_gate_material(&backend, path).failed,
     )?;
-    finish(dir)
+    finish(target)
 }
 
 /// The identity string in a buffer that zeroizes on drop (only the
@@ -661,21 +735,28 @@ mod tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod ffi_init_seams_tests {
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use zeroize::Zeroizing;
 
     use symvault_hk::{
         AgeCrypto, DefaultInventory, DestructiveApproval, FakeKeychain, FakeLegacyKeychain,
-        FixedHelperRegistration, Hk2GateSeal, HkError, IdentityCanary, KeychainBackend, LegacyId,
-        LegacyInventory, LegacyItem, MigrationEngine, MigrationState, NewVaultCanary, NoFault,
-        NoSessions, PresencePrompt, StepFault, install_gate_material, read_state,
+        FixedHelperRegistration, HelperRegistration, HelperStatus, Hk2GateSeal, HkError, HkResult,
+        IdentityCanary, KeychainBackend, LegacyId, LegacyInventory, LegacyItem, LegacyKeychain,
+        MigrationEngine, MigrationState, NewVaultCanary, NoFault, NoSessions, PresencePrompt,
+        StepFault, install_gate_material, read_state,
         store::{ItemClass, ItemRef, KeychainContext},
     };
 
     use super::{
-        finish_creation, finish_creation_with, init_vault_orchestrate, shipping_approval,
-        shipping_engine, write_fresh_vault_files,
+        InitTarget, finish_creation, finish_creation_with, init_vault_orchestrate,
+        resolve_init_target, shipping_approval, shipping_engine, write_fresh_vault_files,
     };
+
+    fn init_target(dir: &Path) -> InitTarget {
+        resolve_init_target(dir.to_str().expect("path")).expect("resolve test dir")
+    }
 
     const PASSPHRASE: &[u8] = b"a-long-synthetic-ffi-passphrase";
 
@@ -727,7 +808,7 @@ mod ffi_init_seams_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_create = calls.clone();
         let result = init_vault_orchestrate(
-            dir.path().to_str().expect("path"),
+            &init_target(dir.path()),
             PASSPHRASE,
             backend.clone(),
             |backend| engine(backend, Arc::new(NoFault)),
@@ -770,7 +851,7 @@ mod ffi_init_seams_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_create = calls.clone();
         let result = init_vault_orchestrate(
-            dir.path().to_str().expect("path"),
+            &init_target(dir.path()),
             PASSPHRASE,
             backend.clone(),
             |backend| engine(backend, Arc::new(NoFault)),
@@ -802,7 +883,7 @@ mod ffi_init_seams_tests {
         let legacy = FakeLegacyKeychain::new();
         install_gate_material(&backend, dir.path(), &[9u8; 32], 0).expect("gate material");
         let result = init_vault_orchestrate(
-            dir.path().to_str().expect("path"),
+            &init_target(dir.path()),
             PASSPHRASE,
             backend.clone(),
             |backend| engine(backend, Arc::new(FailAfterP8)),
@@ -836,7 +917,7 @@ mod ffi_init_seams_tests {
         let legacy = FakeLegacyKeychain::new();
         install_gate_material(&backend, dir.path(), &[9u8; 32], 0).expect("gate material");
         init_vault_orchestrate(
-            dir.path().to_str().expect("path"),
+            &init_target(dir.path()),
             PASSPHRASE,
             backend.clone(),
             |backend| engine(backend, Arc::new(NoFault)),
@@ -865,7 +946,7 @@ mod ffi_init_seams_tests {
         assert!(!approval.approve("hardening_purge", "any-item"));
         assert!(!approval.approve("auth_change", "config.yaml"));
         init_vault_orchestrate(
-            dir.path().to_str().expect("path"),
+            &init_target(dir.path()),
             PASSPHRASE,
             backend,
             |backend| {
@@ -895,19 +976,126 @@ mod ffi_init_seams_tests {
         let legacy = FakeLegacyKeychain::new();
         install_gate_material(&backend, dir.path(), &[9u8; 32], 0).expect("gate material");
         init_vault_orchestrate(
-            dir.path().to_str().expect("path"),
+            &init_target(dir.path()),
             PASSPHRASE,
             backend,
             |backend| engine(backend, Arc::new(NoFault)),
             &FixedHelperRegistration::ENABLED,
             &legacy,
             write_fresh_vault_files,
-            |path| finish_creation_with(path, |_| Err("disk full".to_owned())),
+            |target| finish_creation_with(target, |_| Err("disk full".to_owned())),
         )
         .expect("a complete vault is not an error");
         let record = read_state(dir.path()).expect("state").expect("record");
         assert_eq!(record.state, MigrationState::Complete);
         assert!(dir.path().join("identity.age").is_file());
+    }
+
+    struct CountingHelper {
+        status: HelperStatus,
+        calls: Arc<AtomicUsize>,
+    }
+    impl HelperRegistration for CountingHelper {
+        fn status(&self) -> HelperStatus {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.status
+        }
+    }
+
+    struct CountingLegacy {
+        inner: FakeLegacyKeychain,
+        calls: Arc<AtomicUsize>,
+    }
+    impl LegacyKeychain for CountingLegacy {
+        fn enumerate(&self, vault: &Path) -> HkResult<Vec<LegacyItem>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.enumerate(vault)
+        }
+        fn read(&self, item: &LegacyItem) -> Option<Zeroizing<Vec<u8>>> {
+            self.inner.read(item)
+        }
+        fn delete(&self, item: &LegacyItem) -> bool {
+            self.inner.delete(item)
+        }
+    }
+
+    /// R6-M6: an existing vault must be refused before the helper status or
+    /// the legacy keychain is read, even on the release/injected flow.
+    #[test]
+    fn an_existing_vault_refuses_before_helper_or_legacy_probes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).expect("existing vault dir");
+        std::fs::write(vault.join("identity.age"), b"sentinel").expect("sentinel");
+        let helper_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let create_calls = Arc::new(AtomicUsize::new(0));
+        let create_for_count = create_calls.clone();
+        let helper = CountingHelper {
+            status: HelperStatus::Enabled,
+            calls: helper_calls.clone(),
+        };
+        let legacy = CountingLegacy {
+            inner: FakeLegacyKeychain::new(),
+            calls: legacy_calls.clone(),
+        };
+        let result = init_vault_orchestrate(
+            &init_target(&vault),
+            PASSPHRASE,
+            FakeKeychain::new(),
+            |backend| engine(backend, Arc::new(NoFault)),
+            &helper,
+            &legacy,
+            |_, _| {
+                create_for_count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            finish_creation,
+        );
+        assert_eq!(
+            result,
+            Err("init_vault refuses to overwrite an existing vault; migrate it first".to_owned())
+        );
+        assert_eq!(helper_calls.load(Ordering::Relaxed), 0, "helper was probed");
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 0, "legacy was probed");
+        assert_eq!(
+            create_calls.load(Ordering::Relaxed),
+            0,
+            "files were written"
+        );
+        assert_eq!(
+            std::fs::read(vault.join("identity.age")).expect("identity bytes"),
+            b"sentinel"
+        );
+    }
+
+    /// R6-M3: debug and iOS never write a migration state record. A failed
+    /// marker after the Go files are complete must still report success.
+    #[test]
+    fn a_failed_marker_without_a_state_record_is_reported_as_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = init_target(dir.path());
+        write_fresh_vault_files(&target, PASSPHRASE).expect("write fresh vault files");
+        assert!(
+            read_state(dir.path()).expect("state").is_none(),
+            "this platform must not write a migration state record"
+        );
+        finish_creation_with(&target, |_| Err("disk full".to_owned()))
+            .expect("a complete vault without a state record is success");
+        assert!(dir.path().join("config.yaml").is_file());
+        assert!(dir.path().join("identity.age").is_file());
+    }
+
+    /// R6-M3: an incomplete file set with a failed marker still fails; the
+    /// idempotent success is not a blanket suppression of marker errors.
+    #[test]
+    fn a_failed_marker_on_an_incomplete_vault_is_still_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = init_target(dir.path());
+        std::fs::write(dir.path().join("identity.age"), b"partial").expect("partial file");
+        let error = finish_creation_with(&target, |_| Err("disk full".to_owned()))
+            .expect_err("an incomplete vault must not be reported as complete");
+        assert!(error.contains("write rust marker"), "{error}");
     }
 
     /// R5-M3: both calls start together on one fresh path. The lock spans the
@@ -928,7 +1116,7 @@ mod ffi_init_seams_tests {
                     let legacy = FakeLegacyKeychain::new();
                     barrier.wait();
                     init_vault_orchestrate(
-                        &target_text,
+                        &init_target(Path::new(&target_text)),
                         PASSPHRASE,
                         backend,
                         |backend| engine(backend, Arc::new(NoFault)),
