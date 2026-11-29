@@ -58,6 +58,34 @@ pub fn wrapper_bundle_for_executable(
         .map(Path::to_path_buf))
 }
 
+/// A symlinked executable whose real path is inside the signed bundle.
+///
+/// `SMAppService.agent(plistName:)` resolves its plist through the *calling*
+/// process's main bundle. Core Foundation derives that main bundle from the
+/// raw process path and does not canonicalise it, so a Homebrew-style link
+/// can resolve to no bundle (or the wrong one). Callers can re-exec through
+/// the returned path before asking for helper status or registration. A real
+/// path already inside the bundle returns `None`: no re-exec is needed.
+pub fn bundle_reexec_path(executable: &Path) -> Result<Option<PathBuf>, BundlePathError> {
+    let is_link = std::fs::symlink_metadata(executable)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_link {
+        return Ok(None);
+    }
+    let real = std::fs::canonicalize(executable).map_err(|error| {
+        BundlePathError::new(format!(
+            "cannot resolve executable path {}: {error}",
+            executable.display()
+        ))
+    })?;
+    if wrapper_bundle_for_executable(&real)?.is_some() {
+        Ok(Some(real))
+    } else {
+        Ok(None)
+    }
+}
+
 /// This process's executable path from `_NSGetExecutablePath` on macOS
 /// (`std::env::current_exe()` elsewhere). The result is not yet canonicalised.
 #[cfg(target_os = "macos")]
@@ -178,6 +206,44 @@ mod tests {
             wrapper_bundle_for_executable(&link).unwrap().unwrap(),
             fixture.root.join(WRAPPER_BUNDLE_NAME)
         );
+    }
+
+    #[test]
+    fn helper_reexec_path_is_the_canonical_bundle_executable_for_a_link() {
+        let fixture = Fixture::new("reexec-link");
+        let cli = fixture.bundle_cli();
+        let link_dir = fixture.root.join("bin");
+        fs::create_dir(&link_dir).unwrap();
+        let link = link_dir.join("symvault");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&cli, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&cli, &link).unwrap();
+        assert_eq!(
+            bundle_reexec_path(&link).unwrap(),
+            Some(fs::canonicalize(&cli).unwrap())
+        );
+    }
+
+    #[test]
+    fn helper_reexec_path_is_none_for_a_real_bundle_executable() {
+        let fixture = Fixture::new("reexec-real");
+        let cli = fixture.bundle_cli();
+        assert_eq!(bundle_reexec_path(&cli).unwrap(), None);
+    }
+
+    #[test]
+    fn helper_reexec_path_is_none_for_a_link_outside_a_bundle() {
+        let fixture = Fixture::new("reexec-outside");
+        let cli = fixture.bundle_cli();
+        let copy = fixture.root.join("copied-symvault");
+        fs::copy(&cli, &copy).unwrap();
+        let link = fixture.root.join("linked-symvault");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&copy, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&copy, &link).unwrap();
+        assert_eq!(bundle_reexec_path(&link).unwrap(), None);
     }
 
     #[test]

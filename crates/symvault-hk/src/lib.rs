@@ -106,10 +106,13 @@ pub use wiring::{
 };
 pub use xpc_client::{
     DEFAULT_TIMEOUT, HELPER_MACH_SERVICE, HELPER_PEER_REQUIREMENT, HELPER_PLIST_NAME,
-    HelperRegistration, HelperStatus, XpcClient, XpcTransport, check_peer_pin, helper_status,
-    helper_status_from_lookup, registered, require_registered, system_helper_registered,
+    HelperRegistration, HelperStatus, SYSTEM_SETTINGS_HELPER_PATH, XpcClient, XpcTransport,
+    check_peer_pin, helper_status, helper_status_from_lookup, registered, require_registered,
+    system_helper_registered,
 };
 #[cfg(debug_assertions)]
-pub use xpc_client::{FixedHelperRegistration, FixedHelperStatus, RecordingTransport};
+pub use xpc_client::{
+    FakeHelperRegistration, FixedHelperRegistration, FixedHelperStatus, RecordingTransport,
+};
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 pub use xpc_client::{MachTransport, SystemHelperRegistration, system_helper_status};

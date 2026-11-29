@@ -132,3 +132,64 @@ fn helper_registration_is_a_seam_not_a_hardcoded_false() {
     assert!(symvault_hk::registered(&Counting(&calls)));
     assert_eq!(*calls.lock().unwrap(), 1);
 }
+
+#[test]
+fn helper_status_never_registers_and_the_fake_records_calls() {
+    let probe = symvault_hk::FakeHelperRegistration::new(symvault_hk::HelperStatus::NotRegistered);
+    assert_eq!(
+        symvault_hk::helper_status(&probe),
+        symvault_hk::HelperStatus::NotRegistered
+    );
+    assert!(
+        probe.calls().is_empty(),
+        "a read must not register anything"
+    );
+}
+
+#[test]
+fn helper_register_and_unregister_are_explicit_seam_operations() {
+    let probe = symvault_hk::FakeHelperRegistration::with_results(
+        symvault_hk::HelperStatus::NotRegistered,
+        symvault_hk::HelperStatus::RequiresApproval,
+        symvault_hk::HelperStatus::NotRegistered,
+    );
+    assert_eq!(
+        probe.register().unwrap(),
+        symvault_hk::HelperStatus::RequiresApproval
+    );
+    assert_eq!(probe.status(), symvault_hk::HelperStatus::RequiresApproval);
+    assert_eq!(
+        probe.unregister().unwrap(),
+        symvault_hk::HelperStatus::NotRegistered
+    );
+    assert_eq!(probe.calls(), vec!["register", "unregister"]);
+}
+
+#[test]
+fn read_only_probes_cannot_register_by_default() {
+    let probe = symvault_hk::FixedHelperRegistration::NOT_REGISTERED;
+    assert_eq!(
+        probe.register().unwrap_err().code(),
+        Code::KeychainHardeningUnavailable
+    );
+    assert_eq!(
+        probe.unregister().unwrap_err().code(),
+        Code::KeychainHardeningUnavailable
+    );
+}
+
+#[test]
+fn helper_status_raw_values_are_the_probe_verified_sma_values() {
+    for (status, raw) in [
+        (symvault_hk::HelperStatus::NotRegistered, 0),
+        (symvault_hk::HelperStatus::Enabled, 1),
+        (symvault_hk::HelperStatus::RequiresApproval, 2),
+        (symvault_hk::HelperStatus::NotFound, 3),
+    ] {
+        assert_eq!(status.raw(), raw);
+    }
+    assert_eq!(
+        symvault_hk::HelperStatus::RequiresApproval.as_str(),
+        "requires_approval"
+    );
+}
