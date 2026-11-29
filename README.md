@@ -23,7 +23,9 @@ A modern, secure command-line password manager (`symvault`) written in Rust. Use
 - **Clipboard Auto-Clear**: Automatic clearing after timeout
 - **Autotype**: Automatic password entry (macOS arm64, Linux)
 - **Secret Execution**: Run commands with vault secrets injected as environment variables
-- **Session Caching**: OS keyring with 15-minute TTL
+- **Session Caching**: Linux CLI uses the configured `sessionTimeout` (15-minute
+  default). On macOS the helper keeps unlock state only in memory for at most
+  eight hours, with no idle timeout; sleep, screen lock and logout end it
 - **Git Integration**: Automatic commits and sync
 - **Multi-User Vaults**: age recipients for shared access
 - **MCP Server**: stdio and HTTP for AI agent integration with scoped token management
@@ -34,6 +36,14 @@ A modern, secure command-line password manager (`symvault`) written in Rust. Use
 - **Egress Credential Broker**: opt-in loopback proxy that attaches vault credentials to an agent's outbound requests server-side, without exposing them to the child process (`symvault broker`, `symvault run --broker`)
 - **MCP API Templates**: shape `execute_api_request` calls with YAML templates and built-in provider catalog (Anthropic, GitHub, OpenAI, Stripe, …), with credentials resolved from the vault at request time
 - **Approval Devices**: pair a phone to approve or deny an agent's write requests in real time (`symvault device approval-pair`), the human-in-the-loop behind `approvalMode: prompt`
+- **Per-Value Approval**: a gated value needs an OS prompt naming the entry,
+  field, operation and caller — Touch ID or the weaker macOS account-password
+  fallback on macOS, a hidden `/dev/tty` prompt on Linux, and an in-core
+  presence evaluation in the iOS library. Metadata is ungated by design
+- **Hardened Keychain (macOS)**: data-protection Keychain items, a launchd
+  helper with an XPC session, a gate-state MAC, migration and passphrase
+  rotation with crash recovery. The cask-installed wrapper is required; the
+  signed-install and device checks are still open
 - **Platforms**: macOS arm64 and Linux CLI; iOS and Web where applicable
 
 ## Installation
@@ -330,7 +340,9 @@ vault clears the in-memory index; the persisted index remains encrypted.
 
 - age encryption: X25519 + ChaCha20-Poly1305
 - Passphrase never stored in plain text
-- Session caching via OS keyring (15-minute TTL)
+- Linux CLI session caching via OS keyring (`sessionTimeout`, 15-minute
+  default); on macOS the helper session lasts at most eight hours in memory
+  with no idle timeout and no persisted session key
 - Each entry individually encrypted
 - Git history contains only ciphertext
 - HTTP MCP bound to `127.0.0.1` with bearer token auth
@@ -341,6 +353,7 @@ vault clears the in-memory index; the persisted index remains encrypted.
 - [Configuration reference](docs/configuration.md)
 - [Value approval and per-operation access](docs/access-approval.md)
 - [v0.26.0 release-note draft](docs/release-notes-v0.26.0-draft.md)
+- [Upgrading to Symaira Vault 0.26.0](docs/migration-0.26.md)
 - [Approval devices](docs/approval-devices.md)
 - [Agent integration](docs/agent-integration.md)
 - [MCP API](docs/mcp-api.md)

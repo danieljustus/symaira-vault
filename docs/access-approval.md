@@ -2,18 +2,26 @@
 
 **Audience:** people who use `symvault` interactively, script it, run agents
 against it, or ship the macOS/iOS clients. This page describes the behaviour of
-the `v1/int8` release candidate. Where the V1 design promises a control that
-this candidate does not contain, the text says so in a boxed **Pending (V1 gate
-item, not in this build)** note; those notes are not release claims. The design
-itself lives outside this repository; the decisions ratified here are in [ADR 0053](adr/0053-adr-a-final-v1-approvals.md) and the
-slice ADRs it collects ([ADR 0038](adr/0038-slice-s1-output-hardening-divergences.md)
-through [ADR 0050](adr/0050-slice-s6b-ffi-abi-v2.md)).
+the approved `v1/hk2b-wiring` source candidate targeted at Symaira Vault 0.26.0
+(final candidate `0141e2f3`). Controls that are wired in this source but can
+only be proven with signed binaries, real Keychain hardware or a device are
+marked **Pending (HK5/HK7 signed-device evidence)**; those notes are not release
+claims. No 0.26.0 tag or GitHub release exists yet. The design lives outside
+this repository; the ratified decisions are in [ADR 0053](adr/0053-adr-a-final-v1-approvals.md),
+[ADR 0057](adr/0057-hk1-macos-wrapper-identifier.md) and the slice ADRs
+([ADR 0038](adr/0038-slice-s1-output-hardening-divergences.md) through
+[ADR 0060](adr/0060-hk2b-wiring-decisions.md)).
 
 Names in this document: **Symaira Vault** is the product, `symvault` is its CLI
 and MCP server. "Main vault" means the credential vault a human unlocks;
 "agent vault" means the separate credential vault intended for unattended
-agents (see the pending note in [Agent vaults](#53-agent-vaults)). Other products
+agents (see [Agent vaults](#53-agent-vaults)). Other products
 that call themselves a vault are not covered by this document.
+
+**Hardening** (HK2–HK4 below) means the macOS data-protection (DP) Keychain
+store, the launchd helper and its XPC session, the gate MAC, and the migration
+and rotation engine. It is separate from the value gate on Linux and from the
+in-core iOS presence check.
 
 ## 1. Short version
 
@@ -23,22 +31,29 @@ that call themselves a vault are not covered by this document.
   the ciphertext version token are metadata and stay readable without a prompt.
 - On macOS, a gated value operation asks for Touch ID, or for the macOS account
   password when biometrics cannot be used. The account-password result is
-  labelled **`device_password`** and is explicitly the weaker method.
+  labelled **`device_password`** and is explicitly the weaker method. The
+  helper owns an in-memory identity/gate-key session for at most eight hours;
+  there is no idle timeout, and sleep, screen lock, logout or a helper restart
+  ends it. Only `begin_unlock` prompts for the session; value reads prompt
+  through the value gate, not through the helper.
 - On Linux, `security.value_approval: required` has a direct CLI TTY route
   (`passphrase_tty`) only when the process passes the test/CI guard and can
   open its controlling terminal; see [availability](#33-availability-and-prompt-content).
-  MCP has no Linux approval route.
+  MCP has no Linux approval route. There is no helper or DP store on Linux.
 - On iOS, the shipped static library performs a presence evaluation inside the
-  FFI read call. The app layer that drives that call on each reveal/copy is a
-  separate pending slice; see [iOS](#4-ios-what-the-library-does-and-what-the-app-does-not-yet-do).
+  FFI read call; the S6c app adapter is merged. Signed device/TestFlight
+  evidence is pending; see [iOS](#4-ios-what-the-library-does-and-what-the-app-does-not-yet-do).
 - The gate protects Symaira Vault's own entry points. It cannot protect a
   process that already holds the vault passphrase or the vault identity file:
   that process can decrypt the vault with other tools. See
   [Security preconditions](#2-security-preconditions).
-- `symvault doctor` reports `passphrase_env`, `value_approval`, `value_gate` and
-  `approval`. A present `SYMVAULT_PASSPHRASE` on an interactive vault is a
-  **FAIL** row because it violates a precondition, not because the value was
-  printed.
+- A hand edit of `security.value_approval` cannot turn the gate off: `off` is
+  honoured only with a valid gate MAC and counter. The helper does not verify
+  that an approval really came from a human; it only checks the sealed state.
+- `symvault doctor` reports `passphrase_env`, `value_approval`, `value_gate`,
+  `approval`, `keychain_hardening` and `rotation`. A present
+  `SYMVAULT_PASSPHRASE` on an interactive vault is a **FAIL** row because it
+  violates a precondition, not because the value was printed.
 
 ## 2. Security preconditions
 
@@ -51,12 +66,17 @@ hold:
   using a different tool. A process with both can bypass every control here;
   the honest claim is then "per-value approval applies to Symaira Vault entry
   points", **not** "no value leaves without approval".
-- **P-B** — The only `symvault` on `PATH` is the supported installed CLI; no old
-  binary or self-built copy is reachable by an agent. Detection of a second
-  binary and enforcement of a wrapper-only path belong to the pending
-  signing/packaging work. The shipped macOS wrapper's code-signing identifier
-  is `com.symaira.symvault` (HK0 step 10, [ADR 0057](adr/0057-hk1-macos-wrapper-identifier.md));
-  `symvault` remains only the command and cask link name.
+- **P-B** — The only `symvault` on `PATH` is the CLI inside the signed
+  `Symaira Vault.app` bundle, reached through the cask's link. On macOS a
+  release binary refuses every command (including `version`) when its real
+  path is outside that bundle or the DP probe fails; there is no fallback to
+  legacy items or an unprotected cache. `doctor` reports a `symvault` outside
+  the wrapper and a second copy in a Cellar or formula directory. A bare
+  Homebrew formula binary is therefore not a supported install; the cask
+  replaces the formula. The wrapper's code-signing identifier is
+  `com.symaira.symvault` (HK0 step 10, [ADR 0057](adr/0057-hk1-macos-wrapper-identifier.md));
+  `symvault` remains only the command and cask link name. The installed pair's
+  signature and the refusal are HK5 signed-build checks.
 - **P-C** — Agents that require unattended access use a dedicated agent vault
   containing only agent credentials, not the main vault.
 - **P-D** — A human actually reads the prompt. Approval fatigue, deceptive UI
@@ -72,21 +92,41 @@ remote attackers, physical access and root are out of scope.
 
 Defended, given P-A–P-D and a working required-approval method: A/B/B′ obtaining
 a value through Symaira Vault entry points without a prompt naming the entry,
-field, operation and caller; C obtaining session/identity/gate secrets from a
-protected Keychain store (pending HK work); E obtaining a value through the
+field, operation and caller; C obtaining session, identity-cache, passphrase-slot
+or gate-key material from the DP Keychain store with an unentitled tool (the DP
+access group is the control); a non-Symaira process asking the helper for
+identity or keys (XPC peer requirement); E obtaining a value through the
 shipped FFI build without a core-issued presence evaluation.
 
-Not defended: B′ with the passphrase or identity (P-A violated); an agent
-causing a sheet that a human approves; values after release (terminal output,
-editor, child process, pasteboard, Desktop/iOS memory); a host that replaces or
-re-signs the FFI library; approval fatigue. Metadata such as field names and
-`field_count` is deliberately available without a prompt.
+Not defended, stated plainly:
+- B′ with the passphrase or identity (P-A violated): full decryption outside
+  every control here.
+- During an unlocked eight-hour session B′ can run the real `symvault`, list
+  allow-listed metadata and request values; each value still needs an OS
+  prompt, and a human who approves a prompt an agent caused releases that value
+  (the sheet marks the caller unverified). The helper enforces a sealed gate
+  state, but it cannot verify approval provenance (§3.5 row 9 of the design).
+- Human error, approval fatigue and deceptive UI around the sheet; values
+  after release (terminal output, editor, child process, pasteboard,
+  Desktop/iOS memory). No zeroisation is promised beyond the identity and
+  gate-key buffers and the XPC reply wrapper.
+- A host that replaces or re-signs the FFI library; iOS code signing and the
+  app sandbox are those controls, not the gate. Root, physical access and
+  other users are out of scope.
+- A same-user process that swaps a path component between init target
+  resolution and directory creation can leave an empty directory outside the
+  intended tree; it cannot make vault files land there. This is the usual
+  same-user race and an accepted residual.
+Metadata such as field names and `field_count` is deliberately available
+without a prompt.
 
 ### Protection matrix — design §3.5, checked against this build
 
 "Yes" means the actor succeeds; "No" means a control blocks it; "Prompt" means
-a human decides. Rows marked **pending** describe the design target, not a
-behaviour present in this build.
+a human decides. The HK2b source wires the controls in the macOS release path;
+rows marked **signed check pending** mean the code and injected-seam tests
+exist but a signed binary, real Keychain hardware or a device has not been
+exercised here (HK5/HK7). A row is not a release claim until that check lands.
 
 | # | Actor and attack | Result here | Control / residual |
 |---|---|---|---|
@@ -94,27 +134,28 @@ behaviour present in this build.
 | 2 | B reads a main value through MCP without approval | No | Gate owner is the MCP dispatch layer; inner handlers cannot prompt |
 | 3 | B′ reads a main value through `symvault` commands | Prompt | One prompt per value operation, one per TOTP code |
 | 4 | B′ during an unlocked session lists metadata | **Yes (accepted)** | `list`, `access fields`, `access status` expose only the allow-list; values still prompt |
-| 5 | C reads session items, identity cache, passphrase or gate key via `/usr/bin/security` | **Pending** | Keychain data-protection group and entitlements are HK work |
-| 6 | A non-Symaira process asks a helper for identity or keys | **Pending** | Helper/XPC peer check is HK work; no helper exists in this build |
-| 7 | B′ reads the main identity while locked | **Pending** | Helper refuses while locked; the shipping unlock path is used here |
-| 8 | B′ edits `config.yaml` to `value_approval: off` | **Pending** | Design requires a gate MAC; this build honours explicit `off` and labels it `off (unauthenticated)` |
-| 9 | B′ downgrades the gate through the CLI | **Pending** | `config_downgrade` manifest exists; the `config set` write path is not gated here |
-| 10 | B′ copies main entries into an agent vault | **Pending** | `access migrate` is not registered in this build (S14) |
-| 11 | B′ reads the agent vault | **Pending** | Agent-vault bootstrap and lifecycle are S14 |
-| 12 | C reads agent session items | **Pending** | Data-protection items for the agent vault are HK work |
+| 5 | C reads session items, identity cache, passphrase or gate key via `/usr/bin/security` | No (signed check pending) | DP access group and entitlements; unentitled code gets -34018 or not found |
+| 6 | A non-Symaira process asks a helper for identity or keys | No (signed check pending) | XPC peer requirement; connection invalidated before any request |
+| 7 | B′ reads the main identity while locked | No (signed check pending) | A locked helper refuses identity; only `begin_unlock` prompts |
+| 8 | B′ edits `config.yaml` to `value_approval: off` | No | Absent or invalid gate MAC resolves to `required` (HK4); the debug-only fixture seam is disabled in release |
+| 9 | B′ downgrades the gate through the CLI | Prompt | `config_downgrade` approval; the helper cannot verify approval provenance |
+| 10 | B′ copies main entries into an agent vault | Prompt per field | `access migrate` with byte-exact one-field copy |
+| 11 | B′ reads the agent vault | Yes, by design | Agent credentials only; presence-free for headless use |
+| 12 | C reads agent session items | No (signed check pending) | DP items for the agent vault under its own `vault-id` |
 | 13 | C/B′ reads tokens or config secrets from backups or Git | No by default | Backup allow-list, one credential-path deny-list and pre-push scan |
 | 14 | B′ edits backup or sync policy | Partly | The pre-push scan still fails closed on deny-list paths |
-| 15 | Approval fatigue | Residual | 6 prompts/minute, 3 non-approvals → 30 s cooldown; unlock adds a prompt only when its HK work lands |
-| 16 | Code injection into `symvault` or helper | **Pending** | Hardened runtime and codesign checks are HK work |
-| 17 | Pre-0.26 bare binary on `PATH` | Residual | P-B; a doctor line for a binary outside the wrapper is pending HK1 |
-| 18 | Helper crash, sleep, logout, screen lock | **Pending** | Design ends the session; this build has no helper session |
+| 15 | Approval fatigue | Residual | Six prompts per rolling minute, three non-approvals start a 30 s cooldown; unlock adds a prompt |
+| 16 | Code injection into `symvault` or the helper | Blocked (signed check pending) | Hardened runtime, no `get-task-allow`, no exceptions; checked on both binaries |
+| 17 | Pre-0.26 bare binary on `PATH` | Residual | P-B; `doctor` reports a binary outside the wrapper or in Cellar/formula |
+| 18 | Helper crash, sleep, logout, screen lock | Session ends (signed check pending) | In-memory session, no state file, no silent reopen |
 | 19 | B′ supplies a passphrase-holding environment to a child | **Yes** | P-A residual; `doctor` prints `passphrase_env: present (FAIL)` |
-| 20 | Unmodified iOS app/host reads via shipped FFI | Prompt in the library | Core-owned presence evaluation inside F23; app adapter pending (S6c) |
+| 20 | Unmodified iOS app/host reads via shipped FFI | Prompt in the library | Core-owned presence evaluation inside F23; device evidence pending (HK7) |
 | 21 | Modified iOS host, jailbreak, self-built library | **Yes (out of gate)** | App signing and sandbox are the controls; ABI reduction only |
-| 22 | FFI host without the data-protection group; root/physical/other user | **Pending / out of scope** | `keychain_hardening_unavailable` is designed but not present in this build |
+| 22 | FFI host without the DP group; root/physical/other user | No / out of scope | Release host gets `keychain_hardening_unavailable` (§4.2.7); other actors out of scope |
 
 Rows 4, 11, 15, 17, 19 and 21 are the honest residuals in the design; 19 and 21
-are preconditions, not controls.
+are preconditions, not controls. Rows 5–7, 12, 16, 18 and 22 need the signed HK5
+checks before their "No" is a release claim.
 
 ## 3. macOS, Linux and CLI behaviour
 
@@ -127,21 +168,24 @@ For each vault, `symvault` resolves `security.value_approval` from that vault's
 |---|---|---|---|
 | key absent | `required` | `off`, with the doctor warning `off (default on this platform; values are not gated)` | `required` |
 | `required` | prompt required | hidden `/dev/tty` prompt required | no primitive → `approval_unavailable` |
-| `off` | no approval | no approval | no approval |
+| `off` | no approval only with a valid MAC; otherwise `required` | no approval | no approval |
 | unparseable config | treated as absent → `required` | treated as absent → `off` | `required` |
 
-An explicit `off` is currently honoured but **cannot be authenticated**: no
-gate MAC exists in this build, so `doctor` and `access status` say
-`off (unauthenticated)`. The design requires an absent or invalid MAC to resolve
-back to `required`; that is pending HK4. Do not treat `off (unauthenticated)`
-as a sealed setting.
+An explicit `off` is honoured only when the gate MAC and counter verify (HK4).
+An absent or invalid MAC resolves back to `required`; `doctor` and
+`access status` show `off (unauthenticated)` for a state that says `off`
+without a valid MAC. That label is a diagnostic, not a usable setting. The
+frozen Go fixtures keep the old behaviour through a debug-and-test-only seam
+(`CI=1` or `SYMVAULT_TEST_KEYRING=memory`); a release macOS binary has no
+state-file authority path. Do not treat `off (unauthenticated)` as sealed.
 
-> **Pending (V1 gate item, not in this build)** — Gate MAC and counter,
-> `config set` downgrade approval (`config_downgrade`), detection of a second
-> `symvault` binary on `PATH`, a helper/XPC presence session with an 8-hour
-> maximum and no idle lock, and the signed/wrapper-only distribution. The
-> `idle_lock: none (session maximum 8 h)` doctor line is design text printed by
-> this build; it does not mean a helper session exists here.
+> **Pending (HK5/HK7 signed-device evidence)** — The gate MAC, `config set`
+> downgrade approval, wrapper-only refusal, second-binary detection and the
+> helper/XPC session are wired in the macOS release path and exercised with
+> injected seams. A signed/notarised install, real SMAppService approval, real
+> DP items, XPC round trips, Touch ID sheets, sleep/lock/logout behaviour and
+> the eight-hour clock are not exercised in this source candidate. `doctor`'s
+> `idle_lock: none (session maximum 8 h)` line describes the wired contract.
 
 ### 3.2 Approval methods and the weaker label
 
@@ -244,6 +288,95 @@ through that gate is fail-closed: if a required `requested`, `granted` or
 is described below. Values, seeds and codes are never written to the audit log.
 See [Audit fields](#7-audit-fields) and [docs/audit-schema.md](audit-schema.md).
 
+### 3.6 Hardening states, migration and rotation
+
+`hardening status [--json]` reports the terminal state of the migration and the
+rotation marker. A product command refuses with `hardening_migration_required`
+(exit 5) until the vault is fully cut over; `status`, `doctor`, `lock` and the
+repair commands stay reachable so the vault can be diagnosed and recovered.
+While a rotation marker is set every command except `status` and `lock` refuses
+with `rotation_in_progress` (exit 5) and no prompt is shown. A journal/state
+contradiction is `rotation_incomplete` (exit 1); use `symvault doctor` and
+`hardening verify-presence --recover`, never a forced open.
+
+The hidden hardening group is:
+
+```
+symvault hardening status [--json]
+symvault hardening migrate [--passphrase-presence] [--json]
+symvault hardening verify-presence [--recover] [--json]
+symvault hardening forget-passphrase [--json]
+symvault hardening purge-legacy --item <name> --confirm [--json]
+```
+
+`--vault-kind main|agent` selects the vault kind (default `main`). The group
+prints value-free answers only. It is deliberately absent from the frozen main
+help, shell completion and manual pages; `symvault hardening` without a verb
+prints the usage above.
+
+**What a fresh install does.** CLI `init`, FFI `init_vault` and `hardening
+migrate` use one shared bootstrap. A fresh target (no state record, no pre-HK
+files) is checked, locked and written through one resolved directory; leftover
+legacy keychain items are refused before any file is written. The bootstrap
+installs the DP gate material (B0–B8), the passphrase presence slot when
+`--passphrase-presence` is used, and the state record. The fresh-vault canary
+(`NewVaultCanary`) checks that `identity.age` is readable and non-empty, that
+the supplied identity parses and that a recipient is derivable; it is a
+documented deviation from design §4.4.3, not an authentication of the envelope
+or a second independent ciphertext. On macOS the helper must already be
+registered and approved; a debug build substitutes fail-closed test seams.
+A bare unsigned binary refuses before any of this (P-B).
+
+### 3.7 Command reference and help surfaces
+
+Visible commands relevant to this page are `init`, `setup`, `restore`, `doctor`,
+`lock`, `unlock` and `auth rotate-passphrase`. The `access` and `hardening`
+groups are hidden: they parse their own arguments, return one value-free JSON
+document on stdout for a refusal and keep stderr empty. `symvault access` and
+`symvault hardening` without a verb print their own usage text; `__complete`
+entry lookups are preflighted but never open a store or prompt. The frozen main
+help, shell completions (`completions/`) and manual pages (`docs/man/`) are
+intentionally unchanged — they do not advertise hidden commands, and no
+frozen string was edited for this slice.
+
+Stable refusal texts that callers should handle:
+
+| Text | Where |
+|---|---|
+| `init_vault refuses to overwrite an existing vault; migrate it first` | FFI `init_vault`, every platform |
+| `init_vault refuses to overwrite legacy keychain items; run hardening migrate first` | FFI `init_vault`, macOS |
+| `init_vault refuses a symbolic link before '..' in <dir>` | FFI target resolution |
+| `init_vault refuses to leave the filesystem root: <dir>` | FFI target resolution |
+| `resolve: <reason>` | FFI unresolvable target |
+| `hardening_migration_required` | Product commands before cutover (exit 5) |
+| `keychain_hardening_unavailable` | Bundle path, DP probe, helper or group failure (exit 5) |
+| `rotation_in_progress` / `rotation_incomplete` | Active marker (exit 5) / journal contradiction (exit 1) |
+| `off (unauthenticated)` | Diagnostic label for `off` without a valid MAC |
+
+**What an upgrade does.** `hardening migrate` moves the existing vault into
+the DP store, seals the gate state, then removes legacy items. It may prompt
+once for presence and once for the typed passphrase. A hand-edited config or a
+corrupt state record refuses rather than guessing. See
+[docs/migration-0.26.md](migration-0.26.md) for the user steps.
+
+**Rotation and recovery.** `auth rotate-passphrase` runs R0–R9 under a
+vault-wide marker and a `.rotation.lock`. The old passphrase stays valid until
+the new identity file is published; the new passphrase is canary-checked before
+publication and through the real unlock path before the old presence slot is
+deleted. The journal `<vault>/.rotation.json` decides every crash prefix C0–C11
+by digest, never by timestamp; startup recovery runs before service is
+restored. A verified rotation is complete even if the final postcheck fails:
+that is an availability defect with a one-command repair (`hardening
+verify-presence`, or a typed unlock rebuilding the identity cache), never a
+lost identity. Presence slots `.1`/`.2` hold one active passphrase with a
+generation counter; `absent` and `declined` are supported modes.
+
+**Prompts to expect:** one Touch ID/account-password prompt per `begin_unlock`,
+one value-gate prompt per value operation (one per TOTP code), one for a
+deliberate gate downgrade and one for a destructive approval. There is no idle
+timeout inside the eight-hour window, and `begin_unlock` on an active session
+does not extend it.
+
 ## 4. iOS: what the library does and what the app does not yet do
 
 The shipped FFI library is version 2 with 18 exports. F22
@@ -285,12 +418,33 @@ TestFlight build, the exact 18-export check on shipped XCFramework slices and
 the `NSFaceIDUsageDescription` wording naming *per-value* approval remain
 HK7 release work; they are not claims of this source candidate.
 
-> **Pending (V1 gate item, not in this build)** — Signed/notarised artefacts,
+> **Pending (HK7 signed-device evidence)** — Signed/notarised artefacts,
 > shipped XCFramework slices, an actual device run and TestFlight evidence are
 > outside this source candidate. The S6c app flow is merged but not proven on a
 > device here.
 
+**FFI `init_vault` on Apple platforms.** The C ABI creates a fresh vault only.
+It refuses an existing vault on **every** platform, including iOS
+(`init_vault refuses to overwrite an existing vault; migrate it first`) and
+refuses leftover legacy keychain items (`init_vault refuses to overwrite legacy
+keychain items; run hardening migrate first`). A path with a symbolic link
+before `..` is refused (`init_vault refuses a symbolic link before '..' in
+<dir>`), a path that would leave the filesystem root is refused
+(`init_vault refuses to leave the filesystem root: <dir>`), and an unresolvable
+component reports `resolve: <reason>`. The recorded `vaultDir` keeps the
+caller's spelling; the freshness check, the write lock and every vault-file
+write use one resolved directory. On macOS the helper must already be approved;
+there is no interactive destructive approval through the FFI. On the macOS
+release flow a failed final marker write on a complete vault is reported as
+success; on iOS and debug builds there is no state record, so the same failure
+returns an error with the files already written and a retry is then refused as
+non-fresh. Desktop and iOS callers must handle all of these refusal texts.
+
 ## 5. Migration and existing installs
+
+For the user-facing upgrade steps — replacing the Homebrew formula with the
+cask, approving the helper in System Settings and the prompts to expect — see
+[docs/migration-0.26.md](migration-0.26.md).
 
 ### 5.1 Automatic config-secret migration
 
@@ -337,11 +491,11 @@ The same gate applies when `config get` would print a plaintext secret, even
 without `--reveal`. An unresolvable reference is
 `config_reference_unresolved` (exit 1), never an empty value.
 
-> **Pending (V1 gate item, not in this build)** — The design allows a
-> `config_downgrade` approval to protect a deliberate gate weakening. In this
-> build the manifest builder exists but `config set` does not call the gate;
-> until HK4 and that wiring land, treat a hand-edited `off` as unauthenticated
-> and keep a backup of the vault before changing config.
+> **HK2b state** — `config set` now seals a deliberate downgrade behind
+> `config_downgrade` and stores the MAC under DP custody on macOS release
+> builds. Keep a backup before changing `security.value_approval`; a hand edit
+> is detected and resolves to `required`, not silently honoured. The helper
+> cannot verify that the approval came from a human (see Limits).
 
 ### 5.2 Backups and restores
 
@@ -369,24 +523,30 @@ staging, the pre-push scan and the generated `.gitignore`; a tracked legacy
 config is untracked by the hidden `symvault sync migrate-config`, while values
 already present in history must be rotated — history is not rewritten.
 
-> **Pending (V1 gate item, not in this build)** — Backups must be checked with
-> the release binary (design release probe 13) and the signed distribution must
-> be shown to contain no wrapper bypass (HK1/H1). This document reports the
-> merged source and its tests, not a release-artefact probe.
+> **Pending (HK5/H1 signed-build evidence)** — Backups must still be checked
+> with the release binary (design release probe 13) and the signed distribution
+> must be shown to contain no wrapper bypass. This document reports the merged
+> source and its tests, not a release-artefact probe.
 
 ### 5.3 Agent vaults
 
 Unattended callers must use a separate vault holding only agent credentials,
 with `security.value_approval: off`, and keep the main passphrase out of agent
-environments and MCP launchers. The Hermes launcher cutover is tracked outside
-this repository and is a pre-tag release gate.
+environments and MCP launchers. The agent vault has its own DP items
+(`agent-wrap-key`, `agent-identity-cache`, `agent-session`, `agent-gate-key`,
+`agent-gate-counter`) under its own `vault-id`, with no presence item, so it
+works headlessly. After cutover its `off` is sealed with a gate MAC that needs
+no presence. The MCP HTTP server uses the DP `K_gate` and refuses a value
+operation without it; a release macOS build has no runtime-keyring fallback.
+`access migrate` copies one field at a time, byte-exact, with an approval per
+field. `symvault hardening <verb> --vault-kind agent` selects the agent vault for
+the hidden hardening group (a root flag before `hardening` also works).
 
-> **Pending (V1 gate item, not in this build)** — S14 (agent-vault bootstrap,
-> protected headless storage, `unlock --ttl 8h`, `access migrate` with byte-exact
-> one-field copy) and H1 (removing the launcher's environment passphrase,
-> restarting, rotating the main passphrase and proving the unattended denial)
-> are not part of `v1/int8`. Do not claim a working agent-vault migration or a
-> completed Hermes cutover from this document.
+> **Pending (HK5 / H1)** — The Hermes launcher cutover, removing the
+> environment passphrase, rotating the main passphrase, and the signed-device
+> proof of the unattended denial are outside this source candidate. A separate
+> agent vault is not a licence to keep the main passphrase in an agent
+> environment (P-A).
 
 ## 6. Exit codes and JSON
 
@@ -406,6 +566,11 @@ classes follow [docs/cli-exit-codes.md](cli-exit-codes.md): 1 state/IO drift,
 | `field_not_found` | 2 | Missing field; check `access fields` |
 | `copy_not_found` | 2 | No pending copy with that id |
 | `locked` | 4 | Unlock the vault first |
+| `hardening_migration_required` | 5 | The vault is not fully cut over; run `symvault hardening status` and `symvault hardening migrate` first |
+| `keychain_hardening_unavailable` | 5 | Bundle path, DP probe, helper registration or DP group unavailable; there is no legacy fallback |
+| `rotation_in_progress` | 5 | A rotation holds the vault-wide marker; only `status` and `lock` are served and no prompt is shown |
+| `rotation_incomplete` | 1 | Journal/state contradiction; use `symvault doctor` and `hardening verify-presence --recover` |
+| `legacy_items_pending` | 1 | Legacy keychain items remain; cutover or remove them with `hardening purge-legacy --confirm` |
 | `approval_unavailable` | 5 | No usable method here (headless, non-Aqua, unusable terminal, unsupported platform); no value was released |
 | `approval_busy` | 5 | Another prompt is in flight or the limiter is cooling down; retry shortly |
 | `approval_denied` | 5 | The person or policy declined; do not auto-retry |
@@ -470,9 +635,20 @@ vault.
   prompt. Fetch a fresh token; the old one cannot release the new bytes.
 - **`passphrase_env: present (FAIL)`** — Unset `SYMVAULT_PASSPHRASE` and
   `SYMVAULT_ALLOW_ENV_PASSPHRASE` on an interactive vault; move unattended work
-  to a separate agent vault (pending in this build) instead.
-- **`value_gate: off (unauthenticated)`** — An explicit `off` is visible but
-  not sealed in this build. Treat a hand edit as untrusted; HK4 adds the MAC.
+  to a separate agent vault instead (see [Agent vaults](#53-agent-vaults)).
+- **`value_gate: off (unauthenticated)`** — A state that says `off` without a
+  valid MAC is not honoured; the effective state is `required`. Restore the
+  config from a backup and set `off` again through `config set` instead of
+  editing the file.
+- **`hardening_migration_required` / `keychain_hardening_unavailable`** — The
+  vault has not been cut over, or the signed wrapper, approved helper or DP
+  probe is unavailable. Install the cask, approve the helper in System
+  Settings, then run `symvault hardening status` and `symvault hardening
+  migrate`; see the [migration guide](migration-0.26.md).
+- **`rotation_in_progress` / `rotation_incomplete`** — A rotation is active or
+  its journal contradicts the state record. `status` and `lock` stay
+  available; do not force the vault open. Follow `symvault doctor` and use
+  `hardening verify-presence --recover` when it reports a repairable journal.
 - **`config_migration_conflict` (exit 9)** — `config.yaml` no longer matches
   the migration journal. Do not delete `.config-secret-migration.json` or the
   `.pre-migration` copy; restore the config from a backup and use `symvault
@@ -495,4 +671,64 @@ vault.
 - [CLI exit codes](cli-exit-codes.md)
 - [Configuration reference](configuration.md)
 - [Agent integration](agent-integration.md)
+- [Migration guide for Symaira Vault 0.26.0](migration-0.26.md)
 - [ADR 0053: final V1 approval decisions](adr/0053-adr-a-final-v1-approvals.md)
+- [ADR 0060: HK2b wiring decisions](adr/0060-hk2b-wiring-decisions.md)
+
+## 10. Limits and accepted residuals
+
+These are limits of the source candidate, not defects to be hidden. Platform
+scope is Apple (macOS arm64 and iOS) plus the Linux CLI; no Windows or macOS
+Intel behaviour or artefact is claimed.
+
+- **P-A violation.** A same-user process that holds the main passphrase or the
+  identity can decrypt entries with any age implementation. The honest claim
+  is "per-value approval applies to Symaira Vault entry points".
+- **Same-user agent in an unlocked session.** It can run the real `symvault`
+  and request values; every value still needs an OS prompt, and a human who
+  approves an agent-caused prompt releases that value. The prompt marks the
+  caller unverified. Metadata is ungated by design.
+- **Approval provenance.** The helper checks the sealed gate state, not who
+  caused an approval (design §3.5 row 9). `config_downgrade` and
+  `gate_seal` cannot distinguish a human decision from a caller that replayed
+  it inside an authorized process.
+- **Swap residual.** A same-user component swap between init target
+  resolution and the raw `mkdir` chain can leave an empty directory outside
+  the intended tree. Vault files are written only through the resolved,
+  re-checked root, so they cannot land there. This is the usual same-user race.
+- **Memory hygiene.** Identity and gate-key buffers are zeroised and `mlock`ed
+  best effort; swap remains a residual. CString copies in the XPC transport
+  are not zeroised — the zeroisation claim covers the reply wrapper only.
+  `PT_DENY_ATTACH` and `RLIMIT_CORE=0` are set in release builds; a signed
+  device check is pending.
+- **Exposed seams.** Test doubles and some platform types (`SecurityKeychain`,
+  `FakeKeychain`, `FixedHelper*`, `NoPrompt`) remain compiled into release
+  libraries; `GateMacKey::new` remains public; the `cutover` capability feature
+  can be unified across a workspace. These are accepted residuals — none
+  grants a caller a value without the value gate.
+- **`NoPrompt` in the release binary.** `NoPrompt` is the fail-closed default
+  prompt of `MigrationEngine::new`, present in the shipped CLI by design. It
+  is not a forbidden test seam; the hygiene guard instead requires
+  `MacOsPresencePrompt` as a positive control in the same `nm -j` capture.
+- **B0–B8 admission.** The bootstrap state record is the admission rule; there
+  is no independent DP cross-check of that record. DP authority governs
+  gate-key custody, not admission.
+- **Rotation postcheck.** A postcheck failure after a completed rotation is
+  an availability defect with a one-command repair, never a lost identity.
+  Power-loss durability of the DP store is not claimed.
+- **Frozen fixtures.** The Go oracle recordings keep their old bytes,
+  including the two re-init cases recorded as data-loss-protection divergences
+  in `known-divergences.json`. The top-level "does not reproduce yet" comment
+  predates those permanent entries; the entries are identified by their
+  `approval` field ([ADR 0060](adr/0060-hk2b-wiring-decisions.md)).
+- **Debug-only seams.** `CI=1`, `SYMVAULT_TEST_KEYRING=memory`,
+  `SYMVAULT_HK2B_*` and the debug fixture authority select test backends;
+  release macOS builds always return false for fixture authority. The
+  packaging guard derives its debug marker list from crate sources and
+  requires `SYMVAULT_RELEASE_PROFILE_GUARD_V1`. `SYMVAULT_TEST_TOUCH_ID`,
+  `SYMVAULT_TEST_MUTATE_BACKUP_MEMBER` and `SYMVAULT_TEST_CRASH_AT` are
+  pre-existing test seams not reviewed in this slice.
+- **Command reference.** The hidden `access` and `hardening` groups are absent
+  from frozen main help, shell completion and manual pages by design. Their
+  own usage text is printed by the binary; no frozen surface was edited to
+  advertise them.

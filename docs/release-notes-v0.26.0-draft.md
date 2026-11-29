@@ -1,11 +1,14 @@
 # Draft release note — Symaira Vault 0.26.0
 
 > **Draft, not published.** This is a documentation slice refreshed for the
-> `v1/int8` release candidate. It is not a tag, a GitHub release, or a claim
-> that the 0.26.0 release gate has passed. Items marked **Pending (V1 gate item,
-> not in this build)** are design targets, not shipped behaviour. See [docs/access-approval.md](access-approval.md) for the full
-> description and [ADR 0053](adr/0053-adr-a-final-v1-approvals.md) for the
-> ratified decisions.
+> approved `v1/hk2b-wiring` source candidate (`0141e2f3`). It is not a tag, a
+> GitHub release, or a claim that the 0.26.0 release gate has passed. Controls
+> wired in source but only provable on a signed install or a device are marked
+> **Pending (HK5/HK7 signed-device evidence)**. No Homebrew tap, website or
+> GitHub publication was made. See [docs/access-approval.md](access-approval.md)
+> for the full description, [docs/migration-0.26.md](migration-0.26.md) for the
+> user steps, and [ADR 0053](adr/0053-adr-a-final-v1-approvals.md) and
+> [ADR 0060](adr/0060-hk2b-wiring-decisions.md) for the ratified decisions.
 
 ## What's changed (draft)
 
@@ -24,11 +27,25 @@
   obtain the vault identity without prompting. `doctor`, `backup`, `restore`
   and `config migrate-secrets` skip the automatic hook; the last command runs
   the migration explicitly. A locked vault defers both new and pending
-  migrations. Unreadable or unclassifiable config can defer without a journal;
-  journal evidence failures and multi-document config are refused. See
-  [migration and existing installs](access-approval.md#51-automatic-config-secret-migration).
+  migrations. See [migration and existing installs](access-approval.md#51-automatic-config-secret-migration).
   `config list` is ungated and redacts plaintext secrets; `config get` gates
   reference resolution and plaintext-secret output under `config_reveal`.
+- macOS keychain hardening is wired into the release path: a data-protection
+  Keychain store, a launchd helper with an eight-hour in-memory presence
+  session, a gate-state MAC and counter, and migration and passphrase-rotation
+  engines with a journal and crash recovery. A fresh install bootstraps B0–B8;
+  `auth rotate-passphrase` runs R0–R9 on a complete macOS vault. A bare
+  unsigned binary refuses every command, including `version`; the Homebrew
+  cask replaces the formula. The signed-install checks are pending.
+- A hidden `symvault hardening` group (`status`, `migrate`, `verify-presence`,
+  `forget-passphrase`, `purge-legacy`) with `--vault-kind main|agent`. Its usage
+  text is printed by the binary; no frozen help, completion or manual page was
+  changed to advertise it.
+- Agent vaults use their own DP items (`agent-wrap-key`, `agent-identity-cache`,
+  `agent-session`, `agent-gate-key`, `agent-gate-counter`) with no presence
+  item, so they work headlessly. After cutover `off` is sealed with a gate MAC;
+  the MCP HTTP server uses the DP `K_gate` and refuses without it. `access
+  migrate` copies one field at a time, byte-exact, with an approval per field.
 - OAuth grants require an OS dialog through `symvault mcp oauth approve --flow
   <id>`; a TTY answer, a browser field or an API call can no longer issue a
   grant. Every grant approval needs the dialog even on a gate-off vault.
@@ -38,6 +55,20 @@
 
 ### Changed
 
+- `init` on a fresh target, `setup`, `restore` and FFI `init_vault` now share one
+  freshness rule: an existing vault is refused, never silently overwritten.
+  FFI `init_vault` refuses on **every** platform, including iOS, where the Go
+  bridge used to overwrite; this is recorded as a data-loss-protection
+  divergence in `testdata/port/ffi/known-divergences.json`. New refusals:
+  `init_vault refuses a symbolic link before '..' in <dir>`,
+  `init_vault refuses to leave the filesystem root: <dir>` and
+  `resolve: <reason>`. The recorded `vaultDir` keeps the caller's spelling;
+  freshness, the write lock and every vault-file write use one resolved
+  directory. A failed final marker write after a complete bootstrap is
+  reported as success on the macOS release flow; on iOS and debug builds there
+  is no state record, so it is reported as an error with the files written and
+  a retry is then refused as non-fresh. Desktop and iOS callers must handle all
+  of these texts.
 - Plaintext config secrets can remain until migration can run. Default backups
   exclude `config.yaml` and MCP tokens; they do include the plaintext public
   recipient list `recipients.txt` when present. `backup --include-config`
@@ -52,24 +83,24 @@
 - `find`/`search` default to path and field *name* matching; `--scope values`
   asks for one bulk approval before scanning.
 - Gate state is observable: `symvault doctor` reports `value_approval`,
-  `value_gate`, `approval` and `passphrase_env`, and now exits non-zero on any
-  FAIL row. An explicit `off` is reported `off (unauthenticated)` because no
-  gate MAC exists yet.
+  `value_gate`, `approval`, `passphrase_env`, `keychain_hardening` and
+  `rotation`, and exits non-zero on any FAIL row. A hand-edited `off` resolves
+  back to `required`; `off (unauthenticated)` is a diagnostic, not a setting.
 - On iOS the library resolves value approval as required regardless of a
   synced `off`, and one F23 call carries one presence evaluation, one
   in-flight slot and a compiled 60-second deadline. The merged S6c app calls
   F23 through an approval service with per-field reveal/copy; device evidence
-  is still pending.
+  is pending.
 - Per PB-2026-09-09 revision 11 (the unified product is named Symaira), a
   caller is named "Symaira (verified)" only for a Developer ID build of team
   M4744F3TAA signed with bundle identifier `com.symaira` (`com.symaira.ios` on
   iOS). Builds still signed as `com.symaira.desktop` and Apple Development
   builds of the same team are deliberately shown as not authenticated. This is
-  an intentional breaking change for installed old-identifier builds: update to
-  a Symaira-signed build to regain verified-caller prompts; there is no
+  an intentional breaking change for installed old-identifier builds: update
+  to a Symaira-signed build to regain verified-caller prompts; there is no
   compatibility fallback.
 
-### Security
+### Security (release-gate wording)
 
 > Draft wording required by design §5.11, with the §3.0 and §7.5.3 qualifiers:
 
@@ -89,26 +120,28 @@ and agent-driven reads inside the app, but a modified or self-built app that
 holds the vault identity can still read the vault. Backups no longer include
 `config.yaml` or MCP tokens unless you ask for them; secret values in
 `config.yaml` move into the vault automatically on upgrade. After upgrading,
-run `symvault hardening migrate`. Editing `config.yaml` by hand is detected,
-not blocked."
+install the cask, approve the helper in System Settings and run `symvault
+hardening migrate`. Editing `config.yaml` by hand is detected, not blocked."
 
 The quoted paragraph is the **release-gate wording**, not a statement that
-every sentence is true of `v1/int8`. In this candidate, the following parts of it
-are still design promises:
+every sentence is true of this source candidate. Wired here, pending signed or
+device proof:
 
-> **Pending (V1 gate item, not in this build)** — No helper/XPC session, no
-> data-protection Keychain store, no 8-hour session lifetime and no sleep/lock/
-> logout invalidation exist yet; `doctor`'s `idle_lock` line is informational
-> only. `symvault hardening migrate` is not a registered command. Gate MAC
-> detection of a hand-edited `off` (HK4), a separate agent vault with headless
-> protected storage and `access migrate` (S14), the Hermes launcher cutover and
-> passphrase rotation (H1), and the Desktop D1–D8 consumer changes are pending.
-> The iOS S6c app adapter is merged; signed TestFlight/device evidence (HK7) is
-> not. iOS code signing and the app sandbox — not the gate — are the controls against a modified or self-built
-> library. Approved prompts do not survive release: values remain in the
-> process, terminal, editor, child or pasteboard after disclosure. A person who
-> approves a prompt caused by an agent releases that value to the agent (the
-> sheet marks the caller unverified).
+> **Pending (HK5/HK7 signed-device evidence)** — The helper/XPC session, DP
+> store, eight-hour lifetime and sleep/lock/logout invalidation are wired in
+> the macOS release path and exercised with injected seams; the signed install,
+> SMAppService approval, real DP items, XPC round trips, Touch ID sheets and
+> the eight-hour clock are not. `doctor`'s `idle_lock` line describes the wired
+> contract. The signed wrapper-only refusal, second-binary detection, gate MAC
+> detection of a hand-edited `off`, real login-keychain cutover, rotation kill
+> points, the Hermes launcher cutover (H1) and the Desktop D1–D8 consumer
+> changes are not proven here. iOS code signing and the app sandbox — not the
+> gate — are the controls against a modified or self-built library. Approved
+> prompts do not survive release: values remain in the process, terminal,
+> editor, child or pasteboard after disclosure. A person who approves a prompt
+> caused by an agent releases that value to the agent (the sheet marks the
+> caller unverified). The helper enforces a sealed gate state but cannot verify
+> approval provenance.
 
 ### Fixes
 
@@ -121,37 +154,48 @@ are still design promises:
   the installed command table.
 - F23 re-checks application state and the version token after the prompt and
   releases a TOTP code instead of refusing the whole `totp` field.
+- The release hygiene guard uses `nm -j` on an unstripped binary, refuses empty
+  captures and requires a positive control. `NoPrompt` is the fail-closed
+  default prompt in the shipped CLI by design, not a forbidden seam.
+- A freshness check, its write lock and all vault-file writes use one resolved
+  directory; a symbolic link before `..` is refused instead of locking one
+  directory and writing another.
 
 ### Tests
 
 - Test inventory and hidden-group absence checks (S11a).
 - Contract tests for the access group, OAuth grants, backup opt-ins, config
-  migration, MCP single-owner gate and the FFI ABI.
-- Integration candidate `v1/int8` records formatting, clippy, the workspace
+  migration, MCP single-owner gate, the FFI ABI and the new init refusals.
+- The approved candidate `0141e2f3` records formatting, clippy, the workspace
   nextest suite, doctests, frozen fixtures, ordered MCP fixtures, docs and the
-  release symbol contract in `evidence/v1/int8`. The counts and exit codes are
-  bound to the final candidate SHA in that evidence directory, not in this
-  draft. Real native sheets, the real pasteboard, signed binaries and a device
-  were not exercised.
+  release symbol contract in `evidence/.../v1/hk2b-r7`. The counts and exit
+  codes are bound to that SHA in that evidence directory, not in this draft.
+  Real native sheets, the real pasteboard, signed binaries and a device were
+  not exercised.
 
 ### CI & Docs
 
-- New [value-approval guide](access-approval.md), [draft release note](release-notes-v0.26.0-draft.md)
-  and final approval ADR ([ADR 0053](adr/0053-adr-a-final-v1-approvals.md)).
+- New [value-approval guide](access-approval.md), [draft release note](release-notes-v0.26.0-draft.md),
+  [migration guide](migration-0.26.md), final approval ADR
+  ([ADR 0053](adr/0053-adr-a-final-v1-approvals.md)) and HK2b wiring ADR
+  ([ADR 0060](adr/0060-hk2b-wiring-decisions.md)).
+- Gates 12–14 are repository make targets (`release-hygiene`,
+  `legacy-keychain-check`, `ffi-link-check`) plus a macOS-only main/schedule
+  workflow; gate 13 needs a macOS host that allows `security create-keychain`.
 
 ### Release probes (design §8.2)
 
 These probes are release-gate requirements, not results of this docs slice.
 
-| Probe | Status from `v1/int8` evidence |
+| Probe | Status from `hk2b-r7` evidence |
 |---|---|
-| 1–3 test-double builds/markers for CLI, MCP, FFI | Source guards and tests exist; negative release builds are a release-gate step |
-| 4 FFI staticlib marker | Covered by the 18-symbol contract check (`08a`, rc 0) |
+| 1–3 test-double builds/markers for CLI, MCP, FFI | Source guards and tests exist; negative release builds remain a release-gate step |
+| 4 FFI staticlib marker | Covered by the 18-symbol contract check (gate 8, rc 0) |
 | 5–6 no gate-disable path, trybuild/clippy allow-list | Source and tests exist; not re-run here |
 | 7 entitlements, hardened runtime, no `get-task-allow`, injection/attach probes | Pending HK1/HK5 signing and notarisation |
-| 8–9 exact 18 exported symbols, abi v2, F21 absent | `08a-ffi-release-symbols` rc 0 on the staticlib |
-| 10 shipped XCFramework slices | Script checks both slices (ADR 0050); no shipped framework was built here |
-| 11 `NSFaceIDUsageDescription` naming per-value approval | Current Info.plist text names approval decisions but not *per-value* approval; wording/T-I9 pending |
+| 8–9 exact 18 exported symbols, abi v2, F21 absent | Gate 8 rc 0 on the staticlib |
+| 10 shipped XCFramework slices | Script checks both slices; no shipped framework was built here |
+| 11 `NSFaceIDUsageDescription` naming per-value approval | Wording/T-I9 pending |
 | 12 signed TestFlight build with T-I1–T-I25 | Pending HK7 device evidence |
 | 13 release-binary backup default and restore | Source and tests exist; release-binary probe pending |
 

@@ -218,3 +218,60 @@ GitHub write. Frozen fixture bytes are unchanged in this round.
   targets (`release-hygiene`, `legacy-keychain-check`, `ffi-link-check`) and a
   macOS-only main/schedule workflow; no PR-required gate was added. Failed DP
   gate deletions are named in the rollback error instead of being discarded.
+
+## Round 7 and final documentation summary (HK6, local commits only)
+
+Round 7 (`0141e2f3`) closed the symlink-before-`..` freshness gap. No Rust code
+was changed by the documentation slice; the behaviour below is recorded from
+the approved candidate and documented in user-facing text.
+
+- **One resolved directory.** `init_vault` resolves the target component by
+  component, canonicalises existing ancestors, refuses a dangling symlink and a
+  symlink before `..`, and refuses a target that would leave the filesystem
+  root. The freshness check, the write lock and every vault-file write use that
+  one root. The raw `mkdir` chain runs first but creates directories only; it
+  is not part of the trusted write path. A missing component can leave an empty
+  directory, the same-user swap residual documented in
+  `docs/access-approval.md`.
+- **New refusal texts** (`crates/symvault-ffi/src/vault.rs`):
+  `init_vault refuses a symbolic link before '..' in <dir>`,
+  `init_vault refuses to leave the filesystem root: <dir>` and
+  `resolve: <reason>`. They join the existing
+  `init_vault refuses to overwrite an existing vault; migrate it first` (all
+  platforms, including iOS) and the legacy-items refusal. The recorded
+  `vaultDir` keeps the caller's spelling; only the checked root is used for
+  files. The Go oracle never recorded a symlink-before-`..` case, so it is not
+  in the divergence ledger; the two re-init cases remain under the
+  `data-loss-protection` category with their `approval` field.
+- **Count correction.** Round 2 above said "B0–B7"; the final fresh-install
+  bootstrap is **B0–B8** (Round 4). The engine has **three** builders (CLI
+  `init`, FFI `init_vault`, `hardening migrate`), not one profile-specific
+  twin.
+- **Debug-only seams.** `CI=1` and `SYMVAULT_TEST_KEYRING=memory` select the
+  frozen-fixture authority only in debug builds (`symvault-core/src/gate/fixture.rs`);
+  a release macOS binary always returns false. `SYMVAULT_HK2B_*`,
+  `SYMVAULT_TEST_TOUCH_ID`, `SYMVAULT_TEST_MUTATE_BACKUP_MEMBER` and
+  `SYMVAULT_TEST_CRASH_AT` are test seams, not release controls. `NoPrompt`
+  is the fail-closed default prompt of `MigrationEngine::new` and is present in
+  the shipped release CLI by design; the hygiene guard requires
+  `MacOsPresencePrompt` in the same `nm -j` capture instead.
+- **Deviation retained.** `NewVaultCanary` is a documented deviation from
+  design §4.4.3: it checks a readable, non-empty `identity.age`, a parseable
+  identity and a derivable recipient. It does not authenticate the envelope or
+  prove a second independent ciphertext. Legacy vaults keep `StoreCanary`.
+- **Accepted residuals** are stated as limits, not hidden: B0–B8 admission has
+  no DP cross-check; the helper cannot verify approval provenance; a same-user
+  agent can run the real `symvault` and request values with an OS prompt; a
+  same-user path-component swap can leave an empty directory; CString copies
+  in the XPC transport are not zeroised; test doubles and `GateMacKey::new`
+  remain public; the `cutover` capability feature can unify across a workspace.
+- **Documentation cross-links**
+  ([docs/access-approval.md](../access-approval.md),
+  [docs/release-notes-v0.26.0-draft.md](../release-notes-v0.26.0-draft.md),
+  [docs/migration-0.26.md](../migration-0.26.md)) carry the preconditions,
+  protection matrix, migration steps and refusal texts. Gate commands are
+  `make release-hygiene`, `make legacy-keychain-check` and
+  `make ffi-link-check`; gate 13 needs a macOS host that allows
+  `security create-keychain`. Signed-device (HK5), iOS device (HK7) and
+  launcher (H1) evidence remain pending; no 0.26.0 tag or publication is
+  claimed.

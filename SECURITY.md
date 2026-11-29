@@ -285,21 +285,52 @@ symvault auth set passphrase
 
 #### Limitations
 
-- **macOS only**: Touch ID requires macOS with Touch ID hardware. Non-macOS builds use passphrase-only unlock.
-- **Keychain dependency**: Touch ID authentication accesses the macOS Keychain, which itself may require user password on first Keychain access per session
-- **Not a replacement for passphrase**: The passphrase is still the ultimate factor; Touch ID is a convenience layer accessing the same keyring-cached session
-- **Biometric availability**: Touch ID must be configured and available on the system for `useTouchID: true` to work
+- **macOS only**: Touch ID requires macOS with Touch ID hardware. Linux uses the
+  direct `passphrase_tty` value-approval route; it has no helper, DP store or
+  macOS approval primitive. No Windows or macOS Intel artefact is published.
+- **Data-protection Keychain**: in the signed cask install, session material
+  lives in DP items in access group `M4744F3TAA.com.symaira.symvault`, not in
+  the legacy login keyring. Unentitled tools cannot read those items.
+- **Not a replacement for the passphrase**: the passphrase remains the ultimate
+  factor. Touch ID lets the helper release a wrapped identity for at most eight
+  hours; the passphrase itself is never returned to a client or an XPC reply.
+- **Biometric availability**: Touch ID must be configured and available
+  (`authMethod: touchid`; the legacy `useTouchID` field is still read). When
+  biometrics cannot be used, LocalAuthentication may fall back to the macOS
+  account password, which is labelled `device_password` and is weaker;
+  `security.approval_fallback` can disallow it.
 
 #### Threat Model Considerations
 
-- Touch ID provides convenience, not additional cryptographic protection
-- The Keychain already requires user authentication to access secrets
-- Touch ID allows faster access to the cached session, reducing friction but not weakening security
-- Physical access to an unlocked session still bypasses Touch ID (same as passphrase)
-- For highest security, set a very short `sessionTimeout` (for example `1m`) and
-  run `symvault lock` when you are done. `sessionTimeout: 0` has never disabled
-  session caching — the loader discarded the value and used the 15m default —
-  and is now rejected outright rather than silently ignored
+The value gate and Keychain hardening are protective only under these
+preconditions (design §3.0; see
+[docs/access-approval.md](docs/access-approval.md#2-security-preconditions)):
+
+- **P-A** — no agent or shell process holds the main-vault passphrase, and none
+  can read `identity.age` plus the entry ciphertext with another tool;
+- **P-B** — the only `symvault` on `PATH` is the cask-installed wrapper CLI; a
+  bare Homebrew formula binary is refused in a release build;
+- **P-C** — unattended agents use a separate agent vault containing only agent
+  credentials;
+- **P-D** — a human reads the prompt. Approval fatigue and deceptive UI around
+  the sheet are not defended.
+
+Under P-A–P-D the controls stop other same-user processes from reading DP
+items, stop non-Symaira peers from asking the helper for identity or keys, and
+require an OS prompt for every value through the shipped entry points. They do
+**not** protect a process that already holds the passphrase or identity, and
+they do not recover a value after release to a terminal, editor, child process
+or pasteboard. During an unlocked eight-hour session a same-user agent can run
+the real `symvault`, see allow-listed metadata and request values; each value
+needs a prompt, and a human who approves an agent-caused prompt releases that
+value. The helper enforces a sealed gate state but cannot verify approval
+provenance.
+
+`idle_lock: none` means there is no idle timeout within the eight-hour maximum;
+`symvault lock` ends the session immediately. Sleep, screen lock, logout and a
+helper restart also destroy the in-memory session. Signed-device verification
+of these behaviours is pending (HK5); see
+[docs/migration-0.26.md](docs/migration-0.26.md) for the upgrade steps.
 
 ### Environment Variables
 

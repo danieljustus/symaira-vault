@@ -16,7 +16,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+> **Symaira Vault 0.26.0 (unreleased).** This section accumulates the 0.26.0
+> release notes. No 0.26.0 version bump, tag or GitHub release has been made;
+> signed-install checks (HK5) and iOS device evidence (HK7) are still open.
+> See [docs/release-notes-v0.26.0-draft.md](docs/release-notes-v0.26.0-draft.md)
+> and [docs/migration-0.26.md](docs/migration-0.26.md).
+
 ### Added
+- macOS hardening is wired into the release path: a data-protection Keychain
+  store and launchd helper with an eight-hour in-memory presence session, a
+  gate-state MAC and counter, automatic migration, and passphrase rotation with
+  a journal and crash recovery. A bare unsigned binary now refuses every
+  command; the Homebrew cask replaces the formula. Signed-install and device
+  verification remain open.
+- FFI `init_vault` now refuses to overwrite an existing vault on **every**
+  platform, including iOS, and refuses a symbolic link before `..` or a path
+  that would leave the filesystem root. It records the caller's `vaultDir`
+  spelling while using one resolved directory for the freshness check, the
+  write lock and every vault-file write. Desktop and iOS callers must handle
+  these refusal texts.
+- A hidden `symvault hardening` group (`status`, `migrate`, `verify-presence`,
+  `forget-passphrase`, `purge-legacy`) and `--vault-kind main|agent` are
+  available; `auth rotate-passphrase` follows the R0–R9 journal on a complete
+  macOS vault. The group stays out of frozen help, completion and man pages.
+- Agent vaults use their own DP items and a sealed `off` state; the MCP HTTP
+  server uses the DP gate key and refuses without it. `access migrate` copies
+  one field at a time with an approval per field.
 - The iOS vault now lists only field metadata and requires a fresh approval for
   each reveal, copy, or TOTP code. Revealed values are masked after 30 seconds
   and on leaving the active scene; copies are local-only and expire after 30
@@ -115,6 +140,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values or writing migration files. A locked vault reports that the check was deferred.
 
 ### Security
+- A hand-edited `security.value_approval` no longer disables the gate: an
+  absent or invalid MAC resolves to `required`. The helper checks the sealed
+  state but cannot verify approval provenance; a same-user agent can still
+  request values during an unlocked session, one OS prompt each.
+- Release hygiene captures all symbols with `nm -j`, refuses empty captures and
+  requires a positive control in the same capture. `NoPrompt` is documented as
+  the fail-closed default prompt, not a forbidden seam. Gates 12–14 are
+  repository make targets plus a macOS-only main/schedule workflow.
 - The approval sheet names a caller "Symaira (verified)" only for a
   Developer ID signed build of team M4744F3TAA with bundle identifier
   `com.symaira`. Older builds signed as `com.symaira.desktop` are now shown as
