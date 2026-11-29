@@ -1,0 +1,52 @@
+name: HK2b release gates (macOS, post-merge)
+
+# R5-M8: gates 12-14 live in the repository as make targets. They build and
+# execute release-only paths (hygiene symbols, a disposable-keychain adapter,
+# the FFI framework runtime probe), so they are intentionally NOT PR-required.
+# Run on main pushes, on a nightly schedule and on demand. No signing, helper
+# registration, install, launchd or ~/.symvault access.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-release-gates:
+    name: gates 12-14 (macos arm64)
+    runs-on: xcode-27
+    timeout-minutes: 75
+    env:
+      RUST_TEST_THREADS: '1'
+      TZ: UTC
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Assert native macOS arm64
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          xcrun --sdk macosx --show-sdk-path
+      - name: Gate 12 - release hygiene and packaging guard
+        run: make release-hygiene
+      - name: Gate 13 - release legacy adapter on a disposable keychain
+        run: make legacy-keychain-check
+      - name: Gate 14 - FFI framework links and runtime probe
+        run: make ffi-link-check

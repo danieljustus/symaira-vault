@@ -786,6 +786,20 @@ ffi-release-symbols:
 	$(CARGO) build --release --locked -p symvault-ffi --target-dir "$(FFI_TARGET_ABS)"
 	python3 scripts/rust-port/ffi-symbols-check.py --no-build --target-dir "$(FFI_TARGET_ABS)"
 
+# HK2b gates 12-14 (R5-M8): the same scripts the coordinator's run-gates.sh
+# uses, now reachable from the repository. Evidence defaults to a directory in
+# the external target tree so a local run never dirties the tracked tree.
+HK2B_EVIDENCE ?= $(CARGO_TARGET_DIR)/hk2b-release-evidence
+.PHONY: release-hygiene legacy-keychain-check ffi-link-check
+release-hygiene:
+	EVIDENCE_DIR="$(HK2B_EVIDENCE)" CARGO="$(CARGO)" \
+		bash scripts/rust-port/release-check.sh
+legacy-keychain-check:
+	EVIDENCE_DIR="$(HK2B_EVIDENCE)" CARGO="$(CARGO)" \
+		bash scripts/rust-port/legacy-keychain-gate.sh
+ffi-link-check:
+	EVIDENCE_DIR="$(HK2B_EVIDENCE)" bash scripts/rust-port/ffi-link-gate.sh
+
 # Type-check the iOS presence shim on a non-iOS host (design §7.5.2a). It
 # compiles the same module for the macOS target; framework link attributes stay
 # iOS-only, so nothing links UIKit. Not a substitute for an iOS build.
