@@ -22,6 +22,10 @@ concurrency:
 jobs:
   macos-release-gates:
     name: gates 12-14 (macos arm64)
+    # R6-M4: keep the hosted xcode-27 label deliberately, as in ci.yml's
+    # keychain-native job. The self-hosted macOS session cannot create
+    # Keychain items; gate 13 needs `security create-keychain` on a disposable
+    # keychain. No signing, install, launchd or ~/.symvault access.
     runs-on: xcode-27
     timeout-minutes: 75
     env:
@@ -38,6 +42,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # R6-M4: rust-toolchain.toml declares 1.98.1 but current rustup does not
+      # install a missing toolchain on demand. Install it explicitly like the
+      # sibling xcode-27 jobs in ci.yml. No extra targets are needed here.
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.98.1 --profile minimal \
+            --component clippy,rustfmt,llvm-tools-preview
+          rustc --version
       - name: Assert native macOS arm64
         run: |
           set -euo pipefail

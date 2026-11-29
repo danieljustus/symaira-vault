@@ -1,6 +1,8 @@
 .PHONY: ffi-release-symbols ios-shim-check keyring-key-fixtures-check biometric-fixtures-check biometric-differential all build install test test-fast test-coverage test-coverage-html test-core test-vault test-config test-crypto cover clean lint fmt fmt-check completions manpages release-manpages release-contract release-contract-selftest rust-cli manpages-differential port-fixtures-check core-fixtures-check quota-fixtures-check policy-fixtures-check store-metadata-fixtures-check rust-007-fixtures-check rust-007-differential config-session-differential sync-io-differential git-io-differential pairing-fixtures-check pairing-differential crypto-differential port-contract store-differential audit-fixtures-check audit-differential rust-build rust-check rust-lint rust-test rust-miri rust-features rust-coverage rust-security rust-fuzz-lock rust-fuzz-lock-sync rust-fuzz-smoke rust-fuzz rust-gates rust-gates-core help docs-check ffi-fixtures-check ffi-differential ffi-xcframework ffi-ios-simulator-test deps
 
 # Variables
+# R6-M5: derive default output paths from this Makefile, not the caller's cwd.
+REPO_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 BINARY_NAME := symvault
 CARGO := cargo
 # Cargo replays of the fixture rows below use the in-memory keyring; select it
@@ -18,7 +20,9 @@ MEMORY_KEYRING_TARGETS := \
 $(MEMORY_KEYRING_TARGETS): export SYMVAULT_TEST_KEYRING := memory
 
 # Keep harness binary paths aligned with Cargo's externally provided target dir.
-CARGO_TARGET_DIR ?= target
+# Default is absolute so a CI job never creates a relative `target/` in the
+# checkout by accident (R6-M5); an explicit override still wins.
+CARGO_TARGET_DIR ?= $(REPO_ROOT)/target
 # Cargo must receive command-line overrides through the environment too.
 export CARGO_TARGET_DIR
 MIRI_TOOLCHAIN := nightly-2026-09-03
@@ -788,8 +792,9 @@ ffi-release-symbols:
 
 # HK2b gates 12-14 (R5-M8): the same scripts the coordinator's run-gates.sh
 # uses, now reachable from the repository. Evidence defaults to a directory in
-# the external target tree so a local run never dirties the tracked tree.
-HK2B_EVIDENCE ?= $(CARGO_TARGET_DIR)/hk2b-release-evidence
+# the external target tree so a local run never dirties the tracked tree;
+# with the Makefile default above it is an absolute path (R6-M5).
+HK2B_EVIDENCE ?= $(abspath $(CARGO_TARGET_DIR))/hk2b-release-evidence
 .PHONY: release-hygiene legacy-keychain-check ffi-link-check
 release-hygiene:
 	EVIDENCE_DIR="$(HK2B_EVIDENCE)" CARGO="$(CARGO)" \

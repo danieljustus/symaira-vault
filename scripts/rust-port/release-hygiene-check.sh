@@ -109,7 +109,9 @@ SYMVAULT_TEST_KEYRING'; do
   # nm output. Compile a tiny unstripped binary exporting both the positive
   # control and a forbidden name, then feed its REAL `nm -j` output to the same
   # function. A clean sibling binary must still be accepted.
-  probe_dir=$(mktemp -d "${TMPDIR:?TMPDIR required}/hk2b-hygiene.XXXXXX")
+  # R6-M5: a runner service may not export TMPDIR. Use the platform scratch
+  # directory in that case; an explicit TMPDIR still wins.
+  probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/hk2b-hygiene.XXXXXX")
   trap 'rm -rf "$probe_dir"' EXIT
   cat >"$probe_dir/bad.c" <<'EOF'
 void MacOsPresencePrompt(void) {}
