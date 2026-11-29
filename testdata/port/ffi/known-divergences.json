@@ -193,6 +193,22 @@
       "approval": "approved by the owner 2026-11-01 (ADR 0031, divergence D-SYMLINK)",
       "reason": "Go opens the vault and fails only at the symlinked file with ELOOP (a different, later text); Rust never follows a symlink inside the vault tree: opening, listing and verifying walk the whole vault with O_NOFOLLOW (STORE hardening, crates/symvault-store/src/rooted.rs), so one symlink anywhere refuses the whole operation before any entry is touched.",
       "expected_rust": "vault path is a symlink: $ROOT/vault/entries/top.age"
+    },
+    {
+      "id": "InitVault/reinit-existing-overwrites",
+      "category": "data-loss-protection",
+      "owner": "symvault-ffi init_vault (HK2b round 5 decision)",
+      "approval": "coordinator 2026-11-29, ADR 0060 round 5 (data-loss protection)",
+      "reason": "The frozen Go bridge overwrites an existing identity.age and config.yaml on re-init. symvault_init_vault refuses on every platform, including iOS: overwriting an unmigrated identity would destroy the only copy of the vault key. This entry is shared by the Rust and Swift replay harnesses so both pin the exact refusal text.",
+      "expected_rust": "init_vault refuses to overwrite an existing vault; migrate it first"
+    },
+    {
+      "id": "InitVault/reinit-then-old-passphrase-fails",
+      "category": "data-loss-protection",
+      "owner": "symvault-ffi init_vault (HK2b round 5 decision)",
+      "approval": "coordinator 2026-11-29, ADR 0060 round 5 (data-loss protection)",
+      "reason": "The frozen Go recording re-inits an existing vault and then expects the old passphrase to stop working. symvault_init_vault refuses the re-init on every platform, including iOS (data-loss protection), so the replay stops at InitVault. Both replays pin the exact refusal text and fail if the implementation converges back to overwriting.",
+      "expected_rust": "init_vault refuses to overwrite an existing vault; migrate it first"
     }
   ],
   "side_effects_comment": "Side-effect differences the byte-comparing replay cannot express (they are not error texts, so they have no expected_rust). The recorded Go bridge never took a backup, so no fixture case triggers them (the replay pre-marks its seed vaults). Each entry names the tests that pin the Rust behavior; crates/symvault-ffi/tests/backup_dir.rs fails when an entry loses its pin, when a pin names a test that does not exist, or when a test of that file has no entry.",

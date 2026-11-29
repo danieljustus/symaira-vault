@@ -803,25 +803,9 @@ fn known_divergences() -> Vec<Divergence> {
                 .expect("expected_rust: every divergence pins Rust's exact text")
                 .to_owned(),
         })
-        // HK2b N-I2: the frozen Go oracle overwrites an existing vault.
-        // Shipping `init_vault` refuses instead: overwriting would destroy an
-        // unmigrated identity/config. Declared here, not in the frozen file.
-        .chain([
-            Divergence {
-                id: "InitVault/reinit-existing-overwrites".to_owned(),
-                reason: "N-I2: init_vault never overwrites an existing identity.age/config.yaml"
-                    .to_owned(),
-                expected_rust: "init_vault refuses to overwrite an existing vault; migrate it first"
-                    .to_owned(),
-            },
-            Divergence {
-                id: "InitVault/reinit-then-old-passphrase-fails".to_owned(),
-                reason: "N-I2: init_vault never overwrites an existing identity.age/config.yaml"
-                    .to_owned(),
-                expected_rust: "init_vault refuses to overwrite an existing vault; migrate it first"
-                    .to_owned(),
-            },
-        ])
+        // HK2b round 5: the two re-init cases now live in the shared ledger
+        // with owner/approval/category, so the Rust and Swift replays read the
+        // same approved divergences. Do not reintroduce a local list here.
         .collect()
 }
 
