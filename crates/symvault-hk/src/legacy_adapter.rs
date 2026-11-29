@@ -190,6 +190,81 @@ pub fn login_keychain_path() -> HkResult<std::path::PathBuf> {
     Ok(login_keychain_path_from_home(&home))
 }
 
+/// Test-only, fail-closed path guard. Pure path logic: no Security framework
+/// call, no `security` CLI call and no keychain content read. It must run
+/// before the disposable keychain is created and before the release backend
+/// opens a file. Every path in the user's search list names an already
+/// existing keychain, so requiring a fresh, not-yet-created file below a
+/// freshly created temp root also rules out unlisted pre-existing keychains.
+#[cfg(all(test, target_os = "macos"))]
+fn assert_disposable_keychain_path(
+    path: &Path,
+    temp_root: &Path,
+    login_path: &Path,
+    search_list: &[std::path::PathBuf],
+) {
+    fn normalized(value: &Path) -> std::path::PathBuf {
+        let mut out = std::path::PathBuf::new();
+        for component in value.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+
+    fn same_path(left: &Path, right: &Path) -> bool {
+        normalized(left) == normalized(right)
+            || left
+                .to_string_lossy()
+                .as_ref()
+                .eq_ignore_ascii_case(right.to_string_lossy().as_ref())
+    }
+
+    assert!(
+        !same_path(path, login_path),
+        "refusing to open the user's login keychain from a test: {}",
+        path.display()
+    );
+    for entry in search_list {
+        assert!(
+            !same_path(path, entry),
+            "refusing a user search-list keychain from a test: {}",
+            path.display()
+        );
+    }
+    assert!(
+        temp_root.is_absolute() && path.is_absolute(),
+        "test keychain root and path must be absolute: root={} path={}",
+        temp_root.display(),
+        path.display()
+    );
+    let relative = path.strip_prefix(temp_root).unwrap_or_else(|_| {
+        panic!(
+            "refusing keychain path outside temp root {}: {}",
+            temp_root.display(),
+            path.display()
+        )
+    });
+    assert!(
+        !relative.as_os_str().is_empty()
+            && normalized(relative)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "test keychain path must be a real file below the temp root: {}",
+        path.display()
+    );
+    assert!(
+        path.symlink_metadata().is_err(),
+        "test keychain path already exists and cannot be disposable: {}",
+        path.display()
+    );
+}
+
 /// Release macOS backend over `SecItemCopyMatching` / `SecItemDelete` on the
 /// **file-based login keychain** (not the Data Protection keychain used by the
 /// hardened DP backend). The keychain path is explicit; no default keychain
@@ -198,13 +273,45 @@ pub fn login_keychain_path() -> HkResult<std::path::PathBuf> {
 pub struct FileLoginKeychainBackend {
     /// Path of the file-based login keychain, e.g. `~/Library/Keychains/login.keychain-db`.
     keychain: std::path::PathBuf,
+    /// Test-only switch: opt every `SecItem*` query out of authentication UI.
+    #[cfg(test)]
+    no_ui: bool,
 }
 
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 impl FileLoginKeychainBackend {
+    /// Production constructor: shipped query behaviour is unchanged.
+    #[cfg(not(test))]
     #[must_use]
     pub fn new(keychain: std::path::PathBuf) -> Self {
         Self { keychain }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn new(keychain: std::path::PathBuf) -> Self {
+        Self {
+            keychain,
+            no_ui: false,
+        }
+    }
+
+    /// Release-only disposable-keychain constructor: guard the path before
+    /// any Security call, then make every query fail closed instead of
+    /// raising an authentication sheet.
+    #[cfg(test)]
+    #[must_use]
+    fn new_disposable_test(
+        keychain: std::path::PathBuf,
+        temp_root: &Path,
+        login_path: &Path,
+        search_list: &[std::path::PathBuf],
+    ) -> Self {
+        assert_disposable_keychain_path(&keychain, temp_root, login_path, search_list);
+        Self {
+            keychain,
+            no_ui: true,
+        }
     }
 }
 
@@ -404,6 +511,18 @@ fn build_query_with_opener(
             void(search_list_key),
             search_list_owned.as_ptr().cast_const(),
         );
+        #[cfg(test)]
+        if backend.no_ui {
+            // `kSecUseAuthenticationUIFail` returns errSecInteractionNotAllowed
+            // instead of raising an authentication sheet (SecItem.h enum docs).
+            // Both SecItemCopyMatching and SecItemDelete build their query
+            // here, so the disposable test cannot prompt on either call.
+            CFDictionaryAddValue(
+                query,
+                void(kSecUseAuthenticationUI),
+                void(kSecUseAuthenticationUIFail),
+            );
+        }
         if return_data {
             CFDictionaryAddValue(query, void(match_key), void(limit_key));
             CFDictionaryAddValue(
@@ -482,6 +601,20 @@ unsafe extern "C" {
         result: *mut core_foundation_sys::base::CFTypeRef,
     ) -> i32;
     fn SecItemDelete(query: core_foundation_sys::dictionary::CFDictionaryRef) -> i32;
+}
+
+// Query-level no-UI switches, linked only into test binaries. The SDK header
+// `SecItem.h:1061-1079` documents `kSecUseAuthenticationUIFail` as returning
+// `errSecInteractionNotAllowed` if an item needs UI; unlike
+// `SecUseNoAuthenticationUI` it is not limited to the Data Protection
+// keychain. `SecKeychainSetUserInteractionAllowed` is deliberately absent:
+// `SecKeychain.h:634-639` only says it "Turns on or off any optional user
+// interaction" with no per-process scope, so using it could alter a session.
+#[cfg(all(test, target_os = "macos", not(debug_assertions)))]
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    static kSecUseAuthenticationUI: core_foundation_sys::string::CFStringRef;
+    static kSecUseAuthenticationUIFail: core_foundation_sys::string::CFStringRef;
 }
 
 #[cfg(test)]
@@ -628,6 +761,43 @@ mod tests {
         let keychain = SecurityLegacyKeychain::new(FailingBackend);
         assert!(keychain.enumerate(Path::new("/vault")).is_err());
     }
+
+    /// Negative control for the gate-13 path guard: pure path logic only, no
+    /// Security framework or `security` CLI call, no login-keychain access.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[should_panic(expected = "refusing to open the user's login keychain")]
+    fn disposable_path_guard_rejects_the_login_keychain() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
+        let home = account_home::current().expect("account home");
+        let login = login_keychain_path_from_home(&home);
+        let search_list = vec![login.clone()];
+        assert_disposable_keychain_path(&login, &root, &login, &search_list);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[should_panic(expected = "refusing keychain path outside temp root")]
+    fn disposable_path_guard_rejects_a_non_temp_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
+        let home = account_home::current().expect("account home");
+        let login = login_keychain_path_from_home(&home);
+        let other = std::path::PathBuf::from("/tmp/hk2b-f2-not-a-temp-root/keychain-db");
+        assert_disposable_keychain_path(&other, &root, &login, std::slice::from_ref(&login));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disposable_path_guard_accepts_a_fresh_file_below_the_temp_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
+        let home = account_home::current().expect("account home");
+        let login = login_keychain_path_from_home(&home);
+        let fresh = root.join("fresh.keychain-db");
+        assert_disposable_keychain_path(&fresh, &root, &login, std::slice::from_ref(&login));
+    }
 }
 
 /// R4-C1: the release backend is the only code that builds a Security query.
@@ -641,7 +811,10 @@ mod release_keychain_tests {
     use std::path::PathBuf;
     use std::process::Command;
 
-    use super::{FileLoginKeychainBackend, LegacyBackend, SecurityLegacyKeychain};
+    use super::{
+        FileLoginKeychainBackend, LegacyBackend, SecurityLegacyKeychain, account_home,
+        assert_disposable_keychain_path, login_keychain_path_from_home,
+    };
     use crate::migration::{
         DefaultInventory, LegacyId, LegacyInventory, LegacyItem, LegacyKeychain,
     };
@@ -651,14 +824,38 @@ mod release_keychain_tests {
 
     struct DisposableKeychain {
         root: tempfile::TempDir,
+        /// Canonical spelling of `root`, used by the path guard.
+        canonical_root: PathBuf,
         path: PathBuf,
         password: String,
+        login_path: PathBuf,
+        search_list: Vec<PathBuf>,
     }
 
     impl DisposableKeychain {
         fn new(service: &str) -> Self {
             let root = tempfile::tempdir().expect("tempdir");
-            let path = root.path().join("t.keychain-db");
+            // Canonicalize the root, not just the file: macOS temp roots are
+            // usually reached through /var -> /private/var.
+            let canonical_root = std::fs::canonicalize(root.path()).expect("canonical temp root");
+            let path = canonical_root.join("t.keychain-db");
+            let home = account_home::current().expect("account home");
+            let login_path = login_keychain_path_from_home(&home);
+            // Gate 13 already reads the user search list before and after the
+            // test; pass that read-only snapshot in instead of querying the
+            // search list here. A missing snapshot fails closed.
+            let search_list: Vec<PathBuf> = std::env::var("SYMVAULT_TEST_KEYCHAIN_SEARCH_LIST")
+                .expect(
+                    "gate 13 must pass SYMVAULT_TEST_KEYCHAIN_SEARCH_LIST from `security list-keychains -d user`",
+                )
+                .lines()
+                .map(|line| PathBuf::from(line.trim().trim_matches('"')))
+                .filter(|entry| !entry.as_os_str().is_empty())
+                .collect();
+            // Fail closed before the first Security/CLI call: this path must
+            // be a fresh file in this test's temp root, never the login
+            // keychain or any keychain in the user's search list.
+            assert_disposable_keychain_path(&path, &canonical_root, &login_path, &search_list);
             let password = format!(
                 "hk2b-r5-{}-{}",
                 std::process::id(),
@@ -673,6 +870,8 @@ mod release_keychain_tests {
                 .status()
                 .expect("security create-keychain");
             assert!(created.success(), "create-keychain failed");
+            // Explicitly unlock the disposable keychain with its known
+            // throw-away password, before any SecItem query can touch it.
             let unlocked = Command::new("security")
                 .args(["unlock-keychain", "-p", &password])
                 .arg(&path)
@@ -699,8 +898,11 @@ mod release_keychain_tests {
             assert!(added.success(), "add-generic-password failed");
             Self {
                 root,
+                canonical_root,
                 path,
                 password,
+                login_path,
+                search_list,
             }
         }
     }
@@ -731,7 +933,12 @@ mod release_keychain_tests {
                 .display()
         );
         let keychain = DisposableKeychain::new(&service);
-        let backend = FileLoginKeychainBackend::new(keychain.path.clone());
+        let backend = FileLoginKeychainBackend::new_disposable_test(
+            keychain.path.clone(),
+            &keychain.canonical_root,
+            &keychain.login_path,
+            &keychain.search_list,
+        );
         let item = LegacyItem {
             id: LegacyId::L2,
             service: service.clone(),
@@ -746,7 +953,12 @@ mod release_keychain_tests {
             assert_eq!(value, PASSWORD, "round {round}: wrong bytes");
         }
         let enumerator =
-            SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(keychain.path.clone()));
+            SecurityLegacyKeychain::new(FileLoginKeychainBackend::new_disposable_test(
+                keychain.path.clone(),
+                &keychain.canonical_root,
+                &keychain.login_path,
+                &keychain.search_list,
+            ));
         let inventory = DefaultInventory.candidates(&vault);
         assert!(
             inventory

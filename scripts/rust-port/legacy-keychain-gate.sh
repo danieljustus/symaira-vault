@@ -14,7 +14,11 @@ mkdir -p "$evidence"
 log="$evidence/legacy-keychain-release.log"
 
 before=$(security list-keychains -d user)
-env MallocScribble=1 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$target" \
+# The test refuses to open any keychain outside its fresh temp root and opts
+# every SecItem query out of authentication UI; pass the read-only search-list
+# snapshot so it can also reject search-list paths explicitly.
+env CI=1 SYMVAULT_TEST_KEYRING=memory MallocScribble=1 CARGO_INCREMENTAL=0 \
+  CARGO_TARGET_DIR="$target" SYMVAULT_TEST_KEYCHAIN_SEARCH_LIST="$before" \
   "${cargo_cmd[@]}" test --release -p symvault-hk --lib release_keychain -- --nocapture \
   >"$log" 2>&1
 # A successful cargo exit with zero matching tests is not a replay.
