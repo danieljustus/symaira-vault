@@ -229,6 +229,38 @@ impl LegacyBackend for FileLoginKeychainBackend {
     }
 }
 
+/// One CF object we own until the query dictionary has retained its own copy.
+/// Every error path drops this guard and balances its retain exactly once.
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+struct CfOwned(*mut std::ffi::c_void);
+
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+impl CfOwned {
+    fn new(value: *mut std::ffi::c_void) -> Self {
+        Self(value)
+    }
+
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    /// Hand ownership to the caller (production: the `SecKeychainRef` the
+    /// caller releases after `SecItemCopyMatching`/`SecItemDelete`).
+    fn disarm(&mut self) -> *mut std::ffi::c_void {
+        std::mem::replace(&mut self.0, std::ptr::null_mut())
+    }
+}
+
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: every guarded pointer is a CF object we own once.
+            unsafe { core_foundation_sys::base::CFRelease(self.0) };
+        }
+    }
+}
+
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 fn build_query(
     backend: &FileLoginKeychainBackend,
@@ -243,47 +275,72 @@ fn build_query(
     ),
     HkError,
 > {
+    build_query_with_opener(backend, service, account, return_data, |path| {
+        let mut keychain: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { SecKeychainOpen(path.as_ptr(), &mut keychain) } != 0 || keychain.is_null() {
+            return Err(HkError::new(Code::Io));
+        }
+        Ok(keychain)
+    })
+}
+
+/// The opener is a seam so a release-only test can verify that a failed
+/// conversion releases the keychain reference before returning (R5-M1).
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+fn build_query_with_opener(
+    backend: &FileLoginKeychainBackend,
+    service: &str,
+    account: &str,
+    return_data: bool,
+    open: impl FnOnce(&std::ffi::CStr) -> Result<*mut std::ffi::c_void, HkError>,
+) -> Result<
+    (
+        core_foundation_sys::dictionary::CFMutableDictionaryRef,
+        Vec<CString>,
+        *mut std::ffi::c_void,
+    ),
+    HkError,
+> {
     use core_foundation_sys::{
         array::{CFArrayCreate, kCFTypeArrayCallBacks},
-        base::{CFRelease, kCFAllocatorDefault},
+        base::kCFAllocatorDefault,
         dictionary::{
             CFDictionaryAddValue, CFDictionaryCreateMutable, kCFTypeDictionaryKeyCallBacks,
             kCFTypeDictionaryValueCallBacks,
         },
         string::{CFStringCreateWithCString, kCFStringEncodingUTF8},
     };
-    let mut owned = Vec::new();
-    let mut text = |value: &str| -> Result<core_foundation_sys::string::CFStringRef, HkError> {
-        let c = CString::new(value).map_err(|_| HkError::new(Code::Io))?;
-        owned.push(c);
-        let string = unsafe {
-            CFStringCreateWithCString(
-                kCFAllocatorDefault,
-                owned.last().expect("pushed CString").as_ptr(),
-                kCFStringEncodingUTF8,
-            )
-        };
-        if string.is_null() {
-            Err(HkError::new(Code::Io))
-        } else {
-            Ok(string)
-        }
-    };
-    // R4-C1: all fallible conversions happen before the query exists, so
-    // there is no error path that can leak it.
-    let service_value = text(service)?;
-    let account_value = text(account)?;
-    let keychain_path = CString::new(backend.keychain.to_string_lossy().as_bytes())
+    let path = CString::new(backend.keychain.to_string_lossy().as_bytes())
         .map_err(|_| HkError::new(Code::Io))?;
-    let mut keychain: *mut std::ffi::c_void = std::ptr::null_mut();
-    if unsafe { SecKeychainOpen(keychain_path.as_ptr(), &mut keychain) } != 0 || keychain.is_null()
-    {
+    // R5-M1: keychain and CF values are guarded from the moment they are
+    // created; a failed conversion after the open can no longer leak them.
+    let mut keychain = CfOwned::new(open(&path)?);
+    let service_c = CString::new(service).map_err(|_| HkError::new(Code::Io))?;
+    let account_c = CString::new(account).map_err(|_| HkError::new(Code::Io))?;
+    let service_value = unsafe {
+        CFStringCreateWithCString(
+            kCFAllocatorDefault,
+            service_c.as_ptr(),
+            kCFStringEncodingUTF8,
+        )
+    };
+    if service_value.is_null() {
         return Err(HkError::new(Code::Io));
     }
+    let service_owned = CfOwned::new(service_value.cast_mut().cast());
+    let account_value = unsafe {
+        CFStringCreateWithCString(
+            kCFAllocatorDefault,
+            account_c.as_ptr(),
+            kCFStringEncodingUTF8,
+        )
+    };
+    if account_value.is_null() {
+        return Err(HkError::new(Code::Io));
+    }
+    let account_owned = CfOwned::new(account_value.cast_mut().cast());
     // I-9: `kSecMatchSearchList` takes SecKeychainRef values, not path strings.
-    // The array retains `keychain` until the dictionary retains the array; the
-    // caller still owns one keychain reference and releases it after the call.
-    let values: [*const std::ffi::c_void; 1] = [keychain.cast_const()];
+    let values: [*const std::ffi::c_void; 1] = [keychain.as_ptr().cast_const()];
     let search_list = unsafe {
         CFArrayCreate(
             kCFAllocatorDefault,
@@ -293,9 +350,9 @@ fn build_query(
         )
     };
     if search_list.is_null() {
-        unsafe { CFRelease(keychain) };
         return Err(HkError::new(Code::Io));
     }
+    let search_list_owned = CfOwned::new(search_list.cast_mut().cast());
     // SAFETY: the type callbacks make the dictionary retain every key and
     // value added below. Null callbacks left dangling pointers after our
     // releases, which crashed `SecItemCopyMatching` (R4-C1, SIGSEGV red log).
@@ -308,10 +365,6 @@ fn build_query(
         )
     };
     if query.is_null() {
-        unsafe {
-            CFRelease(search_list.cast());
-            CFRelease(keychain);
-        }
         return Err(HkError::new(Code::Io));
     }
     let (class_key, class_value) = unsafe { (kSecClass, kSecClassGenericPassword) };
@@ -327,13 +380,21 @@ fn build_query(
     let void = |pointer: core_foundation_sys::string::CFStringRef| pointer.cast();
     unsafe {
         CFDictionaryAddValue(query, void(class_key), void(class_value));
-        CFDictionaryAddValue(query, void(service_key), void(service_value));
-        CFDictionaryAddValue(query, void(account_key), void(account_value));
-        CFDictionaryAddValue(query, void(search_list_key), search_list.cast());
-        // Balanced: the retaining dictionary owns its own copies from here.
-        CFRelease(service_value.cast());
-        CFRelease(account_value.cast());
-        CFRelease(search_list.cast());
+        CFDictionaryAddValue(
+            query,
+            void(service_key),
+            service_owned.as_ptr().cast_const(),
+        );
+        CFDictionaryAddValue(
+            query,
+            void(account_key),
+            account_owned.as_ptr().cast_const(),
+        );
+        CFDictionaryAddValue(
+            query,
+            void(search_list_key),
+            search_list_owned.as_ptr().cast_const(),
+        );
         if return_data {
             CFDictionaryAddValue(query, void(match_key), void(limit_key));
             CFDictionaryAddValue(
@@ -343,7 +404,7 @@ fn build_query(
             );
         }
     }
-    Ok((query, owned, keychain))
+    Ok((query, vec![service_c, account_c], keychain.disarm()))
 }
 
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
@@ -689,5 +750,47 @@ mod release_keychain_tests {
                 .expect("post-delete contains"),
             "the deleted item is still present"
         );
+    }
+
+    /// R5-M1: the old construction created both CFStrings before
+    /// `SecKeychainOpen` and released neither on `CString::new`/open failure.
+    /// The injected opener returns a CF object with one extra retain; a failed
+    /// conversion must hand that retain back before returning the error.
+    #[test]
+    fn a_failed_conversion_releases_the_opened_keychain_reference() {
+        use std::ffi::CString;
+
+        use core_foundation_sys::base::{
+            CFGetRetainCount, CFRelease, CFRetain, kCFAllocatorDefault,
+        };
+        use core_foundation_sys::string::{CFStringCreateWithCString, kCFStringEncodingUTF8};
+
+        use super::build_query_with_opener;
+
+        let backend =
+            FileLoginKeychainBackend::new(PathBuf::from("/nonexistent/hk2b-r6-probe.keychain-db"));
+        let marker = CString::new("retain-probe").expect("canary");
+        let object = unsafe {
+            CFStringCreateWithCString(kCFAllocatorDefault, marker.as_ptr(), kCFStringEncodingUTF8)
+        };
+        assert!(!object.is_null(), "retain probe was not created");
+        let object = object as core_foundation_sys::base::CFTypeRef;
+        let base = unsafe { CFGetRetainCount(object) };
+        for (service, account) in [("bad\0service", "account"), ("service", "bad\0account")] {
+            let result = build_query_with_opener(&backend, service, account, false, |_| {
+                // SAFETY: one extra retain, owned by the CfOwned guard until
+                // the error path releases it.
+                unsafe { CFRetain(object) };
+                Ok(object as *const _ as *mut std::ffi::c_void)
+            });
+            assert!(result.is_err(), "a NUL name must fail closed");
+            assert_eq!(
+                unsafe { CFGetRetainCount(object) },
+                base,
+                "build_query leaked the opened keychain reference"
+            );
+        }
+        // SAFETY: the one retain this test created.
+        unsafe { CFRelease(object) };
     }
 }

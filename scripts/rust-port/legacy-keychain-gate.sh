@@ -18,7 +18,7 @@ env MallocScribble=1 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$target" \
   "${cargo_cmd[@]}" test --release -p symvault-hk --lib release_keychain -- --nocapture \
   >"$log" 2>&1
 # A successful cargo exit with zero matching tests is not a replay.
-grep -q 'test result: ok. 1 passed; 0 failed' "$log"
+grep -q 'test result: ok. 2 passed; 0 failed' "$log"
 after=$(security list-keychains -d user)
 if [ "$before" != "$after" ]; then
   printf 'FAIL: the disposable-keychain test changed the search list\n' >&2
