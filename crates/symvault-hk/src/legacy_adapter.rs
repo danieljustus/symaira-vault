@@ -811,7 +811,7 @@ mod tests {
         let home = account_home::current().expect("account home");
         let login = login_keychain_path_from_home(&home);
         let escaping = root.join("..").join("x.keychain-db");
-        assert_disposable_keychain_path(&escaping, &root, &login, &[login.clone()]);
+        assert_disposable_keychain_path(&escaping, &root, &login, std::slice::from_ref(&login));
     }
 
     /// V-M3 negative control: a symlink inside the temp root that names the
@@ -841,7 +841,7 @@ mod tests {
         let home = account_home::current().expect("account home");
         let login = login_keychain_path_from_home(&home);
         let listed = std::path::PathBuf::from("/Library/Keychains/fake-search-list.keychain-db");
-        assert_disposable_keychain_path(&listed, &root, &login, &[listed]);
+        assert_disposable_keychain_path(&listed, &root, &login, std::slice::from_ref(&listed));
     }
 }
 
