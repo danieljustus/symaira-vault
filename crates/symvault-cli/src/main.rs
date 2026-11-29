@@ -1650,7 +1650,10 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
         match resolve_vault_quiet(cli.vault.as_deref(), cli._profile.as_deref()) {
             Ok(vault) if !preflight_exempt(command, &vault) => {
                 let operation = product_operation(command);
-                if let Err(error) = symvault_hk::product_preflight(&vault, operation) {
+                // M2: `init <dir>` owns a different target than `--vault`; the
+                // refusal must be decided on the path it will actually write.
+                let target = preflight_target(command, &vault);
+                if let Err(error) = symvault_hk::product_preflight(&target, operation) {
                     return hk_refusal(error);
                 }
             }
@@ -7120,17 +7123,25 @@ fn preflight_exempt_without_vault(command: &Command) -> bool {
     )
 }
 
+/// The target a command will actually touch: a positional `init <dir>` wins
+/// over the resolved default vault in both the exemption and the preflight.
+fn preflight_target<'a>(command: &'a Command, resolved_vault: &'a Path) -> PathBuf {
+    match command {
+        Command::Init { vault_dir, .. } => vault_dir
+            .as_deref()
+            .and_then(|path| expand_vault_path(path).ok())
+            .unwrap_or_else(|| resolved_vault.to_path_buf()),
+        _ => resolved_vault.to_path_buf(),
+    }
+}
+
 /// I-3: bootstrap/diagnostic commands must be reachable before HK state exists.
 /// `init` is exempt only for a target with no state record; a vault that has
 /// already begun hardening still goes through the normal decision table.
 fn preflight_exempt(command: &Command, resolved_vault: &Path) -> bool {
     match command {
-        Command::Init { vault_dir, .. } => {
-            let target = vault_dir
-                .as_deref()
-                .and_then(|path| expand_vault_path(path).ok())
-                .unwrap_or_else(|| resolved_vault.to_path_buf());
-            symvault_hk::is_fresh_target(&target)
+        Command::Init { .. } => {
+            symvault_hk::is_fresh_target(&preflight_target(command, resolved_vault))
         }
         // N-I2: setup/restore overwrite vault files; no blanket exemption.
         Command::Setup { .. } | Command::Restore { .. } => {

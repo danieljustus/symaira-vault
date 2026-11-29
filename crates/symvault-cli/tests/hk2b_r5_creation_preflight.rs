@@ -47,7 +47,14 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(binary())
+        self.run_with_explicit_vault(None, args)
+    }
+
+    /// M2: the root `--vault` can point at a different vault than the
+    /// positional `init <dir>` argument; both must be distinguishable.
+    fn run_with_explicit_vault(&self, explicit: Option<&std::path::Path>, args: &[&str]) -> Output {
+        let mut command = Command::new(binary());
+        command
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", &self.home)
@@ -62,11 +69,10 @@ impl Sandbox {
             .env("SYMVAULT_PASSPHRASE", "a-long-synthetic-passphrase")
             .env("SYMVAULT_ALLOW_ENV_PASSPHRASE", "1")
             .arg("--vault")
-            .arg(&self.vault)
+            .arg(explicit.unwrap_or(&self.vault))
             .args(args)
-            .current_dir(&self.home)
-            .output()
-            .expect("run symvault")
+            .current_dir(&self.home);
+        command.output().expect("run symvault")
     }
 }
 
@@ -119,4 +125,78 @@ fn creation_commands_refuse_a_rotation_held_vault_through_main() {
         assert_preflight_refusal(&sandbox.run(&args), "rotation_in_progress", 5, &args);
     }
     drop(held);
+}
+
+#[test]
+fn init_positional_dir_preflight_uses_the_positional_target() {
+    // M2: `--vault` points at a fresh default vault while `init <dir>` targets
+    // a prepared one. Preflighting the resolved default would let it through.
+    let target = Sandbox::new("prepared", "");
+    let default_root = tempfile::tempdir().expect("default root");
+    let default_vault = default_root.path().join("default-vault");
+    fs::create_dir_all(&default_vault).expect("fresh default vault");
+    let positional = target.vault.to_str().expect("positional path").to_owned();
+    let args = ["init", positional.as_str()];
+    assert_preflight_refusal(
+        &target.run_with_explicit_vault(Some(&default_vault), &args),
+        "hardening_migration_required",
+        5,
+        &args,
+    );
+}
+
+#[test]
+fn creation_commands_refuse_incomplete_migration_states() {
+    for state in ["written", "verified"] {
+        let sandbox = Sandbox::new(state, "");
+        for args in creation_commands() {
+            assert_preflight_refusal(
+                &sandbox.run(&args),
+                "hardening_migration_required",
+                5,
+                &args,
+            );
+        }
+    }
+}
+
+#[test]
+fn creation_commands_refuse_an_in_progress_rotation_marker() {
+    let sandbox = Sandbox::new(
+        "complete",
+        ",\"rotation\":{\"state\":\"in_progress\",\"phase\":\"P4\"}",
+    );
+    // The record alone is recoverable; an owned rotation lock is the state in
+    // which no creation command may proceed (same class as R4-I1's test).
+    let held = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sandbox.vault.join(".rotation.lock"))
+        .expect("rotation lock");
+    rustix::fs::flock(held.as_fd(), FlockOperation::LockExclusive).expect("hold lock");
+    for args in creation_commands() {
+        assert_preflight_refusal(&sandbox.run(&args), "rotation_in_progress", 5, &args);
+    }
+    drop(held);
+}
+
+#[test]
+fn init_refuses_a_complete_vault_after_the_preflight_allows_it() {
+    // A `complete` record has no preflight refusal; the creation guard is the
+    // backstop and must report a non-success exit with no vault overwrite.
+    let sandbox = Sandbox::new("complete", "");
+    fs::write(
+        sandbox.vault.join("config.yaml"),
+        b"vault:\n    format_version: 2\n",
+    )
+    .expect("config");
+    let args = ["init"];
+    let output = sandbox.run(&args);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("vault already initialized at"),
+        "{args:?}: {stderr}"
+    );
 }
