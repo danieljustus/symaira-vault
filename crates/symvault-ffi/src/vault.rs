@@ -411,7 +411,7 @@ fn init_vault_orchestrate<B: KeychainBackend + Clone + 'static>(
             )
             .map_err(|error| error.reason().to_owned())
         },
-        |path| delete_gate_material(&backend, path),
+        |path| delete_gate_material(&backend, path).failed,
     )?;
     finish(dir)
 }

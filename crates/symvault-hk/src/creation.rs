@@ -20,18 +20,38 @@ const FRESH_FILES: &[&str] = &[
     symvault_store::data_safety::MARKER_FILE,
 ];
 
+/// Classes whose delete failed during a rollback. The files may already be
+/// gone, so a leaked gate item must reach the caller instead of `let _`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GateCleanupReport {
+    pub failed: Vec<String>,
+}
+
+impl GateCleanupReport {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
 /// Deletes every DP gate item this vault can have written. The migration
 /// engine rolls back only its journal-named presence slots; a failure after
 /// cutover used to leave `gate-key`/`gate-counter` behind with no state record.
-pub fn delete_gate_material<B: KeychainBackend>(backend: &B, vault: &Path) {
+#[must_use]
+pub fn delete_gate_material<B: KeychainBackend>(backend: &B, vault: &Path) -> GateCleanupReport {
+    let mut failed = Vec::new();
     for class in [
         ItemClass::GateKey,
         ItemClass::GateCounter,
         ItemClass::AgentGateKey,
         ItemClass::AgentGateCounter,
     ] {
-        let _ = backend.delete(&ItemRef::new(vault, class));
+        let item = ItemRef::new(vault, class);
+        if let Err(error) = backend.delete(&item) {
+            failed.push(format!("{}: {}", class.name(), error));
+        }
     }
+    GateCleanupReport { failed }
 }
 
 /// Removes the fresh vault's files after a failed bootstrap. A fresh target
@@ -48,17 +68,24 @@ pub fn rollback_fresh_vault_files(vault: &Path) {
 /// gate material first and then the fresh files, so a retry sees a genuinely
 /// fresh target. `create` failures do not trigger rollback (nothing was
 /// written by the bootstrap).
-pub fn create_and_bootstrap<T, E>(
+pub fn create_and_bootstrap<T, E: std::fmt::Display>(
     vault: &Path,
     create: impl FnOnce() -> Result<T, E>,
     bootstrap: impl FnOnce(&Path) -> Result<(), E>,
-    rollback_keychain: impl FnOnce(&Path),
-) -> Result<T, E> {
-    let created = create()?;
+    rollback_keychain: impl FnOnce(&Path) -> Vec<String>,
+) -> Result<T, String> {
+    let created = create().map_err(|error| error.to_string())?;
     if let Err(error) = bootstrap(vault) {
-        rollback_keychain(vault);
+        let failed = rollback_keychain(vault);
         rollback_fresh_vault_files(vault);
-        return Err(error);
+        // R5-M9: a failed DP delete cannot be swallowed. Return the same
+        // error class with the failed item names appended.
+        let suffix = if failed.is_empty() {
+            String::new()
+        } else {
+            format!("; gate-item cleanup failed: {}", failed.join(", "))
+        };
+        return Err(format!("{error}{suffix}"));
     }
     Ok(created)
 }
@@ -76,13 +103,13 @@ mod tests {
             dir.path(),
             || {
                 std::fs::write(dir.path().join("config.yaml"), b"vault: {}").expect("write");
-                Ok(7)
+                Ok::<u8, String>(7)
             },
             |path| {
                 install_gate_material(&backend, path, &[9; 32], 0).expect("gate material");
                 Ok(())
             },
-            |path| delete_gate_material(&backend, path),
+            |path| delete_gate_material(&backend, path).failed,
         );
         assert_eq!(result, Ok(7));
         assert!(dir.path().join("config.yaml").is_file());
@@ -94,6 +121,52 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_failed_gate_delete_is_reported_with_the_bootstrap_error() {
+        #[derive(Clone)]
+        struct DeleteFails {
+            inner: FakeKeychain,
+        }
+        impl KeychainBackend for DeleteFails {
+            fn read(
+                &self,
+                item: &ItemRef,
+                context: crate::store::KeychainContext,
+            ) -> crate::HkResult<zeroize::Zeroizing<Vec<u8>>> {
+                self.inner.read(item, context)
+            }
+            fn write(&self, item: &ItemRef, value: &[u8]) -> crate::HkResult<()> {
+                self.inner.write(item, value)
+            }
+            fn delete(&self, _item: &ItemRef) -> crate::HkResult<()> {
+                Err(crate::HkError::new(crate::Code::Io))
+            }
+            fn exists(&self, item: &ItemRef) -> crate::HkResult<bool> {
+                self.inner.exists(item)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = DeleteFails {
+            inner: FakeKeychain::new(),
+        };
+        let result: Result<(), String> = create_and_bootstrap(
+            dir.path(),
+            || {
+                std::fs::write(dir.path().join("config.yaml"), b"vault: {}").expect("write");
+                Ok(())
+            },
+            |_| Err("bootstrap failed after cutover".to_owned()),
+            |path| delete_gate_material(&backend, path).failed,
+        );
+        let message = result.expect_err("bootstrap must fail");
+        assert!(
+            message.contains("gate-item cleanup failed"),
+            "the delete failures were swallowed: {message}"
+        );
+        assert!(message.contains("gate-key"), "no item was named: {message}");
     }
 
     #[test]
@@ -113,7 +186,7 @@ mod tests {
                 install_gate_material(&backend, path, &[9; 32], 0).expect("gate material");
                 Err("bootstrap failed after cutover".to_owned())
             },
-            |path| delete_gate_material(&backend, path),
+            |path| delete_gate_material(&backend, path).failed,
         );
         assert_eq!(result, Err("bootstrap failed after cutover".to_owned()));
         assert!(!dir.path().join("config.yaml").exists());
