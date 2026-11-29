@@ -393,7 +393,9 @@ fn login_keychain_path() -> HkResult<PathBuf> {
 fn login_keychain_path_for(_home_override: Option<&str>) -> HkResult<PathBuf> {
     let home = account_home::current()
         .ok_or_else(|| HkError::new(symvault_hk::Code::KeychainHardeningUnavailable))?;
-    Ok(Path::new(&home).join("Library/Keychains/login.keychain-db"))
+    // R5-M4: one path spelling for the CLI and the FFI; neither may follow
+    // `$HOME` or a caller override.
+    Ok(symvault_hk::login_keychain_path_from_home(&home))
 }
 
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
@@ -707,23 +709,39 @@ mod parse_tests {
 mod hk2b_r4_keychain_path_tests {
     use super::{login_keychain_path, login_keychain_path_for};
 
+    const DECOY: &str = "/tmp/hk2b-r6-decoy-home";
+    const CHILD: &str = "HK2B_HOME_DECOY_CHILD";
+    const TEST_NAME: &str = "hardening_commands::hk2b_r4_keychain_path_tests::legacy_keychain_uses_the_account_database_not_home";
+
     #[test]
     fn legacy_keychain_uses_the_account_database_not_home() {
-        // R4-M2: mutate the only argument the production call could honor and
-        // compare against the passwd-database home directly. A function that
-        // started using the override (or $HOME) would fail both assertions.
-        let decoy = "/tmp/hk2b-r5-decoy-home";
-        let overridden = login_keychain_path_for(Some(decoy)).expect("passwd home");
-        let production = login_keychain_path().expect("production home");
-        let expected = super::account_home::current().expect("account home");
-        assert_eq!(
-            overridden, production,
-            "the override changed the keychain path"
-        );
-        assert_eq!(
-            overridden,
-            std::path::Path::new(&expected).join("Library/Keychains/login.keychain-db")
-        );
-        assert!(!overridden.starts_with(decoy));
+        // R4-M2/R5-M5: the child process gets a real, mutated `HOME` from the
+        // OS (no in-process env writes, which this crate forbids). A
+        // `$HOME`-following implementation picks the decoy and fails there.
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(std::env::var("HOME").as_deref(), Ok(DECOY));
+            let overridden = login_keychain_path_for(Some(DECOY)).expect("passwd home");
+            let production = login_keychain_path().expect("production home");
+            let expected = super::account_home::current().expect("account home");
+            let expected_path =
+                std::path::Path::new(&expected).join("Library/Keychains/login.keychain-db");
+            assert_eq!(overridden, production);
+            assert_eq!(overridden, expected_path);
+            assert!(!overridden.starts_with(DECOY));
+            assert_eq!(
+                overridden,
+                symvault_hk::login_keychain_path_from_home(&expected),
+                "the CLI and FFI path spellings diverged"
+            );
+            return;
+        }
+        let executable = std::env::current_exe().expect("test binary");
+        let status = std::process::Command::new(executable)
+            .env(CHILD, "1")
+            .env("HOME", DECOY)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .status()
+            .expect("spawn HOME decoy child");
+        assert!(status.success(), "the HOME-decoy child test failed");
     }
 }

@@ -154,9 +154,10 @@ impl LegacyBackend for MemoryLegacyBackend {
 }
 
 /// The file login keychain of the current account comes from the passwd
-/// database, never from `$HOME` (R4-M7 shared with the CLI). Release-only and
-/// used by both CLI and FFI production adapters.
-#[cfg(all(target_os = "macos", not(debug_assertions)))]
+/// database, never from `$HOME` (R4-M7 shared with the CLI). Compiled on macOS
+/// in debug too so the shared path helper can be exercised by tests.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // the debug CLI calls the shared path helper via its own module
 #[allow(unsafe_code)]
 mod account_home {
     pub(super) fn current() -> Option<String> {
@@ -173,12 +174,20 @@ mod account_home {
     }
 }
 
+/// Shared spelling of the file keychain path; the CLI and the FFI both build
+/// it from the account database, never from `$HOME` or a caller override.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn login_keychain_path_from_home(home: &str) -> std::path::PathBuf {
+    std::path::Path::new(home).join("Library/Keychains/login.keychain-db")
+}
+
 /// See `account_home`; no test calls this (tests inject a keychain path).
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 pub fn login_keychain_path() -> HkResult<std::path::PathBuf> {
     let home =
         account_home::current().ok_or_else(|| HkError::new(Code::KeychainHardeningUnavailable))?;
-    Ok(std::path::Path::new(&home).join("Library/Keychains/login.keychain-db"))
+    Ok(login_keychain_path_from_home(&home))
 }
 
 /// Release macOS backend over `SecItemCopyMatching` / `SecItemDelete` on the
@@ -479,6 +488,18 @@ unsafe extern "C" {
 mod tests {
     use super::*;
     use crate::{Code, HkError};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_keychain_path_helper_uses_the_supplied_home_only() {
+        let home = account_home::current().expect("account home");
+        let expected = std::path::Path::new(&home).join("Library/Keychains/login.keychain-db");
+        assert_eq!(login_keychain_path_from_home(&home), expected);
+        assert_ne!(
+            login_keychain_path_from_home("/tmp/hk2b-r6-decoy-home"),
+            expected
+        );
+    }
 
     #[test]
     fn enumerates_only_shipped_names_that_exist_in_the_legacy_backend() {

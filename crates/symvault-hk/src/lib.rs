@@ -43,6 +43,8 @@ pub use gate_mac::{
 };
 #[cfg(any(debug_assertions, test))]
 pub use legacy_adapter::MemoryLegacyBackend;
+#[cfg(target_os = "macos")]
+pub use legacy_adapter::login_keychain_path_from_home;
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
 pub use legacy_adapter::{FileLoginKeychainBackend, login_keychain_path};
 pub use legacy_adapter::{LegacyBackend, SecurityLegacyKeychain};
