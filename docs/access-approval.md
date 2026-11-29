@@ -728,6 +728,11 @@ Intel behaviour or artefact is claimed.
   requires `SYMVAULT_RELEASE_PROFILE_GUARD_V1`. `SYMVAULT_TEST_TOUCH_ID`,
   `SYMVAULT_TEST_MUTATE_BACKUP_MEMBER` and `SYMVAULT_TEST_CRASH_AT` are
   pre-existing test seams not reviewed in this slice.
+- **Corrupt default config.** In a release build a corrupt default config makes
+  `init`, `setup` and `restore` refuse with the hardening-unavailable message.
+  The refusal is fail closed, but the text names the store rather than the bad
+  config; treat it as a misleading message, not as evidence that the Keychain
+  is broken.
 - **Command reference.** The hidden `access` and `hardening` groups are absent
   from frozen main help, shell completion and manual pages by design. Their
   own usage text is printed by the binary; no frozen surface was edited to
