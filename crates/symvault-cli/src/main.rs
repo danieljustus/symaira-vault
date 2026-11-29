@@ -4439,7 +4439,10 @@ pub fn init_create_and_bootstrap(
             // in the same envelope. Debug builds have no real keychain here;
             // the keychain cleanup itself is covered by HK creation tests.
             #[cfg(all(target_os = "macos", not(debug_assertions)))]
-            symvault_hk::delete_gate_material(&symvault_hk::macos::SecurityKeychain, path).failed;
+            {
+                symvault_hk::delete_gate_material(&symvault_hk::macos::SecurityKeychain, path)
+                    .failed
+            }
             #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
             let _ = path;
             #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
