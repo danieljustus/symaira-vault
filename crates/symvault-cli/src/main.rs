@@ -7106,17 +7106,14 @@ command_operations! {
     (Version, "version"),
 }
 
-/// Commands that are exempt from preflight even when no vault can be resolved
-/// (M-3): they never open a vault or can create one at an explicit path.
+/// R4-I1: only commands that cannot resolve a vault and never touch one stay
+/// exempt before resolution. `init`, `setup` and `restore` must reach
+/// [`preflight_exempt`], which allows them only for a genuinely fresh target;
+/// the old outer exemption made its freshness check unreachable.
 fn preflight_exempt_without_vault(command: &Command) -> bool {
     matches!(
         command,
-        Command::Init { .. }
-            | Command::Setup { .. }
-            | Command::Restore { .. }
-            | Command::Help { .. }
-            | Command::Completion { .. }
-            | Command::Version { .. }
+        Command::Help { .. } | Command::Completion { .. } | Command::Version { .. }
     )
 }
 
@@ -8159,7 +8156,7 @@ mod hk2b_r4_init_tests {
 
     use clap::Parser;
 
-    use super::{init_create_and_bootstrap, preflight_exempt};
+    use super::{init_create_and_bootstrap, preflight_exempt, preflight_exempt_without_vault};
 
     const PASSPHRASE: &[u8] = b"a-long-synthetic-init-passphrase";
 
@@ -8174,8 +8171,15 @@ mod hk2b_r4_init_tests {
             vec!["symvault", "setup"],
             vec!["symvault", "restore", "/tmp/hk2b-r4-fake.tar.gz"],
         ] {
-            let command = super::Cli::try_parse_from(args).unwrap().command.unwrap();
+            let command = super::Cli::try_parse_from(args.clone())
+                .unwrap()
+                .command
+                .unwrap();
             assert!(preflight_exempt(&command, dir.path()));
+            assert!(
+                !preflight_exempt_without_vault(&command),
+                "{args:?} was exempt before a vault could be resolved"
+            );
         }
         std::fs::write(dir.path().join("identity.age"), b"a pre-HK identity").unwrap();
         for args in [
