@@ -27,6 +27,34 @@ The product is Rust-only. Dependencies are Cargo crates pinned by the committed
 | Fuzz lockfile | `fuzz/` is a separate Cargo workspace with its own `fuzz/Cargo.lock`, which Dependabot does not watch. After a root bump of a crate the fuzzed crates require (for example `zip`, `flate2`), run `make rust-fuzz-lock-sync` and commit the result; otherwise `make rust-fuzz-lock` fails under `--locked`. |
 | Deferrals | Record the decision in a comment next to the dependency in `Cargo.toml` or the Dependabot `ignore` entry, using the template below |
 
+### Scoped exception: RUSTSEC-2026-0620 (curve25519-dalek 4.1.3)
+
+Decision (S14/RUSTSEC review, 2026-11-29): **documented ignore, no fork, no
+lockfile bump of `age`/`x25519-dalek`**. Evidence and rationale are in
+`v1/s14/rustsec-2026-0620.md` of the umbau evidence tree; the same reason is in
+`.cargo/audit.toml`, `deny.toml`, `fuzz/deny.toml` and `osv-scanner.toml`.
+
+- Tree: `cargo tree -i curve25519-dalek` gives `curve25519-dalek 4.1.3 →
+  x25519-dalek 2.0.1 → age 0.12.1 → symvault-crypto` (and the local crates that
+  depend on it). `age 0.12.1` is the latest published release and requires
+  `x25519-dalek ^2`, whose `curve25519-dalek ^4` requirement is semver-
+  incompatible with the patched `>=5.1.0`. `x25519-dalek 3.0.0` uses
+  `curve25519-dalek ^5`, but no `age` release accepts it. A fix therefore needs
+  a fork/patch of `age` or `x25519-dalek`, which this product does not carry.
+- Reachability: the advisory affects the AVX-512 Edwards/Ristretto backend;
+  x-only multiplication (`x25519-dalek`, `MontgomeryPoint::mul_clamped`) is
+  explicitly unaffected. For 4.1.3 the faulty backend needs a nightly compiler
+  and an AVX-512 CPU.
+- Build evidence: `rust-toolchain.toml:2` pins stable `1.98.1`;
+  `.github/workflows/release.yml:36-37,176-182,311-314,378,807` install that
+  pinned stable toolchain and build with `--locked`; no `nightly` build of the
+  shipped CLI exists. The repository contains no `curve25519_dalek_backend`
+  cfg and sets no `RUSTFLAGS` for release builds.
+- Gates: `cargo audit --file` passes on `Cargo.lock`, `fuzz/Cargo.lock` and
+  `third_party/argon2/Cargo.lock`; `cargo deny check` passes for every one of
+  those lockfiles after the scoped ignore (fuzz uses its own `deny.toml`).
+  Remove the exception when an `age` release accepts `x25519-dalek 3`.
+
 The remainder of this runbook keeps the evaluation criteria, test protocol,
 deferral template and roles unchanged; Go-era examples (the deferral records for
 `ProtonMail/go-crypto` and `golang/protobuf`) are retained as historical (Go era)
