@@ -27,7 +27,7 @@ fi
 
 info "probe parser unit tests (captured macOS 27 codesign text)"
 python3 -m unittest discover -s "$(dirname "$0")" -p 'test_probe_installed.py' \
-  | tee "$WORK/probe-unit.log"
+  2>&1 | tee "$WORK/probe-unit.log"
 contains "$WORK/probe-unit.log" 'Ran 8 tests'
 
 info "dry-run: build_helper.sh"
