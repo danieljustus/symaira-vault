@@ -385,6 +385,11 @@ const ALL_CHECKS: &[CheckDef] = &[
         tags: &[],
         run: check_approval,
     },
+    CheckDef {
+        id: "security.agent_legacy_presence",
+        tags: &[],
+        run: check_agent_legacy_presence,
+    },
 ];
 
 fn matches_any(patterns: &[String], id: &str) -> bool {
@@ -3408,6 +3413,48 @@ fn check_session_idle_lock(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorRe
     )
 }
 
+/// §4.5: an agent vault never reads a `symvault-biometric:<agent-path>` item.
+/// The bootstrap records that name in `legacy_ignored`; doctor reports it by
+/// name only, never a value, and points at `hardening purge-legacy`.
+fn check_agent_legacy_presence(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    let Some(record) = symvault_hk::read_state(vault_dir).ok().flatten() else {
+        return DoctorResult::new(
+            "security.agent_legacy_presence",
+            "legacy_presence_item_present",
+            Status::Ok,
+            "no agent vault state",
+            false,
+        );
+    };
+    if record.vault_kind == symvault_hk::VaultKind::Agent {
+        if let Some(name) = record
+            .legacy_ignored
+            .iter()
+            .find(|name| name.starts_with("symvault-biometric:"))
+        {
+            let mut result = DoctorResult::new(
+                "security.agent_legacy_presence",
+                "legacy_presence_item_present",
+                Status::Warn,
+                format!("agent vault has an ignored legacy presence item: {name}"),
+                false,
+            );
+            result.hint = Some(
+                "remove it with `symvault hardening purge-legacy --item <name> --confirm`"
+                    .to_owned(),
+            );
+            return result;
+        }
+    }
+    DoctorResult::new(
+        "security.agent_legacy_presence",
+        "legacy_presence_item_present",
+        Status::Ok,
+        "none",
+        false,
+    )
+}
+
 /// Maps one gate row onto a doctor result.
 fn gate_row(row: symvault_core::gate::GateRow) -> DoctorResult {
     let status = match row.status {
@@ -4035,6 +4082,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agent_legacy_presence_is_reported_by_name_only() {
+        let tmp = tempfile::tempdir().expect("vault dir");
+        let name = "symvault-biometric:/tmp/agent-vault";
+        symvault_hk::write_state(
+            tmp.path(),
+            &symvault_hk::StateRecord {
+                vault_kind: symvault_hk::VaultKind::Agent,
+                state: symvault_hk::MigrationState::Complete,
+                legacy_ignored: vec![name.to_owned()],
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("agent state record");
+        let result = check_agent_legacy_presence(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Warn);
+        assert!(result.message.contains(name));
+        assert!(result.hint.is_some_and(|hint| hint.contains("purge-legacy")));
+
+        symvault_hk::write_state(
+            tmp.path(),
+            &symvault_hk::StateRecord {
+                state: symvault_hk::MigrationState::Complete,
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("main state record");
+        assert_eq!(
+            check_agent_legacy_presence(tmp.path(), &DoctorOptions::default()).status,
+            Status::Ok
+        );
+    }
+
+    #[test]
     fn scrypt_doctor_matches_go_branches() {
         // Go oracle: internal/health/doctor_crypto.go and doctor_crypto_internal_test.go.
         let elapsed = Duration::from_millis(42);
@@ -4198,6 +4278,7 @@ mod tests {
                 "security.value_approval",
                 "security.value_gate",
                 "security.approval",
+                "security.agent_legacy_presence",
             ]
         );
     }
@@ -4262,6 +4343,7 @@ mod tests {
                 "security.value_approval",
                 "security.value_gate",
                 "security.approval",
+                "security.agent_legacy_presence",
             ]
         );
     }
