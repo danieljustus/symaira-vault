@@ -1564,9 +1564,16 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
     // §4.2.6: on a signed macOS build, refuse a bare binary before any config,
     // store, session or legacy item is read. Debug fixtures keep the no-op.
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
-    if let Err(error) = symvault_hk::assert_production_ready(&symvault_hk::macos::SecurityKeychain)
     {
-        return hk_refusal(error);
+        // R4-M8: a stable release-only string for `build_bundle.sh`. It is
+        // referenced through black_box so the linker cannot drop it, and a
+        // debug build cannot contain it. The packaging guard requires it and
+        // refuses any CLI that presents only debug-only seams.
+        std::hint::black_box("SYMVAULT_RELEASE_PROFILE_GUARD_V1");
+        if let Err(error) = symvault_hk::assert_production_ready(&symvault_hk::macos::SecurityKeychain)
+        {
+            return hk_refusal(error);
+        }
     }
     // Go's `init` in internal/cli: config deprecation warnings go to stderr.
     // Installed before anything can load a config, `__complete` included.

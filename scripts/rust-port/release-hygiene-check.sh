@@ -1,9 +1,91 @@
 #!/bin/bash
-# HK2b round 4 (N-M2/N-I1): candidate-bound release hygiene receipt.
+# HK2b round 5 (N-M2/R4-I3): candidate-bound release hygiene receipt.
 # Usage: release-hygiene-check.sh STRIPPED_CLI UNSTRIPPED_CLI RECEIPT
+#        release-hygiene-check.sh --self-test
 # The unstripped copy comes from CARGO_PROFILE_RELEASE_STRIP=none; `nm` on the
 # shipped stripped binary would prove nothing. No signing, install or launch.
+#
+# R4-I3: under `set -o pipefail`, `producer | grep -q` can report failure even
+# when the marker exists (grep closes the pipe, the producer dies of SIGPIPE).
+# Every check below greps a captured variable with a here-string, never a pipe.
+# `--self-test` feeds known-bad captures through the SAME function and requires
+# each planted marker to be refused, so a dead check cannot pass the gate.
 set -euo pipefail
+
+symbol_pattern='FakeKeychain|RecordingTransport|FixedHelperRegistration|FixedHelperStatus|MemoryLegacyBackend|NoPrompt|dp_authoritative_for_fixture|debug_hold_vault_lock|try_state_under_lock|fixture_backed_gate'
+env_pattern='SYMVAULT_HK2B_|dp_authoritative_for_fixture'
+frameworks_required=(ServiceManagement Security Foundation LocalAuthentication)
+
+# check_captures <nm text> <strings text> <otool -L text>
+# Prints FAIL lines for every broken invariant; returns 1 if any fired.
+check_captures() {
+  local symbols=$1 strings_text=$2 linked=$3
+  local bad=0 count framework
+  if grep -qE "$symbol_pattern" <<<"$symbols"; then
+    printf 'FAIL: debug seam symbol in unstripped release binary\n' >&2
+    bad=1
+  fi
+  if grep -qE "$env_pattern" <<<"$strings_text"; then
+    printf 'FAIL: debug env seam string in shipped binary\n' >&2
+    bad=1
+  fi
+  count=$(grep -c 'SYMVAULT_TEST_KEYRING' <<<"$strings_text" || true)
+  if [ "$count" -gt 2 ]; then
+    printf 'FAIL: unexpected SYMVAULT_TEST_KEYRING sites: %s\n' "$count" >&2
+    bad=1
+  fi
+  for framework in "${frameworks_required[@]}"; do
+    if ! grep -q "$framework.framework" <<<"$linked"; then
+      printf 'FAIL: %s missing from shipped binary\n' "$framework" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  clean_symbols='0000000100001234 _main
+0000000100005678 _symvault_init_vault'
+  clean_strings='SYMVAULT_TEST_KEYRING
+SYMVAULT_TEST_KEYRING'
+  clean_linked=$(printf '%s.framework\n' "${frameworks_required[@]}")
+  if ! check_captures "$clean_symbols" "$clean_strings" "$clean_linked"; then
+    printf 'FAIL: hygiene self-test clean sample was refused\n' >&2
+    exit 1
+  fi
+  planted=0
+  for bad in \
+    '0000000100001234 _NoPrompt' \
+    '0000000100001234 _MemoryLegacyBackend' \
+    '0000000100001234 _fixture_backed_gate'; do
+    if check_captures "$bad" "$clean_strings" "$clean_linked" 2>/dev/null; then
+      printf 'FAIL: planted symbol marker was accepted: %s\n' "$bad" >&2
+      exit 1
+    fi
+    planted=$((planted + 1))
+  done
+  for bad in \
+    'SYMVAULT_HK2B_TEST_BACKEND' \
+    'dp_authoritative_for_fixture' \
+    'SYMVAULT_TEST_KEYRING
+SYMVAULT_TEST_KEYRING
+SYMVAULT_TEST_KEYRING'; do
+    if check_captures "$clean_symbols" "$bad" "$clean_linked" 2>/dev/null; then
+      printf 'FAIL: planted string marker was accepted: %s\n' "$bad" >&2
+      exit 1
+    fi
+    planted=$((planted + 1))
+  done
+  if check_captures "$clean_symbols" "$clean_strings" \
+    'Security.framework Foundation.framework LocalAuthentication.framework' 2>/dev/null; then
+    printf 'FAIL: missing ServiceManagement was accepted\n' >&2
+    exit 1
+  fi
+  planted=$((planted + 1))
+  printf 'hygiene self-test: clean=0 planted-refusals=%d\n' "$planted"
+  exit 0
+fi
+
 stripped=$1
 unstripped=$2
 receipt=$3
@@ -17,32 +99,17 @@ head_sha=$(git rev-parse HEAD)
   printf '\n== otool -L shipped binary ==\n'
   otool -L "$stripped"
   printf '\n== nm -gj unstripped: forbidden test seams ==\n'
-  nm -gj "$unstripped" | grep -E 'FakeKeychain|RecordingTransport|FixedHelperRegistration|FixedHelperStatus|MemoryLegacyBackend|NoPrompt|dp_authoritative_for_fixture|debug_hold_vault_lock|try_state_under_lock|fixture_backed_gate' || true
+  nm -gj "$unstripped" | grep -E "$symbol_pattern" || true
   printf '\n== strings shipped binary: debug env seams ==\n'
-  strings "$stripped" | grep -E 'SYMVAULT_HK2B_|dp_authoritative_for_fixture' || true
+  strings "$stripped" | grep -E "$env_pattern" || true
   printf '\n== strings shipped binary: pre-existing TEST_KEYRING sites ==\n'
   strings "$stripped" | grep -c 'SYMVAULT_TEST_KEYRING' || true
 } > "$receipt"
 
-fail=0
-for framework in ServiceManagement Security Foundation LocalAuthentication; do
-  if ! otool -L "$stripped" | grep -q "$framework.framework"; then
-    printf 'FAIL: %s missing from shipped binary\n' "$framework" >&2
-    fail=1
-  fi
-done
-if nm -gj "$unstripped" | grep -qE 'FakeKeychain|RecordingTransport|FixedHelperRegistration|FixedHelperStatus|MemoryLegacyBackend|NoPrompt|dp_authoritative_for_fixture|debug_hold_vault_lock|try_state_under_lock|fixture_backed_gate'; then
-  printf 'FAIL: debug seam symbol in unstripped release binary\n' >&2
-  fail=1
-fi
-if strings "$stripped" | grep -qE 'SYMVAULT_HK2B_|dp_authoritative_for_fixture'; then
-  printf 'FAIL: debug env seam string in shipped binary\n' >&2
-  fail=1
-fi
-count=$(strings "$stripped" | grep -c 'SYMVAULT_TEST_KEYRING' || true)
-if [ "$count" -gt 2 ]; then
-  printf 'FAIL: unexpected SYMVAULT_TEST_KEYRING sites: %s\n' "$count" >&2
-  fail=1
-fi
-printf 'head=%s release-hygiene=%s\n' "$head_sha" "$fail"
-exit "$fail"
+# Full command substitutions: no producer/grep pipe, so SIGPIPE cannot mask a
+# leaked seam. Failures are reported by the same function the self-test uses.
+symbols=$(nm -gj "$unstripped" 2>/dev/null || true)
+strings_text=$(strings "$stripped" 2>/dev/null || true)
+linked=$(otool -L "$stripped" 2>/dev/null || true)
+check_captures "$symbols" "$strings_text" "$linked"
+printf 'head=%s release-hygiene=0\n' "$head_sha"

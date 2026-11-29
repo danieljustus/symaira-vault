@@ -80,9 +80,19 @@ copy_profile() {
 if [ "$DRY_RUN" -eq 0 ]; then
   [ -f "$CLI" ] || { echo "CLI not found: $CLI" >&2; exit 2; }
   [ -f "$HELPER" ] || { echo "helper not found: $HELPER" >&2; exit 2; }
-  # N-M2: a dev-profile binary contains the debug-only HK2b env seams. Refuse
-  # to embed it before creating any bundle directory.
-  if [ -n "$(strings "$CLI" | grep -E 'SYMVAULT_HK2B_TEST_BACKEND|SYMVAULT_HK2B_HELPER|dp_authoritative_for_fixture')" ]; then
+  # N-M2/R4-M8: refuse a dev-profile CLI before creating any bundle directory.
+  # The required release marker is compiled only when debug_assertions is off;
+  # debug env seams are derived from the current sources, so renaming one of
+  # them cannot silently disable the guard.
+  source_root=$(cd "$(dirname "$0")/../.." && pwd)
+  markers=$(grep -rhoE 'SYMVAULT_HK2B_[A-Z0-9_]+' "$source_root/crates" 2>/dev/null | sort -u || true)
+  debug_pattern=$(printf '%s\n' "$markers" 'dp_authoritative_for_fixture' | paste -sd '|' -)
+  cli_strings=$(strings "$CLI" 2>/dev/null || true)
+  if ! grep -q 'SYMVAULT_RELEASE_PROFILE_GUARD_V1' <<<"$cli_strings"; then
+    echo "refusing to package a CLI without the release profile marker: $CLI" >&2
+    exit 2
+  fi
+  if grep -qE "$debug_pattern" <<<"$cli_strings"; then
     echo "refusing to package a debug CLI build: $CLI" >&2
     exit 2
   fi

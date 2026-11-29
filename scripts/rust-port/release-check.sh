@@ -15,19 +15,36 @@ CARGO_PROFILE_RELEASE_STRIP=none "${cargo_cmd[@]}" build --locked --release -p s
 cp "$stripped" "$unstripped"
 printf 'building shipped stripped release binary\n'
 "${cargo_cmd[@]}" build --locked --release -p symvault-cli --bin symvault
-
+# R4-M8: build the debug CLI here instead of relying on a leftover from an
+# earlier gate, and prove both hygiene self-test and debug-packaging refusal.
+printf 'building debug CLI for the packaging guard\n'
+"${cargo_cmd[@]}" build --locked -p symvault-cli --bin symvault
+debug_cli="$evidence/debug-symvault-cli"
+cp "$target/debug/symvault" "$debug_cli"
+bash scripts/rust-port/release-hygiene-check.sh --self-test > "$evidence/hygiene-self-test.log"
 bash scripts/rust-port/release-hygiene-check.sh "$stripped" "$unstripped" \
   "$evidence/release-hygiene.txt"
 
-# A dev-profile CLI must never be embedded in a bundle (N-M2).
+# A dev-profile CLI must never be embedded in a bundle (N-M2/R4-M8).
 dummy_helper="$evidence/dummy-symvault-helper"
 : > "$dummy_helper"
 if bash packaging/macos/build_bundle.sh \
-    --cli "$target/debug/symvault" --helper "$dummy_helper" \
+    --cli "$debug_cli" --helper "$dummy_helper" \
     --version 0.0.0-test --out "$evidence/debug-bundle-guard/Symaira Vault.app" \
     >"$evidence/debug-bundle-guard.log" 2>&1; then
   printf 'FAIL: packaging guard accepted a debug CLI\n' >&2
   exit 1
 fi
-grep -q 'refusing to package a debug CLI build' "$evidence/debug-bundle-guard.log"
-printf 'release-check: hygiene=0 otool=0 debug-packaging-guard=0\n'
+grep -q 'refusing to package a debug CLI build\|refusing to package a CLI without the release profile marker' "$evidence/debug-bundle-guard.log"
+# Positive control: the release CLI of this same HEAD must pass the guard.
+release_probe="$evidence/guard-release-probe/Symaira Vault.app"
+rm -rf "$evidence/guard-release-probe"
+if ! bash packaging/macos/build_bundle.sh \
+    --cli "$stripped" --helper "$dummy_helper" \
+    --version 0.0.0-test --out "$release_probe" \
+    >"$evidence/guard-release-probe.log" 2>&1; then
+  printf 'FAIL: packaging guard refused the release CLI\n' >&2
+  exit 1
+fi
+rm -rf "$evidence/guard-release-probe"
+printf 'release-check: hygiene-self-test=0 hygiene=0 otool=0 debug-packaging-guard=0 release-packaging-control=0\n'
