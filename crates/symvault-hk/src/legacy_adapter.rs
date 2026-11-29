@@ -252,6 +252,7 @@ fn assert_disposable_keychain_path(
     });
     assert!(
         !relative.as_os_str().is_empty()
+            && normalized(relative) == relative
             && normalized(relative)
                 .components()
                 .all(|part| matches!(part, std::path::Component::Normal(_))),
@@ -797,6 +798,50 @@ mod tests {
         let login = login_keychain_path_from_home(&home);
         let fresh = root.join("fresh.keychain-db");
         assert_disposable_keychain_path(&fresh, &root, &login, std::slice::from_ref(&login));
+    }
+
+    /// V-M2 negative control: lexical `..` must not be normalized away after
+    /// `strip_prefix`; `root/../x` resolves outside the disposable root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[should_panic(expected = "test keychain path must be a real file below the temp root")]
+    fn disposable_path_guard_rejects_a_dotdot_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
+        let home = account_home::current().expect("account home");
+        let login = login_keychain_path_from_home(&home);
+        let escaping = root.join("..").join("x.keychain-db");
+        assert_disposable_keychain_path(&escaping, &root, &login, &[login.clone()]);
+    }
+
+    /// V-M3 negative control: a symlink inside the temp root that names the
+    /// login keychain must be refused by the pre-existing-path check. Only a
+    /// symlink is created; the login keychain itself is never opened or read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[should_panic(expected = "test keychain path already exists and cannot be disposable")]
+    fn disposable_path_guard_rejects_a_symlink_to_the_login_keychain() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
+        let home = account_home::current().expect("account home");
+        let login = login_keychain_path_from_home(&home);
+        let link = root.join("login-link.keychain-db");
+        std::os::unix::fs::symlink(&login, &link).expect("symlink");
+        assert_disposable_keychain_path(&link, &root, &login, &[]);
+    }
+
+    /// V-M3 negative control: any entry in the user's search list is refused,
+    /// whether or not it is also the login keychain.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[should_panic(expected = "refusing a user search-list keychain from a test")]
+    fn disposable_path_guard_rejects_a_search_list_entry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
+        let home = account_home::current().expect("account home");
+        let login = login_keychain_path_from_home(&home);
+        let listed = PathBuf::from("/Library/Keychains/fake-search-list.keychain-db");
+        assert_disposable_keychain_path(&listed, &root, &login, &[listed]);
     }
 }
 

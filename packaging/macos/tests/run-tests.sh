@@ -25,6 +25,11 @@ if grep -R -q 'get-task-allow\|disable-library-validation\|allow-dyld-environmen
   echo "forbidden entitlement found in real signing files" >&2; exit 1
 fi
 
+info "probe parser unit tests (captured macOS 27 codesign text)"
+python3 -m unittest discover -s "$(dirname "$0")" -p 'test_probe_installed.py' \
+  | tee "$WORK/probe-unit.log"
+contains "$WORK/probe-unit.log" 'Ran 8 tests'
+
 info "dry-run: build_helper.sh"
 bash "$PKG/build_helper.sh" --out "$WORK/dry-symvault-helper" --version 9.9.9 --dry-run \
   | tee "$WORK/dry-helper.log"

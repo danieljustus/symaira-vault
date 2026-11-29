@@ -5,6 +5,13 @@ Static checks only: no process is launched, no keychain is read. Checks the
 installed app, the symlinked CLI and the nested helper for identifier, team,
 hardened runtime, forbidden entitlements, Developer ID certificate markers,
 secure timestamp and Gatekeeper assessment. Exit 1 when any check fails.
+
+macOS 27.2.1 note: ``codesign -dvvv`` prints the runtime flag on the
+``CodeDirectory`` line (``flags=0x10000(runtime)``), not on a line of its own,
+and ``codesign --extract-certificates`` writes files named ``codesign0`` ...
+rather than ``CodesignCertificate0`` ... . The parse helpers below accept both
+spellings and, for the Developer ID markers, read the designated requirement
+(``codesign -dr -``), which names both marker OIDs for a Developer ID chain.
 """
 
 import argparse
@@ -29,6 +36,10 @@ FORBIDDEN_ENTITLEMENTS = (
     "com.apple.security.cs.allow-unsigned-executable-memory",
     "com.apple.security.cs.disable-executable-page-protection",
 )
+# codesign's CodeDirectory flag bits; the human-readable suffix is advisory.
+FLAG_RUNTIME = 0x10000
+FLAG_ADHOC = 0x0002
+FLAGS_RE = re.compile(r"flags=(0x[0-9a-fA-F]+)(?:\(([^)]*)\))?")
 
 
 def run(argv, cwd=None):
@@ -51,19 +62,76 @@ def field(output, key):
     return match.group(1).strip() if match else ""
 
 
+def parse_flags(info):
+    """Return (numeric_flags, suffix_text) from codesign output.
+
+    Prefer the CodeDirectory line: on macOS 27 the runtime flag is only there.
+    Fall back to any line carrying a flags= token for older tool output.
+    """
+    match = None
+    for line in info.splitlines():
+        candidate = FLAGS_RE.search(line)
+        if candidate is None:
+            continue
+        if "CodeDirectory" in line:
+            return candidate
+        if match is None:
+            match = candidate
+    if match is None:
+        return None
+    return match
+
+
+def hardened_runtime(info):
+    """True for a hardened-runtime signature, false for ad-hoc/unsigned."""
+    match = parse_flags(info)
+    if match is None:
+        return False
+    value = int(match.group(1), 16)
+    suffix = match.group(2) or ""
+    runtime = bool(value & FLAG_RUNTIME) or bool(re.search(r"\bruntime\b", suffix))
+    adhoc = bool(value & FLAG_ADHOC) or bool(re.search(r"\badhoc\b", suffix))
+    return runtime and not adhoc
+
+
+def is_certificate_file(name):
+    """Recognise both macOS 27 ``codesign0`` and older ``CodesignCertificate0``."""
+    for prefix in ("codesign", "CodesignCertificate"):
+        if name.startswith(prefix) and name[len(prefix):].isdigit():
+            return True
+    return False
+
+
+def designator_markers(requirement):
+    """Developer ID marker OIDs present in ``codesign -dr -`` output."""
+    return [oid for oid in DEV_ID_MARKERS if oid in requirement]
+
+
+def missing_markers(requirement, certificate_texts=()):
+    """Missing Developer ID markers from the designated requirement and certs.
+
+    The designated requirement is authoritative: a Developer ID signature
+    embeds both Apple marker OIDs in its certificate constraints. Extracted
+    certificates remain a secondary source for older codesign versions.
+    """
+    found = set(designator_markers(requirement))
+    for certificate in certificate_texts:
+        found.update(oid for oid in DEV_ID_MARKERS if oid in certificate)
+    return [oid for oid in DEV_ID_MARKERS if oid not in found]
+
+
 def probe_component(path, expected_id, checks, label):
     info = text(["/usr/bin/codesign", "-dvvv", path])
     identifier = field(info, "Identifier")
     team = field(info, "TeamIdentifier")
-    flags = field(info, "flags")
     timestamp = field(info, "Timestamp")
     checks.append((label, "identifier", identifier == expected_id,
                    f"{identifier or '(none)'} expected {expected_id}"))
     checks.append((label, "team", team == TEAM, f"{team or '(none)'} expected {TEAM}"))
-    runtime = bool(re.search(r"\bruntime\b", flags))
-    adhoc = bool(re.search(r"\badhoc\b", flags))
-    checks.append((label, "hardened_runtime", runtime and not adhoc,
-                   f"flags={flags or '(none)'}"))
+    flags_text = parse_flags(info)
+    shown_flags = flags_text.group(0) if flags_text else "(none)"
+    checks.append((label, "hardened_runtime", hardened_runtime(info),
+                   shown_flags))
     checks.append((label, "secure_timestamp", bool(timestamp),
                    timestamp or "Timestamp= missing"))
 
@@ -81,18 +149,20 @@ def probe_component(path, expected_id, checks, label):
     checks.append((label, "no_debug_or_runtime_exceptions", not forbidden,
                    "forbidden=" + ",".join(forbidden) if forbidden else "none"))
 
-    found_markers = []
+    requirement = text(["/usr/bin/codesign", "-dr", "-", path])
+    certificate_texts = []
     with tempfile.TemporaryDirectory(prefix="symvault-probe-",
                                      dir=os.environ.get("TMPDIR")) as work:
         run(["/usr/bin/codesign", "-d", "--extract-certificates", path], cwd=work)
         for name in sorted(os.listdir(work)):
-            if not name.startswith("CodesignCertificate"):
+            # macOS 27 names these codesign0/1/2; older releases used
+            # CodesignCertificate0. Both are DER X.509 certificates.
+            if not is_certificate_file(name):
                 continue
             _, certificate = run(["/usr/bin/openssl", "x509", "-inform", "DER",
                                   "-in", os.path.join(work, name), "-noout", "-text"])
-            content = certificate.decode("utf-8", "replace")
-            found_markers.extend(oid for oid in DEV_ID_MARKERS if oid in content)
-    missing = [oid for oid in DEV_ID_MARKERS if oid not in found_markers]
+            certificate_texts.append(certificate.decode("utf-8", "replace"))
+    missing = missing_markers(requirement, certificate_texts)
     checks.append((label, "developer_id_markers", not missing,
                    "missing=" + ",".join(missing) if missing else "both present"))
 
