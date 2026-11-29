@@ -231,7 +231,10 @@ fn dispatch(invocation: Invocation) -> ExitCode {
     #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
     let probe = UnsupportedHelper;
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
-    if !matches!(symvault_hk::current_wrapper_bundle(), Ok(Some(_))) {
+    if !matches!(
+        symvault_platform::bundle_path::current_wrapper_bundle(),
+        Ok(Some(_))
+    ) {
         return dispatch_with(
             &probe,
             Invocation {

@@ -487,7 +487,7 @@ fn system_agent_service() -> HkResult<objc2::rc::Retained<objc2::runtime::AnyObj
     ) {
         return Err(HkError::new(Code::KeychainHardeningUnavailable));
     }
-    helper_status_from_lookup(|| {
+    let service = (|| {
         let service_class = AnyClass::get(c"SMAppService")?;
         let string_class = AnyClass::get(c"NSString")?;
         let name = std::ffi::CString::new(HELPER_PLIST_NAME).ok()?;
@@ -496,7 +496,8 @@ fn system_agent_service() -> HkResult<objc2::rc::Retained<objc2::runtime::AnyObj
         let service: Option<Retained<AnyObject>> =
             unsafe { msg_send![service_class, agentServiceWithPlistName: &*plist] };
         service
-    })
+    })();
+    service.ok_or_else(|| HkError::new(Code::KeychainHardeningUnavailable))
 }
 
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
@@ -509,7 +510,6 @@ impl HelperRegistration for SystemHelperRegistration {
 
     fn try_status(&self) -> HkResult<HelperStatus> {
         use objc2::msg_send;
-        use objc2::runtime::AnyObject;
 
         let service = system_agent_service()?;
         let raw: isize = unsafe { msg_send![&*service, status] };
