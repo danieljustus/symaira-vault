@@ -107,6 +107,7 @@ mod export_commands;
 mod file_commands;
 mod grant_commands;
 mod hardened_rotation;
+mod hardened_session;
 mod hardening_commands;
 mod help_commands;
 mod helper_commands;

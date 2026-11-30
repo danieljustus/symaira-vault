@@ -1,19 +1,52 @@
 //! Decision D: the CLI's production XPC client selection. A debug binary
 //! never launches or contacts the helper; a release macOS binary talks to the
 //! Mach service through the typed protocol v1 client in `symvault-hk`.
+//!
+//! Issue #1648: the same selection now answers whether a helper session is
+//! reachable at all, so `hardened_session` can decide between the helper and
+//! the shipping path without a second, divergent condition.
 
 use std::path::Path;
 
+use crate::hardened_session::HelperSession;
+
+/// The helper session of this binary, or `None` when no helper can be reached.
+///
+/// A release macOS binary always returns the Mach-service client. A debug
+/// binary returns a double only when a test asked for one through
+/// `SYMVAULT_HK2B_SESSION`, and that double never launches, contacts or
+/// registers anything (decision D, issue #1646: no new release-side seams).
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
-pub(crate) fn lock_sessions(vault: &Path) {
+pub(crate) fn session() -> Option<Box<dyn HelperSession>> {
     use symvault_hk::{MachTransport, XpcClient};
-    let client = XpcClient::new(MachTransport);
-    let _ = client.lock(vault);
+    Some(Box::new(XpcClient::new(MachTransport)))
 }
 
-#[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub(crate) fn session() -> Option<Box<dyn HelperSession>> {
+    Some(Box::new(SeamSession {
+        mode: debug_session_seam()?,
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn session() -> Option<Box<dyn HelperSession>> {
+    None
+}
+
+/// Whether a helper session is reachable from this binary. The single source
+/// of truth for [`crate::hardened_session::helper_platform`].
+#[must_use]
+pub(crate) fn session_available() -> bool {
+    session().is_some()
+}
+
+/// Ends every helper session of `vault` (§4.2.2: `symvault lock`, rotation R1).
+/// No build without a reachable helper contacts anything.
 pub(crate) fn lock_sessions(vault: &Path) {
-    let _ = vault;
+    if let Some(session) = session() {
+        let _ = session.lock(vault);
+    }
 }
 
 /// N-I1: bootstrap/repair use the typed probe. A missing class or service maps
@@ -31,6 +64,104 @@ pub(crate) fn helper_registered() -> bool {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn helper_registered() -> bool {
     false
+}
+
+/// Values of `SYMVAULT_HK2B_SESSION` a debug build understands. A release
+/// build compiles this whole block out.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DebugSessionSeam {
+    /// `memory`: `begin_unlock` always grants and `identity` answers from
+    /// `identity.age`, decrypted with `SYMVAULT_HK2B_SESSION_PASSPHRASE`.
+    Memory,
+    /// `locked`: every session request answers `locked`; nothing prompts.
+    Locked,
+}
+
+/// The debug-only session seam (decision D). `None` keeps the shipping path.
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[must_use]
+pub(crate) fn debug_session_seam() -> Option<DebugSessionSeam> {
+    match std::env::var("SYMVAULT_HK2B_SESSION").ok()?.as_str() {
+        "memory" => Some(DebugSessionSeam::Memory),
+        "locked" => Some(DebugSessionSeam::Locked),
+        _ => None,
+    }
+}
+
+/// Debug-only stand-in for the helper session. It answers with the vault's own
+/// `identity.age` (the presence slot is a typed passphrase in the test) and
+/// records every operation, so a process test can count presence prompts.
+/// It is never compiled into a release binary.
+#[cfg(all(target_os = "macos", debug_assertions))]
+struct SeamSession {
+    mode: DebugSessionSeam,
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+impl SeamSession {
+    fn record(&self, operation: &str, vault: &Path) {
+        let Ok(path) = std::env::var("SYMVAULT_HK2B_SESSION_LOG") else {
+            return;
+        };
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{operation} {}", vault.display());
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+impl HelperSession for SeamSession {
+    fn begin_unlock(
+        &self,
+        vault: &Path,
+    ) -> symvault_hk::HkResult<crate::hardened_session::UnlockOutcome> {
+        self.record("begin_unlock", vault);
+        match self.mode {
+            DebugSessionSeam::Locked => Err(symvault_hk::HkError::new(symvault_hk::Code::Locked)),
+            DebugSessionSeam::Memory => Ok(crate::hardened_session::UnlockOutcome {
+                already_unlocked: false,
+                expires_in_s: crate::hardened_session::SESSION_TTL.as_secs(),
+                idle_lock: crate::hardened_session::IDLE_LOCK.to_owned(),
+            }),
+        }
+    }
+
+    fn identity(&self, vault: &Path) -> symvault_hk::HkResult<zeroize::Zeroizing<Vec<u8>>> {
+        self.record("identity", vault);
+        if self.mode == DebugSessionSeam::Locked {
+            return Err(symvault_hk::HkError::new(symvault_hk::Code::Locked));
+        }
+        use symvault_hk::IdentityCrypto;
+        let passphrase = std::env::var("SYMVAULT_HK2B_SESSION_PASSPHRASE")
+            .map_err(|_| symvault_hk::HkError::new(symvault_hk::Code::Locked))?;
+        let ciphertext = std::fs::read(vault.join("identity.age"))
+            .map_err(|_| symvault_hk::HkError::new(symvault_hk::Code::Io))?;
+        let crypto = symvault_hk::AgeCrypto::shipping();
+        let identity = crypto.decrypt(
+            &ciphertext,
+            &zeroize::Zeroizing::new(passphrase.into_bytes()),
+        )?;
+        Ok(zeroize::Zeroizing::new(identity))
+    }
+
+    fn store_identity(&self, vault: &Path, _identity: &[u8]) -> symvault_hk::HkResult<()> {
+        self.record("store_identity", vault);
+        if self.mode == DebugSessionSeam::Locked {
+            return Err(symvault_hk::HkError::new(symvault_hk::Code::Locked));
+        }
+        Ok(())
+    }
+
+    fn lock(&self, vault: &Path) -> symvault_hk::HkResult<()> {
+        self.record("lock", vault);
+        Ok(())
+    }
 }
 
 /// Pure init decision. The agent vault (§4.4.5a B0) has no helper dependency;
@@ -145,5 +276,19 @@ mod tests {
             Ok(())
         );
         assert_eq!(probe.calls(), 0);
+    }
+
+    /// Decision D: without the explicit test seam this binary reports no
+    /// reachable helper, so no code path on a debug build can silently switch
+    /// a vault onto the helper.
+    #[test]
+    fn a_debug_build_without_the_seam_has_no_helper_session() {
+        // The test harness runs with the environment it was started with; an
+        // inherited seam would defeat the assertion.
+        assert!(std::env::var("SYMVAULT_HK2B_SESSION").is_err());
+        assert!(!session_available());
+        assert!(session().is_none());
+        // `lock` stays a no-op instead of contacting launchd.
+        lock_sessions(Path::new("/nonexistent-vault"));
     }
 }
