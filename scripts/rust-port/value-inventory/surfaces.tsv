@@ -286,6 +286,7 @@ backup-export	export_commands::parse	exempt:Serializes supplied data or writes a
 backup-export	export_commands::render	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export_commands::run_export	test:cli/s5_cli_gate::a_required_vault_refuses_export_without_creating_the_output_file
 config	config::canonical_config_text	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
+config	config::canonicalized_path	exempt:Path-only helper for the release off-gate and vault-kind checks; never reads a value.
 config	config::format_go_path_error	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
 config	config::get	test:cli/config_secret_migration::t_k9_list_and_get_never_print_a_value,cli/src/config_secret_migration::a_replaced_config_reference_entry_is_not_released
 config	config::go_config_cause	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
