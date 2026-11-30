@@ -647,6 +647,12 @@ fn cached_entry_paths(
     if crate::require_initialized(root).is_err() {
         return vec![];
     }
+    // Issue #1648: a hardened vault takes its identity from the helper session
+    // and never from the legacy identity cache (T-HK12). `locked` yields no
+    // candidates, like any other missing session.
+    if let Ok(Some(identity)) = crate::hardened_session::identity(root) {
+        return entry_paths_with(root, &identity, prefix);
+    }
     let Some(root_text) = root.to_str() else {
         return vec![];
     };
@@ -662,10 +668,19 @@ fn cached_entry_paths(
     let Ok(identity) = symvault_crypto::parse_identity(text) else {
         return vec![];
     };
-    let Ok(store) = symvault_store::Store::open(root, &identity) else {
+    entry_paths_with(root, &identity, prefix)
+}
+
+/// The store read shared by every identity source (issue #1648).
+fn entry_paths_with(
+    root: &std::path::Path,
+    identity: &symvault_crypto::Identity,
+    prefix: &str,
+) -> Vec<String> {
+    let Ok(store) = symvault_store::Store::open(root, identity) else {
         return vec![];
     };
-    let Ok(paths) = store.read_session(&identity).list() else {
+    let Ok(paths) = store.read_session(identity).list() else {
         return vec![];
     };
     paths

@@ -1224,6 +1224,12 @@ fn check_availability(vault: &Path) -> Result<(), AccessError> {
 
 fn unlock(vault: &Path) -> Result<symvault_crypto::Identity, AccessError> {
     crate::device::unlock_vault(vault).map_err(|error| {
+        // Issue #1648: a hardened vault's helper session carries its own class
+        // (`locked` 4, `keychain_hardening_unavailable` 5).
+        if let Some((code, message)) = crate::hardened_session::split_refusal(&error) {
+            let reason = if code == 4 { "locked" } else { "unlock_failed" };
+            return AccessError::new(reason, code, message.to_owned());
+        }
         if error.starts_with("vault locked:") {
             AccessError::new("locked", 4, error)
         } else {

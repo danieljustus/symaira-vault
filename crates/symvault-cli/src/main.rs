@@ -3538,6 +3538,12 @@ fn run_lock(explicit_vault: Option<&Path>, profile: Option<&str>, quiet: bool) -
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
         let runtime = runtime_session_manager();
+        // Issue #1648: a hardened vault's session lives in the helper, so `lock`
+        // ends it there (design §4.2.2). A stale legacy cache is still revoked
+        // below; an unreadable state record must not make `lock` unreachable.
+        if crate::hardened_session::required(&vault).unwrap_or(false) {
+            crate::hk_xpc::lock_sessions(&vault);
+        }
         let output = session_commands::lock(&runtime.manager, &vault, quiet)?;
         if !output.is_empty() {
             eprint!("{output}");
@@ -5222,6 +5228,19 @@ pub(crate) fn report_failed_passphrase_read(error: &str, unlock_command: bool) -
     if error.starts_with(CONFIG_INVALID_PREFIX) {
         return Some(report_config_invalid(error));
     }
+    // Issue #1648: a hardened vault refuses through the helper session and
+    // carries its own exit class (`locked` 4, `keychain_hardening_unavailable`
+    // 5). Nobody printed it yet, so this is the one place that does.
+    if let Some((code, message)) = crate::hardened_session::split_refusal(error) {
+        let _ = writeln!(io::stderr(), "Error: {message}");
+        if code == 4 {
+            let _ = writeln!(
+                io::stderr(),
+                "Run 'symvault unlock' to approve the unlock with Touch ID. The session has no idle lock and ends after 8 hours."
+            );
+        }
+        return Some(ExitCode::from(code));
+    }
     error
         .starts_with(READ_PASSPHRASE_PREFIX)
         .then(|| report_exit_locked(error, unlock_command))
@@ -6315,6 +6334,17 @@ fn run_mcp(
         }
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
+        // Issue #1648 (open decision, §4.2.2): a long-lived MCP server cannot
+        // hold a hardened vault identity. The session ends after 8 h or with
+        // the helper, and every CLI invocation is supposed to ask the helper;
+        // this process would keep serving from one copied identity forever.
+        // Fail closed and keep the identity-free read-only stdio mode.
+        if !(stdio && allow_locked) && crate::hardened_session::required(&vault)? {
+            return Err(crate::hardened_session::refusal(
+                5,
+                "an MCP server cannot hold a hardened vault session (issue #1648, design §4.2.2): the session ends after 8 h and with the helper. Use per-command CLI verbs, or 'mcp serve --stdio --allow-locked' for the read-only mode",
+            ));
+        }
         let identity = match device::unlock_vault_for_transport(&vault, !stdio) {
             Ok(identity) => identity,
             Err(error) if stdio && allow_locked && error.starts_with("vault locked:") => {
@@ -6362,6 +6392,11 @@ fn run_mcp(
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        // Issue #1648: a hardened-vault refusal carries its own exit class
+        // (`locked` 4, `keychain_hardening_unavailable` 5) and prints once.
+        Err(error) if crate::hardened_session::split_refusal(&error).is_some() => {
+            report_failed_passphrase_read(&error, false).unwrap_or(ExitCode::from(1))
+        }
         // Go's `wrapVaultError` passes an `ExitConfigError` through unchanged (its message
         // never contains `load config`, which would be rewrapped), so `ExecuteRoot` exits 6
         // with the doctor hint.
@@ -6738,11 +6773,23 @@ fn run_unlock(
             .transpose()?
             .flatten();
         if check {
+            // Issue #1648: a hardened vault asks the helper, never the legacy
+            // session cache. An active session answers `identity` without a
+            // prompt; otherwise the answer is `locked` (exit 4).
+            if crate::hardened_session::required(&vault)? {
+                return hardened_unlock_check(&vault);
+            }
             session_commands::check(&runtime.manager, &vault)?;
             // Go writes this with `fmt.Fprintln(os.Stderr, ...)`: `--quiet` does not
             // silence it (ADR 0037 R15 recording).
             eprintln!("Session active");
             return Ok::<(), String>(());
+        }
+        // Issue #1648 point 1: a hardened vault unlocks through the helper
+        // session (§4.2.2) — exactly one presence sheet, an 8-hour maximum, no
+        // idle lock and no legacy `symvault:<vault>` session item (T-HK12).
+        if crate::hardened_session::required(&vault)? {
+            return unlock_hardened(&vault, ttl_override);
         }
         // `UnlockVaultForSession` resolves the configuration first, like every open.
         device::resolve_configuration(&vault, true)?;
@@ -6803,6 +6850,72 @@ fn run_unlock(
         Ok::<(), String>(())
     })();
     finish_session_result(result, true, 3)
+}
+
+/// Issue #1648 / design §4.2.2: `unlock --check` for a hardened vault. An
+/// active helper session answers `identity` without a prompt; anything else is
+/// the shipping `no active session` (exit 4) with its hint.
+fn hardened_unlock_check(vault: &Path) -> Result<(), String> {
+    let session = crate::hardened_session::require_session()?;
+    match crate::hardened_session::identity_with(session.as_ref(), vault) {
+        Ok(_) => {
+            eprintln!("Session active");
+            Ok(())
+        }
+        Err(error)
+            if crate::hardened_session::split_refusal(&error)
+                .is_some_and(|(code, _)| code == 4) =>
+        {
+            Err("no active session".to_owned())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Issue #1648 / design §4.2.2 + D8: `unlock` for a hardened vault.
+///
+/// `begin_unlock` is the only operation that prompts (exactly one presence
+/// sheet). The session then lasts at most eight hours, has no idle timeout and
+/// is not extended, so `--ttl` cannot apply: silently shortening or ignoring a
+/// security-relevant flag would be worse than refusing it.
+fn unlock_hardened(vault: &Path, ttl_override: Option<std::time::Duration>) -> Result<(), String> {
+    if ttl_override.is_some() {
+        return Err(format!(
+            "--ttl does not apply to a hardened vault: the session maximum is fixed at {} with no idle lock (decision D8)",
+            symvault_core::config::go_duration_string(
+                i128::try_from(crate::hardened_session::SESSION_TTL.as_nanos())
+                    .unwrap_or(i128::MAX)
+            )
+        ));
+    }
+    // The configuration is resolved first, like every other open.
+    device::resolve_configuration(vault, true)?;
+    let config_bytes =
+        fs::read(vault.join("config.yaml")).map_err(|error| format!("read config: {error}"))?;
+    let session = crate::hardened_session::require_session()?;
+    // The fallback exists only when the helper holds neither an identity cache
+    // nor a presence slot; it is the shipping passphrase policy, never the
+    // legacy session cache.
+    let mut typed_passphrase = || {
+        if hardened_rotation::tty_available() {
+            session_input::unlock_passphrase_for_session(&config_bytes)
+        } else {
+            session_input::unlock_passphrase_noninteractive(&config_bytes, false)
+        }
+    };
+    crate::hardened_session::unlock_with(session.as_ref(), vault, &mut typed_passphrase)?;
+    // Prove the helper's identity opens this vault before reporting success.
+    let identity = crate::hardened_session::identity_with(session.as_ref(), vault)?;
+    device::open_unlocked_vault(vault, &identity)
+        .map_err(|error| format!("open vault: {error}"))?;
+    eprintln!(
+        "Vault unlocked (session TTL: {}, idle lock: {})",
+        symvault_core::config::go_duration_string(
+            i128::try_from(crate::hardened_session::SESSION_TTL.as_nanos()).unwrap_or(i128::MAX)
+        ),
+        crate::hardened_session::IDLE_LOCK
+    );
+    Ok(())
 }
 
 /// Go `passphraseForBiometricSetup` (cmd/auth/auth.go): a cached session

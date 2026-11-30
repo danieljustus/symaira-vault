@@ -192,6 +192,21 @@ fn unlock_vault_with_post_open(
         Err(error) => return Err(format!("load config: {error}")),
     };
 
+    // Issue #1648: a hardened vault (macOS release build, state `complete`)
+    // obtains its identity from the helper session and never from the legacy
+    // login-keychain session cache (§4.2.2, T-HK12). `locked` is exit 4 and
+    // never prompts; `Ok(None)` keeps the shipping path below unchanged.
+    if let Some(identity) = crate::hardened_session::identity(vault)? {
+        if !config_present {
+            return Err(format!(
+                "open vault: load config: {}",
+                go_missing_file_error(vault, "config.yaml")
+            ));
+        }
+        open(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
+        return Ok(identity);
+    }
+
     // A cached private identity is the fastest path and deliberately avoids
     // reading or decrypting the on-disk envelope. SessionManager renews the
     // idle timestamp when `refresh` is true, matching Go's vault reads. Go opens
