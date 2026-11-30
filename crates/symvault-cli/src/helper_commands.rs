@@ -56,6 +56,9 @@ struct Invocation {
     verb: Verb,
     json: bool,
     output: String,
+    /// Explicit acknowledgement for the state-changing verbs. `--confirm` is
+    /// now enforced; an accepted-but-ignored flag is not a human gate.
+    confirm: bool,
 }
 
 #[derive(Debug)]
@@ -112,6 +115,7 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
         .ok_or(ClapError("unknown helper command"))?;
     let mut json = false;
     let mut output = "text".to_owned();
+    let mut confirm = false;
     let mut index = 1;
     while let Some(word) = words.get(index) {
         match *word {
@@ -119,8 +123,15 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
                 json = true;
                 index += 1;
             }
-            "--quiet" | "--no-pipe-warning" | "--confirm" => index += 1,
-            word if word.starts_with("--confirm=") => index += 1,
+            "--quiet" | "--no-pipe-warning" => index += 1,
+            "--confirm" => {
+                confirm = true;
+                index += 1;
+            }
+            word if word.starts_with("--confirm=") => {
+                confirm = word["--confirm=".len()..].eq("true");
+                index += 1;
+            }
             "--output" => {
                 output = words
                     .get(index + 1)
@@ -140,7 +151,12 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
             _ => return Err(ClapError("unexpected argument")),
         }
     }
-    Ok(Invocation { verb, json, output })
+    Ok(Invocation {
+        verb,
+        json,
+        output,
+        confirm,
+    })
 }
 
 fn usage() {
@@ -241,6 +257,7 @@ fn dispatch(invocation: Invocation) -> ExitCode {
                 verb: Verb::Status,
                 json: invocation.json || invocation.output == "json",
                 output: invocation.output,
+                confirm: false,
             },
             &mut io::stdout().lock(),
             &mut io::stderr().lock(),
@@ -279,6 +296,17 @@ fn dispatch_with(
         Ok(json) => json,
         Err(code) => return code,
     };
+    if matches!(invocation.verb, Verb::Register | Verb::Unregister) && !invocation.confirm {
+        return failure(
+            "invalid_value",
+            &format!(
+                "helper {} requires --confirm; the flag must be passed explicitly",
+                invocation.verb.as_str()
+            ),
+            json,
+            9,
+        );
+    }
     let result = match invocation.verb {
         Verb::Status => probe.try_status(),
         Verb::Register => probe.register(),
@@ -356,6 +384,16 @@ mod tests {
             verb,
             json,
             output: output.to_owned(),
+            confirm: true,
+        }
+    }
+
+    fn unconfirmed(verb: Verb, json: bool) -> Invocation {
+        Invocation {
+            verb,
+            json,
+            output: "text".to_owned(),
+            confirm: false,
         }
     }
 
@@ -434,13 +472,65 @@ mod tests {
     }
 
     #[test]
+    fn mutating_verbs_refuse_without_an_explicit_confirm_flag() {
+        let probe = FakeHelperRegistration::with_results(
+            HelperStatus::NotRegistered,
+            HelperStatus::Enabled,
+            HelperStatus::NotRegistered,
+        );
+        for verb in [Verb::Register, Verb::Unregister] {
+            // `failure` writes to the process streams (the binary contract test
+            // asserts the message); here we assert the decision and no probe.
+            let code = dispatch_with(
+                &probe,
+                unconfirmed(verb, true),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            assert_eq!(code, ExitCode::from(9));
+        }
+        assert!(
+            probe.calls().is_empty(),
+            "no SMAppService call without --confirm"
+        );
+
+        // JSON mode uses the same typed refusal; the binary contract test
+        // asserts the value-free envelope and its message.
+        let code = dispatch_with(
+            &probe,
+            unconfirmed(Verb::Register, true),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::from(9));
+        assert!(probe.calls().is_empty());
+
+        // `status` never needs the acknowledgement.
+        let mut out = Vec::new();
+        assert_eq!(
+            dispatch_with(
+                &probe,
+                unconfirmed(Verb::Status, false),
+                &mut out,
+                &mut Vec::new()
+            ),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
     fn parsing_honours_json_and_output_flags_after_the_verb() {
         let parsed = parse(&["status", "--json", "--output", "text"]).unwrap();
         assert!(parsed.json);
         assert_eq!(parsed.verb, Verb::Status);
+        assert!(!parsed.confirm);
         let parsed = parse(&["register", "--output=json", "--confirm"]).unwrap();
         assert!(!parsed.json);
         assert_eq!(parsed.output, "json");
+        assert!(parsed.confirm);
+        assert!(!parse(&["register"]).unwrap().confirm);
+        assert!(!parse(&["register", "--confirm=false"]).unwrap().confirm);
+        assert!(parse(&["register", "--confirm=true"]).unwrap().confirm);
         assert!(parse(&["status", "--bogus"]).is_err());
         assert!(parse(&["status", "extra"]).is_err());
     }

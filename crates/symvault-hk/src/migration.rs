@@ -1409,6 +1409,16 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         }
     }
 
+    /// The recorded kind is immutable: a repair or migration may never relabel a
+    /// vault (V-I3). Checked before any state mutation, prompt or write.
+    fn ensure_kind_matches(recorded: VaultKind, requested: VaultKind) -> HkResult<()> {
+        if recorded == requested {
+            Ok(())
+        } else {
+            Err(HkError::new(Code::VaultKindMismatch))
+        }
+    }
+
     /// Runs P0–P8 or B0–B7, resuming from any recorded step.
     pub fn run(&self, input: MigrationInput) -> HkResult<MigrationReport> {
         let _guard = self.lock(&input.vault)?;
@@ -1427,7 +1437,13 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
             return Err(HkError::new(Code::GateSeamUnavailable));
         }
 
-        let mut state = read_state(&input.vault)?.unwrap_or_default();
+        let existing = read_state(&input.vault)?;
+        // V-I3: an existing record's kind is immutable. A fresh vault has no
+        // record; its default Main label is not an earlier choice.
+        if let Some(record) = &existing {
+            Self::ensure_kind_matches(record.vault_kind, input.kind)?;
+        }
+        let mut state = existing.unwrap_or_default();
         let generation_at_start = state.generation;
         state.vault_kind = input.kind;
         // No hidden prompt before P3: a legacy source or the passphrase
@@ -2090,6 +2106,7 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
         self.sessions.end_open_sessions(&input.vault);
         let mut state = read_state(&input.vault)?
             .ok_or_else(|| HkError::new(Code::HardeningMigrationRequired))?;
+        Self::ensure_kind_matches(state.vault_kind, input.kind)?;
         // M-G: a crash between the P6 state write and the gate MAC leaves a
         // cutover record without a verifiable seal. Re-seal before any repair
         // proceeds; DP remains authoritative.

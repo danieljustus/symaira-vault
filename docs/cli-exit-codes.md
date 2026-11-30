@@ -33,8 +33,9 @@ allocate or repurpose a numeric class:
 | --- | ---: | --- |
 | `helper_unsupported` | 5 | Debug or non-macOS build; SMAppService is not callable in this build. The HK reason is `Code::HelperUnsupported`, not `Locked` (4). |
 | `helper_unavailable` | 5 | A signed macOS build, but no wrapper bundle was found or SMAppService refused the operation. |
+| `invalid_value` | 9 | A missing `--confirm` on `helper register`/`unregister`; the message names the flag and no SMAppService call is made. |
 
-Both are unavailability/permission failures (5), never a locked-vault failure
+Both unavailability failures are (5), never a locked-vault failure
 (4). See `docs/man/symvault-helper.1`.
 
 ## Authoring rules

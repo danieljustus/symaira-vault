@@ -116,7 +116,10 @@ release:
   github:
     owner: "danieljustus"
     name: "symaira-vault"
-  draft: false
+  # V-m4: the release stays a draft until the signed/notarised macOS wrapper
+  # zip has been uploaded by macos-wrapper. GoReleaser still creates all
+  # archives, MCPB assets, checksums, SBOMs and signatures while drafting.
+  draft: true
   prerelease: auto
   name_template: "{{ .Tag }}"
   header: |

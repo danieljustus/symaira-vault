@@ -127,6 +127,6 @@ contains "$WORK/cask-ruby.log" 'Syntax OK'
 contains "$WORK/generated-symvault.rb" 'depends_on arch: :arm64'
 contains "$WORK/generated-symvault.rb" 'depends_on formula: "git"'
 contains "$WORK/generated-symvault.rb" 'depends_on macos: :sonoma'
-contains "$WORK/generated-symvault.rb" 'symvault helper register'
+contains "$WORK/generated-symvault.rb" 'symvault helper register --confirm'
 
 echo "PACKAGING TESTS OK: $WORK"

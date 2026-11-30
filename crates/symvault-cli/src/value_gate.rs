@@ -1019,6 +1019,20 @@ impl ApprovalRequest {
         self.notes.push(note.into());
         self
     }
+
+    /// Test-only view of the manifest-only statements (V-M1).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn test_statements(&self) -> &[(String, Vec<u8>)] {
+        &self.statements
+    }
+
+    /// Test-only view of the human-facing notes (V-M1).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn test_notes(&self) -> &[String] {
+        &self.notes
+    }
 }
 
 /// What a command needs from the gate: one approval, or its refusal.

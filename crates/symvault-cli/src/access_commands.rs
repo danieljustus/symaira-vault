@@ -2346,6 +2346,30 @@ fn run_create_with(
     )
 }
 
+/// The `migrate` approval request (§6.9 step 2): source (path, field) plus the
+/// target vault and entry. The destination is both bound into the manifest
+/// digest and shown on the sheet, so a Touch ID approval cannot be silent about
+/// where the value goes.
+fn migrate_approval_request(
+    path: &str,
+    field_name: &str,
+    to: &Path,
+    to_path: &str,
+) -> value_gate::ApprovalRequest {
+    value_gate::ApprovalRequest::single(GateOperation::Migrate, path)
+        .path(path)
+        .field(field_name)
+        .statement(
+            "migrate_target_vault",
+            to.as_os_str().as_encoded_bytes().to_vec(),
+        )
+        .statement("migrate_target_path", to_path.as_bytes().to_vec())
+        .note(format!(
+            "target vault: {}; target entry: {to_path}",
+            to.display()
+        ))
+}
+
 /// `access migrate` (design §6.1, §6.9, §10.1 row S14).
 ///
 /// One scalar travels in memory from the approved source snapshot to a
@@ -2418,9 +2442,10 @@ fn run_migrate(
     }
 
     // One approval of the source field, then a re-read of the approved bytes.
-    let request = value_gate::ApprovalRequest::single(GateOperation::Migrate, path)
-        .path(path)
-        .field(field_name);
+    // Design §6.9 step 2: the sheet must name the destination as well as the
+    // source. Both values are paths/entry names, never secret material; they
+    // enter the manifest digest and the human-facing note.
+    let request = migrate_approval_request(path, field_name, to, to_path);
     let approval =
         value_gate::VaultApproval::for_access(&source_vault, &source_store, &identity, None);
     let call = approval
@@ -3026,7 +3051,8 @@ mod tests {
         ACCESS_COMMANDS, AccessCommand, AccessError, ClearSelector, CopySeams, CopyTarget, Done,
         Globals, Invocation, TOTP_FIELD, USAGE, apply_set_locked, capabilities, clear_record,
         command_for, command_index, copied_scalar, copy_to_pasteboard, emit_write_receipt,
-        parse_access, status_hardening, validate_commands, write_migration_scalar,
+        migrate_approval_request, parse_access, status_hardening, validate_commands,
+        write_migration_scalar,
     };
     use crate::access_clipboard::{
         ClearerSpawner, CopyClock, CopyIdSource, CopyLedger, CopyRecord, CopySleeper, FileLedger,
@@ -3148,6 +3174,33 @@ mod tests {
         assert_eq!(state, "complete");
         assert_eq!(keychain.hardening, hardening);
         assert_eq!(keychain.origin, "fresh");
+    }
+
+    #[test]
+    fn migrate_approval_manifest_names_the_target_vault_and_entry() {
+        let to = Path::new("/vaults/agent-vault");
+        let request = migrate_approval_request("github/login", "password", to, "team/token");
+        let statements = request.test_statements();
+        assert!(
+            statements
+                .iter()
+                .any(|(label, bytes)| label == "migrate_target_vault"
+                    && bytes == b"/vaults/agent-vault"),
+            "{statements:?}"
+        );
+        assert!(
+            statements
+                .iter()
+                .any(|(label, bytes)| label == "migrate_target_path" && bytes == b"team/token"),
+            "{statements:?}"
+        );
+        let notes = request.test_notes();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("/vaults/agent-vault") && note.contains("team/token")),
+            "{notes:?}"
+        );
     }
 
     #[test]

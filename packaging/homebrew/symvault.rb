@@ -29,9 +29,10 @@ cask "symvault" do
     <<~EOS
       Symaira Vault installs a signed wrapper app. Use `symvault` from PATH;
       a bare/Cellar binary is not supported by the protected Keychain store.
-      After the first install run `symvault helper register` once and approve
-      Symaira Vault in System Settings > General > Login Items & Extensions.
-      Registration is explicit and never happens during init or migration.
+      After the first install run `symvault helper register --confirm` once
+      and approve Symaira Vault in System Settings > General > Login Items &
+      Extensions. Unregistering also requires `--confirm`. Registration is
+      explicit and never happens during init or migration.
       Uninstall the old formula first if it is still installed:
         brew uninstall --formula symvault
     EOS

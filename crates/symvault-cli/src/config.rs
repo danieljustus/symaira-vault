@@ -41,6 +41,9 @@ pub enum ConfigFailure {
     /// A reference that needs the vault, in a process that cannot unlock it
     /// (exit 4, the locked class of §6.6).
     Locked(String),
+    /// `value_approval: off` without a readable agent-kind HK state record
+    /// (release macOS only). A typed refusal so no gate prompt can precede it.
+    AgentVaultRequired(String),
 }
 
 impl From<String> for ConfigFailure {
@@ -406,25 +409,85 @@ fn gate_change(config: &Config, key: &str, value: &str) -> Option<(String, Strin
 }
 
 /// §5.7 / S14: an `off` gate is intended for the separate agent vault.
-/// A vault whose HK state record says `main`, or the canonical main vault
-/// path, is refused before any approval or config write. Vaults without a
-/// state record keep the historical config behaviour for legacy fixtures.
-fn refuse_off_on_main_vault(vault: &Path, key: &str, value: &str) -> Result<(), ConfigFailure> {
-    if key == "security.value_approval" && value.eq_ignore_ascii_case("off") {
+///
+/// The guard and the consumer must use the same parser: `ValueApproval::parse`
+/// trims and lowercases, so checking the raw spelling would let `" off"` or
+/// `"OFF"` through. On release macOS a readable, valid HK state record with
+/// `vault_kind: agent` is mandatory; debug builds and other platforms keep the
+/// historical behaviour so the frozen Go replays stay byte-identical. The
+/// canonical-main path check is defence in depth in every build and compares
+/// real paths, including symlinks.
+const OFF_VAULT_MESSAGE: &str = "security.value_approval: off is allowed only on an agent vault; \
+                 use a separate vault created with `symvault init ~/.symvault-agent`";
+
+/// Realpath of `path`. A target that does not exist yet is resolved through
+/// its deepest existing ancestor, so a fresh `~/.symvault` and a symlink to an
+/// existing one compare equal to the canonical main path.
+pub(crate) fn canonicalized_path(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return path.to_path_buf();
+        };
+        cursor = parent;
+    }
+    let mut resolved = cursor
+        .canonicalize()
+        .unwrap_or_else(|_| cursor.to_path_buf());
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn canonical_main_vault_with(home: &Path, vault: &Path) -> bool {
+    canonicalized_path(vault) == canonicalized_path(&home.join(".symvault"))
+}
+
+fn off_gate_decision(
+    vault: &Path,
+    key: &str,
+    value: &str,
+    strict_agent_record: bool,
+) -> Result<(), ConfigFailure> {
+    if key != "security.value_approval"
+        || symvault_core::config::ValueApproval::parse(value)
+            != Some(symvault_core::config::ValueApproval::Off)
+    {
+        return Ok(());
+    }
+    if strict_agent_record {
+        // `read_state` validates the record's schema. Missing, unreadable or
+        // unsupported-schema records are all treated as "not an agent vault".
+        let agent = symvault_hk::read_state(vault)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.vault_kind == symvault_hk::VaultKind::Agent);
+        if !agent {
+            return Err(ConfigFailure::AgentVaultRequired(format!(
+                "{OFF_VAULT_MESSAGE} (no readable agent HK state record)"
+            )));
+        }
+    } else {
         let recorded_main = symvault_hk::read_state(vault)
             .ok()
             .flatten()
             .is_some_and(|record| record.vault_kind == symvault_hk::VaultKind::Main);
-        let canonical_main = env::var_os("HOME")
-            .map(PathBuf::from)
-            .is_some_and(|home| vault == home.join(".symvault"));
-        if recorded_main || canonical_main {
-            return Err(ConfigFailure::Plain(
-                "security.value_approval: off is allowed only on an agent vault; \
-                 use a separate vault created with `symvault init ~/.symvault-agent`"
-                    .to_owned(),
-            ));
+        if recorded_main {
+            return Err(ConfigFailure::Plain(OFF_VAULT_MESSAGE.to_owned()));
         }
+    }
+    if env::var_os("HOME").is_some_and(|home| canonical_main_vault_with(Path::new(&home), vault)) {
+        let message = OFF_VAULT_MESSAGE.to_owned();
+        if strict_agent_record {
+            return Err(ConfigFailure::AgentVaultRequired(message));
+        }
+        return Err(ConfigFailure::Plain(message));
     }
     Ok(())
 }
@@ -437,6 +500,32 @@ fn set_inner(
     approval: &dyn crate::value_gate::ValueApproval,
     keyring: Option<&dyn Keyring>,
 ) -> Result<(), ConfigFailure> {
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    let strict_agent_record = true;
+    #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+    let strict_agent_record = false;
+    set_inner_with_strict(
+        path,
+        key,
+        value,
+        quiet,
+        approval,
+        keyring,
+        strict_agent_record,
+    )
+}
+
+/// The same write path with an explicit off-gate mode so the release-only
+/// refusal can be exercised in debug tests without redirecting HOME.
+fn set_inner_with_strict(
+    path: &Path,
+    key: &str,
+    value: &str,
+    quiet: bool,
+    approval: &dyn crate::value_gate::ValueApproval,
+    keyring: Option<&dyn Keyring>,
+    strict_agent_record: bool,
+) -> Result<(), ConfigFailure> {
     use crate::value_gate::{ApprovalRequest, gate_failure};
     use yaml_edit::path::YamlPath;
 
@@ -444,7 +533,7 @@ fn set_inner(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    refuse_off_on_main_vault(vault, key, value)?;
+    off_gate_decision(vault, key, value, strict_agent_record)?;
     // M2: the counter read-modify-write, the approval's re-read compare and
     // both persisted writes share the vault's cross-process write lock.
     let _gate_lock = if matches!(
@@ -1737,7 +1826,10 @@ mod int_scalar_tests {
 
 #[cfg(test)]
 mod hk4_tests {
-    use super::{ConfigFailure, reindent_two_spaces, set_inner};
+    use super::{
+        ConfigFailure, canonical_main_vault_with, canonicalized_path, off_gate_decision,
+        reindent_two_spaces, set_inner, set_inner_with_strict,
+    };
     use crate::value_gate::FileSubjectApproval;
     use std::{fs, sync::Arc, time::Duration};
     use symvault_core::{
@@ -2452,5 +2544,155 @@ mod hk4_tests {
             "{text}"
         );
         assert!(text.contains("mac: \""), "{text}");
+    }
+
+    /// A prompt before the refusal would be a disclosure surface. This seam
+    /// panics if `set_inner` reaches the gate after a strict-mode refusal.
+    struct NoPromptApproval;
+
+    impl crate::value_gate::ValueApproval for NoPromptApproval {
+        fn authorize(
+            &self,
+            _: &crate::value_gate::ApprovalRequest,
+        ) -> Result<symvault_core::gate::ApprovedCall, symvault_core::gate::GateError> {
+            panic!("the off-gate refusal must precede any approval prompt");
+        }
+
+        fn released(
+            &self,
+            _: &symvault_core::gate::ApprovedCall,
+        ) -> Result<(), symvault_core::gate::GateError> {
+            panic!("the off-gate refusal must precede any audit release");
+        }
+    }
+
+    #[test]
+    fn off_spellings_are_parsed_like_the_consumer() {
+        let (dir, config) = vault_with_config();
+        symvault_hk::write_state(
+            dir.path(),
+            &symvault_hk::StateRecord {
+                state: symvault_hk::MigrationState::Complete,
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("main state record");
+        let before = fs::read(&config).expect("config before");
+        for spelling in [" off", "off ", "OFF", "Off\t", "  OfF  "] {
+            let error = set_inner(
+                &config,
+                "security.value_approval",
+                spelling,
+                true,
+                &approving(dir.path()),
+                None,
+            )
+            .expect_err("every spelling of off must be refused on a main vault");
+            assert!(matches!(error, ConfigFailure::Plain(_)), "{spelling}");
+            assert_eq!(fs::read(&config).expect("config after"), before);
+        }
+    }
+
+    #[test]
+    fn strict_mode_requires_a_readable_agent_record_before_any_prompt() {
+        let (dir, config) = vault_with_config();
+        let before = fs::read(&config).expect("config before");
+        // No record: fail closed even on a non-main path.
+        let error = set_inner_with_strict(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &NoPromptApproval,
+            None,
+            true,
+        )
+        .expect_err("a missing agent record must refuse");
+        assert!(
+            matches!(error, ConfigFailure::AgentVaultRequired(_)),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&config).expect("config after"), before);
+
+        // An unreadable (not valid UTF-8) record is also "not an agent".
+        fs::write(dir.path().join(".hk-migration.json"), b"\xff\xfe").expect("corrupt record");
+        let error = set_inner_with_strict(
+            &config,
+            "security.value_approval",
+            " off ",
+            true,
+            &NoPromptApproval,
+            None,
+            true,
+        )
+        .expect_err("an unreadable agent record must refuse");
+        assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
+
+        // A main-kind record is not an agent record either.
+        symvault_hk::write_state(
+            dir.path(),
+            &symvault_hk::StateRecord {
+                state: symvault_hk::MigrationState::Complete,
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("main state record");
+        let error = set_inner_with_strict(
+            &config,
+            "security.value_approval",
+            "OFF",
+            true,
+            &NoPromptApproval,
+            None,
+            true,
+        )
+        .expect_err("a main record must refuse in strict mode");
+        assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
+        assert_eq!(fs::read(&config).expect("config after"), before);
+
+        // With an agent record, strict mode allows the downgrade.
+        symvault_hk::write_state(
+            dir.path(),
+            &symvault_hk::StateRecord {
+                vault_kind: symvault_hk::VaultKind::Agent,
+                state: symvault_hk::MigrationState::Complete,
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("agent state record");
+        assert!(off_gate_decision(dir.path(), "security.value_approval", " off ", true).is_ok());
+        assert!(off_gate_decision(dir.path(), "other.key", "off", true).is_ok());
+        assert!(off_gate_decision(dir.path(), "security.value_approval", "required", true).is_ok());
+    }
+
+    #[test]
+    fn canonical_main_detection_follows_symlinks_and_missing_targets() {
+        let home = tempfile::tempdir().unwrap();
+        let main = home.path().join(".symvault");
+        fs::create_dir(&main).unwrap();
+        let agent = home.path().join(".symvault-agent");
+        fs::create_dir(&agent).unwrap();
+        assert!(canonical_main_vault_with(home.path(), &main));
+        assert!(!canonical_main_vault_with(home.path(), &agent));
+
+        // A symlink to the main vault, and a relative path through `..`, are
+        // the canonical path. The fresh target does not need to exist.
+        let link = home.path().join("link-to-main");
+        std::os::unix::fs::symlink(&main, &link).unwrap();
+        assert!(canonical_main_vault_with(home.path(), &link));
+        let fresh_link = home.path().join("fresh-link");
+        std::os::unix::fs::symlink(&main, &fresh_link).unwrap();
+        assert!(canonical_main_vault_with(home.path(), &fresh_link));
+        assert!(canonical_main_vault_with(
+            home.path(),
+            &agent.join("..").join(".symvault")
+        ));
+        assert_eq!(canonicalized_path(&main), canonicalized_path(&main));
+
+        // Strict mode refuses a symlinked main vault even when the caller
+        // spells the path differently.
+        let error = off_gate_decision(&link, "security.value_approval", "off", true)
+            .expect_err("symlinked main must be refused");
+        assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
     }
 }

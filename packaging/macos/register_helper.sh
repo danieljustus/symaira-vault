@@ -5,6 +5,8 @@
 # Swift resolves SMAppService.agent(plistName:) against its own main bundle,
 # not against Symaira Vault.app, and the app path is not an input file.
 # No registration happens unless SYMVAULT_HK_ALLOW_REGISTER=1 is set.
+# The CLI enforces --confirm on register/unregister: it is a required explicit
+# acknowledgement, not a decoration, and a missing flag exits 9.
 set -euo pipefail
 APP=""
 ACTION=""

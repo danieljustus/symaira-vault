@@ -35,12 +35,11 @@ The `manifest.json` declares the server metadata and how to launch it:
 
 ## Downloading
 
-Download the `.mcpb` file for your platform from the [latest release](https://github.com/danieljustus/symaira-vault/releases/latest):
+Download the Linux `.mcpb` file from the
+[latest release](https://github.com/danieljustus/symaira-vault/releases/latest).
+The release publishes Linux bundles only:
 
 ```bash
-# macOS arm64 (Apple Silicon) - recommended for M1/M2/M3 Macs
-curl -fLO https://github.com/danieljustus/symaira-vault/releases/latest/download/symvault_<version>_darwin_arm64.mcpb
-
 # Linux amd64
 curl -fLO https://github.com/danieljustus/symaira-vault/releases/latest/download/symvault_<version>_linux_amd64.mcpb
 
@@ -48,21 +47,33 @@ curl -fLO https://github.com/danieljustus/symaira-vault/releases/latest/download
 curl -fLO https://github.com/danieljustus/symaira-vault/releases/latest/download/symvault_<version>_linux_arm64.mcpb
 ```
 
+macOS uses the signed wrapper CLI from the
+[cask](../homebrew/README.md); no darwin MCPB or darwin tar.gz is published.
+Install it with `brew install --cask danieljustus/tap/symvault` and point
+Claude Desktop or Claude Code at the `symvault` binary on `PATH`. Windows and
+Intel Macs are unsupported; no bundles are released for them.
+
 ## Installing in Claude Desktop
 
 ### macOS
 
-1. Create the MCP bundles directory if it doesn't exist:
-   ```bash
-   mkdir -p ~/Library/Application\ Support/Claude/mcp-bundles
-   ```
+No MCPB is published for macOS. Install the signed cask
+(`brew install --cask danieljustus/tap/symvault`), register the helper once
+with `symvault helper register --confirm`, and configure the `symvault` binary
+on `PATH` in Claude Desktop's MCP configuration:
 
-2. Copy the `.mcpb` file:
-   ```bash
-   cp symvault_*.mcpb ~/Library/Application\ Support/Claude/mcp-bundles/
-   ```
+```json
+{
+  "mcpServers": {
+    "symvault": {
+      "command": "symvault",
+      "args": ["serve", "--stdio"]
+    }
+  }
+}
+```
 
-3. Restart Claude Desktop. The symvault MCP server will be available automatically.
+Apple Silicon is the supported macOS architecture.
 
 ### Linux
 
@@ -78,11 +89,12 @@ curl -fLO https://github.com/danieljustus/symaira-vault/releases/latest/download
 
 3. Restart Claude Desktop.
 
-Windows and Intel Macs are unsupported; no bundles are released for them.
+Windows and Intel Macs are unsupported; no bundles are released for them. macOS
+uses the cask, not a downloadable MCPB.
 
 ## Verification
 
-After installing, verify the bundle is correctly set up:
+After installing a Linux bundle, verify it:
 
 ```bash
 # Extract and inspect the bundle
@@ -120,16 +132,15 @@ symvault agent install claude-code --config-only
 
 ## Building from Source
 
-To build a `.mcpb` bundle from a local build:
+To build a Linux `.mcpb` bundle locally (macOS uses the signed cask instead):
 
 ```bash
 # Build the binary
 make rust-cli
 
-# Create the .mcpb bundle (macOS arm64 or Linux)
-case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; esac
+# Create the .mcpb bundle (Linux amd64 or arm64)
 case "$(uname -m)" in arm64|aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; esac
-scripts/build-mcpb.sh --version "$(git describe --tags --always)" --os "$os" --arch "$arch" --binary target/release/symvault
+scripts/build-mcpb.sh --version "$(git describe --tags --always)" --os linux --arch "$arch" --binary target/release/symvault
 ```
 
 The output file `dist/symvault_<version>_<os>_<arch>.mcpb` can be installed as described above.

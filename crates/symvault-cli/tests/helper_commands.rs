@@ -17,8 +17,12 @@ fn run(args: &[&str]) -> Output {
 
 #[test]
 fn helper_verbs_refuse_unsupported_builds_with_exit_5() {
-    for verb in ["status", "register", "unregister"] {
-        let output = run(&["helper", verb]);
+    for (verb, args) in [
+        ("status", vec!["helper", "status"]),
+        ("register", vec!["helper", "register", "--confirm"]),
+        ("unregister", vec!["helper", "unregister", "--confirm"]),
+    ] {
+        let output = run(&args);
         assert_eq!(output.status.code(), Some(5), "{verb}");
         assert!(output.stdout.is_empty(), "{verb}");
         let text = String::from_utf8_lossy(&output.stderr);
@@ -46,6 +50,33 @@ fn helper_json_honours_the_global_flag_before_and_after_the_noun() {
         assert_eq!(value["ok"], false);
         assert_eq!(value["code"], "helper_unsupported");
         assert_eq!(value["exit_code"], 5);
+    }
+}
+
+#[test]
+fn mutating_verbs_require_the_confirm_flag_with_exit_9() {
+    for verb in ["register", "unregister"] {
+        let output = run(&["helper", verb]);
+        assert_eq!(output.status.code(), Some(9), "{verb}");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("invalid_value"), "{text}");
+        assert!(text.contains("--confirm"), "{text}");
+        assert!(text.contains(verb), "{text}");
+        assert!(
+            !text.contains("helper_unsupported"),
+            "the missing flag must be refused before the build probe: {text}"
+        );
+        let output = run(&["--json", "helper", verb]);
+        assert_eq!(output.status.code(), Some(9), "{verb}");
+        let value: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("value-free JSON refusal");
+        assert_eq!(value["code"], "invalid_value");
+        assert_eq!(value["exit_code"], 9);
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("--confirm"))
+        );
     }
 }
 

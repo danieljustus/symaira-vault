@@ -35,17 +35,20 @@ advertise this group; this page documents it explicitly.
 
 \fBregister\fP
 	Call SMAppService.registerAndReturnError: once and print the resulting
-	status. `--confirm` is an explicit consent marker for scripts.
+	status. `--confirm` is mandatory for scripts; without it the verb refuses
+	with `invalid_value` and exit 9 before any SMAppService call.
 
 \fBunregister\fP
 	Call SMAppService.unregisterAndReturnError: and print the resulting
-	status. Use only when removing this HK5 installation.
+	status. `--confirm` is mandatory here too. Use only when removing this
+	HK5 installation.
 
 
 .SH OPTIONS
 \fB--confirm\fP[=false]
-	Explicit acknowledgement for register/unregister; the verb itself is the
-	registration action.
+	Mandatory acknowledgement for register/unregister; without it both verbs
+	refuse with `invalid_value` (exit 9). `--confirm=false` is treated as absent.
+	The verb itself is the registration action.
 
 \fB--json\fP[=false]
 	Emit one JSON document on stdout with schema_version, ok, command, status,
@@ -59,7 +62,7 @@ advertise this group; this page documents it explicitly.
 0	status/register/unregister completed (status may still be requires_approval)
 5	unsupported build (debug or non-macOS): JSON code helper_unsupported
 5	no signed bundle or SMAppService refused: JSON code helper_unavailable
-9	invalid verb, flag or output format
+9	invalid verb, flag or output format; missing `--confirm` on register/unregister
 
 
 .SH SEE ALSO

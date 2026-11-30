@@ -3496,6 +3496,12 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
                     let _ = writeln!(io::stderr(), "Error: {error}");
                     ExitCode::from(4)
                 }
+                Err(config::ConfigFailure::AgentVaultRequired(error)) => {
+                    // Release macOS: refusal happens before any value gate
+                    // prompt or config write (V-I2).
+                    let _ = writeln!(io::stderr(), "Error: {error}");
+                    ExitCode::from(6)
+                }
                 Err(config::ConfigFailure::Gate(error)) => {
                     // The sentence and the exit class were already written.
                     let code = error
@@ -4470,23 +4476,40 @@ pub fn init_create_and_bootstrap(
 }
 
 /// §5.7 / §4.4.5a: `symvault init ~/.symvault-agent` creates an agent vault
-/// without an extra flag. An explicit hidden flag wins for any other path.
-fn init_vault_kind(vault: &Path, explicit: Option<&str>) -> symvault_hk::VaultKind {
+/// without an extra flag. An explicit hidden flag wins for any other path, but
+/// the two canonical vault paths cannot be relabelled: an agent kind on the
+/// main vault would produce an unattended main vault (V-I3). All comparisons
+/// use realpaths so symlinks and `..` cannot smuggle a canonical path through.
+fn init_vault_kind_with(
+    home: &Path,
+    vault: &Path,
+    explicit: Option<&str>,
+) -> Result<symvault_hk::VaultKind, String> {
+    let real = crate::config::canonicalized_path(vault);
+    let main = crate::config::canonicalized_path(&home.join(".symvault"));
+    let agent = crate::config::canonicalized_path(&home.join(".symvault-agent"));
     match explicit {
-        Some("agent") => symvault_hk::VaultKind::Agent,
-        Some("main") => symvault_hk::VaultKind::Main,
-        _ => {
-            let agent = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|home| home.join(".symvault-agent"))
-                .is_some_and(|expected| vault == expected);
-            if agent {
-                symvault_hk::VaultKind::Agent
-            } else {
-                symvault_hk::VaultKind::Main
-            }
-        }
+        Some("agent") if real == main => Err(
+            "--vault-kind agent is refused on the canonical main vault (~/.symvault); \
+             use a separate vault such as ~/.symvault-agent"
+                .to_owned(),
+        ),
+        Some("main") if real == agent => Err(
+            "--vault-kind main is refused on the canonical agent vault (~/.symvault-agent)"
+                .to_owned(),
+        ),
+        Some("agent") => Ok(symvault_hk::VaultKind::Agent),
+        Some("main") => Ok(symvault_hk::VaultKind::Main),
+        _ if real == agent => Ok(symvault_hk::VaultKind::Agent),
+        _ => Ok(symvault_hk::VaultKind::Main),
     }
+}
+
+fn init_vault_kind(vault: &Path, explicit: Option<&str>) -> Result<symvault_hk::VaultKind, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    init_vault_kind_with(&home, vault, explicit)
 }
 
 fn run_init(
@@ -4509,7 +4532,7 @@ fn run_init(
         } else {
             resolve_vault(None, profile)?
         };
-        let kind = init_vault_kind(&vault, vault_kind);
+        let kind = init_vault_kind(&vault, vault_kind)?;
         if vault.join("config.yaml").is_file() {
             return Err(format!("vault already initialized at {}", vault.display()));
         }
@@ -8223,7 +8246,7 @@ mod hk2b_r4_init_tests {
     use clap::Parser;
 
     use super::{
-        init_create_and_bootstrap, init_vault_kind, preflight_exempt,
+        init_create_and_bootstrap, init_vault_kind, init_vault_kind_with, preflight_exempt,
         preflight_exempt_without_vault,
     };
 
@@ -8359,19 +8382,63 @@ mod hk2b_r4_init_tests {
     }
 
     #[test]
-    fn init_kind_detects_the_documented_agent_path_and_the_flag_wins() {
-        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
-        let agent = home.join(".symvault-agent");
-        let main = home.join(".symvault");
-        assert_eq!(init_vault_kind(&agent, None), symvault_hk::VaultKind::Agent);
-        assert_eq!(init_vault_kind(&main, None), symvault_hk::VaultKind::Main);
+    fn init_kind_detects_the_documented_agent_path_and_rejects_relabelling() {
+        let home = tempfile::tempdir().unwrap();
+        let agent = home.path().join(".symvault-agent");
+        let main = home.path().join(".symvault");
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::create_dir(&main).unwrap();
         assert_eq!(
-            init_vault_kind(&agent, Some("main")),
+            init_vault_kind_with(home.path(), &agent, None).unwrap(),
+            symvault_hk::VaultKind::Agent
+        );
+        assert_eq!(
+            init_vault_kind_with(home.path(), &main, None).unwrap(),
             symvault_hk::VaultKind::Main
         );
         assert_eq!(
-            init_vault_kind(&main, Some("agent")),
+            init_vault_kind_with(home.path(), &agent, Some("main")).unwrap_err(),
+            "--vault-kind main is refused on the canonical agent vault (~/.symvault-agent)"
+        );
+        assert!(
+            init_vault_kind_with(home.path(), &main, Some("agent"))
+                .unwrap_err()
+                .contains("canonical main vault")
+        );
+        // A symlink or a `..` spelling of the main path cannot opt into agent.
+        let link = home.path().join("link-to-main");
+        std::os::unix::fs::symlink(&main, &link).unwrap();
+        assert!(
+            init_vault_kind_with(home.path(), &link, Some("agent"))
+                .unwrap_err()
+                .contains("canonical main vault")
+        );
+        let through_dotdot = agent.join("..").join(".symvault");
+        assert!(
+            init_vault_kind_with(home.path(), &through_dotdot, Some("agent"))
+                .unwrap_err()
+                .contains("canonical main vault")
+        );
+        // An arbitrary path may still be initialised as either kind.
+        let other = home.path().join("other-vault");
+        assert_eq!(
+            init_vault_kind_with(home.path(), &other, Some("agent")).unwrap(),
             symvault_hk::VaultKind::Agent
+        );
+        assert_eq!(
+            init_vault_kind_with(home.path(), &other, Some("main")).unwrap(),
+            symvault_hk::VaultKind::Main
+        );
+
+        // The production wrapper still auto-detects the real HOME path.
+        let real_home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
+        assert_eq!(
+            init_vault_kind(&real_home.join(".symvault-agent"), None).unwrap(),
+            symvault_hk::VaultKind::Agent
+        );
+        assert_eq!(
+            init_vault_kind(&real_home.join(".symvault"), None).unwrap(),
+            symvault_hk::VaultKind::Main
         );
     }
 

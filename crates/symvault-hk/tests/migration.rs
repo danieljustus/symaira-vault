@@ -19,6 +19,7 @@ use symvault_hk::{
     SessionTerminator, StatePolicy, StateRecord, StepFault, TestCrypto, VaultKind, agent_targets,
     command_decision, doctor_failure, doctor_failure_with_items, main_targets, read_state,
     store::{FakeKeychain, Fault, ItemClass, ItemRef, KeychainContext},
+    write_state,
 };
 use zeroize::Zeroizing;
 
@@ -1822,5 +1823,53 @@ fn repair_presence_reseals_a_cutover_record_without_a_gate_mac() {
     assert!(
         config.contains("mac:"),
         "cutover must be re-sealed: {config}"
+    );
+}
+
+#[test]
+fn migrate_refuses_to_relabel_an_agent_record_as_main() {
+    let dir = tempfile::tempdir().unwrap();
+    write_state(
+        dir.path(),
+        &StateRecord {
+            vault_kind: VaultKind::Agent,
+            state: MigrationState::Complete,
+            ..StateRecord::default()
+        },
+    )
+    .unwrap();
+    let built = engine(FakeKeychain::new(), Arc::new(NoPrompt), Some(PASSPHRASE));
+    let error = built
+        .run(main_input(dir.path(), Some(PASSPHRASE)))
+        .expect_err("the recorded kind is immutable");
+    assert_eq!(error.code(), Code::VaultKindMismatch);
+    assert_eq!(error.reason(), "vault_kind_mismatch");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(
+        read_state(dir.path()).unwrap().unwrap().vault_kind,
+        VaultKind::Agent
+    );
+}
+
+#[test]
+fn repair_presence_refuses_to_relabel_a_main_record_as_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    write_state(
+        dir.path(),
+        &StateRecord {
+            vault_kind: VaultKind::Main,
+            state: MigrationState::NeedsAttention,
+            ..StateRecord::default()
+        },
+    )
+    .unwrap();
+    let built = engine(FakeKeychain::new(), Arc::new(NoPrompt), Some(PASSPHRASE));
+    let error = built
+        .repair_presence(&agent_input(dir.path()))
+        .expect_err("repair may not relabel a vault");
+    assert_eq!(error.code(), Code::VaultKindMismatch);
+    assert_eq!(
+        read_state(dir.path()).unwrap().unwrap().vault_kind,
+        VaultKind::Main
     );
 }

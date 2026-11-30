@@ -46,6 +46,8 @@ pub enum Code {
     /// `store_identity` payload is not a canonical age secret key or is too
     /// large (I-8).
     InvalidIdentity,
+    /// A migrate/repair request tries to relabel a vault's recorded kind (V-I3).
+    VaultKindMismatch,
 }
 
 impl Code {
@@ -67,6 +69,7 @@ impl Code {
             Self::MigrationUnsupported => 9,
             Self::GateStateInvalid => 1,
             Self::InvalidIdentity => 9,
+            Self::VaultKindMismatch => 9,
         }
     }
 
@@ -93,6 +96,7 @@ impl Code {
             Self::RotationFailed => "rotation_failed",
             Self::Io => "io",
             Self::InvalidIdentity => "invalid_identity",
+            Self::VaultKindMismatch => "vault_kind_mismatch",
         }
     }
     /// Reverse mapping for a stable wire reason (XPC replies, MCP errors).
@@ -118,6 +122,7 @@ impl Code {
             "rotation_failed" => Some(Self::RotationFailed),
             "io" => Some(Self::Io),
             "invalid_identity" => Some(Self::InvalidIdentity),
+            "vault_kind_mismatch" => Some(Self::VaultKindMismatch),
             _ => None,
         }
     }
