@@ -99,9 +99,20 @@ pub(crate) fn required(vault: &Path) -> Result<bool, String> {
     if !helper_platform() {
         return Ok(false);
     }
-    let state = symvault_hk::read_state(vault)
-        .map_err(|error| refusal(error.exit_code(), error.reason()))?;
+    let state = symvault_hk::read_state(vault).map_err(unreadable_state)?;
     Ok(session_source(state.as_ref(), cfg!(target_os = "macos"), true) == SessionSource::Helper)
+}
+
+/// A hardening state record that cannot be parsed refuses instead of guessing
+/// (M-1): falling back to either session would be a silent identity change.
+pub(crate) fn unreadable_state(error: HkError) -> String {
+    refusal(
+        error.exit_code(),
+        &format!(
+            "the hardening state record is unreadable ({}); repair it with 'symvault hardening migrate' (#1648)",
+            error.reason()
+        ),
+    )
 }
 
 /// Builds a refusal that carries its exit class through the `String` error
@@ -241,14 +252,20 @@ pub(crate) fn identity_any(vault: &Path) -> Result<Option<Identity>, String> {
 /// login-keychain item" — a debug build that cannot reach the DP store still
 /// knows it must not recreate L1-L4.
 pub(crate) fn state_hardened(vault: &Path) -> Result<bool, String> {
-    let state = symvault_hk::read_state(vault)
-        .map_err(|error| refusal(error.exit_code(), error.reason()))?;
-    Ok(matches!(
-        state,
-        Some(record)
-            if record.state == MigrationState::Complete
-                && record.rotation.state == RotationState::None
-    ))
+    // A record that does not parse (an inert `{}` left by a fixture, a damaged
+    // file) is not evidence of hardening, and refusing every command over it
+    // would break vaults that never hardened. The session paths below still
+    // fail closed on an unreadable record, because they must not guess an
+    // identity; this predicate only decides whether a legacy write is allowed.
+    Ok(match symvault_hk::read_state(vault) {
+        Ok(state) => matches!(
+            state,
+            Some(record)
+                if record.state == MigrationState::Complete
+                    && record.rotation.state == RotationState::None
+        ),
+        Err(_) => false,
+    })
 }
 
 /// The refusal of a `complete` vault on a build that cannot serve it (a debug
@@ -336,6 +353,26 @@ mod tests {
         };
         record.rotation.state = rotation;
         record
+    }
+
+    /// The legacy-write guard only trusts a readable `complete` record. Legacy
+    /// fixtures write an inert `{}` state file; that must not disable the vault.
+    #[test]
+    fn an_inert_state_record_does_not_mark_a_vault_as_hardened() {
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let vault = dir.path();
+        assert!(!state_hardened(vault).expect("no record"));
+        std::fs::write(vault.join(symvault_hk::STATE_FILE), "{}\n").expect("inert record");
+        assert!(
+            !state_hardened(vault).expect("inert record"),
+            "an inert {{}} record is not a hardened vault"
+        );
+        symvault_hk::write_state(
+            vault,
+            &record(MigrationState::Complete, RotationState::None),
+        )
+        .expect("state");
+        assert!(state_hardened(vault).expect("complete record"));
     }
 
     /// Every vault that is not a completed macOS release keeps the shipping

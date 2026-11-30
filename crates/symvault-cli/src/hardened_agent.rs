@@ -93,8 +93,8 @@ pub(crate) fn required(vault: &Path) -> Result<bool, String> {
     if dp_backend().is_none() {
         return Ok(false);
     }
-    let state = symvault_hk::read_state(vault)
-        .map_err(|error| crate::hardened_session::refusal(error.exit_code(), error.reason()))?;
+    let state =
+        symvault_hk::read_state(vault).map_err(crate::hardened_session::unreadable_state)?;
     Ok(agent_source(
         state.as_ref(),
         cfg!(target_os = "macos"),
