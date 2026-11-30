@@ -9,7 +9,7 @@ Usage: sign_bundle.sh --app APP --identity IDENTITY
                       [--profile-main PATH] [--profile-helper PATH] [--allow-adhoc] [--dry-run]
   --identity     Codesign identity string, or '-' for ad-hoc test builds
   --profile-*    Profiles to embed; required for a real (non-ad-hoc) identity
-  --allow-adhoc  Permit the expected spctl rejection of an ad-hoc test build
+  --allow-adhoc  With identity '-': sign with the empty test entitlements
   --dry-run      Print commands only; do not write or sign
 USAGE
   exit 2
@@ -88,16 +88,14 @@ run /usr/bin/codesign --force --options runtime --timestamp -s "$IDENTITY" \
 run /usr/bin/codesign --verify --strict --deep --verbose=2 "$APP"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  printf '+ /usr/sbin/spctl --assess --type execute --verbose=4 %q\n' "$APP"
   echo "DRY-RUN: no signature was created"
   exit 0
 fi
 
-if [ "$IDENTITY" = "-" ] && [ "$ALLOW_ADHOC" -eq 1 ]; then
-  echo "SPCTL: skipped for ad-hoc test build (a real identity must pass spctl)"
-else
-  /usr/sbin/spctl --assess --type execute --verbose=4 "$APP"
-fi
+# No Gatekeeper assessment here: before notarisation spctl rejects every real
+# Developer ID build ("Unnotarized Developer ID"), which under `set -e` aborted
+# signing before the identifier checks and failed the release job. notarize.py
+# runs spctl after stapling, where acceptance is the actual release gate.
 
 check_identifier() {
   local target="$1" expected="$2"

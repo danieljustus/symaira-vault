@@ -47,7 +47,10 @@ info "dry-run: sign_bundle.sh"
 bash "$PKG/sign_bundle.sh" --app "$WORK/Symaira Vault.app" --identity - --dry-run \
   | tee "$WORK/dry-sign.log"
 contains "$WORK/dry-sign.log" 'codesign'
-contains "$WORK/dry-sign.log" 'spctl'
+# Gatekeeper runs only after notarisation (notarize.py), never while signing.
+if grep -q 'spctl' "$WORK/dry-sign.log"; then
+  echo "sign_bundle.sh must not run spctl before notarisation" >&2; exit 1
+fi
 
 info "dry-run: notarize.py (no credentials read)"
 python3 "$PKG/notarize.py" --app "$WORK/Symaira Vault.app" --dry-run | tee "$WORK/dry-notarize.log"

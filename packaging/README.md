@@ -120,9 +120,10 @@ shasum -a 256 "$ZIP" > "$ZIP.sha256"
 environment, writes the key with 0600 into a temporary directory, requires
 `status == Accepted`, staples, and runs `spctl`. `--dry-run` prints the command
 sequence without reading credentials or calling the network. The signing script
-prints its commands with `--dry-run`; a real identity must pass `spctl` (no
-`--allow-adhoc`), because an unnotarised/quarantined bundle is killed by
-Gatekeeper (HK0 F4). Do not install or open the app to test it.
+prints its commands with `--dry-run`. It does not run `spctl`: Gatekeeper
+rejects every real Developer ID build until it is notarised, so the assessment
+belongs after stapling in `notarize.py`, where an unnotarised or quarantined
+bundle would be killed (HK0 F4). Do not install or open the app to test it.
 
 ## Release workflow and cask
 
