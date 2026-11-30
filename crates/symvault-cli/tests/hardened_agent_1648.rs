@@ -266,3 +266,53 @@ fn auth_set_touchid_refuses_on_a_hardened_agent_vault() {
         "the auth method must not change: {config}"
     );
 }
+
+/// Design §10.3 step 5: the MCP server must keep serving a hardened agent vault
+/// headless. `initialize` and `tools/list` answer over stdio with no presence
+/// prompt and no legacy session item — the identity comes from the DP items.
+#[test]
+fn an_agent_vault_serves_mcp_initialize_headlessly() {
+    use std::io::Write;
+
+    let sandbox = Sandbox::new();
+    let unlock = sandbox.dp_run(&["unlock"]);
+    assert_eq!(unlock.status.code(), Some(0), "{}", stderr(&unlock));
+
+    let seam = format!("dir:{}", sandbox.dp.display());
+    let mut child = sandbox
+        .command(&[("SYMVAULT_HK2B_DP", &seam)])
+        .arg("--vault")
+        .arg(&sandbox.vault)
+        .args(["mcp", "serve", "--stdio", "--agent", "hermes"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        for request in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"probe","version":"1.0"},"capabilities":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        ] {
+            writeln!(stdin, "{request}").expect("write request");
+        }
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("mcp output");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        stdout.contains("\"serverInfo\"") || stdout.contains("\"capabilities\""),
+        "initialize answered: {stdout} / {err}"
+    );
+    assert!(
+        stdout.contains("\"tools\""),
+        "tools/list answered: {stdout}"
+    );
+    assert!(!err.contains("Passphrase:"), "no prompt: {err}");
+    assert!(
+        !err.contains("cannot hold a hardened vault session"),
+        "the agent vault is not the main-vault MCP refusal: {err}"
+    );
+}
