@@ -7,7 +7,7 @@ error[E0061]: this function takes 3 arguments but 2 arguments were supplied
 note: associated function defined here
   --> src/gate/state_mac.rs
    |
-   |     pub fn for_cutover(
+   |     pub fn for_cutover(state: GateState, key: &GateMacKey, _capability: CutoverCapability) -> Self {
    |            ^^^^^^^^^^^
 help: provide the argument
    |
