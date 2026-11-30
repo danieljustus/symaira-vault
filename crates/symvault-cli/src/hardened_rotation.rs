@@ -14,9 +14,8 @@ use symvault_core::config::Config;
 #[cfg(any(test, debug_assertions))]
 use symvault_hk::FakeKeychain;
 use symvault_hk::{
-    AgeCrypto, Code, HkError, HkResult, IdentityCrypto, KeychainBackend, MigrationState,
-    RotationEngine, RotationInput, RotationReport, RotationState, StateRecord, SystemClock,
-    mark_postcheck_failed,
+    AgeCrypto, Code, HkError, HkResult, KeychainBackend, MigrationState, RotationEngine,
+    RotationInput, RotationReport, RotationState, StateRecord, SystemClock, mark_postcheck_failed,
 };
 use zeroize::Zeroizing;
 
@@ -140,14 +139,96 @@ fn stamp_last_rotated(vault: &Path) {
     let _ = config.save_to(&path);
 }
 
+/// R0's identity source (design §4.2.10c, T-HK16a). The identity is always
+/// fresh: an existing session is locked first and never reused. `migrated`
+/// obtains it from the helper — one `begin_unlock`, exactly one presence
+/// prompt, no typed current passphrase. `absent`/`declined` have no slot to
+/// read, so the passphrase is typed (P-A: the terminal, never the environment).
+pub(crate) fn rotation_r0_identity(
+    vault: &Path,
+    state: &StateRecord,
+    session: Option<&dyn crate::hardened_session::HelperSession>,
+    typed_passphrase: &mut dyn FnMut() -> Result<Zeroizing<String>, String>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    use symvault_hk::PassphrasePresence;
+    match state.passphrase_presence {
+        PassphrasePresence::Migrated => {
+            let session = session.ok_or_else(|| {
+                crate::hardened_session::refusal(
+                    5,
+                    "the signed helper is required to rotate a hardened vault's presence slot (design §4.2.10c R0)",
+                )
+            })?;
+            session
+                .lock(vault)
+                .map_err(crate::hardened_session::refusal_for)?;
+            crate::hardened_session::unlock_with(session, vault, typed_passphrase)?;
+            let identity = crate::hardened_session::identity_with(session, vault)?;
+            Ok(Zeroizing::new(
+                symvault_crypto::identity_string(&identity)
+                    .as_bytes()
+                    .to_vec(),
+            ))
+        }
+        PassphrasePresence::Absent | PassphrasePresence::Declined => {
+            let ciphertext = std::fs::read(vault.join("identity.age"))
+                .map_err(|error| format!("cannot read current passphrase: {error}"))?;
+            let current = typed_passphrase()?;
+            let identity =
+                crate::identity_error::open_identity(vault, &ciphertext, current.as_bytes())
+                    .map_err(|error| format!("current passphrase is incorrect: {error}"))?;
+            Ok(Zeroizing::new(
+                symvault_crypto::identity_string(&identity)
+                    .as_bytes()
+                    .to_vec(),
+            ))
+        }
+    }
+}
+
+/// R8's postcheck (design §4.2.10c): the production path as the final canary.
+/// The helper re-proves the rotation end-to-end — `begin_unlock` (one presence
+/// prompt on the new active slot), one entry or manifest decrypt with the
+/// identity it returns, then `lock`. The vault stays `complete` on failure.
+pub(crate) fn rotation_postcheck(
+    vault: &Path,
+    session: Option<&dyn crate::hardened_session::HelperSession>,
+) -> HkResult<()> {
+    let session = session.ok_or_else(|| HkError::new(Code::KeychainHardeningUnavailable))?;
+    session.begin_unlock(vault)?;
+    let result = (|| {
+        let bytes = session.identity(vault)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| HkError::new(Code::InvalidIdentity))?;
+        let identity = symvault_crypto::parse_identity(text)
+            .map_err(|_| HkError::new(Code::InvalidIdentity))?;
+        let store = symvault_store::Store::open(vault, &identity)
+            .map_err(|_| HkError::new(Code::RotationFailed))?;
+        let read = store.read_session(&identity);
+        let paths = read
+            .list()
+            .map_err(|_| HkError::new(Code::RotationFailed))?;
+        // One entry decrypt; an empty vault proves the manifest instead. Only
+        // metadata is decrypted: a value read needs its own approval (§5.1) and
+        // the postcheck must never raise a second sheet.
+        if let Some(path) = paths.first() {
+            read.metadata(path)
+                .map_err(|_| HkError::new(Code::RotationFailed))?;
+        }
+        Ok(())
+    })();
+    // §4.2.10c R8 ends with `lock` even when the decrypt failed.
+    let _ = session.lock(vault);
+    result
+}
+
 /// The shipped CLI path: prompts, engine, R8/R9. Never reaches the real
 /// keychain in a debug build unless the in-memory override was requested.
 #[cfg(target_os = "macos")]
 pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) -> ExitCode {
     use std::io::Write;
-    use symvault_hk::HkError;
 
-    use crate::{GoTime, identity_error, session_input};
+    use crate::{GoTime, session_input};
+    use symvault_hk::IdentityCrypto;
 
     let attempt = (|| -> Result<(), String> {
         crate::require_initialized(vault)?;
@@ -158,13 +239,23 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
         {
             return Err("passphrase rotation needs a terminal".to_owned());
         }
-        let original = std::fs::read(vault.join("identity.age"))
-            .map_err(|error| format!("cannot read current passphrase: {error}"))?;
-        let current = session_input::read_passphrase("Current passphrase: ")
-            .map_err(|error| format!("cannot read current passphrase: {error}"))?;
-        let identity = identity_error::open_identity(vault, &original, current.as_bytes())
-            .map_err(|error| format!("current passphrase is incorrect: {error}"))?;
-        let identity_text = symvault_crypto::identity_string(&identity);
+        // T-HK16a: `migrated` proves the current identity through the helper
+        // (one presence prompt) instead of a typed current passphrase.
+        let typed_seen: std::cell::RefCell<Option<Zeroizing<String>>> =
+            std::cell::RefCell::new(None);
+        let mut typed_current = || {
+            let value = session_input::read_passphrase("Current passphrase: ")
+                .map_err(|error| format!("cannot read current passphrase: {error}"))?;
+            *typed_seen.borrow_mut() = Some(Zeroizing::new(value.as_str().to_owned()));
+            Ok(value)
+        };
+        let session = if state.passphrase_presence == symvault_hk::PassphrasePresence::Migrated {
+            Some(crate::hardened_session::require_session()?)
+        } else {
+            None
+        };
+        let identity_text =
+            rotation_r0_identity(vault, &state, session.as_deref(), &mut typed_current)?;
         let new_passphrase =
             session_input::read_passphrase("New passphrase (minimum 12 characters): ")
                 .map_err(|error| format!("cannot read new passphrase: {error}"))?;
@@ -176,7 +267,12 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
         if *new_passphrase != *confirmation {
             return Err("passphrases do not match".to_owned());
         }
-        if *current == *new_passphrase {
+        // The shipping check needs the current passphrase. A `migrated` vault no
+        // longer types it (R0 reads the presence slot) and the helper never
+        // returns a slot secret (§4.2.3), so the check runs where it can.
+        if let Some(current) = typed_seen.borrow().as_ref()
+            && **current == *new_passphrase
+        {
             return Err("new passphrase must be different from the current passphrase".to_owned());
         }
         if !yes {
@@ -201,7 +297,7 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
         let input = rotation_input(
             vault,
             &state,
-            Zeroizing::new(identity_text.as_bytes().to_vec()),
+            identity_text,
             Zeroizing::new(new_passphrase.as_bytes().to_vec()),
         )
         .map_err(|error| error.reason().to_owned())?;
@@ -223,16 +319,25 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
             let runtime = crate::runtime_session_manager();
             let _ = runtime.manager.revoke(&vault_string);
         });
+        let postcheck_vault = vault.to_path_buf();
+        // T-HK16a R8 asks for presence only on the hardened branch. Every other
+        // hardening state keeps the shipping postcheck byte-for-byte (decrypt
+        // `identity.age` with the new passphrase, compare the identity), and
+        // must never contact the helper.
+        let hardened_rotation =
+            state.passphrase_presence == symvault_hk::PassphrasePresence::Migrated;
         let expected = input.identity.clone();
         let postcheck_passphrase = input.new_passphrase.clone();
-        let postcheck_vault = vault.to_path_buf();
         let postcheck: Arc<dyn Fn() -> HkResult<()> + Send + Sync> = Arc::new(move || {
+            if hardened_rotation {
+                return rotation_postcheck(
+                    &postcheck_vault,
+                    crate::hardened_session::session().as_deref(),
+                );
+            }
             let bytes = std::fs::read(postcheck_vault.join("identity.age"))
                 .map_err(|_| HkError::new(Code::Io))?;
-            let crypto = AgeCrypto::shipping();
-            // The rotation published the new envelope; the postcheck proves the
-            // new passphrase yields the byte-identical identity. The real
-            // helper prompt count stays an HK5 signed-build gate.
+            let crypto = symvault_hk::AgeCrypto::shipping();
             let decrypted = crypto.decrypt(&bytes, &postcheck_passphrase)?;
             if decrypted.as_slice() != expected.as_slice() {
                 return Err(HkError::new(Code::RotationFailed));
@@ -312,6 +417,7 @@ pub(crate) fn backend_kind() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use symvault_hk::IdentityCrypto;
     use symvault_hk::{MigrationState, PassphrasePresence, RotationState, StateRecord};
 
     fn state(migration: MigrationState, rotation: RotationState) -> StateRecord {
@@ -468,5 +574,118 @@ mod tests {
         .unwrap();
         assert_eq!(input.old_slot, None);
         assert_eq!(input.spare_slot, None);
+    }
+
+    fn reply(response: symvault_hk::Response) -> String {
+        serde_json::to_string(&symvault_hk::ResponseEnvelope {
+            version: symvault_hk::PROTOCOL_VERSION,
+            response,
+        })
+        .expect("encode reply")
+    }
+
+    fn ops_of(requests: &[String]) -> Vec<String> {
+        requests
+            .iter()
+            .map(|json| {
+                symvault_hk::protocol::decode_request(json)
+                    .expect("valid request")
+                    .request
+                    .op()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// T-HK16a: a `migrated` rotation proves the identity through the helper at
+    /// R0 (fresh `lock` first, one `begin_unlock`) and re-proves it at R8 (one
+    /// `begin_unlock` plus `lock`) — exactly two presence prompts and no typed
+    /// current passphrase.
+    #[test]
+    fn a_migrated_rotation_asks_for_presence_exactly_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("entries")).unwrap();
+        std::fs::write(root.join("config.yaml"), "vault: {}\n").unwrap();
+        let identity = symvault_crypto::generate_identity();
+        let identity_text = symvault_crypto::identity_string(&identity);
+        let crypto = AgeCrypto::shipping();
+        let envelope = crypto
+            .encrypt(
+                identity_text.as_bytes(),
+                &Zeroizing::new(b"old-passphrase-12".to_vec()),
+            )
+            .unwrap();
+        std::fs::write(root.join("identity.age"), envelope).unwrap();
+        // One entry, so R8 decrypts a real entry and not only the manifest.
+        let store = symvault_store::Store::open(
+            symvault_store::data_safety::test_support_pre_marked(root),
+            &identity,
+        )
+        .unwrap();
+        store
+            .write_new_entry("probe", &symvault_store::Entry::default(), &identity)
+            .unwrap();
+
+        let mut record = state(MigrationState::Complete, RotationState::None);
+        record.passphrase_presence = PassphrasePresence::Migrated;
+        record.active_slot = Some(1);
+
+        let hex: String = identity_text
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let transport = symvault_hk::RecordingTransport::new(vec![
+            reply(symvault_hk::Response::Lock {
+                unlocked_before: false,
+            }),
+            reply(symvault_hk::Response::BeginUnlock {
+                already_unlocked: false,
+                expires_in_s: 8 * 60 * 60,
+                idle_lock: "none".to_owned(),
+            }),
+            reply(symvault_hk::Response::Identity {
+                identity: hex.clone(),
+            }),
+            reply(symvault_hk::Response::BeginUnlock {
+                already_unlocked: false,
+                expires_in_s: 8 * 60 * 60,
+                idle_lock: "none".to_owned(),
+            }),
+            reply(symvault_hk::Response::Identity { identity: hex }),
+            reply(symvault_hk::Response::Lock {
+                unlocked_before: true,
+            }),
+        ]);
+        let client = symvault_hk::XpcClient::new(transport.clone());
+
+        let r0 = rotation_r0_identity(root, &record, Some(&client), &mut || {
+            panic!("a migrated rotation must not ask for the current passphrase")
+        })
+        .expect("R0 identity");
+        assert_eq!(r0.as_slice(), identity_text.as_bytes());
+        rotation_postcheck(root, Some(&client)).expect("R8 postcheck");
+
+        let ops = ops_of(&transport.requests());
+        assert_eq!(
+            ops,
+            vec![
+                "lock",
+                "begin_unlock",
+                "identity",
+                "begin_unlock",
+                "identity",
+                "lock"
+            ],
+            "R0 locks first, both stages unlock with presence, R8 ends with lock"
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| op.as_str() == "begin_unlock")
+                .count(),
+            2,
+            "T-HK16a: exactly two presence prompts"
+        );
     }
 }
