@@ -16,14 +16,14 @@ cask "symvault" do
   desc "Encrypted credential vault CLI and MCP server"
   homepage "https://github.com/danieljustus/symaira-vault"
 
-  depends_on macos: ">= :sonoma"
+  depends_on arch: :arm64
+  depends_on formula: "git" # ADR 0033: hard runtime dependency
+  depends_on macos: :sonoma
 
   app "Symaira Vault.app"
   # Homebrew's binary link is the supported entry point; the CLI resolves its
   # own path through the symlink to the signed bundle (design §4.2.6).
   binary "#{appdir}/Symaira Vault.app/Contents/MacOS/symvault", target: "symvault"
-
-  conflicts_with formula: "symvault"
 
   caveats do
     <<~EOS

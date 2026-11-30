@@ -42,7 +42,7 @@ the same release; keeping both defeats the wrapper-only precondition.
 brew uninstall --formula symvault        # only if it is installed
 
 # When the 0.26.0 cask is published (release gate item 8):
-brew install --cask danieljustus/tap/symvault-app
+brew install --cask danieljustus/tap/symvault
 which symvault                           # must resolve through the cask link
 symvault doctor
 ```
@@ -71,8 +71,9 @@ only `enabled` (raw value 1) is a registered helper. Without it, `init`,
 `keychain_hardening_unavailable` (exit 5). The command group is hidden from
 frozen help and completion output but has a manual page at
 `docs/man/symvault-helper.1`. `--json` and `--output json` select the same
-status document. Debug and non-macOS builds refuse all three verbs with exit 4
-and `helper_unsupported`.
+status document. Debug and non-macOS builds refuse all three verbs with exit 5
+and `helper_unsupported`; a signed build without a wrapper reports exit 5 and
+`helper_unavailable`.
 
 ## 3. macOS: migrate the vault
 
@@ -103,8 +104,21 @@ vault has not been fully cut over (`hardening_migration_required`, exit 5).
 
 ## 4. Linux CLI
 
-There is no helper, data-protection Keychain or macOS prompt on Linux. Upgrade
-the CLI binary by your normal package route, then check
+There is no helper, data-protection Keychain or macOS prompt on Linux, and
+0.26.0 removes the bare `symvault` Homebrew formula on Linux too: install the
+release tarball (or the deb/rpm/apk package) instead of `brew install symvault`.
+For a tarball install:
+
+```bash
+VERSION=0.26.0
+ARCH=amd64                                # or arm64
+curl -fLO "https://github.com/danieljustus/symaira-vault/releases/download/v${VERSION}/symaira-vault_${VERSION}_linux_${ARCH}.tar.gz"
+curl -fLO "https://github.com/danieljustus/symaira-vault/releases/download/v${VERSION}/symaira-vault_${VERSION}_checksums.txt"
+sha256sum -c "symaira-vault_${VERSION}_checksums.txt" --ignore-missing
+tar xzf "symaira-vault_${VERSION}_linux_${ARCH}.tar.gz"
+```
+
+Upgrade the CLI binary by your normal package route, then check
 `symvault doctor` and `symvault hardening status`. Value approval under
 `security.value_approval: required` uses the direct hidden `/dev/tty` prompt
 (`passphrase_tty`); MCP has no Linux approval route. A service or SSH child

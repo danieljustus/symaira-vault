@@ -27,9 +27,10 @@ before:
 # Both builds compile crates/symvault-cli. SYMVAULT_VERSION is the only stamp the
 # Rust CLI reads (option_env! in crates/symvault-cli/src/main.rs); commit/date/
 # builtBy have no Rust counterpart. Linux targets are static musl (the Go
-# builds were CGO_ENABLED=0) cross-built with cargo-zigbuild; darwin builds
-# natively with cargo so the system frameworks resolve against the host SDK.
-# Both go through cargo-auditable so syft finds the crate list in the binary.
+# builds were CGO_ENABLED=0) cross-built with cargo-zigbuild. macOS has no
+# GoReleaser build: 0.26.0 ships the CLI only inside the signed wrapper cask
+# (design §4.2.6 / §10.2 item 8), built in release.yml's macos-wrapper job.
+# Both Linux builds go through cargo-auditable so syft finds the crate list.
 #
 # Tool versions are pinned in release.yml and the Dockerfile (cargo-zigbuild
 # 0.23.4, cargo-auditable 0.7.5, ziglang 0.17.0, Rust 1.98.1 via
@@ -66,47 +67,9 @@ builds:
       - --bin=symvault
     env:
       - SYMVAULT_VERSION={{ .Version }}
-  - id: symvault-darwin
-    builder: rust
-    binary: symvault
-    mod_timestamp: "{{ .CommitTimestamp }}"
-    targets:
-      - aarch64-apple-darwin
-    tool: ./scripts/cargo-auditable.sh
-    command: build
-    flags:
-      - --release
-      - --locked
-      - -p=symvault-cli
-      - --bin=symvault
-    env:
-      - SYMVAULT_VERSION={{ .Version }}
-    hooks:
-      post:
-        - 'scripts/build-mcpb.sh --version "{{ .Version }}" --os "{{ .Os }}" --arch "{{ .Arch }}" --binary "{{ .Path }}"'
-        - cmd: sh -c 'if [ -n "${CODESIGN_IDENTITY:-}" ]; then codesign -s "$CODESIGN_IDENTITY" --timestamp --options runtime "{{ .Path }}"; echo "Signed {{ .Path }}"; fi'
 
-# macOS code signing and notarization
-# Requires Apple Developer ID (Team ID: M4744F3TAA) and App Store Connect API keys.
-# Kept commented out until repository secrets are configured in GitHub Actions:
-# - APPLE_DEVELOPER_ID_CERTIFICATE
-# - APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD
-# - APPLE_API_KEY_ID
-# - APPLE_API_ISSUER_ID
-# - APPLE_API_KEY_BASE64
-# (See docs/macos-notarization.md)
-#
-# notarize:
-#   macos:
-#     - enabled: true
-#       sign:
-#         certificate: "{{ .Env.APPLE_DEVELOPER_ID_CERTIFICATE }}"
-#         password: "{{ .Env.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}"
-#       issuer_id: "{{ .Env.APPLE_API_ISSUER_ID }}"
-#       key_id: "{{ .Env.APPLE_API_KEY_ID }}"
-#       key: "{{ .Env.APPLE_API_KEY_BASE64 }}"
-#       wait: true
-#       timeout: 20m
+# macOS signing and notarization happen in release.yml's macos-wrapper job on
+# the signed Symaira Vault.app; GoReleaser has no macOS artifact to sign here.
 
 archives:
   - id: symvault
@@ -165,13 +128,16 @@ release:
 
     ### Quick install (recommended)
 
-    **macOS arm64 / Linux (CLI):**
+    **Linux (CLI):**
     ```bash
     curl -sSfL https://raw.githubusercontent.com/danieljustus/symaira-vault/main/scripts/install.sh | sh
     ```
 
     ### Download
-    Download the appropriate binary for your platform from the assets below.
+    Linux archives are `symaira-vault_<version>_linux_<arch>.tar.gz`; the
+    checksums file is `symaira-vault_<version>_checksums.txt`. macOS ships only
+    as the signed wrapper cask (`brew install --cask danieljustus/tap/symvault`)
+    — there is no bare macOS tar.gz in this release.
 
     `symvault` needs the `git` executable at runtime (vault history and sync
     shell out to it). The deb/rpm/apk packages depend on `git`; install it
@@ -183,8 +149,9 @@ release:
     cargo install --locked --git https://github.com/danieljustus/symaira-vault --tag {{ .Tag }} symvault-cli
     ```
 
-# Homebrew: Formula/symvault.rb is rendered by scripts/homebrew-formula.sh and
-# opened as a tap PR from release.yml (GoReleaser's `brews` is deprecated).
+# Homebrew: the bare Formula/symvault.rb is retired for 0.26.0. release.yml
+# opens a tap PR that installs the signed wrapper cask instead; Linux users
+# install the tar.gz release assets. (GoReleaser's `brews` is deprecated.)
 
 nfpms:
   - id: symvault

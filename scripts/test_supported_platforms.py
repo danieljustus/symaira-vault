@@ -24,19 +24,20 @@ class SupportedPlatformsTests(unittest.TestCase):
         config = yaml.safe_load((ROOT / ".goreleaser.yml").read_text())
         self.assertNotIn("scoops", config)
         # Rust builds (D3/D4): triples map to GoReleaser's os/arch pairs.
-        triples = {"aarch64-apple-darwin": ("darwin", "arm64"),
-                   "x86_64-unknown-linux-musl": ("linux", "amd64"),
+        # macOS is shipped only as the signed wrapper cask (design §10.2 item 8),
+        # so GoReleaser builds Linux targets only.
+        triples = {"x86_64-unknown-linux-musl": ("linux", "amd64"),
                    "aarch64-unknown-linux-musl": ("linux", "arm64")}
         for build in config["builds"]:
             self.assertEqual(build["builder"], "rust", build["id"])
         self.assertEqual({t for b in config["builds"] for t in b["targets"]}, set(triples))
         targets = {triples[t] for build in config["builds"] for t in build["targets"]}
-        self.assertEqual(targets, {("darwin", "arm64"), ("linux", "amd64"),
-                                  ("linux", "arm64")})
+        self.assertEqual(targets, {("linux", "amd64"), ("linux", "arm64")})
         release = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertNotIn("darwin_amd64", release)
         self.assertNotIn("SCOOP", release)
-        self.assertIn("darwin_arm64.tar.gz", release)
+        self.assertNotIn("darwin_arm64.tar.gz", release)
+        self.assertIn("credential.helper='!gh auth git-credential'", release)
 
     def test_homebrew_renders_without_an_intel_mac_checksum(self):
         # Deliberately synthetic checksums, testing rendering only, not downloads.

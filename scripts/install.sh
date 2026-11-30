@@ -101,7 +101,9 @@ detect_os() {
     os="$(uname -s)"
     case "$os" in
         Linux*)  echo "linux"  ;;
-        Darwin*) echo "darwin" ;;
+        # 0.26.0 publishes no macOS tar.gz: the CLI ships only in the signed
+        # wrapper installed by the cask (design §4.2.6 / §10.2 item 8).
+        Darwin*) fatal "macOS installs must use the signed cask: brew install --cask danieljustus/tap/symvault" ;;
         *)       fatal "Unsupported operating system: $os" ;;
     esac
 }

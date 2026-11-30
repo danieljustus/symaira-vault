@@ -55,16 +55,19 @@ and receive no CI or release artifacts; FreeBSD has been dropped. See
 
 ### Quick install
 
-**macOS / Linux:**
+**macOS (arm64):** install the signed wrapper cask; a bare binary is refused by
+the release build (see [migration guide](docs/migration-0.26.md)):
+```bash
+brew install --cask danieljustus/tap/symvault
+```
+
+**Linux:** install script or release tarball:
 ```bash
 curl -sSfL https://raw.githubusercontent.com/danieljustus/symaira-vault/main/scripts/install.sh | sh
 ```
 
-**Homebrew:**
-```bash
-brew tap danieljustus/tap
-brew install symvault
-```
+No bare `symvault` Homebrew formula is published for macOS or Linux in 0.26.0;
+Linux users install the tarball or a deb/rpm/apk package.
 
 **Nix (Flake):**
 ```bash
@@ -98,8 +101,8 @@ For manual downloads, Linux packages, release verification (including Cosign sig
 
 | Platform | amd64 | arm64 | Install Methods |
 |----------|-------|-------|-----------------|
-| macOS | Unsupported | ✓ | Quick install, Homebrew, Cargo, Manual |
-| Linux | ✓ | ✓ | Quick install, Homebrew, Cargo, Manual, deb/rpm/apk |
+| macOS | Unsupported | ✓ | Signed wrapper cask (no bare CLI/tar.gz) |
+| Linux | ✓ | ✓ | Release tarball, install script, Cargo, Manual, deb/rpm/apk |
 | Windows | Unsupported | Unsupported | None |
 | NixOS / Nix | ✓ | ✓ | Nix flake (`nix run github:danieljustus/symaira-vault`) |
 

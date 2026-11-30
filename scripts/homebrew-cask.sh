@@ -33,6 +33,11 @@ cask "symvault" do
   desc "Encrypted credential vault CLI and MCP server"
   homepage "https://github.com/danieljustus/symaira-vault"
 
+  # The wrapper is built and signed arm64-only (release.yml macos-wrapper).
+  depends_on arch: :arm64
+  # Vault history and sync shell out to git: ADR 0033 makes it a hard runtime
+  # dependency, carried over from Formula/symvault.rb.
+  depends_on formula: "git"
   depends_on macos: :sonoma
 
   app "Symaira Vault.app"

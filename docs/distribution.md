@@ -12,7 +12,7 @@ dropped. See [#1550](https://github.com/danieljustus/symaira-vault/issues/1550).
 | OS | Arch | Formats |
 |----|------|---------|
 | Linux | amd64, arm64 | tar.gz, deb, rpm, apk, mcpb |
-| macOS | arm64 | tar.gz, Homebrew, mcpb |
+| macOS | arm64 | signed/notarised wrapper cask (`Symaira Vault.app`); no tar.gz or mcpb asset |
 | NixOS / Nix | amd64, arm64 | Nix flake |
 
 ## First-Class Channels
@@ -24,29 +24,27 @@ Pre-built binaries are published to GitHub Releases on every tagged release.
 **Download:** https://github.com/danieljustus/symaira-vault/releases/latest
 
 Each release includes:
-- `symaira-vault_<version>_<os>_<arch>.tar.gz` (Linux/macOS)
+- `symaira-vault_<version>_linux_<arch>.tar.gz` (Linux; no macOS tar.gz)
 - `symvault_<version>_<os>_<arch>.deb` (Debian/Ubuntu)
 - `symvault_<version>_<os>_<arch>.rpm` (Fedora/RHEL)
 - `symvault_<version>_<os>_<arch>.apk` (Alpine)
-- `symvault_<version>_<os>_<arch>.mcpb` (MCP Bundle for Claude Desktop)
+- `symvault_<version>_linux_<arch>.mcpb` (MCP Bundle for Claude Desktop)
 - `symaira-vault_<version>_checksums.txt` (SHA-256 checksums)
+- `Symaira-Vault-<version>-macos.zip` (signed/notarised wrapper for the cask)
 
-### Homebrew (macOS/Linux)
+### Homebrew (macOS cask; Linux tarball)
 
-Install from the official tap:
-
-```bash
-brew tap danieljustus/tap
-brew install symvault
-```
-
-Or install in one line:
+macOS arm64 installs the signed wrapper cask; the bare formula is retired on
+both macOS and Linux:
 
 ```bash
-brew install danieljustus/tap/symvault
+brew install --cask danieljustus/tap/symvault
 ```
 
-The formula is rendered by `scripts/homebrew-formula.sh` and published to `danieljustus/homebrew-tap`.
+Linux users install the release tarball or a deb/rpm/apk package (see
+[migration to 0.26.0](migration-0.26.md)); `brew install symvault` no longer
+applies. The cask is rendered by `scripts/homebrew-cask.sh` and published as a
+tap PR by `release.yml`.
 
 ### Linux Packages
 
@@ -118,7 +116,8 @@ mkdir -p ~/Library/Application\ Support/Claude/mcp-bundles
 cp symvault_*.mcpb ~/Library/Application\ Support/Claude/mcp-bundles/
 ```
 
-Available MCPB platforms: `darwin-arm64`, `linux-amd64`, `linux-arm64`.
+Available MCPB platforms: `linux-amd64`, `linux-arm64`. macOS clients use the
+signed wrapper CLI from the cask; no darwin MCPB archive is published.
 
 For detailed installation instructions, see [docs/mcpb-install.md](mcpb-install.md).
 

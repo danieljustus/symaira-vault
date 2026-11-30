@@ -177,10 +177,11 @@ jobs:
         run: |
           set -euo pipefail
           # The release job builds crates/symvault-cli through GoReleaser's Rust
-          # builder (cargo-zigbuild for the static musl Linux targets, plain cargo
-          # for darwin-arm64). No Go toolchain is needed for the shipped binary.
+          # builder (cargo-zigbuild for the static musl Linux targets). No Go
+          # toolchain is needed for the shipped binary. macOS gets its CLI from
+          # the signed wrapper built separately in macos-wrapper.
           rustup toolchain install 1.98.1 --profile minimal \
-            --target aarch64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+            --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
           rustup default 1.98.1
           rustc --version
 
@@ -216,66 +217,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # Formula/symvault.rb is retired for the 0.26.0 train: a bare Cellar
-      # binary cannot satisfy design §4.2.6/§10.2 item 8. The signed wrapper
-      # cask is published by the macos-wrapper job below; Linux CLI archives
-      # stay as plain .goreleaser.yml tar.gz release assets.
-
-      - name: Notarize macOS binaries
-        if: steps.signing.outputs.signed == 'true'
-        env:
-          NOTARY_API_KEY: ${{ secrets.NOTARY_API_KEY }}
-          NOTARY_API_ISSUER: ${{ secrets.NOTARY_API_ISSUER }}
-          NOTARY_API_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
-        run: |
-          set -euo pipefail
-          if [ -z "${NOTARY_API_KEY:-}" ]; then
-            echo "::error::NOTARY_API_KEY secret is required for release notarization."
-            exit 1
-          fi
-          KEY_PATH="$RUNNER_TEMP/notary-key.p8"
-          trap 'rm -f "$KEY_PATH"' EXIT
-          if echo "$NOTARY_API_KEY" | base64 --decode 2>/dev/null | head -1 | grep -q -- "-----BEGIN"; then
-            echo "$NOTARY_API_KEY" | base64 --decode > "$KEY_PATH"
-          else
-            echo "$NOTARY_API_KEY" > "$KEY_PATH"
-          fi
-          chmod 600 "$KEY_PATH"
-          # The Rust builder puts the binary in dist/<build-id>_<target>/symvault
-          # (e.g. dist/symvault-darwin_aarch64-apple-darwin/symvault), which the
-          # old dist/*_darwin_arm64*/* glob never matched. Ask GoReleaser's own
-          # artifact list for the darwin/arm64 binaries instead of guessing.
-          python3 - dist/artifacts.json > "$RUNNER_TEMP/notarize-list.txt" <<'PY'
-          import json, sys
-          for a in json.load(open(sys.argv[1])):
-              if a.get("type") == "Binary" and (a.get("goos") == "darwin" or "apple-darwin" in a.get("path", "")):
-                  print(a["path"])
-          PY
-          NOTARIZED=0
-          while IFS= read -r f; do
-            [ -n "$f" ] || continue
-            if [ ! -f "$f" ] || ! grep -q "Mach-O" <<<"$(file "$f")"; then
-              echo "::error::darwin/arm64 binary $f from dist/artifacts.json is missing or not a Mach-O executable"
-              exit 1
-            fi
-            echo "Notarizing $f..."
-            ZIP_PATH="$RUNNER_TEMP/notarize_arm64.zip"
-            ditto -c -k --keepParent "$f" "$ZIP_PATH"
-            xcrun notarytool submit "$ZIP_PATH" \
-              -k "$KEY_PATH" \
-              -d "${NOTARY_API_KEY_ID}" \
-              -i "${NOTARY_API_ISSUER}" \
-              --wait --output-format json | tee "$RUNNER_TEMP/notarytool.json"
-            rm -f "$ZIP_PATH"
-            # notarytool exits 0 for a rejected submission; require Accepted.
-            python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("status") == "Accepted" else 1)' "$RUNNER_TEMP/notarytool.json" \
-              || { echo "::error::notarization of $f was not Accepted"; exit 1; }
-            NOTARIZED=$((NOTARIZED + 1))
-          done < "$RUNNER_TEMP/notarize-list.txt"
-          if [ "$NOTARIZED" -lt 1 ]; then
-            echo "::error::no darwin/arm64 Mach-O binary was notarized (dist/artifacts.json lists none)"
-            exit 1
-          fi
-          echo "Notarized $NOTARIZED binary(ies)"
+      # binary cannot satisfy design §4.2.6/§10.2 item 8. macOS ships only as
+      # the signed, notarised and stapled wrapper cask from macos-wrapper below;
+      # GoReleaser publishes Linux tar.gz/MCPB/nfpm assets only. A post-release
+      # notarisation step can never fix an already published archive, so no
+      # darwin build exists here and no bare macOS CLI archive is published.
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
@@ -652,43 +598,6 @@ jobs:
           SYMVAULT_ALLOW_ENV_PASSPHRASE=1 SYMVAULT_PASSPHRASE="test-passphrase-123" SYMVAULT_VAULT="$TMPDIR/test-vault" symvault init
           rm -rf "$TMPDIR"
 
-  smoke-test-macos:
-    name: Smoke Test (macOS arm64)
-    runs-on: macos-latest
-    needs: [release]
-    steps:
-      - name: Get release tag
-        id: tag
-        run: echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-
-      - name: Download macOS archive
-        run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          VERSION="${TAG#v}"
-          curl -fLO "https://github.com/danieljustus/symaira-vault/releases/download/${TAG}/symaira-vault_${VERSION}_darwin_arm64.tar.gz"
-          curl -fLO "https://github.com/danieljustus/symaira-vault/releases/download/${TAG}/symaira-vault_${VERSION}_checksums.txt"
-
-      - name: Verify checksum
-        run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          VERSION="${TAG#v}"
-          shasum -a 256 -c "symaira-vault_${VERSION}_checksums.txt" --ignore-missing
-
-      - name: Extract and install
-        run: |
-          tar xzf symaira-vault_*.tar.gz
-          sudo mv ./*/symvault /usr/local/bin/symvault
-          symvault version
-
-      - name: Smoke test - help output
-        run: symvault --help | head -5
-
-      - name: Smoke test - init vault
-        run: |
-          TMPDIR=$(mktemp -d)
-          SYMVAULT_ALLOW_ENV_PASSPHRASE=1 SYMVAULT_PASSPHRASE="test-passphrase-123" SYMVAULT_VAULT="$TMPDIR/test-vault" symvault init
-          rm -rf "$TMPDIR"
-
   smoke-test-homebrew:
     name: Smoke Test (Homebrew tap)
     runs-on: macos-latest
@@ -706,7 +615,7 @@ jobs:
           TAG="${{ steps.tag.outputs.tag }}"
           curl -fsSL "https://raw.githubusercontent.com/danieljustus/homebrew-tap/symvault-cask-${TAG#v}/Casks/symvault.rb" -o symvault.rb
 
-      - name: Verify cask exists and has correct version
+      - name: Verify cask exists, version and wrapper requirements
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
           VERSION="${TAG#v}"
@@ -722,14 +631,21 @@ jobs:
             echo "Asset mismatch: expected the signed wrapper zip"; exit 1; }
           grep -q 'depends_on macos: :sonoma' symvault.rb || {
             echo "macOS floor mismatch: expected symbol form :sonoma"; exit 1; }
+          grep -q 'depends_on arch: :arm64' symvault.rb || {
+            echo "Architecture mismatch: expected arm64-only wrapper"; exit 1; }
+          grep -q 'depends_on formula: "git"' symvault.rb || {
+            echo "Runtime dependency missing: git is required (ADR 0033)"; exit 1; }
 
       - name: Validate cask syntax
         run: ruby -c symvault.rb
 
-      - name: Smoke test - cask audit
+      - name: Smoke test - cask style
         run: |
-          brew tap danieljustus/tap
-          brew audit --strict --cask symvault.rb || true
+          # `brew audit --strict --cask symvault.rb` on a local path is a no-op
+          # (path-based audit is disabled); it cannot fail this job. Homebrew's
+          # own Cask cops parse the fetched file and do fail on a bad cask.
+          # No `brew tap`: local Homebrew state is left untouched here.
+          brew style --only-cops Cask symvault.rb
 
   macos-wrapper:
     name: macOS Wrapper (Developer ID, notarised)
@@ -876,6 +792,10 @@ jobs:
           TAP="$RUNNER_TEMP/homebrew-tap-cask"
           SHA="$(awk '{print $1}' "Symaira-Vault-${VERSION}-macos.zip.sha256")"
           [ "${#SHA}" -eq 64 ] || { echo "::error::invalid cask checksum"; exit 1; }
+          # Anonymous clone: the tap-write token never enters the remote URL,
+          # the checkout credentials, git config or GITHUB_ENV. The helper is
+          # configured for this push only; gh reads GH_TOKEN from this step's
+          # environment and git discards the -c setting when the command ends.
           git clone --depth 1 https://github.com/danieljustus/homebrew-tap.git "$TAP"
           git -C "$TAP" switch -c "$BRANCH"
           bash scripts/homebrew-cask.sh "$VERSION" "$SHA" > "$TAP/Casks/symvault.rb"
@@ -897,7 +817,13 @@ jobs:
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -m "symvault ${VERSION}: replace bare formula with signed wrapper cask"
           fi
-          git -C "$TAP" push --force origin "$BRANCH"
+          # Per-command credential helper; GH_TOKEN is step-scoped and gh is
+          # the only reader. The first empty value clears any inherited helper
+          # (e.g. a runner-wide gh helper bound to a different token); nothing
+          # is written to .git/config, the remote URL or GITHUB_ENV.
+          git -C "$TAP" -c credential.helper= \
+            -c credential.helper='!gh auth git-credential' \
+            push --force origin "$BRANCH"
           gh pr view "$BRANCH" --repo danieljustus/homebrew-tap >/dev/null 2>&1 ||
             gh pr create --repo danieljustus/homebrew-tap --base main --head "$BRANCH" \
               --title "symvault ${VERSION}: signed wrapper cask" \

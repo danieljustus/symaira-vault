@@ -47,7 +47,9 @@
   value; `requires_approval` names System Settings > General > Login Items &
   Extensions. Nothing registers silently during `init`, migration or a status
   read. `--json`/`--output json` are honoured; debug and non-macOS builds refuse
-  with exit 4. The group stays out of frozen help and completion output.
+  with exit 5 and code `helper_unsupported` (a signed build without the wrapper
+  uses exit 5 and `helper_unavailable`). The group stays out of frozen help and
+  completion output.
 - Agent vaults use their own DP items (`agent-wrap-key`, `agent-identity-cache`,
   `agent-session`, `agent-gate-key`, `agent-gate-counter`) with no presence
   item, so they work headlessly. After cutover `off` is sealed with a gate MAC;
@@ -62,6 +64,14 @@
 
 ### Changed
 
+- macOS 0.26.0 ships the CLI only inside the signed, notarised and stapled
+  wrapper cask (design §4.2.6 and §10.2 item 8). GoReleaser no longer builds a
+  darwin target: the bare darwin tar.gz/MCPB and the post-publication
+  notarisation step are gone, because notarising an already published archive
+  cannot protect it. Linux `symaira-vault_<version>_linux_<arch>.tar.gz`
+  archives, checksums and deb/rpm/apk packages are unchanged; the bare
+  Homebrew formula is retired on Linux too, so Linux users install the tarball
+  or a package.
 - `init` on a fresh target, `setup`, `restore` and FFI `init_vault` now share one
   freshness rule: an existing vault is refused, never silently overwritten.
   FFI `init_vault` refuses on **every** platform, including iOS, where the Go

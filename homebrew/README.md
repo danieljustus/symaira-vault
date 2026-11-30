@@ -1,11 +1,17 @@
-# Symaira Vault Homebrew Formula
+# Symaira Vault Homebrew Formula (retired for 0.26.0)
+
+> **Status:** the bare formula is retired on both macOS and Linux. macOS uses
+> `brew install --cask danieljustus/tap/symvault` (signed wrapper app); Linux
+> users install the `symaira-vault_<version>_linux_<arch>.tar.gz` release asset
+> or a deb/rpm/apk package. The generator and reference copy below are kept for
+> historical/pre-0.26 builds and are no longer published by `release.yml`.
 
 Homebrew formula support for [Symaira Vault](https://github.com/danieljustus/symaira-vault) - a modern CLI password manager built with Rust and age encryption.
 
-## Installation
+## Legacy installation (pre-0.26 only)
 
 ```bash
-brew install danieljustus/tap/symvault
+brew install danieljustus/tap/symvault   # retired
 ```
 
 `Formula/symvault.rb` in this directory is a rendered reference copy. It installs

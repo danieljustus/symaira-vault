@@ -124,6 +124,9 @@ bash "$REPO/scripts/homebrew-cask.sh" 0.26.0 \
   "$WORK/generated-symvault.rb"
 ruby -c "$WORK/generated-symvault.rb" >"$WORK/cask-ruby.log" 2>&1
 contains "$WORK/cask-ruby.log" 'Syntax OK'
+contains "$WORK/generated-symvault.rb" 'depends_on arch: :arm64'
+contains "$WORK/generated-symvault.rb" 'depends_on formula: "git"'
+contains "$WORK/generated-symvault.rb" 'depends_on macos: :sonoma'
 contains "$WORK/generated-symvault.rb" 'symvault helper register'
 
 echo "PACKAGING TESTS OK: $WORK"
