@@ -4521,12 +4521,15 @@ fn run_init(
         // signed cask.
         #[cfg(all(target_os = "macos", not(debug_assertions)))]
         if kind != symvault_hk::VaultKind::Agent {
-            crate::hk_xpc::require_helper_registered().map_err(|error| {
-                format!(
-                    "{}; run 'symvault helper register' once from the signed cask and approve it in System Settings",
-                    error.reason()
-                )
-            })?;
+            const REPAIR: &str = "run 'symvault helper register' once from the signed cask and approve it in System Settings";
+            // `Ok(false)` (not registered, awaiting approval, not found) must
+            // refuse as well; only a lookup failure is an `Err` (same rule as
+            // the FFI `init_vault`).
+            let registered = crate::hk_xpc::require_helper_registered()
+                .map_err(|error| format!("{}; {REPAIR}", error.reason()))?;
+            if !registered {
+                return Err(format!("helper is not registered; {REPAIR}"));
+            }
         }
         let passphrase = init_passphrase()?;
         if passphrase.len() < 12 {

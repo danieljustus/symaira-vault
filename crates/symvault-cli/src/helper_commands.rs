@@ -344,7 +344,9 @@ fn emit(verb: Verb, status: HelperStatus, json: bool, stdout: &mut dyn Write) ->
     ExitCode::SUCCESS
 }
 
-#[cfg(test)]
+// The registration fakes are debug-only (symvault-hk lib.rs), like every
+// other HK test seam; release builds never compile them.
+#[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
     use symvault_hk::FakeHelperRegistration;
