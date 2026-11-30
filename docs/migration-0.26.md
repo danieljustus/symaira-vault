@@ -95,7 +95,11 @@ vault has not been fully cut over (`hardening_migration_required`, exit 5).
   `absent` and every unlock uses the typed passphrase.
 - `symvault hardening migrate --vault-kind agent` selects the agent vault
   (default `main`). Migrate the main vault first; the agent vault has no
-  presence item and is meant for unattended use.
+  presence item and is meant for unattended use. The canonical main vault
+  (`$HOME/.symvault`, including symlinks and `..` spellings) cannot be
+  relabelled as an agent vault: `hardening migrate` refuses with
+  `vault_kind_mismatch` (exit 9) before any prompt or write, even when no
+  state record exists yet. Use a separate path for the agent vault.
 - `verify-presence [--recover]` re-checks the active slot. Use `--recover`
   only when `doctor` reports a repairable journal contradiction.
 - `forget-passphrase` removes both presence slots and records `absent`.

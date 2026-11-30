@@ -310,9 +310,15 @@ symvault hardening purge-legacy --item <name> --confirm [--json]
 ```
 
 `--vault-kind main|agent` selects the vault kind (default `main`). The group
-prints value-free answers only. It is deliberately absent from the frozen main
-help, shell completion and manual pages; `symvault hardening` without a verb
-prints the usage above.
+prints value-free answers only. A canonical vault path cannot be relabelled by
+`hardening migrate`: `--vault-kind agent` on `$HOME/.symvault` (including a
+symlink or a `..` spelling) and `--vault-kind main` on `$HOME/.symvault-agent`
+are refused with `vault_kind_mismatch` (exit 9) before the preflight, any
+prompt, keychain or state write. This uses the same realpath decision as
+`init`, so it also covers a vault with no state record. Use a separate
+throwaway path for an agent-kind migration. The group is deliberately absent
+from the frozen main help, shell completion and manual pages; `symvault
+hardening` without a verb prints the usage above.
 
 **What a fresh install does.** CLI `init`, FFI `init_vault` and `hardening
 migrate` use one shared bootstrap. A fresh target (no state record, no pre-HK
@@ -566,7 +572,9 @@ A left-behind `symvault-biometric:<agent-path>` item is recorded as
 `legacy_presence_item_present`; it is never read.
 
 `symvault hardening <verb> --vault-kind agent` selects the agent vault for
-the hidden hardening group (a root flag before `hardening` also works).
+the hidden hardening group (a root flag before `hardening` also works). For
+`hardening migrate`, the canonical main path is never an agent vault: the
+refusal is `vault_kind_mismatch` (exit 9), before any prompt or write.
 
 > **Pending (HK5 / H1)** — The Hermes launcher cutover, removing the
 > environment passphrase, rotating the main passphrase, and the signed-device
@@ -606,6 +614,7 @@ classes follow [docs/cli-exit-codes.md](cli-exit-codes.md): 1 state/IO drift,
 | `policy_denied` | 5 | Agent/profile policy vetoed the operation |
 | `config_invalid`, `config_reference_unresolved` | 6/1 | Invalid config or unresolved reference; see §5.1 |
 | `invalid_value`, `invalid_version`, `invalid_manifest`, `required_field`, `entry_exists` | 9 | Bad request; `--expect-version` is 16 hex characters |
+| `vault_kind_mismatch` | 9 | `hardening migrate` would relabel a canonical vault path; use a separate vault and `--vault-kind agent` there |
 | `oauth_flow_invalid`, `oauth_flow_changed` | 9 | Pending OAuth flow unusable or changed; restart the authorization |
 | `config_migration_conflict` | 9 | Migration evidence or classification conflict. A hash mismatch when resuming an in-progress journal leaves the config, journal, rollback copy and entries unchanged. |
 | `config_secret_conflict` | 9 | Reserved target holds a different value. It and `config.yaml` are not overwritten; the journal and earlier entries may remain. |

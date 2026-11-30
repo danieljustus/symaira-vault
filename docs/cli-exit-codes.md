@@ -38,6 +38,19 @@ allocate or repurpose a numeric class:
 Both unavailability failures are (5), never a locked-vault failure
 (4). See `docs/man/symvault-helper.1`.
 
+## Hidden `hardening` command codes
+
+The hidden `symvault hardening` group also reuses the existing categories:
+
+| JSON code | Exit | Meaning |
+| --- | ---: | --- |
+| `vault_kind_mismatch` | 9 | `hardening migrate` would relabel a canonical vault path, or would change the kind already recorded in the HK state. The refusal precedes the preflight, passphrase prompt and keychain or state write. |
+
+This covers the record-less first write as well: `init` and `hardening
+migrate` share the same canonical realpath decision, so `--vault-kind agent`
+cannot turn `$HOME/.symvault` (including a symlink or `..` spelling) into an
+agent vault.
+
 ## Authoring rules
 
 - The numeric values live in one place: the `ExitCode` enum in

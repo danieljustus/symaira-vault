@@ -4480,7 +4480,9 @@ pub fn init_create_and_bootstrap(
 /// the two canonical vault paths cannot be relabelled: an agent kind on the
 /// main vault would produce an unattended main vault (V-I3). All comparisons
 /// use realpaths so symlinks and `..` cannot smuggle a canonical path through.
-fn init_vault_kind_with(
+/// V-m2: `hardening migrate` reuses this same decision for the record-less
+/// first write; no second path rule is kept there.
+pub(crate) fn init_vault_kind_with(
     home: &Path,
     vault: &Path,
     explicit: Option<&str>,

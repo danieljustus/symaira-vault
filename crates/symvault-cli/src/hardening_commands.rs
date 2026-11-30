@@ -25,6 +25,11 @@ use symvault_hk::macos::SecurityKeychain;
 
 const FLAG_GLOBALS: [&str; 5] = ["json", "quiet", "passphrase-presence", "recover", "confirm"];
 
+/// Fixed, value-free text for the canonical-path refusal. The stable code is
+/// the typed `vault_kind_mismatch`; no path is echoed.
+const CANONICAL_KIND_MESSAGE: &str = "hardening migrate refuses to relabel a canonical vault path; \
+                                      use a separate vault for --vault-kind agent";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Verb {
     Status,
@@ -156,6 +161,27 @@ fn command_index(tail: &[&str]) -> Option<usize> {
 
 /// Returns `None` for every argv that is not a `hardening` invocation.
 pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    intercept_with_home(args, &home)
+}
+
+/// V-m2: the first state record may not label a canonical vault path as the
+/// other kind. This reuses `init`'s single canonical-path decision (including
+/// symlinks and `..`) and returns the typed mismatch code; it never opens a
+/// keychain, prompts or writes state.
+fn migrate_kind_with(home: &Path, vault: &Path, kind: VaultKind) -> HkResult<()> {
+    let explicit = match kind {
+        VaultKind::Agent => Some("agent"),
+        VaultKind::Main => Some("main"),
+    };
+    crate::init_vault_kind_with(home, vault, explicit)
+        .map(|_| ())
+        .map_err(|_| HkError::new(symvault_hk::Code::VaultKindMismatch))
+}
+
+fn intercept_with_home(args: &[OsString], home: &Path) -> Option<ExitCode> {
     let tail = args.get(1..)?;
     let words: Vec<&str> = tail.iter().map_while(|word| word.to_str()).collect();
     // Only the command word counts. A value or flag token equal to
@@ -196,6 +222,19 @@ pub(crate) fn intercept(args: &[OsString]) -> Option<ExitCode> {
                 ));
             }
         };
+    // V-m2: refuse a canonical relabel before the HK2B preflight opens the
+    // keychain and before the engine can write the first state record. The
+    // recorded-immutability check in the engine only covers later records.
+    if invocation.verb == Verb::Migrate
+        && let Err(error) = migrate_kind_with(home, &vault, invocation.kind)
+    {
+        return Some(failure(
+            error.reason(),
+            CANONICAL_KIND_MESSAGE,
+            invocation.json,
+            Some(error.exit_code()),
+        ));
+    }
     let result = dispatch(&invocation, &vault);
     Some(match result {
         Ok(code) => code,
@@ -770,6 +809,165 @@ mod hk2b_r4_keychain_path_tests {
         assert!(
             transcript.contains("1 passed"),
             "the HOME-decoy child did not run exactly one test: {transcript}"
+        );
+    }
+}
+
+/// V-m2: the record-less first write must apply the same canonical kind rule
+/// as `init`. All homes and keychains here are throw-away fakes; no process
+/// HOME is redirected and no real keychain is opened.
+#[cfg(all(test, target_os = "macos"))]
+mod hk_vault_kind_tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+    use std::process::ExitCode;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use symvault_hk::{
+        Code, DestructiveApproval, FakeKeychain, FakeLegacyKeychain, Hk2GateSeal, IdentityCrypto,
+        MigrationEngine, MigrationInput, NoSessions, PassphraseSource, PresencePrompt,
+        RecipientsCanary, TestCrypto, VaultKind, read_state,
+    };
+    use zeroize::Zeroizing;
+
+    use super::{CANONICAL_KIND_MESSAGE, intercept_with_home, migrate_kind_with};
+
+    const PASSPHRASE: &[u8] = b"throwaway-agent-passphrase";
+    const IDENTITY: &[u8] = b"AGE-SECRET-identity-for-hk-cli-fake";
+
+    struct Prompt(AtomicUsize);
+
+    impl PresencePrompt for Prompt {
+        fn grant(&self, _reason: &str) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    struct Approve;
+
+    impl DestructiveApproval for Approve {
+        fn approve(&self, _reason: &str, _statement: &str) -> bool {
+            true
+        }
+    }
+
+    struct Fixed;
+
+    impl PassphraseSource for Fixed {
+        fn next(&self) -> Option<Zeroizing<Vec<u8>>> {
+            Some(Zeroizing::new(PASSPHRASE.to_vec()))
+        }
+    }
+
+    fn fake_engine(prompt: Arc<dyn PresencePrompt>) -> MigrationEngine<FakeKeychain> {
+        let backend = FakeKeychain::new();
+        MigrationEngine::new(backend.clone())
+            .with_crypto(Arc::new(TestCrypto))
+            .with_canary(Arc::new(RecipientsCanary))
+            .with_legacy_keychain(Arc::new(FakeLegacyKeychain::mirroring(backend.clone())))
+            .with_prompt(prompt)
+            .with_gate(Arc::new(Hk2GateSeal::new(backend)))
+            .with_approval(Arc::new(Approve))
+            .with_sessions(Arc::new(NoSessions))
+            .with_passphrase(Arc::new(Fixed))
+    }
+
+    fn seed_identity(vault: &Path) {
+        let crypto = TestCrypto;
+        let encrypted = crypto.encrypt(IDENTITY, PASSPHRASE).unwrap();
+        std::fs::write(vault.join("identity.age"), encrypted).unwrap();
+        std::fs::write(
+            vault.join("recipients.txt"),
+            crypto.recipient(IDENTITY).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Plain, symlink and `..` spellings of the fake canonical main vault all
+    /// refuse `agent` before dispatch, for plain migrate and for the repair
+    /// flag that writes a first presence record.
+    #[test]
+    fn agent_kind_is_refused_on_every_canonical_main_spelling() {
+        let home = tempfile::tempdir().unwrap();
+        let main = home.path().join(".symvault");
+        let agent = home.path().join(".symvault-agent");
+        std::fs::create_dir(&main).unwrap();
+        std::fs::create_dir(&agent).unwrap();
+        let link = home.path().join("link-to-main");
+        std::os::unix::fs::symlink(&main, &link).unwrap();
+        let through_dotdot = agent.join("..").join(".symvault");
+
+        for vault in [&main, &link, &through_dotdot] {
+            for repair in [false, true] {
+                let mut args = vec![
+                    OsString::from("symvault"),
+                    OsString::from("--vault"),
+                    vault.as_os_str().to_owned(),
+                    OsString::from("hardening"),
+                    OsString::from("migrate"),
+                ];
+                if repair {
+                    args.push(OsString::from("--passphrase-presence"));
+                }
+                args.extend([
+                    OsString::from("--vault-kind"),
+                    OsString::from("agent"),
+                    OsString::from("--json"),
+                ]);
+                let code = intercept_with_home(&args, home.path()).expect("hardening intercepted");
+                assert_eq!(
+                    format!("{code:?}"),
+                    format!("{:?}", ExitCode::from(9)),
+                    "vault {vault:?}, repair={repair}"
+                );
+                let error = migrate_kind_with(home.path(), vault, VaultKind::Agent).unwrap_err();
+                assert_eq!(error.code(), Code::VaultKindMismatch);
+                assert_eq!(error.reason(), "vault_kind_mismatch");
+                assert_eq!(error.exit_code(), 9);
+                assert!(CANONICAL_KIND_MESSAGE.contains("canonical vault path"));
+                assert!(
+                    !vault.join(".hk-migration.json").exists(),
+                    "the refusal wrote a first state record at {vault:?}"
+                );
+            }
+        }
+        // The same helper still refuses the reverse relabel on the canonical
+        // agent path, exactly as `init` does.
+        let error = migrate_kind_with(home.path(), &agent, VaultKind::Main).unwrap_err();
+        assert_eq!(error.code(), Code::VaultKindMismatch);
+    }
+
+    /// A non-canonical throwaway path keeps the documented agent behaviour:
+    /// the kind check passes and a fake engine writes an agent state record.
+    #[test]
+    fn throwaway_path_still_migrates_as_agent_with_fakes() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = home.path().join("throwaway-agent");
+        std::fs::create_dir(&vault).unwrap();
+        seed_identity(&vault);
+
+        let checked = migrate_kind_with(home.path(), &vault, VaultKind::Agent);
+        assert!(checked.is_ok(), "{}", checked.unwrap_err());
+
+        let prompt = Arc::new(Prompt(AtomicUsize::new(0)));
+        let built = fake_engine(prompt.clone());
+        let report = built
+            .run(MigrationInput {
+                vault: vault.clone(),
+                kind: VaultKind::Agent,
+                helper_registered: false,
+                user_passphrase: Some(Zeroizing::new(PASSPHRASE.to_vec())),
+            })
+            .expect("agent migration on a throwaway path");
+        assert_eq!(report.origin, "fresh");
+        let record = read_state(&vault).unwrap().unwrap();
+        assert_eq!(record.vault_kind, VaultKind::Agent);
+        assert_eq!(
+            prompt.0.load(Ordering::Relaxed),
+            0,
+            "an agent migration must stay unattended"
         );
     }
 }
