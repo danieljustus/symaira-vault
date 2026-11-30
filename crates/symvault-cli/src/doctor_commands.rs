@@ -390,6 +390,11 @@ const ALL_CHECKS: &[CheckDef] = &[
         tags: &[],
         run: check_agent_legacy_presence,
     },
+    CheckDef {
+        id: "hardening.state",
+        tags: &[],
+        run: check_hardening_state,
+    },
 ];
 
 fn matches_any(patterns: &[String], id: &str) -> bool {
@@ -3457,6 +3462,62 @@ fn check_agent_legacy_presence(vault_dir: &Path, _opts: &DoctorOptions) -> Docto
     clean
 }
 
+/// §4.4.6 terminal-state verdict: a `needs_attention` record, a legacy item in
+/// `legacy_pending`, or a `rotation: incomplete|postcheck_failed` marker makes
+/// `doctor` FAIL with the policy line of `symvault_hk::doctor_failure`.
+///
+/// The row is the only place the pending list is reported: the
+/// `security.agent_legacy_presence` row above reports `legacy_ignored` (an item
+/// an agent vault must never read), which is a different list and never a
+/// migration block. A vault without a state record was never migrated, so there
+/// is no hardening verdict to report and the row disappears (§4.4.6: nothing is
+/// invented for a pre-HK vault). Value-free: names, phases and counts only.
+fn check_hardening_state(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    const ID: &str = "hardening.state";
+    let record = match symvault_hk::read_state(vault_dir) {
+        Ok(record) => record,
+        Err(_) => {
+            // A record that exists but cannot be parsed is neither `complete`
+            // nor a terminal state: reporting it OK would hide it, and a FAIL
+            // would invent a migration failure. Say what is observable.
+            return DoctorResult::new(
+                ID,
+                "keychain_hardening",
+                Status::Warn,
+                "state record unreadable",
+                false,
+            );
+        }
+    };
+    let Some(record) = record else {
+        return DoctorResult::new(
+            ID,
+            "keychain_hardening",
+            Status::Ok,
+            "no hardening state record",
+            false,
+        )
+        .omit_when_ok();
+    };
+    // The CLI has no value-free re-enumeration of the legacy items of its own,
+    // so the bookkeeping list of the record is the input: bookkeeping-only is
+    // exactly what `doctor_failure` (not the `_with_items` variant) means.
+    let Some(verdict) = symvault_hk::doctor_failure(Some(&record)) else {
+        return DoctorResult::new(ID, "keychain_hardening", Status::Ok, "ok", false);
+    };
+    // `keychain_hardening: <rest>` / `hardening_state: <rest>` / `rotation: <rest>`
+    // — the design names the row, the policy line carries the reason.
+    let (name, message) = verdict
+        .split_once(": ")
+        .unwrap_or(("keychain_hardening", verdict.as_str()));
+    let mut result = DoctorResult::new(ID, name, Status::Fail, message, false);
+    result.hint = Some(
+        "run `symvault hardening status`; repair with `symvault hardening migrate --passphrase-presence` or `symvault hardening purge-legacy --item <name> --confirm`"
+            .to_owned(),
+    );
+    result
+}
+
 /// Maps one gate row onto a doctor result.
 fn gate_row(row: symvault_core::gate::GateRow) -> DoctorResult {
     let status = match row.status {
@@ -4118,6 +4179,111 @@ mod tests {
             check_agent_legacy_presence(tmp.path(), &DoctorOptions::default()).status,
             Status::Ok
         );
+    }
+
+    #[test]
+    fn hardening_state_reports_the_terminal_states_and_nothing_else() {
+        let tmp = tempfile::tempdir().expect("vault dir");
+        let opts = DoctorOptions::default();
+
+        // No state record: a pre-HK vault has no hardening verdict to report.
+        let absent = check_hardening_state(tmp.path(), &opts);
+        assert_eq!(absent.id, "hardening.state");
+        assert_eq!(absent.status, Status::Ok);
+        assert!(absent.omit_when_ok, "no row for a vault without a record");
+
+        // `complete` is the healthy migrated vault: the row says so.
+        symvault_hk::write_state(
+            tmp.path(),
+            &symvault_hk::StateRecord {
+                state: symvault_hk::MigrationState::Complete,
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("complete record");
+        let complete = check_hardening_state(tmp.path(), &opts);
+        assert_eq!(complete.status, Status::Ok);
+        assert!(!complete.omit_when_ok);
+        assert_eq!(complete.name, "keychain_hardening");
+        assert_eq!(complete.message, "ok");
+
+        // `needs_attention` with a pending name: the §4.4.6 policy line, by name.
+        let pending = "L4:symvault:hk5-fixture";
+        symvault_hk::write_state(
+            tmp.path(),
+            &symvault_hk::StateRecord {
+                state: symvault_hk::MigrationState::NeedsAttention,
+                legacy_pending: vec![pending.to_owned()],
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("needs_attention record");
+        let blocked = check_hardening_state(tmp.path(), &opts);
+        assert_eq!(blocked.status, Status::Fail);
+        assert_eq!(blocked.name, "keychain_hardening");
+        assert!(
+            blocked
+                .message
+                .contains("FAIL (legacy items pending: L4:symvault:hk5-fixture)"),
+            "{}",
+            blocked.message
+        );
+        assert!(
+            blocked
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("purge-legacy")),
+            "the repair path must be named"
+        );
+
+        // `cutover` with the same pending list behaves identically (§4.4.6).
+        symvault_hk::write_state(
+            tmp.path(),
+            &symvault_hk::StateRecord {
+                state: symvault_hk::MigrationState::Cutover,
+                legacy_pending: vec![pending.to_owned()],
+                error_codes: vec!["p8_complete".to_owned()],
+                ..symvault_hk::StateRecord::default()
+            },
+        )
+        .expect("cutover record");
+        assert_eq!(
+            check_hardening_state(tmp.path(), &opts).status,
+            Status::Fail
+        );
+
+        // `rotation: incomplete` blocks sessions like needs_attention.
+        let mut rotating = symvault_hk::StateRecord {
+            state: symvault_hk::MigrationState::Complete,
+            ..symvault_hk::StateRecord::default()
+        };
+        rotating.rotation.state = symvault_hk::RotationState::Incomplete;
+        rotating.rotation.phase = "recover".to_owned();
+        symvault_hk::write_state(tmp.path(), &rotating).expect("incomplete rotation record");
+        let incomplete = check_hardening_state(tmp.path(), &opts);
+        assert_eq!(incomplete.status, Status::Fail);
+        assert_eq!(incomplete.name, "hardening_state");
+        assert_eq!(incomplete.message, "rotation incomplete");
+
+        // A failed postcheck is `postcheck_failed`, never `incomplete`.
+        let mut failed_postcheck = symvault_hk::StateRecord {
+            state: symvault_hk::MigrationState::Complete,
+            ..symvault_hk::StateRecord::default()
+        };
+        failed_postcheck.rotation.state = symvault_hk::RotationState::PostcheckFailed;
+        failed_postcheck.rotation.phase = "canary".to_owned();
+        symvault_hk::write_state(tmp.path(), &failed_postcheck).expect("postcheck_failed record");
+        let postcheck = check_hardening_state(tmp.path(), &opts);
+        assert_eq!(postcheck.status, Status::Fail);
+        assert_eq!(postcheck.name, "rotation");
+        assert_eq!(postcheck.message, "postcheck_failed (canary)");
+
+        // An unreadable record is reported as observable, not as a migration
+        // verdict and not as clean.
+        fs::write(tmp.path().join(".hk-migration.json"), b"not json").expect("corrupt record");
+        let corrupt = check_hardening_state(tmp.path(), &opts);
+        assert_eq!(corrupt.status, Status::Warn);
+        assert_eq!(corrupt.message, "state record unreadable");
     }
 
     #[test]
