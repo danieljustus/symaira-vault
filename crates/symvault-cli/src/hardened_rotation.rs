@@ -241,6 +241,7 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
         }
         // T-HK16a: `migrated` proves the current identity through the helper
         // (one presence prompt) instead of a typed current passphrase.
+        let hardened_state = state.passphrase_presence == symvault_hk::PassphrasePresence::Migrated;
         let typed_seen: std::cell::RefCell<Option<Zeroizing<String>>> =
             std::cell::RefCell::new(None);
         let mut typed_current = || {
@@ -272,6 +273,21 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
         // returns a slot secret (§4.2.3), so the check runs where it can.
         if let Some(current) = typed_seen.borrow().as_ref()
             && **current == *new_passphrase
+        {
+            return Err("new passphrase must be different from the current passphrase".to_owned());
+        }
+        // T-HK16a without slot secrets: for `migrated`, equality is proved by
+        // decrypting the current envelope with the new passphrase. This runs
+        // before the confirmation prompt, before any file is written and before
+        // the postcheck's presence prompt, so a repeat costs no second sheet.
+        if hardened_state
+            && crate::identity_error::open_identity(
+                vault,
+                &std::fs::read(vault.join("identity.age"))
+                    .map_err(|error| format!("cannot read current identity: {error}"))?,
+                new_passphrase.as_bytes(),
+            )
+            .is_ok()
         {
             return Err("new passphrase must be different from the current passphrase".to_owned());
         }
@@ -324,12 +340,10 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
         // hardening state keeps the shipping postcheck byte-for-byte (decrypt
         // `identity.age` with the new passphrase, compare the identity), and
         // must never contact the helper.
-        let hardened_rotation =
-            state.passphrase_presence == symvault_hk::PassphrasePresence::Migrated;
         let expected = input.identity.clone();
         let postcheck_passphrase = input.new_passphrase.clone();
         let postcheck: Arc<dyn Fn() -> HkResult<()> + Send + Sync> = Arc::new(move || {
-            if hardened_rotation {
+            if hardened_state {
                 return rotation_postcheck(
                     &postcheck_vault,
                     crate::hardened_session::session().as_deref(),
