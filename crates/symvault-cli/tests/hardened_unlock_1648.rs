@@ -1,0 +1,219 @@
+#![cfg(target_os = "macos")]
+//! Issue #1648: on a macOS release build a hardened vault (`state: complete`)
+//! unlocks through the signed helper session (design §4.2.2, D8) and never
+//! touches the legacy `symvault:<vault>` session items.
+//!
+//! A debug binary never launches or contacts the helper, so the presence sheet
+//! is replaced by an injected session seam (`SYMVAULT_HK2B_SESSION`): `memory`
+//! grants and answers from `identity.age` like the presence slot would,
+//! `locked` behaves like a helper without a session. Every seam is compiled out
+//! of a release build. Each case runs in a sandbox `HOME` with a memory
+//! session keyring, so the developer's login keychain is never read or written.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const PASSPHRASE: &str = "synthetic-issue-1648-passphrase";
+
+fn binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_symvault"))
+}
+
+struct Sandbox {
+    _guard: tempfile::TempDir,
+    home: PathBuf,
+    vault: PathBuf,
+    log: PathBuf,
+}
+
+impl Sandbox {
+    /// A fresh vault created by the shipped `init`, so `identity.age` holds a
+    /// real scrypt envelope that the seam can decrypt.
+    fn new(hardened: bool) -> Self {
+        let guard = tempfile::Builder::new()
+            .prefix("symvault-1648-")
+            .tempdir()
+            .expect("sandbox");
+        let home = guard.path().join("home");
+        // TMPDIR must exist: `git init` allocates its output through it.
+        fs::create_dir_all(home.join("tmp")).expect("home");
+        let vault = guard.path().join("vault");
+        let sandbox = Self {
+            log: guard.path().join("session.log"),
+            _guard: guard,
+            home,
+            vault,
+        };
+        let init = sandbox
+            .command(&[])
+            .args(["--vault"])
+            .arg(&sandbox.vault)
+            .args(["init", "--auth", "passphrase"])
+            .env("SYMVAULT_PASSPHRASE", PASSPHRASE)
+            .env("SYMVAULT_ALLOW_ENV_PASSPHRASE", "1")
+            .output()
+            .expect("init");
+        assert!(init.status.success(), "init: {init:?}");
+        if hardened {
+            fs::write(
+                sandbox.vault.join(".hk-migration.json"),
+                r#"{"schema_version":3,"vault_kind":"main","state":"complete","passphrase_presence":"migrated","presence_slots":1,"active_slot":1}"#,
+            )
+            .expect("state record");
+        }
+        sandbox
+    }
+
+    fn command(&self, extra: &[(&str, &str)]) -> Command {
+        let mut command = Command::new(binary());
+        command
+            .current_dir(&self.home)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("XDG_DATA_HOME", self.home.join("data"))
+            .env("TMPDIR", self.home.join("tmp"))
+            .env("NO_COLOR", "1")
+            .env("LC_ALL", "C")
+            .env("CI", "1")
+            .env("SYMVAULT_TEST_KEYRING", "memory")
+            .stdin(std::process::Stdio::null());
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        command
+    }
+
+    /// One invocation with the helper seam of `mode` (`memory` or `locked`).
+    fn run(&self, mode: &str, args: &[&str]) -> Output {
+        let log = self.log.to_str().expect("log path");
+        self.command(&[
+            ("SYMVAULT_HK2B_SESSION", mode),
+            ("SYMVAULT_HK2B_SESSION_PASSPHRASE", PASSPHRASE),
+            ("SYMVAULT_HK2B_SESSION_LOG", log),
+        ])
+        .arg("--vault")
+        .arg(&self.vault)
+        .args(args)
+        .output()
+        .expect("run symvault")
+    }
+
+    /// The operations the helper saw, in order, without the vault path.
+    fn session_ops(&self) -> Vec<String> {
+        let log = fs::read_to_string(&self.log).unwrap_or_default();
+        log.lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Issue #1648 point 1: `unlock` on a hardened vault is exactly one
+/// `begin_unlock` plus one `identity`, and it reports the D8 session shape
+/// instead of the legacy 15-minute cache.
+#[test]
+fn a_hardened_unlock_uses_the_helper_and_reports_the_eight_hour_maximum() {
+    let sandbox = Sandbox::new(true);
+    let out = sandbox.run("memory", &["unlock"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "unlock: {err}");
+    assert!(
+        err.contains("session TTL: 8h0m0s"),
+        "an 8 h maximum is reported: {err}"
+    );
+    assert!(err.contains("idle lock: none"), "{err}");
+    assert!(
+        !err.contains("15m0s"),
+        "the legacy 15-minute TTL is gone: {err}"
+    );
+    assert_eq!(
+        sandbox.session_ops(),
+        vec!["begin_unlock", "identity"],
+        "exactly one presence prompt per unlock"
+    );
+}
+
+/// Issue #1648 point 1: an `unlock --check` without a helper session is the
+/// shipping `locked` answer (exit 4) and does not prompt.
+#[test]
+fn a_hardened_check_without_a_session_is_locked_and_does_not_prompt() {
+    let sandbox = Sandbox::new(true);
+    let out = sandbox.run("locked", &["unlock", "--check"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(4), "{err}");
+    assert!(err.contains("no active session"), "{err}");
+    assert_eq!(
+        sandbox.session_ops(),
+        vec!["identity"],
+        "--check asks for the identity and never prompts"
+    );
+}
+
+/// Issue #1648 point 1: a value/metadata command on a hardened vault with no
+/// helper session exits 4 (`locked`) without asking for presence.
+#[test]
+fn a_hardened_command_without_a_helper_session_exits_locked() {
+    let sandbox = Sandbox::new(true);
+    let out = sandbox.run("locked", &["list"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(4), "list: {err}");
+    assert!(err.contains("locked"), "{err}");
+    assert_eq!(
+        sandbox.session_ops(),
+        vec!["identity"],
+        "a locked read asks the helper for the identity only"
+    );
+}
+
+/// Issue #1648 (scope rule): a pre-migration vault keeps the shipping path
+/// byte-for-byte. The helper seam changes nothing and is never contacted.
+#[test]
+fn a_pre_migration_vault_keeps_the_shipping_path() {
+    let sandbox = Sandbox::new(false);
+    let with_seam = sandbox.run("memory", &["unlock"]);
+    let log_after_seam = sandbox.session_ops();
+    // The same invocation without any seam environment.
+    let without_seam = sandbox
+        .command(&[])
+        .arg("--vault")
+        .arg(&sandbox.vault)
+        .arg("unlock")
+        .output()
+        .expect("run symvault");
+    assert_eq!(
+        with_seam.status.code(),
+        without_seam.status.code(),
+        "exit class: {} / {}",
+        stderr(&with_seam),
+        stderr(&without_seam)
+    );
+    assert_eq!(with_seam.stdout, without_seam.stdout);
+    assert_eq!(with_seam.stderr, without_seam.stderr);
+    assert!(
+        log_after_seam.is_empty(),
+        "a pre-migration vault never reaches the helper: {log_after_seam:?}"
+    );
+}
+
+/// D8: the maximum is fixed, so `--ttl` is refused instead of silently ignored.
+#[test]
+fn a_hardened_unlock_refuses_a_ttl_override() {
+    let sandbox = Sandbox::new(true);
+    let out = sandbox.run("memory", &["unlock", "--ttl", "5m"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("--ttl does not apply"), "{err}");
+    assert!(
+        sandbox.session_ops().is_empty(),
+        "a refused flag must not prompt: {:?}",
+        sandbox.session_ops()
+    );
+}
