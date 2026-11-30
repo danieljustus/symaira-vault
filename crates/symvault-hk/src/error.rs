@@ -5,6 +5,10 @@ use std::fmt;
 /// Stable reason code; no secret or path is included in a message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Code {
+    /// The build cannot call SMAppService at all (debug or non-macOS; exit 5).
+    /// Distinct from `KeychainHardeningUnavailable`: a signed cask binary can
+    /// hit that one when the bundle or probe is missing.
+    HelperUnsupported,
     /// No wrapper, no DP group or no working DP probe (exit 5).
     KeychainHardeningUnavailable,
     /// A rotation owns the vault (exit 5).
@@ -49,7 +53,9 @@ impl Code {
     #[must_use]
     pub const fn exit_code(self) -> u8 {
         match self {
-            Self::KeychainHardeningUnavailable | Self::RotationInProgress => 5,
+            Self::HelperUnsupported
+            | Self::KeychainHardeningUnavailable
+            | Self::RotationInProgress => 5,
             Self::Locked => 4,
             Self::RotationIncomplete | Self::RotationFailed | Self::Io | Self::FaultInjected => 1,
             Self::UnknownOperation | Self::NotOffered | Self::GateSeamUnavailable => 9,
@@ -68,6 +74,7 @@ impl Code {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::HelperUnsupported => "helper_unsupported",
             Self::KeychainHardeningUnavailable => "keychain_hardening_unavailable",
             Self::RotationInProgress => "rotation_in_progress",
             Self::RotationIncomplete => "rotation_incomplete",
@@ -92,6 +99,7 @@ impl Code {
     #[must_use]
     pub fn from_reason(reason: &str) -> Option<Self> {
         match reason {
+            "helper_unsupported" => Some(Self::HelperUnsupported),
             "keychain_hardening_unavailable" => Some(Self::KeychainHardeningUnavailable),
             "rotation_in_progress" => Some(Self::RotationInProgress),
             "rotation_incomplete" => Some(Self::RotationIncomplete),
@@ -166,3 +174,18 @@ impl From<std::io::Error> for HkError {
 
 /// Result alias for HK2 operations.
 pub type HkResult<T> = Result<T, HkError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_unsupported_is_a_distinct_exit_5_reason() {
+        let code = Code::HelperUnsupported;
+        assert_eq!(code.exit_code(), 5);
+        assert_eq!(code.as_str(), "helper_unsupported");
+        assert_eq!(Code::from_reason("helper_unsupported"), Some(code));
+        assert_ne!(code, Code::KeychainHardeningUnavailable);
+        assert_eq!(Code::Locked.exit_code(), 4);
+    }
+}

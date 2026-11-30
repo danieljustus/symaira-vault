@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use serde_json::json;
 use symvault_hk::{Code, HelperRegistration, HelperStatus, SYSTEM_SETTINGS_HELPER_PATH};
 
-/// Clear, value-free refusal for debug and non-macOS builds (exit 4).
+/// Clear, value-free refusal for debug and non-macOS builds (exit 5).
 const UNSUPPORTED_MESSAGE: &str =
     "helper registration needs the signed macOS release CLI; this build cannot call SMAppService";
 
@@ -213,7 +213,7 @@ impl HelperRegistration for UnsupportedHelper {
     }
 
     fn try_status(&self) -> symvault_hk::HkResult<HelperStatus> {
-        Err(symvault_hk::HkError::new(Code::Locked))
+        Err(symvault_hk::HkError::new(Code::HelperUnsupported))
     }
 
     fn register(&self) -> symvault_hk::HkResult<HelperStatus> {
@@ -288,7 +288,7 @@ fn dispatch_with(
         Ok(status) => status,
         Err(error) => {
             let (code, message) = match error.code() {
-                Code::Locked => ("helper_unsupported", UNSUPPORTED_MESSAGE),
+                Code::HelperUnsupported => ("helper_unsupported", UNSUPPORTED_MESSAGE),
                 Code::KeychainHardeningUnavailable => (
                     "helper_unavailable",
                     "helper needs the signed cask; SMAppService refused the operation or no bundle was found",
@@ -447,11 +447,11 @@ mod tests {
 
     #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
     #[test]
-    fn debug_and_non_macos_builds_refuse_with_exit_4_and_a_clear_message() {
+    fn debug_and_non_macos_builds_refuse_with_exit_5_and_a_clear_message() {
         let code = dispatch(invoke(Verb::Register, false, "text"));
-        assert_eq!(code, ExitCode::from(4));
+        assert_eq!(code, ExitCode::from(5));
         let code = dispatch(invoke(Verb::Status, true, "text"));
-        assert_eq!(code, ExitCode::from(4));
+        assert_eq!(code, ExitCode::from(5));
 
         let mut err = Vec::new();
         let code = dispatch_with(
@@ -460,9 +460,48 @@ mod tests {
             &mut Vec::new(),
             &mut err,
         );
-        assert_eq!(code, ExitCode::from(4));
+        assert_eq!(code, ExitCode::from(5));
         let text = String::from_utf8(err).unwrap();
         assert!(text.contains("helper_unsupported"));
         assert!(text.contains(UNSUPPORTED_MESSAGE));
+
+        let mut out = Vec::new();
+        let code = dispatch_with(
+            &UnsupportedHelper,
+            invoke(Verb::Status, true, "text"),
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::from(5));
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["code"], "helper_unsupported");
+        assert_eq!(value["exit_code"], 5);
+    }
+
+    #[test]
+    fn a_signed_bundle_refusal_is_helper_unavailable_not_locked() {
+        struct RefusingBundle;
+        impl HelperRegistration for RefusingBundle {
+            fn status(&self) -> HelperStatus {
+                HelperStatus::NotFound
+            }
+            fn try_status(&self) -> symvault_hk::HkResult<HelperStatus> {
+                Err(symvault_hk::HkError::new(
+                    Code::KeychainHardeningUnavailable,
+                ))
+            }
+        }
+
+        let mut err = Vec::new();
+        let code = dispatch_with(
+            &RefusingBundle,
+            invoke(Verb::Register, false, "text"),
+            &mut Vec::new(),
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::from(5));
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains("helper_unavailable"), "{text}");
+        assert!(!text.contains("helper_unsupported"), "{text}");
     }
 }

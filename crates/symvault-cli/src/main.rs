@@ -4514,23 +4514,15 @@ fn run_init(
             return Err(format!("vault already initialized at {}", vault.display()));
         }
         // N-M9: the helper must be resolvable before any identity is written,
-        // except for an agent vault (§4.4.5a B0: no helper dependency). A
-        // missing SMAppService class or unapproved helper refuses with a typed,
-        // non-panicking error and leaves no half-created vault. The repair path
-        // is explicit: `symvault helper register`, once, by a person, from the
-        // signed cask.
+        // except for an agent vault (§4.4.5a B0: no helper dependency). The
+        // decision is a pure function over a typed probe, so every answer
+        // (enabled, awaiting approval, absent, lookup error) is tested without
+        // launchd; the release call passes the real SMAppService probe.
         #[cfg(all(target_os = "macos", not(debug_assertions)))]
-        if kind != symvault_hk::VaultKind::Agent {
-            const REPAIR: &str = "run 'symvault helper register' once from the signed cask and approve it in System Settings";
-            // `Ok(false)` (not registered, awaiting approval, not found) must
-            // refuse as well; only a lookup failure is an `Err` (same rule as
-            // the FFI `init_vault`).
-            let registered = crate::hk_xpc::require_helper_registered()
-                .map_err(|error| format!("{}; {REPAIR}", error.reason()))?;
-            if !registered {
-                return Err(format!("helper is not registered; {REPAIR}"));
-            }
-        }
+        crate::hk_xpc::check_init_helper_registration(
+            &symvault_hk::SystemHelperRegistration,
+            kind,
+        )?;
         let passphrase = init_passphrase()?;
         if passphrase.len() < 12 {
             return Err("passphrase must be at least 12 characters".to_owned());

@@ -594,6 +594,8 @@ classes follow [docs/cli-exit-codes.md](cli-exit-codes.md): 1 state/IO drift,
 | `locked` | 4 | Unlock the vault first |
 | `hardening_migration_required` | 5 | The vault is not fully cut over; run `symvault hardening status` and `symvault hardening migrate` first |
 | `keychain_hardening_unavailable` | 5 | Bundle path, DP probe, helper registration or DP group unavailable; there is no legacy fallback |
+| `helper_unsupported` | 5 | `symvault helper` in a debug or non-macOS build cannot call SMAppService; use the signed cask |
+| `helper_unavailable` | 5 | `symvault helper` in a signed build found no wrapper bundle or SMAppService refused |
 | `rotation_in_progress` | 5 | A rotation holds the vault-wide marker; only `status` and `lock` are served and no prompt is shown |
 | `rotation_incomplete` | 1 | Journal/state contradiction; use `symvault doctor` and `hardening verify-presence --recover` |
 | `legacy_items_pending` | 1 | Legacy keychain items remain; cutover or remove them with `hardening purge-legacy --confirm` |

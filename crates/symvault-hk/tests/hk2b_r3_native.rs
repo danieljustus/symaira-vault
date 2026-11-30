@@ -2,6 +2,8 @@
 //! a real LAContext, launchd or a Mach service; they assert the pinned
 //! constants and the probe-verified status mapping only.
 
+#![cfg(debug_assertions)]
+
 use symvault_hk::{
     FixedHelperStatus, HELPER_MACH_SERVICE, HELPER_PEER_REQUIREMENT, HELPER_PLIST_NAME,
     HelperStatus, helper_status, registered,

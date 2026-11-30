@@ -2,6 +2,8 @@
 //! functions with injected results. No test touches launchd, a real helper,
 //! the login keychain or `~/.symvault`.
 
+#![cfg(debug_assertions)]
+
 use std::time::Duration;
 
 use symvault_hk::{

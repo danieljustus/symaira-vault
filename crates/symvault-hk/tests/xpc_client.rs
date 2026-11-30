@@ -2,6 +2,8 @@
 //! versioned and answered on the reply message; the transport and helper
 //! registration status are injected so no test touches launchd or the helper.
 
+#![cfg(debug_assertions)]
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;

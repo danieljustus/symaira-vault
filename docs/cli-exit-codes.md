@@ -24,6 +24,19 @@ the end of the numeric range and existing values are never repurposed.
 Codes 11+ are reserved for future use. New categories are added at the next
 free number and documented here.
 
+## Hidden `helper` command codes
+
+The hidden `symvault helper` group uses the existing categories; it does not
+allocate or repurpose a numeric class:
+
+| JSON code | Exit | Meaning |
+| --- | ---: | --- |
+| `helper_unsupported` | 5 | Debug or non-macOS build; SMAppService is not callable in this build. The HK reason is `Code::HelperUnsupported`, not `Locked` (4). |
+| `helper_unavailable` | 5 | A signed macOS build, but no wrapper bundle was found or SMAppService refused the operation. |
+
+Both are unavailability/permission failures (5), never a locked-vault failure
+(4). See `docs/man/symvault-helper.1`.
+
 ## Authoring rules
 
 - The numeric values live in one place: the `ExitCode` enum in

@@ -1,5 +1,5 @@
 //! Public CLI contract for the hidden `helper` group. Debug binaries refuse
-//! with exit 4; no test calls SMAppService, opens a vault or touches a keyring.
+//! with exit 5; no test calls SMAppService, opens a vault or touches a keyring.
 
 use std::process::{Command, Output};
 
@@ -16,10 +16,10 @@ fn run(args: &[&str]) -> Output {
 }
 
 #[test]
-fn helper_verbs_refuse_unsupported_builds_with_exit_4() {
+fn helper_verbs_refuse_unsupported_builds_with_exit_5() {
     for verb in ["status", "register", "unregister"] {
         let output = run(&["helper", verb]);
-        assert_eq!(output.status.code(), Some(4), "{verb}");
+        assert_eq!(output.status.code(), Some(5), "{verb}");
         assert!(output.stdout.is_empty(), "{verb}");
         let text = String::from_utf8_lossy(&output.stderr);
         assert!(text.contains("helper_unsupported"), "{text}");
@@ -38,14 +38,14 @@ fn helper_json_honours_the_global_flag_before_and_after_the_noun() {
         vec!["helper", "status", "--output=json"],
     ] {
         let output = run(&args);
-        assert_eq!(output.status.code(), Some(4), "{args:?}");
+        assert_eq!(output.status.code(), Some(5), "{args:?}");
         assert!(output.stderr.is_empty(), "{args:?}");
         let value: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("value-free JSON refusal");
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["ok"], false);
         assert_eq!(value["code"], "helper_unsupported");
-        assert_eq!(value["exit_code"], 4);
+        assert_eq!(value["exit_code"], 5);
     }
 }
 

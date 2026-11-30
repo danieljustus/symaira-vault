@@ -2,6 +2,8 @@
 //! parent attempts a non-blocking state read. No real keychain, launchd or
 //! `~/.symvault` is touched.
 
+#![cfg(debug_assertions)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};

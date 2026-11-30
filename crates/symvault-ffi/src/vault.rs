@@ -740,7 +740,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", debug_assertions))]
 mod ffi_init_seams_tests {
     use std::path::Path;
     use std::sync::Arc;

@@ -1,4 +1,7 @@
 //! HK2 mechanism 1: DP items, presence session and state record (§4.1, §4.2.2, §4.4.2).
+
+#![cfg(debug_assertions)]
+
 use std::{fs, sync::Arc, time::Duration};
 
 use symvault_hk::{
