@@ -191,13 +191,26 @@ pub fn login_keychain_path() -> HkResult<std::path::PathBuf> {
 }
 
 /// Test-only, fail-closed path guard. Pure path logic: no Security framework
-/// call, no `security` CLI call and no keychain content read. It must run
-/// before the disposable keychain is created and before the release backend
-/// opens a file. Every path in the user's search list names an already
-/// existing keychain, so requiring a fresh, not-yet-created file below a
-/// freshly created temp root also rules out unlisted pre-existing keychains.
+/// call, no `security` CLI call and no keychain content read.
+///
+/// Two preconditions, deliberately separate:
+///
+/// * [`assert_disposable_keychain_location`] holds for every path this suite
+///   may name: not the login keychain, not any user search-list entry, absolute
+///   and a real file strictly below the temp root. It applies to the creation
+///   **and** to the later open of the same disposable keychain.
+/// * [`assert_disposable_keychain_path`] adds the creator's precondition that
+///   nothing exists at the path yet. Every path in the user's search list names
+///   an already existing keychain, so requiring a fresh, not-yet-created file
+///   below a freshly created temp root also rules out unlisted pre-existing
+///   keychains and a planted symlink.
+///
+/// The open path cannot re-assert absence: `security create-keychain` has just
+/// made the file, so an absence assertion there always fires (gate 13). It
+/// relies on the creator having asserted it, and on the location guards, which
+/// it still checks itself.
 #[cfg(all(test, target_os = "macos"))]
-fn assert_disposable_keychain_path(
+fn assert_disposable_keychain_location(
     path: &Path,
     temp_root: &Path,
     login_path: &Path,
@@ -259,6 +272,19 @@ fn assert_disposable_keychain_path(
         "test keychain path must be a real file below the temp root: {}",
         path.display()
     );
+}
+
+/// Creator precondition (see [`assert_disposable_keychain_location`]): the
+/// location is safe **and** nothing exists there yet, so `security
+/// create-keychain` cannot reuse or follow a planted file or symlink.
+#[cfg(all(test, target_os = "macos"))]
+fn assert_disposable_keychain_path(
+    path: &Path,
+    temp_root: &Path,
+    login_path: &Path,
+    search_list: &[std::path::PathBuf],
+) {
+    assert_disposable_keychain_location(path, temp_root, login_path, search_list);
     assert!(
         path.symlink_metadata().is_err(),
         "test keychain path already exists and cannot be disposable: {}",
@@ -300,6 +326,10 @@ impl FileLoginKeychainBackend {
     /// Release-only disposable-keychain constructor: guard the path before
     /// any Security call, then make every query fail closed instead of
     /// raising an authentication sheet.
+    ///
+    /// The disposable keychain already exists here (the test created it), so
+    /// only the location guards apply; the creator asserted that the path did
+    /// not exist before `security create-keychain` (gate 13).
     #[cfg(test)]
     #[must_use]
     fn new_disposable_test(
@@ -308,7 +338,7 @@ impl FileLoginKeychainBackend {
         login_path: &Path,
         search_list: &[std::path::PathBuf],
     ) -> Self {
-        assert_disposable_keychain_path(&keychain, temp_root, login_path, search_list);
+        assert_disposable_keychain_location(&keychain, temp_root, login_path, search_list);
         Self {
             keychain,
             no_ui: true,
@@ -842,6 +872,36 @@ mod tests {
         let login = login_keychain_path_from_home(&home);
         let listed = std::path::PathBuf::from("/Library/Keychains/fake-search-list.keychain-db");
         assert_disposable_keychain_path(&listed, &root, &login, std::slice::from_ref(&listed));
+    }
+
+    /// Gate 13: opening the disposable keychain the test just created is not a
+    /// creation, so the location guards must accept an existing file. Asserting
+    /// absence here is what made gate 13 fail deterministically.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disposable_location_guard_accepts_an_already_created_keychain() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
+        let home = account_home::current().expect("account home");
+        let login = login_keychain_path_from_home(&home);
+        let created = root.join("created.keychain-db");
+        std::fs::write(&created, b"synthetic, not a keychain").expect("created file");
+        assert_disposable_keychain_location(&created, &root, &login, std::slice::from_ref(&login));
+    }
+
+    /// The creator keeps the absence precondition: a path that already exists
+    /// (including a planted symlink, V-M3) can never be a fresh disposable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[should_panic(expected = "test keychain path already exists and cannot be disposable")]
+    fn disposable_creator_guard_still_refuses_an_existing_path() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical temp root");
+        let home = account_home::current().expect("account home");
+        let login = login_keychain_path_from_home(&home);
+        let created = root.join("created.keychain-db");
+        std::fs::write(&created, b"synthetic, not a keychain").expect("created file");
+        assert_disposable_keychain_path(&created, &root, &login, std::slice::from_ref(&login));
     }
 }
 
