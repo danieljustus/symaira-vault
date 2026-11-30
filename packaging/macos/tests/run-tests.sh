@@ -95,4 +95,35 @@ contains "$WORK/probe.log" 'FAIL cli developer_id_markers:'
 contains "$WORK/probe.log" 'OK helper identifier:'
 contains "$WORK/probe.log" 'OK cli symlink_resolves_into_bundle:'
 
+info "register_helper.sh dry run names the bundle CLI and never swift"
+bash -n "$PKG/register_helper.sh"
+bash "$PKG/register_helper.sh" --app "$APP" --register >"$WORK/register-dry.log" 2>&1
+contains "$WORK/register-dry.log" "Contents/MacOS/symvault helper register --confirm"
+contains "$WORK/register-dry.log" 'DRY-RUN'
+if grep -q 'swift' "$WORK/register-dry.log"; then
+  echo "register_helper.sh must not invoke swift" >&2; exit 1
+fi
+
+info "register_helper.sh consent path calls the bundle CLI only (stub, no SMAppService)"
+STUB_APP="$WORK/Stub.app"
+mkdir -p "$STUB_APP/Contents/MacOS"
+printf '#!/bin/bash\nprintf "STUB CLI argv: %%s\\n" "$*"\n' > "$STUB_APP/Contents/MacOS/symvault"
+chmod +x "$STUB_APP/Contents/MacOS/symvault"
+env SYMVAULT_HK_ALLOW_REGISTER=1 bash "$PKG/register_helper.sh" --app "$STUB_APP" --unregister \
+  >"$WORK/register-consent.log" 2>&1
+contains "$WORK/register-consent.log" "helper unregister --confirm"
+contains "$WORK/register-consent.log" 'STUB CLI argv: helper unregister --confirm'
+if grep -q 'swift\|SMAppService' "$WORK/register-consent.log"; then
+  echo "register_helper.sh must not call swift or SMAppService directly" >&2; exit 1
+fi
+
+info "cask generator caveats name explicit one-time helper registration"
+REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
+bash "$REPO/scripts/homebrew-cask.sh" 0.26.0 \
+  0000000000000000000000000000000000000000000000000000000000000000 \
+  "$WORK/generated-symvault.rb"
+ruby -c "$WORK/generated-symvault.rb" >"$WORK/cask-ruby.log" 2>&1
+contains "$WORK/cask-ruby.log" 'Syntax OK'
+contains "$WORK/generated-symvault.rb" 'symvault helper register'
+
 echo "PACKAGING TESTS OK: $WORK"

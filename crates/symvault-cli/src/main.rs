@@ -109,6 +109,7 @@ mod grant_commands;
 mod hardened_rotation;
 mod hardening_commands;
 mod help_commands;
+mod helper_commands;
 mod history_commands;
 mod hk_value_gate;
 mod hk_xpc;
@@ -1597,6 +1598,12 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
     // envelopes; it is intercepted before clap for the same reason as
     // `access` (frozen help/completion surfaces stay byte-identical).
     if let Some(code) = hardening_commands::intercept(&args) {
+        return code;
+    }
+    // The explicit `helper status|register|unregister` group owns its argv and
+    // value-free JSON. It must work before any vault exists, so it is
+    // intercepted before clap and before vault/config preflight.
+    if let Some(code) = helper_commands::intercept(&args) {
         return code;
     }
     if let Some(index) = completion_protocol::request_index(&args) {
@@ -4507,11 +4514,19 @@ fn run_init(
             return Err(format!("vault already initialized at {}", vault.display()));
         }
         // N-M9: the helper must be resolvable before any identity is written,
-        // except for an agent vault (§4.4.5a B0: no helper dependency).
+        // except for an agent vault (§4.4.5a B0: no helper dependency). A
+        // missing SMAppService class or unapproved helper refuses with a typed,
+        // non-panicking error and leaves no half-created vault. The repair path
+        // is explicit: `symvault helper register`, once, by a person, from the
+        // signed cask.
         #[cfg(all(target_os = "macos", not(debug_assertions)))]
         if kind != symvault_hk::VaultKind::Agent {
-            crate::hk_xpc::require_helper_registered()
-                .map_err(|error| error.reason().to_owned())?;
+            crate::hk_xpc::require_helper_registered().map_err(|error| {
+                format!(
+                    "{}; run 'symvault helper register' once from the signed cask and approve it in System Settings",
+                    error.reason()
+                )
+            })?;
         }
         let passphrase = init_passphrase()?;
         if passphrase.len() < 12 {

@@ -51,13 +51,28 @@ The exact cask token and asset are checked when the tap entry is published;
 do not substitute a locally built or unsigned binary. Gatekeeper requires the
 app to be signed and notarised — an unsigned cask is refused on first launch.
 
-After installation, launch `Symaira Vault.app` once and approve the helper when
-macOS asks. The helper is a login agent (`SMAppService`) that publishes the
-`com.symaira.symvault.helper.xpc` Mach service. If you dismissed the prompt,
-open **System Settings → General → Login Items & Extensions** (the pane name
-varies by macOS version) and allow `Symaira Vault Helper.app` to run in the
-background. Without an approved helper, `init`, `hardening migrate` and value
-reads fail closed with `keychain_hardening_unavailable` (exit 5).
+After installation, register the helper once from the cask-linked CLI, then
+approve it in System Settings:
+
+```bash
+symvault helper status                    # not_registered on a fresh install
+symvault helper register                  # explicit; never done by init or migrate
+symvault helper status --json             # requires_approval until a person allows it
+```
+
+The helper is a login agent (`SMAppService`) that publishes the
+`com.symaira.symvault.helper.xpc` Mach service. When `helper status` reports
+`requires_approval`, open **System Settings → General → Login Items &
+Extensions** (the pane name varies by macOS version) and allow
+`Symaira Vault Helper.app` to run in the background. Re-run `helper status`;
+only `enabled` (raw value 1) is a registered helper. Without it, `init`,
+`hardening migrate` and value reads fail closed: `init` names
+`symvault helper register` in its refusal, other surfaces report
+`keychain_hardening_unavailable` (exit 5). The command group is hidden from
+frozen help and completion output but has a manual page at
+`docs/man/symvault-helper.1`. `--json` and `--output json` select the same
+status document. Debug and non-macOS builds refuse all three verbs with exit 4
+and `helper_unsupported`.
 
 ## 3. macOS: migrate the vault
 

@@ -64,9 +64,12 @@ adapter. It uses `$CARGO` (default `cargo`) and requires `CARGO_TARGET_DIR` or
 an explicit `SYMVAULT_HK_STATICLIB`; no second Cargo target directory is made.
 Under launchd the helper enters the XPC service only when `XPC_SERVICE_NAME`
 equals `com.symaira.symvault.helper.xpc`; any other inherited value leaves the
-HK1 direct probe intact. `register_helper.sh` prints the `SMAppService.agent`
-registration call but never executes it unless `SYMVAULT_HK_ALLOW_REGISTER=1`
-is set explicitly in HK5 on the signed, installed app.
+HK1 direct probe intact. `register_helper.sh` prints the
+`"$APP/Contents/MacOS/symvault" helper register --confirm` call but never
+executes it unless `SYMVAULT_HK_ALLOW_REGISTER=1` is set explicitly in HK5 on
+the signed, installed app. The CLI is the bundle executable and therefore the
+only correct caller of `SMAppService.agent(plistName:)`; a `swift -e` caller
+resolves the plist in Swift's own main bundle and always reports `notFound`.
 
 ## XPC protocol v1
 

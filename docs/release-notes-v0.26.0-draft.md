@@ -41,6 +41,13 @@
   `forget-passphrase`, `purge-legacy`) with `--vault-kind main|agent`. Its usage
   text is printed by the binary; no frozen help, completion or manual page was
   changed to advertise it.
+- A hidden `symvault helper` group (`status`, `register`, `unregister`) gives
+  the signed bundle CLI an explicit one-time registration path. `status`
+  reports a stable status name and the probe-verified raw `SMAppService.Status`
+  value; `requires_approval` names System Settings > General > Login Items &
+  Extensions. Nothing registers silently during `init`, migration or a status
+  read. `--json`/`--output json` are honoured; debug and non-macOS builds refuse
+  with exit 4. The group stays out of frozen help and completion output.
 - Agent vaults use their own DP items (`agent-wrap-key`, `agent-identity-cache`,
   `agent-session`, `agent-gate-key`, `agent-gate-counter`) with no presence
   item, so they work headlessly. After cutover `off` is sealed with a gate MAC;
@@ -120,8 +127,8 @@ and agent-driven reads inside the app, but a modified or self-built app that
 holds the vault identity can still read the vault. Backups no longer include
 `config.yaml` or MCP tokens unless you ask for them; secret values in
 `config.yaml` move into the vault automatically on upgrade. After upgrading,
-install the cask, approve the helper in System Settings and run `symvault
-hardening migrate`. Editing `config.yaml` by hand is detected, not blocked."
+install the cask, run `symvault helper register` once and approve the helper in
+System Settings, then run `symvault hardening migrate`. Editing `config.yaml` by hand is detected, not blocked."
 
 The quoted paragraph is the **release-gate wording**, not a statement that
 every sentence is true of this source candidate. Wired here, pending signed or

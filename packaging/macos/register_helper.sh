@@ -1,8 +1,10 @@
 #!/bin/bash
-# HK2 seam: register/unregister the nested helper with SMAppService.
-# NOT EXECUTED by HK2 gates: launchd registration needs the signed app on
-# Daniel's Mac and is HK5 (design §4.2.1). This script only prints the exact
-# Swift call; --register/--unregister are explicit and refuse an unsigned path.
+# HK2/HK5 seam: explicit register/unregister of the nested helper.
+# The CLI is the bundle executable (Contents/MacOS/symvault), so it is the
+# process whose main bundle contains the helper plist. `swift -e` cannot work:
+# Swift resolves SMAppService.agent(plistName:) against its own main bundle,
+# not against Symaira Vault.app, and the app path is not an input file.
+# No registration happens unless SYMVAULT_HK_ALLOW_REGISTER=1 is set.
 set -euo pipefail
 APP=""
 ACTION=""
@@ -16,17 +18,11 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$APP" ] || { echo "--app is required" >&2; exit 2; }
 [ -n "$ACTION" ] || { echo "--register or --unregister is required" >&2; exit 2; }
-SWIFT='import ServiceManagement
-let app = CommandLine.arguments[1]
-let service = SMAppService.agent(plistName: "com.symaira.symvault.helper.plist")
-do {
-    if CommandLine.arguments[2] == "register" { try service.register() }
-    else { try service.unregister() }
-    print("SMAppService \(CommandLine.arguments[2]) rc=0 status=\(service.status.rawValue)")
-} catch { fputs("SMAppService failed: \(error)\n", stderr); exit(1) }'
-printf 'swift -e %q -- %q %q\n' "$SWIFT" "$APP" "$ACTION"
+CLI="$APP/Contents/MacOS/symvault"
+printf '%q helper %q --confirm\n' "$CLI" "$ACTION"
 if [ "${SYMVAULT_HK_ALLOW_REGISTER:-0}" != "1" ]; then
-  echo "DRY-RUN: HK2 never registers a helper; set SYMVAULT_HK_ALLOW_REGISTER=1 in HK5" >&2
+  echo "DRY-RUN: registration needs explicit consent; set SYMVAULT_HK_ALLOW_REGISTER=1 in HK5" >&2
   exit 0
 fi
-exec swift -e "$SWIFT" -- "$APP" "$ACTION"
+[ -x "$CLI" ] || { echo "bundle CLI not found or not executable: $CLI" >&2; exit 2; }
+exec "$CLI" helper "$ACTION" --confirm

@@ -25,8 +25,8 @@ pub mod requester;
 pub mod test_doubles;
 mod text_clipboard;
 pub use bundle_path::{
-    BundlePathError, WRAPPER_BUNDLE_NAME, WRAPPER_IDENTIFIER, current_wrapper_bundle,
-    executable_path, wrapper_bundle_for_executable,
+    BundlePathError, WRAPPER_BUNDLE_NAME, WRAPPER_IDENTIFIER, bundle_reexec_path,
+    current_wrapper_bundle, executable_path, wrapper_bundle_for_executable,
 };
 pub use concealed_clipboard::{
     ConcealedPasteboard, PasteboardBackend, PasteboardClear, PasteboardWrite,

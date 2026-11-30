@@ -281,7 +281,22 @@ impl HelperStatus {
             Self::NotFound => "not_found",
         }
     }
+
+    /// Probe-verified `SMAppService.Status.rawValue`.
+    #[must_use]
+    pub const fn raw(self) -> u8 {
+        match self {
+            Self::NotRegistered => 0,
+            Self::Enabled => 1,
+            Self::RequiresApproval => 2,
+            Self::NotFound => 3,
+        }
+    }
 }
+
+/// Where a person approves a helper that is waiting for consent.
+pub const SYSTEM_SETTINGS_HELPER_PATH: &str =
+    "System Settings > General > Login Items & Extensions";
 
 /// N-I1: a missing Objective-C class is an error, never a panic. The lookup is
 /// a closure so the same function runs in tests (no frameworks, no launchd) and
@@ -304,7 +319,9 @@ pub fn check_peer_pin(result: c_int) -> HkResult<()> {
 }
 
 /// Helper registration status through a seam: the CLI asks SMAppService, tests
-/// supply a fixed answer. No test registers a real launchd job.
+/// supply a fixed answer. No test registers a real launchd job. Mutating verbs
+/// are explicit: the default refuses, so a read-only fake cannot silently
+/// register anything.
 pub trait HelperRegistration: Send + Sync {
     fn status(&self) -> HelperStatus;
 
@@ -316,6 +333,18 @@ pub trait HelperRegistration: Send + Sync {
 
     fn is_registered(&self) -> bool {
         self.status().is_registered()
+    }
+
+    /// Explicit registration through `SMAppService.registerAndReturnError:`.
+    /// The default refuses; only the release macOS adapter performs a real
+    /// registration, and only when the CLI command says so.
+    fn register(&self) -> HkResult<HelperStatus> {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
+    }
+
+    /// Explicit removal through `SMAppService.unregisterAndReturnError:`.
+    fn unregister(&self) -> HkResult<HelperStatus> {
+        Err(HkError::new(Code::KeychainHardeningUnavailable))
     }
 }
 
@@ -350,6 +379,76 @@ impl HelperRegistration for FixedHelperStatus {
     }
 }
 
+/// A mutable fake for the explicit register/unregister verbs. It records every
+/// call and never reaches launchd, SMAppService or the real keychain.
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+pub struct FakeHelperRegistration {
+    state: Mutex<HelperStatus>,
+    registered_status: HelperStatus,
+    unregistered_status: HelperStatus,
+    calls: Mutex<Vec<&'static str>>,
+}
+
+#[cfg(debug_assertions)]
+impl FakeHelperRegistration {
+    #[must_use]
+    pub fn new(initial: HelperStatus) -> Self {
+        Self {
+            state: Mutex::new(initial),
+            registered_status: HelperStatus::Enabled,
+            unregistered_status: HelperStatus::NotRegistered,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn with_results(
+        initial: HelperStatus,
+        registered: HelperStatus,
+        unregistered: HelperStatus,
+    ) -> Self {
+        Self {
+            state: Mutex::new(initial),
+            registered_status: registered,
+            unregistered_status: unregistered,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[must_use]
+    pub fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().expect("helper fake calls").clone()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl HelperRegistration for FakeHelperRegistration {
+    fn status(&self) -> HelperStatus {
+        *self.state.lock().expect("helper fake state")
+    }
+
+    fn register(&self) -> HkResult<HelperStatus> {
+        self.calls
+            .lock()
+            .expect("helper fake calls")
+            .push("register");
+        let status = self.registered_status;
+        *self.state.lock().expect("helper fake state") = status;
+        Ok(status)
+    }
+
+    fn unregister(&self) -> HkResult<HelperStatus> {
+        self.calls
+            .lock()
+            .expect("helper fake calls")
+            .push("unregister");
+        let status = self.unregistered_status;
+        *self.state.lock().expect("helper fake state") = status;
+        Ok(status)
+    }
+}
+
 pub fn registered(probe: &dyn HelperRegistration) -> bool {
     probe.is_registered()
 }
@@ -374,6 +473,34 @@ pub fn require_registered(probe: &dyn HelperRegistration) -> HkResult<bool> {
 pub struct SystemHelperRegistration;
 
 #[cfg(all(target_os = "macos", not(debug_assertions)))]
+fn system_agent_service() -> HkResult<objc2::rc::Retained<objc2::runtime::AnyObject>> {
+    use objc2::msg_send;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+
+    // A helper plist lives in the calling process's main bundle. A bare CLI or
+    // a process reached through a cask symlink has no usable main bundle; fail
+    // closed before touching SMAppService instead of reporting notFound (3).
+    if !matches!(
+        symvault_platform::bundle_path::current_wrapper_bundle(),
+        Ok(Some(_))
+    ) {
+        return Err(HkError::new(Code::KeychainHardeningUnavailable));
+    }
+    let service = (|| {
+        let service_class = AnyClass::get(c"SMAppService")?;
+        let string_class = AnyClass::get(c"NSString")?;
+        let name = std::ffi::CString::new(HELPER_PLIST_NAME).ok()?;
+        let plist: Retained<AnyObject> =
+            unsafe { msg_send![string_class, stringWithUTF8String: name.as_ptr()] };
+        let service: Option<Retained<AnyObject>> =
+            unsafe { msg_send![service_class, agentServiceWithPlistName: &*plist] };
+        service
+    })();
+    service.ok_or_else(|| HkError::new(Code::KeychainHardeningUnavailable))
+}
+
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
 impl HelperRegistration for SystemHelperRegistration {
     fn status(&self) -> HelperStatus {
         // No class table, no launchd: fail closed with a value the diagnostics
@@ -383,26 +510,47 @@ impl HelperRegistration for SystemHelperRegistration {
 
     fn try_status(&self) -> HkResult<HelperStatus> {
         use objc2::msg_send;
-        use objc2::rc::Retained;
-        use objc2::runtime::{AnyClass, AnyObject};
 
-        helper_status_from_lookup(|| {
-            let service_class = AnyClass::get(c"SMAppService")?;
-            let string_class = AnyClass::get(c"NSString")?;
-            let name = std::ffi::CString::new(HELPER_PLIST_NAME).ok()?;
-            let plist: Retained<AnyObject> =
-                unsafe { msg_send![string_class, stringWithUTF8String: name.as_ptr()] };
-            let service: Option<Retained<AnyObject>> =
-                unsafe { msg_send![service_class, agentServiceWithPlistName: &*plist] };
-            let service = service?;
-            let raw: isize = unsafe { msg_send![&*service, status] };
-            Some(match raw {
-                0 => HelperStatus::NotRegistered,
-                1 => HelperStatus::Enabled,
-                2 => HelperStatus::RequiresApproval,
-                _ => HelperStatus::NotFound,
-            })
+        let service = system_agent_service()?;
+        let raw: isize = unsafe { msg_send![&*service, status] };
+        Ok(match raw {
+            0 => HelperStatus::NotRegistered,
+            1 => HelperStatus::Enabled,
+            2 => HelperStatus::RequiresApproval,
+            _ => HelperStatus::NotFound,
         })
+    }
+
+    fn register(&self) -> HkResult<HelperStatus> {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyObject, Bool};
+
+        let service = system_agent_service()?;
+        let mut error: *mut AnyObject = std::ptr::null_mut();
+        let error_out: *mut *mut AnyObject = &mut error;
+        // SAFETY: the service is a retained Objective-C object and the error
+        // out-parameter is valid for the duration of the synchronous call.
+        // The returned status is read only after the call succeeds.
+        let ok: Bool = unsafe { msg_send![&*service, registerAndReturnError: error_out] };
+        if !ok.as_bool() {
+            return Err(HkError::new(Code::KeychainHardeningUnavailable));
+        }
+        self.try_status()
+    }
+
+    fn unregister(&self) -> HkResult<HelperStatus> {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyObject, Bool};
+
+        let service = system_agent_service()?;
+        let mut error: *mut AnyObject = std::ptr::null_mut();
+        let error_out: *mut *mut AnyObject = &mut error;
+        // SAFETY: same synchronous out-parameter contract as `register`.
+        let ok: Bool = unsafe { msg_send![&*service, unregisterAndReturnError: error_out] };
+        if !ok.as_bool() {
+            return Err(HkError::new(Code::KeychainHardeningUnavailable));
+        }
+        self.try_status()
     }
 }
 
