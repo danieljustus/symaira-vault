@@ -7,9 +7,11 @@
   <key>MachServices</key><dict>
     <key>com.symaira.symvault.helper.xpc</key><true/>
   </dict>
-  <key>ProgramArguments</key><array>
-    <string>/Applications/Symaira Vault.app/Contents/Library/LoginItems/Symaira Vault Helper.app/Contents/MacOS/symvault-helper</string>
-  </array>
+  <!-- BundleProgram is relative to the app bundle containing this plist:
+       SMAppService.agent(plistName:) registers the calling bundle wherever it
+       is installed, so launchd must not spawn a fixed absolute install path. -->
+  <key>BundleProgram</key>
+  <string>Contents/Library/LoginItems/Symaira Vault Helper.app/Contents/MacOS/symvault-helper</string>
   <key>RunAtLoad</key><false/>
   <key>KeepAlive</key><false/>
 </dict></plist>

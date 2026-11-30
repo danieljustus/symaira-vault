@@ -26,6 +26,12 @@ Symaira Vault.app/
         Contents/embedded.provisionprofile
 ```
 
+The LaunchAgent plist uses `BundleProgram` with a path relative to the app
+bundle root (`Contents/Library/LoginItems/...`), never an absolute install
+path: `SMAppService.agent(plistName:)` registers the calling bundle, which may
+live outside `/Applications` (issue #1639). `run-tests.sh` checks both the keys
+and that the relative path resolves inside the assembled bundle.
+
 Entitlements (`packaging/macos/entitlements/`): both real files request exactly
 `M4744F3TAA.com.symaira.symvault`, carry the concrete application identifier
 and team, and contain no `get-task-allow` and no runtime exceptions.

@@ -81,6 +81,12 @@ info "helper reports version and bundle location (direct path only)"
 contains "$WORK/helper.log" 'Symaira Vault Helper 0.0.0-test'
 contains "$WORK/helper.log" 'bundle=ok'
 
+info "helper LaunchAgent plist uses a bundle-relative BundleProgram (#1639)"
+SYMVAULT_TEST_BUNDLE="$APP" python3 -m unittest discover -s "$(dirname "$0")" -p 'test_helper_launch_agent.py' \
+  2>&1 | tee "$WORK/helper-plist.log"
+contains "$WORK/helper-plist.log" 'Ran 1 test'
+contains "$WORK/helper-plist.log" 'OK'
+
 info "zip round trip preserves signature"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$WORK/bundle.zip"
 /usr/bin/ditto -x -k "$WORK/bundle.zip" "$WORK/unpacked"
