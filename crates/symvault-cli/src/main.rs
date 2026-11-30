@@ -106,6 +106,7 @@ mod edit_commands;
 mod export_commands;
 mod file_commands;
 mod grant_commands;
+mod hardened_agent;
 mod hardened_rotation;
 mod hardened_session;
 mod hardening_commands;
@@ -3544,6 +3545,11 @@ fn run_lock(explicit_vault: Option<&Path>, profile: Option<&str>, quiet: bool) -
         if crate::hardened_session::required(&vault).unwrap_or(false) {
             crate::hk_xpc::lock_sessions(&vault);
         }
+        // The agent vault ends its own presence-free window (§4.5, C-2). A
+        // missing item is success, so `lock` stays idempotent.
+        if crate::hardened_agent::required(&vault).unwrap_or(false) {
+            crate::hardened_agent::lock(&vault)?;
+        }
         let output = session_commands::lock(&runtime.manager, &vault, quiet)?;
         if !output.is_empty() {
             eprint!("{output}");
@@ -3949,6 +3955,16 @@ fn run_auth_set(
                 }
             }
             AuthMethod::Touchid => {
+                // Issue #1648 round 2: a hardened vault (main or agent) already
+                // unlocks through Touch ID / DP. Saving the L4 item
+                // `symvault-biometric:<vault>|passphrase` would recreate a
+                // legacy login-keychain class before anything else is written.
+                if crate::hardened_session::state_hardened(&vault)? {
+                    return Err(
+                        "auth set touchid does not apply to a hardened vault: its unlock already requires Touch ID, and the legacy symvault-biometric login-keychain item must not be recreated (#1648)"
+                            .to_owned(),
+                    );
+                }
                 if !touch_id_available() {
                     return Err(
                         "touch ID is not available in this Symaira Vault build or on this Mac"
@@ -4118,24 +4134,32 @@ fn run_auth_rotate_passphrase(
         };
         // Session-cache refresh is best-effort here, matching Go's warn-only
         // handling in rotate-passphrase (unlike `unlock`, where it is fatal).
-        if let Err(error) = runtime.manager.save_passphrase(
-            vault_string,
-            new_passphrase.as_bytes(),
-            ttl,
-            max_lifetime,
-        ) {
-            eprintln!("Warning: could not update session cache: {error}");
+        // Issue #1648 round 2: a hardened vault never writes these legacy
+        // classes, also not from the Go-compatible body a debug build still
+        // reaches when it has no DP store (the signed build uses the engine).
+        let legacy_writes_allowed =
+            !crate::hardened_session::state_hardened(&vault).unwrap_or(true);
+        if legacy_writes_allowed {
+            if let Err(error) = runtime.manager.save_passphrase(
+                vault_string,
+                new_passphrase.as_bytes(),
+                ttl,
+                max_lifetime,
+            ) {
+                eprintln!("Warning: could not update session cache: {error}");
+            }
+            let identity_string = symvault_crypto::identity_string(&identity);
+            let _ = runtime.manager.save_identity(
+                vault_string,
+                identity_string.as_bytes(),
+                ttl,
+                max_lifetime,
+            );
         }
-        let identity_string = symvault_crypto::identity_string(&identity);
-        let _ = runtime.manager.save_identity(
-            vault_string,
-            identity_string.as_bytes(),
-            ttl,
-            max_lifetime,
-        );
 
         #[cfg(target_os = "macos")]
-        if config.effective_auth_method() == AuthMethod::Touchid
+        if legacy_writes_allowed
+            && config.effective_auth_method() == AuthMethod::Touchid
             && let Err(error) = session_commands::save_touch_id_passphrase(
                 &vault,
                 touch_id_items(&runtime).as_ref(),
@@ -6334,15 +6358,15 @@ fn run_mcp(
         }
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
-        // Issue #1648 (open decision, §4.2.2): a long-lived MCP server cannot
-        // hold a hardened vault identity. The session ends after 8 h or with
-        // the helper, and every CLI invocation is supposed to ask the helper;
-        // this process would keep serving from one copied identity forever.
-        // Fail closed and keep the identity-free read-only stdio mode.
+        // Issue #1648 (0.26.0 behaviour, follow-up #1649): a long-lived MCP
+        // server cannot hold a hardened vault identity. The session ends after
+        // 8 h or with the helper, and every CLI invocation is supposed to ask
+        // the helper; this process would keep serving from one copied identity
+        // forever. Fail closed and keep the identity-free read-only stdio mode.
         if !(stdio && allow_locked) && crate::hardened_session::required(&vault)? {
             return Err(crate::hardened_session::refusal(
                 5,
-                "an MCP server cannot hold a hardened vault session (issue #1648, design §4.2.2): the session ends after 8 h and with the helper. Use per-command CLI verbs, or 'mcp serve --stdio --allow-locked' for the read-only mode",
+                "an MCP server cannot hold a hardened vault session (0.26.0 behaviour; per-request identity is tracked in issue #1649): the session ends after 8 h and with the helper. Use per-command CLI verbs, or 'mcp serve --stdio --allow-locked' for the read-only mode",
             ));
         }
         let identity = match device::unlock_vault_for_transport(&vault, !stdio) {
@@ -6779,6 +6803,11 @@ fn run_unlock(
             if crate::hardened_session::required(&vault)? {
                 return hardened_unlock_check(&vault);
             }
+            // Issue #1648 round 2: the agent vault answers from its own
+            // presence-free session window (§4.5), never from the legacy cache.
+            if crate::hardened_agent::required(&vault)? {
+                return agent_unlock_check(&vault);
+            }
             session_commands::check(&runtime.manager, &vault)?;
             // Go writes this with `fmt.Fprintln(os.Stderr, ...)`: `--quiet` does not
             // silence it (ADR 0037 R15 recording).
@@ -6790,6 +6819,16 @@ fn run_unlock(
         // idle lock and no legacy `symvault:<vault>` session item (T-HK12).
         if crate::hardened_session::required(&vault)? {
             return unlock_hardened(&vault, ttl_override);
+        }
+        // §4.5/C-2: the agent vault is headless and presence-free; its window
+        // lives in the `agent-session` DP item and never in the login keychain.
+        if crate::hardened_agent::required(&vault)? {
+            return unlock_agent(&vault, ttl_override);
+        }
+        // Issue #1648 round 2: a complete vault on a build that cannot serve it
+        // refuses instead of writing the legacy session cache.
+        if crate::hardened_session::state_hardened(&vault)? {
+            return Err(crate::hardened_session::unsupported_platform_refusal());
         }
         // `UnlockVaultForSession` resolves the configuration first, like every open.
         device::resolve_configuration(&vault, true)?;
@@ -6855,6 +6894,70 @@ fn run_unlock(
 /// Issue #1648 / design §4.2.2: `unlock --check` for a hardened vault. An
 /// active helper session answers `identity` without a prompt; anything else is
 /// the shipping `no active session` (exit 4) with its hint.
+/// One stderr note when a caller passed `--ttl`: the hardened maximum is fixed
+/// (8 h, no idle lock), so the flag cannot change anything (D8, C-2).
+fn note_fixed_session(ttl_override: Option<std::time::Duration>) {
+    if ttl_override.is_none() {
+        return;
+    }
+    eprintln!(
+        "note: a hardened vault's session maximum is fixed at {} with no idle lock (D8); --ttl is ignored",
+        session_ttl_text()
+    );
+}
+
+/// `8h0m0s`, the Go duration form `doctor` and `unlock` print.
+fn session_ttl_text() -> String {
+    symvault_core::config::go_duration_string(
+        i128::try_from(crate::hardened_session::SESSION_TTL.as_nanos()).unwrap_or(i128::MAX),
+    )
+}
+
+/// Issue #1648 round 2 / §4.5: `unlock --check` for a hardened agent vault. The
+/// answer comes from the `agent-session` item; the identity is not decrypted
+/// (zero decrypts on the locked path).
+fn agent_unlock_check(vault: &Path) -> Result<(), String> {
+    match crate::hardened_agent::status(vault)? {
+        crate::hardened_agent::AgentSession::Active { .. } => {
+            eprintln!("Session active");
+            Ok(())
+        }
+        crate::hardened_agent::AgentSession::Locked => Err("no active session".to_owned()),
+    }
+}
+
+/// Issue #1648 round 2 / §4.5 + C-2: `unlock` for a hardened agent vault.
+///
+/// Presence-free by design: the identity comes from `agent-identity-cache`
+/// decrypted with `agent-wrap-key`, and the window is written to
+/// `agent-session`. No prompt, no helper, no login-keychain item.
+fn unlock_agent(vault: &Path, ttl_override: Option<std::time::Duration>) -> Result<(), String> {
+    note_fixed_session(ttl_override);
+    device::resolve_configuration(vault, true)?;
+    let outcome = crate::hardened_agent::unlock(vault)?;
+    // Prove the identity opens this vault before reporting success.
+    let identity = crate::hardened_session::identity_any(vault)?
+        .ok_or_else(|| "open vault: the agent vault has no identity".to_owned())?;
+    device::open_unlocked_vault(vault, &identity)
+        .map_err(|error| format!("open vault: {error}"))?;
+    if outcome.already_unlocked {
+        eprintln!(
+            "Session active (agent vault, {} left of the fixed maximum)",
+            symvault_core::config::go_duration_string(
+                i128::try_from(u128::from(outcome.expires_in_s) * 1_000_000_000)
+                    .unwrap_or(i128::MAX)
+            )
+        );
+    } else {
+        eprintln!(
+            "Vault unlocked (agent vault session TTL: {}, idle lock: {})",
+            session_ttl_text(),
+            crate::hardened_agent::IDLE_LOCK
+        );
+    }
+    Ok(())
+}
+
 fn hardened_unlock_check(vault: &Path) -> Result<(), String> {
     let session = crate::hardened_session::require_session()?;
     match crate::hardened_session::identity_with(session.as_ref(), vault) {
@@ -6876,18 +6979,10 @@ fn hardened_unlock_check(vault: &Path) -> Result<(), String> {
 ///
 /// `begin_unlock` is the only operation that prompts (exactly one presence
 /// sheet). The session then lasts at most eight hours, has no idle timeout and
-/// is not extended, so `--ttl` cannot apply: silently shortening or ignoring a
-/// security-relevant flag would be worse than refusing it.
+/// is not extended, so `--ttl` cannot apply: the flag is accepted (design §10.3
+/// step 6a runs `unlock --ttl 8h`) and one note explains the fixed maximum.
 fn unlock_hardened(vault: &Path, ttl_override: Option<std::time::Duration>) -> Result<(), String> {
-    if ttl_override.is_some() {
-        return Err(format!(
-            "--ttl does not apply to a hardened vault: the session maximum is fixed at {} with no idle lock (decision D8)",
-            symvault_core::config::go_duration_string(
-                i128::try_from(crate::hardened_session::SESSION_TTL.as_nanos())
-                    .unwrap_or(i128::MAX)
-            )
-        ));
-    }
+    note_fixed_session(ttl_override);
     // The configuration is resolved first, like every other open.
     device::resolve_configuration(vault, true)?;
     let config_bytes =

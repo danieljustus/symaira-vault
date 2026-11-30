@@ -27,10 +27,11 @@ use symvault_hk::{
 };
 use zeroize::Zeroizing;
 
-/// Fixed session maximum of a hardened vault (D8): start + 8 h.
-pub(crate) const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+/// Fixed session maximum of a hardened vault (D8): start + 8 h. The helper's
+/// own session table uses the same constant, so the two can never drift.
+pub(crate) const SESSION_TTL: Duration = symvault_hk::SESSION_TTL;
 /// D8: there is no idle timeout, so nothing here expires on inactivity.
-pub(crate) const IDLE_LOCK: &str = "none";
+pub(crate) const IDLE_LOCK: &str = symvault_hk::IDLE_LOCK;
 
 /// Marker of a hardened refusal carrying its own exit class. The control byte
 /// cannot be produced by user text, so a message can never impersonate one.
@@ -222,6 +223,52 @@ pub(crate) fn identity(vault: &Path) -> Result<Option<Identity>, String> {
     }
     let session = require_session()?;
     identity_with(session.as_ref(), vault).map(Some)
+}
+
+/// The hardened identity of this invocation, whichever component owns it: the
+/// helper session of a complete main vault (§4.2.2) or the presence-free agent
+/// items of a complete agent vault (§4.5). `Ok(None)` keeps the shipping path.
+pub(crate) fn identity_any(vault: &Path) -> Result<Option<Identity>, String> {
+    if let Some(identity) = identity(vault)? {
+        return Ok(Some(identity));
+    }
+    crate::hardened_agent::identity(vault)
+}
+
+/// Whether the state record alone says this vault is hardened: `complete` and
+/// no rotation marker, any kind. Independent of the build's platform and of any
+/// seam, because it is the predicate for "must never write a legacy
+/// login-keychain item" — a debug build that cannot reach the DP store still
+/// knows it must not recreate L1-L4.
+pub(crate) fn state_hardened(vault: &Path) -> Result<bool, String> {
+    let state = symvault_hk::read_state(vault)
+        .map_err(|error| refusal(error.exit_code(), error.reason()))?;
+    Ok(matches!(
+        state,
+        Some(record)
+            if record.state == MigrationState::Complete
+                && record.rotation.state == RotationState::None
+    ))
+}
+
+/// The refusal of a `complete` vault on a build that cannot serve it (a debug
+/// build without the test seam, or a non-macOS build). Falling back to the
+/// legacy session cache would recreate exactly the login-keychain items
+/// #1648 removes, so the only answer is an explicit refusal.
+pub(crate) fn unsupported_platform_refusal() -> String {
+    refusal(
+        5,
+        "this build cannot serve a hardened vault (#1648): its session lives in the signed helper (main vault) or in the data-protection items (agent vault). Use the signed release build; a test build can enable the debug seam",
+    )
+}
+
+/// Whether `vault` is hardened at all (main helper session or agent items).
+/// Used by the commands that must refuse instead of recreating legacy state.
+pub(crate) fn hardened_any(vault: &Path) -> Result<bool, String> {
+    if required(vault)? {
+        return Ok(true);
+    }
+    crate::hardened_agent::required(vault)
 }
 
 /// Identity through an injected session; the seam every hardened consumer and

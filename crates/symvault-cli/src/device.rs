@@ -196,7 +196,7 @@ fn unlock_vault_with_post_open(
     // obtains its identity from the helper session and never from the legacy
     // login-keychain session cache (§4.2.2, T-HK12). `locked` is exit 4 and
     // never prompts; `Ok(None)` keeps the shipping path below unchanged.
-    if let Some(identity) = crate::hardened_session::identity(vault)? {
+    if let Some(identity) = crate::hardened_session::identity_any(vault)? {
         if !config_present {
             return Err(format!(
                 "open vault: load config: {}",
@@ -205,6 +205,14 @@ fn unlock_vault_with_post_open(
         }
         open(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
         return Ok(identity);
+    }
+
+    // Issue #1648 round 2: a `complete` vault on a build that cannot reach its
+    // session (debug without the seam, non-macOS) must not fall back to the
+    // legacy cache — that would recreate the login-keychain items the hardening
+    // removed. Fail closed instead.
+    if crate::hardened_session::state_hardened(vault)? {
+        return Err(crate::hardened_session::unsupported_platform_refusal());
     }
 
     // A cached private identity is the fastest path and deliberately avoids

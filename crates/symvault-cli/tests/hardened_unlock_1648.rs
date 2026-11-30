@@ -203,17 +203,44 @@ fn a_pre_migration_vault_keeps_the_shipping_path() {
     );
 }
 
-/// D8: the maximum is fixed, so `--ttl` is refused instead of silently ignored.
+/// D8 + review point 2: `--ttl` is accepted (design §10.3 step 6a runs
+/// `unlock --ttl 8h`), one note explains the fixed maximum, and the unlock
+/// still happens exactly once.
 #[test]
-fn a_hardened_unlock_refuses_a_ttl_override() {
+fn a_hardened_unlock_accepts_a_ttl_override_with_one_note() {
     let sandbox = Sandbox::new(true);
     let out = sandbox.run("memory", &["unlock", "--ttl", "5m"]);
     let err = stderr(&out);
-    assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(err.contains("--ttl does not apply"), "{err}");
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("--ttl is ignored")
+            && err.contains("fixed at 8h0m0s")
+            && err.contains("no idle lock"),
+        "{err}"
+    );
+    assert!(err.contains("session TTL: 8h0m0s"), "{err}");
+    assert_eq!(
+        sandbox.session_ops(),
+        vec!["begin_unlock", "identity"],
+        "the flag changes nothing: one presence prompt"
+    );
+}
+
+/// Issue #1648 round 2, point 3: `auth set touchid` must refuse on a hardened
+/// main vault before writing the legacy `symvault-biometric:` item.
+#[test]
+fn auth_set_touchid_refuses_on_a_hardened_main_vault() {
+    let sandbox = Sandbox::new(true);
+    let out = sandbox.run("memory", &["auth", "set", "touchid"]);
+    let err = stderr(&out);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("auth set touchid does not apply to a hardened vault"),
+        "{err}"
+    );
     assert!(
         sandbox.session_ops().is_empty(),
-        "a refused flag must not prompt: {:?}",
+        "the refusal must not touch the helper: {:?}",
         sandbox.session_ops()
     );
 }

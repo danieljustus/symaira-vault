@@ -650,8 +650,12 @@ fn cached_entry_paths(
     // Issue #1648: a hardened vault takes its identity from the helper session
     // and never from the legacy identity cache (T-HK12). `locked` yields no
     // candidates, like any other missing session.
-    if let Ok(Some(identity)) = crate::hardened_session::identity(root) {
-        return entry_paths_with(root, &identity, prefix);
+    match crate::hardened_session::identity_any(root) {
+        Ok(Some(identity)) => return entry_paths_with(root, &identity, prefix),
+        Ok(None) => {}
+        // A hardened vault with a locked session offers no candidates and must
+        // never fall back to the legacy identity cache.
+        Err(_) => return vec![],
     }
     let Some(root_text) = root.to_str() else {
         return vec![];

@@ -620,8 +620,8 @@ fn cached_identity(vault: &Path) -> Option<symvault_crypto::Identity> {
     // Issue #1648: a hardened vault has no legacy identity cache. The helper
     // session is its only identity source, and `locked` must not fall through
     // to a legacy read (T-HK12).
-    match crate::hardened_session::required(vault) {
-        Ok(true) => return crate::hardened_session::identity(vault).ok().flatten(),
+    match crate::hardened_session::hardened_any(vault) {
+        Ok(true) => return crate::hardened_session::identity_any(vault).ok().flatten(),
         Ok(false) => {}
         // An unreadable record is refused by the product preflight; never guess.
         Err(_) => return None,
