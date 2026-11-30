@@ -6371,7 +6371,15 @@ fn run_mcp(
         }
         let identity = match device::unlock_vault_for_transport(&vault, !stdio) {
             Ok(identity) => identity,
-            Err(error) if stdio && allow_locked && error.starts_with("vault locked:") => {
+            // The read-only mode covers every typed `locked` answer: the legacy
+            // text and the hardened refusal that carries exit class 4.
+            Err(error)
+                if stdio
+                    && allow_locked
+                    && (error.starts_with("vault locked:")
+                        || crate::hardened_session::split_refusal(&error)
+                            .is_some_and(|(code, _)| code == 4)) =>
+            {
                 eprintln!(
                     "Vault is locked; starting MCP server in read-only mode. Run 'symvault unlock' to enable vault tools."
                 );

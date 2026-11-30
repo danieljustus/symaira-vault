@@ -316,3 +316,50 @@ fn an_agent_vault_serves_mcp_initialize_headlessly() {
         "the agent vault is not the main-vault MCP refusal: {err}"
     );
 }
+
+/// `mcp serve --stdio --allow-locked` keeps working for a locked hardened agent
+/// vault: the read-only server starts instead of exiting 4, and no identity is
+/// needed (the mode is identity-free).
+#[test]
+fn a_locked_agent_vault_serves_the_read_only_mcp_mode() {
+    use std::io::Write;
+
+    let sandbox = Sandbox::new();
+    let mut child = sandbox
+        .command(&[("SYMVAULT_HK2B_DP", &format!("dir:{}", sandbox.dp.display()))])
+        .arg("--vault")
+        .arg(&sandbox.vault)
+        .args([
+            "mcp",
+            "serve",
+            "--stdio",
+            "--agent",
+            "hermes",
+            "--allow-locked",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","clientInfo":{{"name":"probe","version":"1.0"}},"capabilities":{{}}}}}}"#
+        )
+        .expect("write request");
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("mcp output");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("starting MCP server in read-only mode"),
+        "{err}"
+    );
+    assert!(
+        stdout.contains("\"serverInfo\"") || stdout.contains("\"capabilities\""),
+        "initialize answered: {stdout} / {err}"
+    );
+}
