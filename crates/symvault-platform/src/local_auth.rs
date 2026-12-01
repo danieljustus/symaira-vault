@@ -136,6 +136,109 @@ fn evaluate_presence_with(
     policy_outcome(evaluator(POLICY_DEVICE_OWNER, reason, remaining)).0
 }
 
+/// Like [`evaluate_presence`], but hands back the `LAContext` that
+/// authenticated. A Keychain read that passes it as
+/// `kSecUseAuthenticationContext` is satisfied without a second sheet, so one
+/// human decision covers the prompt and the presence-protected read that
+/// follows it (HK5 run 5: two sheets per `begin_unlock`, #1652).
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn evaluate_presence_retaining(
+    reason: &str,
+    timeout: Duration,
+) -> (PresenceDecision, Option<Retained<AnyObject>>) {
+    evaluate_presence_retaining_with(
+        reason,
+        timeout,
+        context,
+        |context, policy, reason, timeout| evaluate_in(context, policy, reason, timeout),
+    )
+}
+
+/// The context bookkeeping behind [`evaluate_presence_retaining`]: every
+/// policy attempt gets a fresh context, and only an approval returns one.
+#[cfg(target_os = "macos")]
+fn evaluate_presence_retaining_with<T>(
+    reason: &str,
+    timeout: Duration,
+    make: impl Fn() -> T,
+    evaluator: impl Fn(&T, isize, &str, Duration) -> PolicyOutcome,
+) -> (PresenceDecision, Option<T>) {
+    let approved = std::cell::RefCell::new(None);
+    let decision = evaluate_presence_with(reason, timeout, |policy, reason, timeout| {
+        let context = make();
+        let outcome = evaluator(&context, policy, reason, timeout);
+        if outcome == PolicyOutcome::Authenticated {
+            *approved.borrow_mut() = Some(context);
+        }
+        outcome
+    });
+    let context = match decision {
+        PresenceDecision::Approved => approved.into_inner(),
+        PresenceDecision::Denied | PresenceDecision::Unavailable => None,
+    };
+    (decision, context)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod retaining_tests {
+    use std::time::Duration;
+
+    use super::{PolicyOutcome, PresenceDecision, evaluate_presence_retaining_with};
+
+    fn run(outcomes: &[PolicyOutcome]) -> (PresenceDecision, Option<usize>, usize) {
+        let made = std::cell::Cell::new(0);
+        let (decision, context) = evaluate_presence_retaining_with(
+            "reason",
+            Duration::from_secs(30),
+            || {
+                made.set(made.get() + 1);
+                made.get()
+            },
+            |context, _, _, _| match &outcomes[*context - 1] {
+                PolicyOutcome::Authenticated => PolicyOutcome::Authenticated,
+                PolicyOutcome::Rejected { code } => PolicyOutcome::Rejected { code: *code },
+                PolicyOutcome::TimedOut => PolicyOutcome::TimedOut,
+                PolicyOutcome::NotEvaluable => PolicyOutcome::NotEvaluable,
+            },
+        );
+        (decision, context, made.get())
+    }
+
+    #[test]
+    fn an_approval_returns_the_context_that_authenticated() {
+        assert_eq!(
+            run(&[PolicyOutcome::Authenticated]),
+            (PresenceDecision::Approved, Some(1), 1)
+        );
+        // Biometrics unusable, the device-owner fallback approves: the second,
+        // fresh context is the evaluated one.
+        assert_eq!(
+            run(&[
+                PolicyOutcome::Rejected { code: -6 },
+                PolicyOutcome::Authenticated
+            ]),
+            (PresenceDecision::Approved, Some(2), 2)
+        );
+    }
+
+    #[test]
+    fn a_refusal_or_timeout_returns_no_context() {
+        assert_eq!(
+            run(&[PolicyOutcome::Rejected { code: -2 }]),
+            (PresenceDecision::Denied, None, 1)
+        );
+        assert_eq!(
+            run(&[PolicyOutcome::TimedOut]),
+            (PresenceDecision::Denied, None, 1)
+        );
+        assert_eq!(
+            run(&[PolicyOutcome::NotEvaluable, PolicyOutcome::NotEvaluable]),
+            (PresenceDecision::Unavailable, None, 2)
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod presence_policy_tests {
     use std::time::Duration;
@@ -244,11 +347,20 @@ pub(crate) fn can_evaluate(policy: isize) -> bool {
 
 /// `evaluatePolicy:localizedReason:reply:` bounded by `timeout`.
 pub(crate) fn evaluate(policy: isize, reason: &str, timeout: Duration) -> PolicyOutcome {
+    evaluate_in(&context(), policy, reason, timeout)
+}
+
+/// [`evaluate`] on a caller-owned context, so an approved context can be kept.
+fn evaluate_in(
+    context: &AnyObject,
+    policy: isize,
+    reason: &str,
+    timeout: Duration,
+) -> PolicyOutcome {
     autoreleasepool(|_| {
         if !can_evaluate(policy) {
             return PolicyOutcome::NotEvaluable;
         }
-        let context = context();
         let reason = ns_string(reason);
         let (sender, receiver) = mpsc::sync_channel::<i64>(1);
         let reply = RcBlock::new(move |success: Bool, error: *mut AnyObject| {

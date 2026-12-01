@@ -413,6 +413,26 @@ pub trait HkStatePolicy: Send + Sync {
 pub trait PresencePrompt: Send + Sync {
     /// Ask the human once; reason text is composed by symvault.
     fn grant(&self, reason: &str) -> bool;
+
+    /// Ask once for a `begin_unlock` whose presence-protected Keychain read
+    /// must not ask again (T-HK5: exactly one sheet). The macOS prompt hands
+    /// the approved `LAContext` to that read; the default is a plain grant.
+    fn grant_for_read(&self, reason: &str) -> bool {
+        self.grant(reason)
+    }
+
+    /// Drops whatever `grant_for_read` left for the read. `begin_unlock` calls
+    /// it on every exit, so an approval never serves a later request.
+    fn end_read_grant(&self) {}
+}
+
+/// Ends a `grant_for_read` scope on every return path of `begin_unlock`.
+struct ReadGrantScope<'a>(&'a dyn PresencePrompt);
+
+impl Drop for ReadGrantScope<'_> {
+    fn drop(&mut self) {
+        self.0.end_read_grant();
+    }
 }
 
 /// Fail-closed default: no prompt implementation means no grant.
@@ -617,7 +637,8 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                         idle_lock: "none".to_owned(),
                     });
                 }
-                let context = if self.prompt.grant(PROMPT_REASON) {
+                let _grant_scope = ReadGrantScope(self.prompt.as_ref());
+                let context = if self.prompt.grant_for_read(PROMPT_REASON) {
                     KeychainContext::granted()
                 } else {
                     return Err(HkError::new(Code::InteractionNotAllowed));

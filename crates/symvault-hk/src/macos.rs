@@ -226,12 +226,19 @@ fn presence_context(reason: &str) -> Retained<AnyObject> {
 /// mapping can be unit-tested without a Touch ID sheet.
 pub struct MacOsPresencePrompt {
     evaluate: fn(&str) -> bool,
+    /// Production only: evaluates and keeps the approved `LAContext` for the
+    /// next presence read (`grant_for_read`). `None` falls back to `grant`.
+    evaluate_retaining: Option<RetainingEvaluator>,
 }
+
+/// Evaluates presence and returns the approved `LAContext`, or `None`.
+type RetainingEvaluator = fn(&str) -> Option<Retained<AnyObject>>;
 
 impl Default for MacOsPresencePrompt {
     fn default() -> Self {
         Self {
             evaluate: evaluate_policy,
+            evaluate_retaining: Some(evaluate_policy_retaining),
         }
     }
 }
@@ -240,7 +247,10 @@ impl MacOsPresencePrompt {
     /// Test seam: inject an evaluator that returns `false` for cancel/deny.
     #[must_use]
     pub const fn with_evaluator(evaluate: fn(&str) -> bool) -> Self {
-        Self { evaluate }
+        Self {
+            evaluate,
+            evaluate_retaining: None,
+        }
     }
 }
 
@@ -248,6 +258,57 @@ impl PresencePrompt for MacOsPresencePrompt {
     fn grant(&self, reason: &str) -> bool {
         let composed = format!("{PROMPT_REASON}: {reason}");
         (self.evaluate)(&composed)
+    }
+
+    fn grant_for_read(&self, reason: &str) -> bool {
+        let Some(evaluate) = self.evaluate_retaining else {
+            return self.grant(reason);
+        };
+        clear_unlock_grant();
+        let composed = format!("{PROMPT_REASON}: {reason}");
+        match evaluate(&composed) {
+            Some(context) => {
+                UNLOCK_GRANT.with(|slot| *slot.borrow_mut() = Some(context));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn end_read_grant(&self) {
+        clear_unlock_grant();
+    }
+}
+
+thread_local! {
+    /// The `LAContext` approved by `grant_for_read`, waiting for the one
+    /// presence-protected read of the same `begin_unlock` on this thread.
+    /// Without it that read builds a fresh context and the ACL shows a second
+    /// sheet (HK5 run 5, #1652). `begin_unlock` clears it on every exit.
+    static UNLOCK_GRANT: std::cell::RefCell<Option<Retained<AnyObject>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn clear_unlock_grant() {
+    UNLOCK_GRANT.with(|slot| slot.borrow_mut().take());
+}
+
+/// Hands the approved context to a read that comes from a prompt
+/// (`KeychainContext::granted`), at most once. Any other read never uses it.
+fn take_unlock_grant(prompted: bool) -> Option<Retained<AnyObject>> {
+    if !prompted {
+        return None;
+    }
+    UNLOCK_GRANT.with(|slot| slot.borrow_mut().take())
+}
+
+fn evaluate_policy_retaining(reason: &str) -> Option<Retained<AnyObject>> {
+    match symvault_platform::evaluate_presence_retaining(
+        reason,
+        std::time::Duration::from_secs(DEFAULT_PRESENCE_TIMEOUT_SECS),
+    ) {
+        (symvault_platform::PresenceDecision::Approved, context) => context,
+        _ => None,
     }
 }
 
@@ -283,10 +344,15 @@ fn base_query(item: &ItemRef) -> HkResult<Query> {
 pub struct SecurityKeychain;
 
 impl KeychainBackend for SecurityKeychain {
-    fn read(&self, item: &ItemRef, _context: KeychainContext) -> HkResult<Zeroizing<Vec<u8>>> {
-        // The ACL's userPresence decides; the caller flag is not trusted.
+    fn read(&self, item: &ItemRef, context: KeychainContext) -> HkResult<Zeroizing<Vec<u8>>> {
+        // The ACL's userPresence decides; the caller flag is not trusted. A
+        // context already approved by this unlock's prompt satisfies the ACL
+        // without a second sheet; otherwise the ACL prompts on a fresh one.
         let context = if item.presence {
-            Some(presence_context(PROMPT_REASON))
+            Some(
+                take_unlock_grant(context.prompted())
+                    .unwrap_or_else(|| presence_context(PROMPT_REASON)),
+            )
         } else {
             None
         };
@@ -470,8 +536,9 @@ mod status_tests {
 
 #[cfg(test)]
 mod prompt_tests {
-    use super::{MacOsPresencePrompt, PROMPT_REASON};
+    use super::{AnyObject, MacOsPresencePrompt, PROMPT_REASON, Retained, take_unlock_grant};
     use crate::protocol::PresencePrompt;
+    use objc2::{class, msg_send};
     use std::cell::Cell;
 
     thread_local! {
@@ -512,5 +579,58 @@ mod prompt_tests {
         let prompt = MacOsPresencePrompt::with_evaluator(allow);
         assert!(prompt.grant("P5"));
         assert_eq!(CALLS.with(Cell::get), 1);
+    }
+
+    fn approve_retaining(reason: &str) -> Option<Retained<AnyObject>> {
+        assert!(
+            reason.starts_with(PROMPT_REASON),
+            "composed reason: {reason}"
+        );
+        // SAFETY: `+[NSObject new]` returns a retained, initialised object; it
+        // stands in for the evaluated LAContext.
+        Some(unsafe { msg_send![class!(NSObject), new] })
+    }
+
+    fn refuse_retaining(_: &str) -> Option<Retained<AnyObject>> {
+        None
+    }
+
+    fn retaining(evaluate: super::RetainingEvaluator) -> MacOsPresencePrompt {
+        MacOsPresencePrompt {
+            evaluate: deny,
+            evaluate_retaining: Some(evaluate),
+        }
+    }
+
+    #[test]
+    fn an_unlock_grant_serves_one_prompted_read_only() {
+        let prompt = retaining(approve_retaining);
+        assert!(prompt.grant_for_read(PROMPT_REASON));
+        // A read that did not come from the prompt never uses the grant.
+        assert!(take_unlock_grant(false).is_none());
+        assert!(take_unlock_grant(true).is_some());
+        // Consumed: a second presence read prompts on a fresh context.
+        assert!(take_unlock_grant(true).is_none());
+    }
+
+    #[test]
+    fn an_unlock_grant_does_not_outlive_its_begin_unlock() {
+        let prompt = retaining(approve_retaining);
+        assert!(prompt.grant_for_read(PROMPT_REASON));
+        prompt.end_read_grant();
+        assert!(take_unlock_grant(true).is_none());
+        // A refused prompt drops a grant left on the thread before it.
+        assert!(prompt.grant_for_read(PROMPT_REASON));
+        assert!(!retaining(refuse_retaining).grant_for_read(PROMPT_REASON));
+        assert!(take_unlock_grant(true).is_none());
+    }
+
+    #[test]
+    fn the_test_seam_keeps_the_plain_grant() {
+        CALLS.with(|calls| calls.set(0));
+        let prompt = MacOsPresencePrompt::with_evaluator(allow);
+        assert!(prompt.grant_for_read(PROMPT_REASON));
+        assert_eq!(CALLS.with(Cell::get), 1);
+        assert!(take_unlock_grant(true).is_none());
     }
 }

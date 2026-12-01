@@ -55,7 +55,7 @@ mod ios_shim;
 #[allow(unsafe_code)]
 mod local_auth;
 #[cfg(target_os = "macos")]
-pub use local_auth::{PresenceDecision, evaluate_presence};
+pub use local_auth::{PresenceDecision, evaluate_presence, evaluate_presence_retaining};
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

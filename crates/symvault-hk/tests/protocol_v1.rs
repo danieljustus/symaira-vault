@@ -786,3 +786,100 @@ fn postcheck_failed_is_repairable_and_does_not_block_sessions() {
         other => panic!("expected status, got {other:?}"),
     }
 }
+
+#[test]
+fn begin_unlock_asks_through_grant_for_read_and_always_ends_the_grant() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Counting {
+        approve: bool,
+        mark_rotation: Option<std::path::PathBuf>,
+        held: std::sync::Mutex<Option<HeldRotationLock>>,
+        grants: AtomicUsize,
+        read_grants: AtomicUsize,
+        ends: AtomicUsize,
+    }
+    impl symvault_hk::protocol::PresencePrompt for Counting {
+        fn grant(&self, _: &str) -> bool {
+            self.grants.fetch_add(1, Ordering::SeqCst);
+            self.approve
+        }
+        fn grant_for_read(&self, reason: &str) -> bool {
+            assert!(reason.contains("Symaira Vault"));
+            self.read_grants.fetch_add(1, Ordering::SeqCst);
+            if let Some(vault) = &self.mark_rotation {
+                // The rotator reaches R1 while the unlock prompt is open.
+                let mut state = symvault_hk::read_state(vault).unwrap().unwrap_or_default();
+                state.mark_in_progress("begun", "clock-1".to_owned());
+                symvault_hk::write_state(vault, &state).unwrap();
+                symvault_hk::write_journal(
+                    vault,
+                    &symvault_hk::Journal::new(
+                        symvault_hk::Phase::Begun,
+                        symvault_hk::SlotMode::Absent,
+                        None,
+                        None,
+                        0,
+                        "00".repeat(32),
+                        "clock-1".to_owned(),
+                    ),
+                )
+                .unwrap();
+                *self.held.lock().expect("held lock") = Some(HeldRotationLock::hold(vault));
+            }
+            self.approve
+        }
+        fn end_read_grant(&self) {
+            self.ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // (approve, rotation starts during the prompt, expected error code)
+    for (approve, marks, expected) in [
+        (true, false, None),
+        (false, false, Some("interaction_not_allowed")),
+        (true, true, Some("rotation_in_progress")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path();
+        let backend = FakeKeychain::new();
+        let store = PresenceStore::new(&backend);
+        store.create_wrap_key(vault).unwrap();
+        store
+            .store_identity(vault, b"age-secret", KeychainContext::helper_only())
+            .unwrap();
+        let prompt = Arc::new(Counting {
+            approve,
+            mark_rotation: marks.then(|| vault.to_owned()),
+            ..Counting::default()
+        });
+        let service = symvault_hk::protocol::HelperService::new(
+            backend,
+            FakeGate,
+            prompt.clone(),
+            Arc::new(TestCrypto),
+            Arc::new(FakeClock::new(1)),
+        );
+        let reply = call(
+            &service,
+            Request::BeginUnlock {
+                vault: vault.to_string_lossy().into_owned(),
+            },
+        );
+        assert_eq!(
+            reply.response.error_code(),
+            expected,
+            "case {approve}/{marks}"
+        );
+        // One sheet: the read reuses the unlock approval instead of a second
+        // `grant` (HK5 run 5 showed two sheets per begin_unlock).
+        assert_eq!(prompt.read_grants.load(Ordering::SeqCst), 1);
+        assert_eq!(prompt.grants.load(Ordering::SeqCst), 0);
+        // The approval never outlives this begin_unlock, on any return path.
+        assert_eq!(
+            prompt.ends.load(Ordering::SeqCst),
+            1,
+            "case {approve}/{marks}"
+        );
+    }
+}
