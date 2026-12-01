@@ -87,6 +87,16 @@ SYMVAULT_TEST_BUNDLE="$APP" python3 -m unittest discover -s "$(dirname "$0")" -p
 contains "$WORK/helper-plist.log" 'Ran 2 tests'
 contains "$WORK/helper-plist.log" 'OK'
 
+info "helper links every framework its Rust code declares (HK5 run 4)"
+SYMVAULT_TEST_HELPER="$HELPER_APP/Contents/MacOS/symvault-helper" \
+  python3 -m unittest discover -s "$(dirname "$0")" -p 'test_helper_link_frameworks.py' -v \
+  2>&1 | tee "$WORK/helper-frameworks.log"
+contains "$WORK/helper-frameworks.log" 'Ran 2 tests'
+contains "$WORK/helper-frameworks.log" 'OK'
+if grep -q 'skipped' "$WORK/helper-frameworks.log"; then
+  echo "the built-helper framework check must not be skipped here" >&2; exit 1
+fi
+
 info "zip round trip preserves signature"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$WORK/bundle.zip"
 /usr/bin/ditto -x -k "$WORK/bundle.zip" "$WORK/unpacked"

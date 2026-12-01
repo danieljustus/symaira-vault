@@ -48,7 +48,13 @@ CMD=("$CLANG" -O2 -Wall -Wextra -Werror -fblocks \
 if [ -n "$RUST_LIB" ]; then
   CMD+=("$RUST_LIB")
 fi
-CMD+=(-framework Foundation -framework AppKit -framework Security -o "$OUT")
+# A Rust staticlib does not carry its #[link(kind = "framework")] attributes to
+# this clang link, and objc2 resolves classes such as LAContext at run time, so
+# a missing framework links cleanly and then aborts the helper on the first
+# Touch ID prompt (HK5 run 4). Every macOS framework named in symvault-hk and
+# symvault-platform belongs here; test_helper_link_frameworks.py enforces it.
+CMD+=(-framework Foundation -framework AppKit -framework Security \
+      -framework LocalAuthentication -framework ServiceManagement -o "$OUT")
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf '+'
