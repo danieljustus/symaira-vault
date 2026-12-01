@@ -85,6 +85,17 @@ class HelperLaunchAgentTests(unittest.TestCase):
         )
         self.assertEqual(resolved.name, "symvault-helper")
 
+    def test_helper_enters_xpc_under_the_label_launchd_sets(self):
+        # launchd exports the job Label as XPC_SERVICE_NAME, not the
+        # MachServices name. Gating on the Mach service name sent every launchd
+        # start into the direct probe, which exits 0 without listening (HK5
+        # run 3: `Error: io` on the first CLI call).
+        label = plistlib.loads(SOURCE_PLIST.read_bytes())["Label"]
+        main_c = (PACKAGING / "helper" / "main.c").read_text()
+        self.assertIn(f'kLaunchdLabel[] = "{label}";', main_c)
+        self.assertIn("strcmp(service, kLaunchdLabel)", main_c)
+        self.assertNotIn(f'strcmp(service, "{MACH_SERVICE}")', main_c)
+
 
 if __name__ == "__main__":
     unittest.main()

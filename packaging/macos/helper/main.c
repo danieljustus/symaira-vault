@@ -18,13 +18,18 @@ static const char kInsideBundleSuffix[] =
  * over before this branch: launchd always sets XPC_SERVICE_NAME. */
 extern void svk_helper_main(void);
 
+/* launchd sets XPC_SERVICE_NAME to the job Label of
+ * com.symaira.symvault.helper.plist, not to its MachServices name
+ * (com.symaira.symvault.helper.xpc, which the adapter listens on). Comparing
+ * with the Mach service name sent every launchd start into the direct probe:
+ * the helper printed its version, exited 0 and never answered (HK5 run 3). */
+static const char kLaunchdLabel[] = "com.symaira.symvault.helper";
+
 int main(void) {
-    /* Launchd publishes our Mach service under this exact XPC_SERVICE_NAME.
-     * An unrelated XPC_SERVICE_NAME inherited from a calling shell (for
+    /* An unrelated XPC_SERVICE_NAME inherited from a calling shell (for
      * example `ai.hermes.gateway`) must not divert the HK1 direct probe. */
     const char *service = getenv("XPC_SERVICE_NAME");
-    if (service != NULL &&
-        strcmp(service, "com.symaira.symvault.helper.xpc") == 0) {
+    if (service != NULL && strcmp(service, kLaunchdLabel) == 0) {
         svk_helper_main();
         return 0;
     }
