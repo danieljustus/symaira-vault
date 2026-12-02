@@ -9,6 +9,10 @@
 #![cfg(not(feature = "cutover"))]
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "trybuild spawns the compiler; Miri cannot run processes"
+)]
 fn for_cutover_requires_a_capability_token() {
     let cases = trybuild::TestCases::new();
     cases.compile_fail("tests/ui/cutover_without_capability.rs");

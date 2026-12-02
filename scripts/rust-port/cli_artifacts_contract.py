@@ -204,16 +204,71 @@ BROKER_TEMPLATES_USAGE = ('Inject credentials only for these templates (comma-se
                           'vault-local names); other template hosts are treated as hosts without a template')
 INTAKE_STDIN_USAGE = ('Read one text source from stdin instead of files and stage it for this entry path '
                       '(refused if the entry exists)')  # #1605
+FIND_SCOPE_USAGE = ('Search scope: paths (paths and field names, ungated) or values (gated: matches '
+                    'stored values)')  # v1 S6, help and completion only (documented_in_man: false)
 RUST_ONLY_HELP = {
     'symvault intake': f'      --stdin-as string   {INTAKE_STDIN_USAGE}\n',
     'symvault run': f'      --broker-templates strings     {RUN_TEMPLATES_USAGE}\n',
     'symvault broker': f'      --templates strings     {BROKER_TEMPLATES_USAGE}\n',
+    # Wider than the frozen column: Rust re-aligns the block like pflag does.
+    'symvault find': f'      --scope string   {FIND_SCOPE_USAGE}\n',
 }
+# ADR 0056: the captured Go pairing pages predate verified encrypted Git
+# delivery. Rust replaces the prose before `Flags:` and one flag usage; flags
+# and global usage stay frozen (crates/symvault-cli/src/help_commands.rs).
+RUST_REPLACED_HELP = {
+    'symvault device pair': (
+        "Generate a pairing token for an existing vault.\n\nWith a usable origin, publish an encrypted invitation "
+        "in a dedicated Git ref.\nThe pairing file remains available for manual transfer. Only give the token\nto "
+        "the intended device. After it joins, run 'symvault device accept <token>'.\n\nUsage:\n  symvault device "
+        "pair [flags]\n\n"),
+    'symvault device join': (
+        "Join an existing vault and generate a local device identity.\n\nGit transport requires a verified encrypted "
+        "invitation from 'device pair'.\nJoin checks out the vault branch bound to that invitation and succeeds only\n"
+        "after the encrypted response commit is pushed and read back from origin. If\ndelivery cannot be verified, "
+        "keep the local vault and check origin before\nretrying with a new invitation.\n\nFor file transport, copy "
+        "the printed response artifact to .symvault/pairing/\non the existing device. With either transport, run "
+        "'device accept <token>'\non the existing device to re-encrypt the entries.\n\nUsage:\n  symvault device "
+        "join <remote-url> <token> [flags]\n  symvault device join --pairing-file <path> <token> [flags]\n\n"),
+    'symvault device accept': (
+        "Accept a device join request and re-encrypt the vault entries.\n\nFor Git pairing, the issuing device reads "
+        "the encrypted response from origin.\nKeep the invited vault branch checked out. Accept verifies delivery to "
+        "that\nbranch before reporting success; then pull on the joining device.\n\nFor file pairing, deliver the "
+        "response to .symvault/pairing/ before accepting;\nthen transfer the re-encrypted entries without overwriting "
+        "the new identity.\n\nUsage:\n  symvault device accept <token> [flags]\n\n"),
+}
+
+
+def expected_help(path, go_text):
+    """The Go page with the declared ADR 0056 prose replacement applied."""
+    prose = RUST_REPLACED_HELP.get(path)
+    if prose is None:
+        return go_text
+    head, flags = go_text.split('\nFlags:\n', 1)
+    assert head, ('replaced help page without prose', path)
+    flags = flags.replace('path to the <token>.json invitation artifact', 'path to the invitation artifact')
+    return prose + 'Flags:\n' + flags
+
+
+def realign_flag_block(text):
+    """pflag's alignment: every usage three spaces after the widest flag label."""
+    head, sep, rest = text.partition('Flags:\n')
+    if not sep:
+        return text
+    block, blank, tail = rest.partition('\n\n')
+    lines = block.split('\n')
+    column = next((line.find('help for ') for line in lines if 'help for ' in line), -1)
+    if column < 0:
+        return text
+    width = max(len(line[:column].rstrip()) for line in lines if line[:column].strip()) + 3
+    lines = [line[:column].rstrip().ljust(width) + line[column:] if len(line) > column else line for line in lines]
+    return head + sep + '\n'.join(lines) + blank + tail
 # Each manual entry sits in OPTIONS between two `.PP` separators (or at the end).
 RUST_ONLY_COMPLETION = {  # case name -> the candidate line added to its flag listing
     'symvault intake/-': f'--stdin-as\t{INTAKE_STDIN_USAGE}\n',
     'symvault run/-': f'--broker-templates\t{RUN_TEMPLATES_USAGE}\n',
     'symvault broker/-': f'--templates\t{BROKER_TEMPLATES_USAGE}\n',
+    'symvault find/-': f'--scope\t{FIND_SCOPE_USAGE}\n',
 }
 RUST_ONLY_MAN = {
     'symvault-intake.1': (f'\\fB--stdin-as\\fP=""\n\t{INTAKE_STDIN_USAGE}', 'last'),
@@ -227,7 +282,7 @@ def without_rust_only_help(path, text):
     if line is None:
         return text
     assert text.count(line) == 1, ('declared Rust-only help line missing', path)
-    return text.replace(line, '')
+    return realign_flag_block(text.replace(line, ''))
 
 
 def without_rust_only_man(name, text):
@@ -256,7 +311,7 @@ def verify_rust(binary, artifact, base, env):
     for path, expected in artifact['help'].items():
         result = execute([binary, *path.split()[1:], '--help'], base, env)
         actual = without_rust_only_help(path, result.stdout.decode().replace(config_path,'__CONFIG_PATH__'))
-        assert actual == expected and not result.stderr, ('help', path)
+        assert actual == expected_help(path, expected) and not result.stderr, ('help', path)
     counts['help_pages'] = len(artifact['help'])
     for key, expected in artifact['completions'].items():
         shell, mode = key.split('/')

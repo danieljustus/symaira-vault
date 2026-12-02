@@ -1235,6 +1235,10 @@ fn i2r_a_failed_config_reference_resolve_writes_no_released_audit_row() {
 /// not resolve without the same `config_reveal` approval — otherwise renaming the
 /// key would launder the gate.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn t_k9_a_reference_under_a_non_secret_key_still_needs_the_approval() {
     let fixture = Fixture::with_plaintext_secrets("reference-alias");
     // `mcp.acme.base_url` is not secret-bearing by name; the value points at the
@@ -2182,6 +2186,10 @@ fn s18_f1_a_sequence_only_git_exposure_is_reported_by_doctor() {
 /// `secret` are: `config list` masks each leaf (never the document), the
 /// migration moves it, and a non-secret plural (`hosts`) is untouched.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn s18_f2_plural_secret_leaves_are_masked_and_migrated() {
     const KEY_ONE: &str = "p-plural-key-2001";
     const KEY_TWO: &str = "p-plural-key-2002";
@@ -2312,6 +2320,10 @@ fn s18_f2_plural_secret_leaves_are_masked_and_migrated() {
 /// leaf; a non-secret plural (`hosts.0`) and a numeric **mapping** key stay
 /// printable.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
     const KEY_ONE: &str = "p-f4-index-key-3001";
     const KEY_TWO: &str = "p-f4-index-key-3002";
@@ -2542,6 +2554,10 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
 /// the collection, its parent and its elements; with the approval off the paths
 /// print; the migration turns each leaf into a reference; `config list` masks.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
     const FLOW_SEQUENCE: &str = "p-f5-tagged-seq-4001";
     const FLOW_MAPPING: &str = "p-f5-tagged-map-4002";
@@ -2712,6 +2728,10 @@ fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
 /// (`config_migration_conflict`, nothing written) instead of reporting that it
 /// found nothing to do.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn s18_f6_f7_f8_unclassifiable_shapes_are_opaque_on_every_surface() {
     const HOST: &str = "opaque-control.example.invalid";
 
@@ -3261,6 +3281,10 @@ fn s18_f9_a_multi_document_config_is_refused_whole() {
 /// the whole node or refuses, `config get` gates the enclosing path, the
 /// migration refuses with exit 9 and writes nothing, and `doctor` fails.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn s18_f10_a_literal_dotted_key_is_opaque_on_every_surface() {
     const CANARY: &str = "p-f10-dotted-canary-5002";
     const NESTED: &str = "p-f10-nested-canary-5003";

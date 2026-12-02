@@ -435,6 +435,10 @@ fn touchid_is_refused_over_mcp() {
 /// `auth_change` fails closed: with no approver and no vault, the call refuses
 /// before the Keychain item is cleared and before `config.yaml` is written.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn auth_change_without_an_approver_refuses_and_writes_nothing() {
     let backend = Arc::new(FakeBackend::default());
     let mut f = fixture(true, None, Some(backend.clone()));

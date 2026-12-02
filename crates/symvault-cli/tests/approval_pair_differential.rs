@@ -123,6 +123,10 @@ fn approval_pair_rejects_loopback_server_like_go_oracle() {
 /// the OS dialog, so the command must stop at approval: exit 5, no connection
 /// reaching the TCP listener, no code printed and no ownership proof minted.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn approval_pair_stops_at_the_grant_before_any_enroll_request() {
     let rust_binary = PathBuf::from(env::var_os("CARGO_BIN_EXE_symvault").expect("Rust binary"));
     let guard = tempfile::tempdir().expect("temporary directory");

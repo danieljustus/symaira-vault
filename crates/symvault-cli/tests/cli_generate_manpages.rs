@@ -188,8 +188,30 @@ fn empty_source_date_epoch_matches_the_go_default() {
     );
     assert!(go.stderr.is_empty(), "Go stderr: {:?}", go.stderr);
     assert!(rust.stderr.is_empty(), "Rust stderr: {:?}", rust.stderr);
-    assert_eq!(page_date(rust_root.path()), page_date(go_root.path()));
+    // An empty SOURCE_DATE_EPOCH falls back to the wall clock. The replayed Go
+    // page carries the month it was recorded in, so it fixes the shape and the
+    // live clock fixes the value (comparing the two failed every later month).
+    let go_date = page_date(go_root.path());
+    assert!(
+        MONTHS.contains(&go_date[0].as_str()) && go_date[1].parse::<i32>().is_ok(),
+        "Go page date: {go_date:?}"
+    );
+    assert_eq!(page_date(rust_root.path()), utc_month_year());
     assert_eq!(oracle.calls(), 1);
+}
+
+/// The current UTC month and year in Go's `Jan 2006` layout.
+fn utc_month_year() -> Vec<String> {
+    let output = Command::new("date")
+        .args(["-u", "+%b %Y"])
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run date");
+    String::from_utf8(output.stdout)
+        .expect("date output")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(unix)]

@@ -265,6 +265,10 @@ fn fixture() -> Fixture {
 /// Review point B: the same passphrase twice is refused with the existing
 /// message, before the confirmation and before any file changes.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "hardened (HK) vaults are macOS-only"
+)]
 fn a_hardened_rotation_refuses_a_new_passphrase_equal_to_the_current_one() {
     let fixture = fixture();
     let mut pty = Pty::spawn(
@@ -309,6 +313,10 @@ fn a_hardened_rotation_refuses_a_new_passphrase_equal_to_the_current_one() {
 /// The ordinary rotation input (a different passphrase) still reaches the
 /// confirmation prompt, so the new check does not block a real rotation.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "hardened (HK) vaults are macOS-only"
+)]
 fn a_hardened_rotation_accepts_a_different_passphrase() {
     let fixture = fixture();
     let mut pty = Pty::spawn(

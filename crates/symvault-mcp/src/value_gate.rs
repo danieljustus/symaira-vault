@@ -625,9 +625,12 @@ mod tests {
         ApprovalAvailability, ApprovalMethod, AuditStage, GateAudit, GateAuditRow, GateOperation,
         Manifest, ManifestTarget, RequestId,
     };
+    #[cfg(target_os = "macos")]
     use symvault_core::session::Keyring;
 
+    // macOS seal semantics: Linux honours an unsealed `off` (D7).
     #[test]
+    #[cfg(target_os = "macos")]
     fn an_unsealed_off_with_gate_material_is_required_through_the_mcp_wiring() {
         let dir = tempfile::tempdir().expect("vault");
         let vault = dir.path();
@@ -665,11 +668,14 @@ mod tests {
         assert_eq!(gate.state(), symvault_core::gate::ValueGateState::Required);
     }
 
+    #[cfg(target_os = "macos")]
     fn key_material() -> Vec<u8> {
         b"mcp-gate-key-material".to_vec()
     }
 
+    // macOS seal semantics: Linux honours an unsealed `off` (D7).
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_valid_off_mac_is_honoured_and_missing_material_after_cutover_is_required() {
         let dir = tempfile::tempdir().expect("vault");
         let vault = dir.path();
@@ -757,7 +763,7 @@ mod tests {
     fn a_test_or_ci_process_never_reports_an_approval_method() {
         assert!(
             crate_test_guard(),
-            "this assertion is only meaningful with CI=1 SYMVAULT_TEST_KEYRING=memory"
+            "this assertion is only meaningful in a test or CI process (CI=1, SYMVAULT_TEST_KEYRING=memory)"
         );
         assert_eq!(
             approval_availability(),
@@ -768,9 +774,10 @@ mod tests {
         );
     }
 
+    /// The same predicate the production check uses, so the case also holds on
+    /// CI runners that export `CI=true` rather than the local gate's `CI=1`.
     fn crate_test_guard() -> bool {
-        std::env::var("CI").as_deref() == Ok("1")
-            || std::env::var("SYMVAULT_TEST_KEYRING").as_deref() == Ok("memory")
+        super::test_or_ci_process()
     }
 
     #[test]

@@ -2036,6 +2036,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "macOS seal semantics: Linux honours an unsealed off (D7)"
+    )]
     fn shipped_verdict_authenticates_off_and_rejects_absent_stale_and_tampered_seals() {
         let (_dir, vault) = test_vault();
         let key =
@@ -2437,6 +2441,10 @@ mod tests {
     mod tty_pty_tests;
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+    )]
     fn an_absent_config_is_required_here_and_an_explicit_off_is_unauthenticated() {
         let (_dir, vault) = test_vault();
         let gate = effective_gate(&vault);
@@ -2464,6 +2472,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+    )]
     fn a_broken_config_resolves_to_the_platform_default() {
         let (_dir, vault) = test_vault();
         std::fs::write(vault.join("config.yaml"), "this: [is: not: yaml\n").expect("config");
@@ -2899,6 +2911,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "macOS approval method (Touch ID)")]
     fn the_cli_seams_drive_a_full_required_approval() {
         let (_dir, vault) = test_vault();
         let gate = ValueGate::new(

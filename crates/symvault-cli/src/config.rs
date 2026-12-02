@@ -1957,6 +1957,10 @@ mod hk4_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "macOS seal semantics: Linux honours an unsealed off (D7)"
+    )]
     fn tightening_a_sealed_off_drops_the_stale_seal_and_advances_the_counter() {
         let (dir, config) = vault_with_config();
         let keyring = MemoryKeyring::new();

@@ -593,6 +593,10 @@ fn install_codex_existing_toml_matches_oracle() {
 /// `access_grant` like `agent token new`. A vault whose gate cannot be answered
 /// writes no token and no registry entry — Go's output must not appear either.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn install_without_the_grant_writes_no_token() {
     for extra in [&["--force"][..], &["--force", "--http"][..]] {
         let roots = bare_roots();

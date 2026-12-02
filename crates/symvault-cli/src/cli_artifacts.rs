@@ -144,15 +144,27 @@ pub fn help_page(path: &str) -> Option<std::borrow::Cow<'static, str>> {
     let start = lines.iter().position(|l| l == "Flags:\n")? + 1;
     let end = start + lines[start..].iter().position(|l| l == "\n")?;
     // cobra aligns every usage text at one column; `help for` is always there.
-    let column = lines[start..end]
+    let mut column = lines[start..end]
         .iter()
         .find_map(|line| line.find("help for "))?;
+    // pflag puts that column three spaces after the widest flag label, so a
+    // wider Rust-only flag moves every usage of the block, as cobra would.
+    let widest = extras
+        .iter()
+        .map(|extra| 6 + format!("--{} {}", extra.name, extra.help_type).len() + 3)
+        .max()
+        .unwrap_or(0);
+    if widest > column {
+        for line in &mut lines[start..end] {
+            if line.len() > column && line.is_char_boundary(column) {
+                let (label, usage) = line.split_at(column);
+                *line = format!("{:<widest$}{usage}", label.trim_end());
+            }
+        }
+        column = widest;
+    }
     for extra in extras {
         let label = format!("--{} {}", extra.name, extra.help_type);
-        assert!(
-            label.len() + 9 <= column,
-            "{label} overflows the help column"
-        );
         let line = format!("      {label:<width$}{}\n", extra.usage, width = column - 6);
         let end = start + lines[start..].iter().position(|l| l == "\n")?;
         let at = lines[start..end]
@@ -473,7 +485,37 @@ fn unknown_first_command(args: &[std::ffi::OsString]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{quote_go_bytes, root, strip_flags};
+    use super::{help_page, quote_go_bytes, root, strip_flags};
+
+    /// `find --scope` is wider than the frozen `find` flag column: the block is
+    /// re-aligned like pflag does instead of panicking (`find --help` aborted).
+    #[test]
+    fn a_wider_rust_only_flag_realigns_the_flag_block() {
+        let page = help_page("symvault find").expect("find help");
+        let block: Vec<&str> = page
+            .split_once("Flags:\n")
+            .expect("flags")
+            .1
+            .split("\n\n")
+            .next()
+            .expect("block")
+            .lines()
+            .collect();
+        assert_eq!(
+            block,
+            [
+                "  -h, --help           help for find",
+                "      --scope string   Search scope: paths (paths and field names, ungated) or values (gated: matches stored values)",
+                "      --url string     Search entries matching a URL or host",
+            ]
+        );
+        // Pages whose column already fits keep the frozen alignment.
+        assert!(
+            help_page("symvault intake")
+                .expect("intake help")
+                .contains("      --stdin-as string ")
+        );
+    }
 
     #[test]
     fn go_quote_of_bytes_writes_each_invalid_byte_as_hex() {

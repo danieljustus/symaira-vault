@@ -28,6 +28,9 @@ export CARGO_TARGET_DIR
 MIRI_TOOLCHAIN := nightly-2026-09-03
 MIRI_TARGET_DIR := target/miri-2026-09-03
 MIRI_FLAGS := -Zmiri-disable-isolation
+# The workspace suite runs as a test process: memory keyring, fixture-backed
+# gate, no system sheet (the per-command prefix every local v1 gate used).
+RUST_TEST_ENV := CI=1 SYMVAULT_TEST_KEYRING=memory
 MIRI_TEST_ARGS := --skip config::tests:: --skip config_typed::tests:: --skip config_secrets:: --skip go_yaml_depth::
 RUST_FUZZ_TOOLCHAIN := nightly-2026-09-03
 # Every cargo-fuzz target in fuzz/fuzz_targets (override to run a subset).
@@ -67,14 +70,14 @@ test: rust-test
 
 # Run all tests with the plain cargo harness
 test-fast:
-	$(CARGO) test --workspace --all-features --locked
+	$(RUST_TEST_ENV) $(CARGO) test --workspace --all-features --locked
 
 # Run tests with coverage
 test-coverage: rust-coverage
 
 # Generate HTML coverage report
 test-coverage-html:
-	LLVM_PROFILE_FILE_NAME='$(COVERAGE_PROFILE_FILE_NAME)' $(CARGO) llvm-cov nextest --workspace --all-features --locked --html --output-dir $(COVERAGE_DIR)
+	$(RUST_TEST_ENV) LLVM_PROFILE_FILE_NAME='$(COVERAGE_PROFILE_FILE_NAME)' $(CARGO) llvm-cov nextest --workspace --all-features --locked --html --output-dir $(COVERAGE_DIR)
 	@echo "HTML coverage report saved to $(COVERAGE_HTML)"
 
 # Run tests for core crates only (store, core, crypto)
@@ -683,8 +686,8 @@ rust-lint:
 	$(CARGO) clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 rust-test:
-	$(CARGO) nextest run --workspace --all-features --locked
-	$(CARGO) test --workspace --doc --all-features --locked
+	$(RUST_TEST_ENV) $(CARGO) nextest run --workspace --all-features --locked
+	$(RUST_TEST_ENV) $(CARGO) test --workspace --doc --all-features --locked
 
 rust-miri:
 	# config/config_typed/config_secrets tests parse through yaml-edit, whose rowan 0.16 thin Arc
@@ -700,7 +703,7 @@ rust-features:
 	$(CARGO) hack check --workspace --each-feature --locked
 
 rust-coverage:
-	LLVM_PROFILE_FILE_NAME='$(COVERAGE_PROFILE_FILE_NAME)' $(CARGO) llvm-cov nextest --workspace --all-features --locked --summary-only
+	$(RUST_TEST_ENV) LLVM_PROFILE_FILE_NAME='$(COVERAGE_PROFILE_FILE_NAME)' $(CARGO) llvm-cov nextest --workspace --all-features --locked --summary-only
 
 rust-security:
 	$(CARGO) audit --file Cargo.lock

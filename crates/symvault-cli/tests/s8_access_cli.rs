@@ -268,6 +268,10 @@ fn stale(token: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn status_is_a_value_free_document_on_both_gate_states() {
     for gate_off in [true, false] {
         let fixture = fixture(gate_off);
@@ -610,6 +614,10 @@ fn an_entry_without_a_seed_object_has_no_totp_field() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn a_required_vault_refuses_every_release_with_exit_five() {
     let fixture = fixture(false);
     let login_token = version_token(&fixture.run(&["access", "fields", LOGIN, "--json"]));

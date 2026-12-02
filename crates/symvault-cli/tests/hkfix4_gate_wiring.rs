@@ -92,6 +92,10 @@ fn row<'a>(document: &'a Value, id: &str) -> &'a Value {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS seal semantics: Linux honours an unsealed off (D7)"
+)]
 fn before_cutover_an_unsealed_off_keeps_the_s4_label_and_policy() {
     let sandbox = Sandbox::new("security:\n  value_approval: off\n");
     let doctor = sandbox.doctor();
@@ -109,6 +113,10 @@ fn before_cutover_an_unsealed_off_keeps_the_s4_label_and_policy() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS seal semantics: Linux honours an unsealed off (D7)"
+)]
 fn after_cutover_a_missing_or_invalid_mac_fails_closed_but_keeps_the_label() {
     for config in [
         "security:\n  value_approval: off\n",

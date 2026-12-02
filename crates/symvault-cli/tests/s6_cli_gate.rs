@@ -254,6 +254,10 @@ fn assert_no_release_row(vault: &Path) {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn find_in_the_value_scope_refuses_before_the_first_decrypt() {
     let fixture = fixture(false);
     let refused = fixture.run(&["find", "--scope", "values", "S6-Canary"]);
@@ -294,6 +298,10 @@ fn find_in_the_path_scope_needs_no_approval_and_reads_no_value() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn find_by_url_in_the_path_scope_points_at_the_value_scope() {
     let fixture = fixture(false);
     let output = fixture.run(&["find", "--url", "example.test"]);
@@ -311,6 +319,10 @@ fn find_by_url_in_the_path_scope_points_at_the_value_scope() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn find_by_url_refuses_before_the_url_filter_decrypts_anything() {
     let fixture = fixture(false);
     // Review S6-I1: the `--url` filter compares the stored `url` value, so it
@@ -331,6 +343,10 @@ fn find_by_url_refuses_before_the_url_filter_decrypts_anything() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn find_by_url_with_a_query_refuses_before_the_url_filter_decrypts_anything() {
     let fixture = fixture(false);
     write_decrypt_canary(&fixture.vault, &identity_of(&fixture.vault), "canary");
@@ -351,6 +367,10 @@ fn find_by_url_with_a_query_refuses_before_the_url_filter_decrypts_anything() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn template_generate_refuses_before_resolving_a_reference() {
     let fixture = fixture(false);
     let refused = fixture.run(&["template", "generate", "--type", "env", "--prefix", "s6/"]);
@@ -385,6 +405,10 @@ fn template_generate_dry_run_asks_nothing_and_prints_only_masks() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn token_new_and_rotate_print_no_raw_token_without_the_approval() {
     let fixture = fixture(false);
     let created = fixture.run(&["agent", "token", "new", "s6-agent", "--tools", "*"]);
@@ -402,6 +426,10 @@ fn token_new_and_rotate_print_no_raw_token_without_the_approval() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn recipients_add_refuses_and_leaves_the_registry_alone() {
     let fixture = fixture(false);
     let registry = fixture.vault.join("recipients.txt");
@@ -468,6 +496,10 @@ fn a_required_vault_refuses_device_pair_and_accept() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn broker_refuses_before_its_listener_exists() {
     let fixture = fixture(false);
     let refused = fixture.run(&["broker"]);

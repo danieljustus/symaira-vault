@@ -233,6 +233,10 @@ fn the_default_archive_omits_nested_denied_files() {
 
 /// S17-I1: the gate is asked before the config is read.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn an_opt_in_backup_asks_the_gate_before_it_reads_the_config() {
     let fixture = fixture(false);
     fixture.append_config(&format!("mcp:\n  perplexity:\n    api_key: {CANARY}\n"));

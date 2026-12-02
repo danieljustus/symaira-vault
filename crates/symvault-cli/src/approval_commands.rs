@@ -478,6 +478,10 @@ mod tests {
     /// dialog can be presented, so `pair` must stop at the approval — before any
     /// enroll-code request — instead of reaching the network as it used to.
     #[test]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+    )]
     fn a_pairing_code_needs_the_access_grant_before_any_enroll_request() {
         assert!(
             crate::is_test_or_ci(),

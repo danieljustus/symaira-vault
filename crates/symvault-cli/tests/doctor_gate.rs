@@ -127,6 +127,10 @@ fn a_failing_row_makes_doctor_exit_one_and_names_the_row() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn warnings_alone_keep_the_exit_status_at_zero() {
     // An explicit `off` gate and no environment passphrase: `value_approval` and
     // `value_gate` warn, `approval` warns in this CI process, nothing fails.

@@ -296,6 +296,10 @@ fn probe_13_the_default_archive_carries_only_vault_data_and_restores() {
 /// This is the gate being wired, not merely the warning: the refusal happens
 /// before the first byte of the archive is written and names no member content.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn an_opt_in_backup_of_a_required_vault_is_refused_headless() {
     let fixture = fixture_with_gate(false);
     fixture.append_config(

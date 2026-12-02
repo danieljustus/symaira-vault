@@ -358,6 +358,10 @@ fn assert_write_receipt(label: &str, output: &Output, path: &str, field: Option<
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn copy_is_refused_without_approval_before_any_pasteboard_write() {
     let fixture = fixture(false);
     let token = token_of(&fixture, LOGIN);

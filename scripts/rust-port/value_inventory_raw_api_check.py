@@ -136,9 +136,8 @@ def main():
     banned = [entry['path'] for entry in config['disallowed-methods']]
     if len(banned) != len(set(banned)) or set(banned) != set(CALLS):
         sys.exit(f'raw-API probe drift: config={banned}; probed={sorted(CALLS)}')
-    scratch = Path('/Users/daniel/.hermes/cache/scratch')
-    scratch.mkdir(parents=True, exist_ok=True)
-    probe = Path(tempfile.mkdtemp(prefix='symvault-raw-api-probe-', dir=scratch))
+    # The process temp directory (TMPDIR), never a developer-specific path.
+    probe = Path(tempfile.mkdtemp(prefix='symvault-raw-api-probe-'))
     try:
         (probe / 'src').mkdir()
         shutil.copy(ROOT / 'clippy.toml', probe / 'clippy.toml')

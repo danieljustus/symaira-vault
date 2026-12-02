@@ -707,6 +707,10 @@ fn a_backup_and_restore_round_trip_keeps_a_migrated_reference_consistent() {
 /// gated call holds the lock; the `approval_busy` half is pinned by the
 /// `value_gate` unit test `the_access_group_shares_the_vault_limiter_lock`.
 #[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
+)]
 fn a_held_limiter_lock_still_refuses_access_with_approval_unavailable() {
     let fixture = Fixture::with_plaintext_secret("access-busy");
     // The entry the `access` group reveals, written through the store.
