@@ -16,11 +16,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-> **Symaira Vault 0.26.0 (unreleased).** This section accumulates the 0.26.0
-> release notes. No 0.26.0 version bump, tag or GitHub release has been made;
-> signed-install checks (HK5) and iOS device evidence (HK7) are still open.
-> See [docs/release-notes-v0.26.0-draft.md](docs/release-notes-v0.26.0-draft.md)
-> and [docs/migration-0.26.md](docs/migration-0.26.md).
+## [v0.26.0] - 2026-12-02
+
+Security release: macOS Keychain hardening with a signed helper, per-value
+approval, agent vaults and the Homebrew cask. The signed-install acceptance
+(HK5) passed on the notarised build; iOS device evidence (HK7) follows. See
+[docs/migration-0.26.md](docs/migration-0.26.md) before upgrading.
+
+### Known issues
+- Cancelling the Touch ID sheet of `symvault unlock` reports
+  `interaction_not_allowed` instead of `approval_denied`. The exit code (5) and
+  the behaviour (one sheet, no retry, vault stays locked) are correct (#1655).
+- When `Symaira Vault.app` lives on an external volume that mounts after login,
+  macOS does not load the helper after a restart; `helper status` still says
+  `enabled` and `unlock` fails with `Error: io`. Re-register with
+  `symvault helper unregister --confirm` and `symvault helper register
+  --confirm`. An install in /Applications is not affected (#1654).
+- The MCP server refuses a hardened main vault (exit 5); only the read mode
+  `--stdio --allow-locked` remains. Point agents at an agent vault such as
+  `~/.symvault-agent`. Per-call identity for MCP is tracked in #1649 (#1648).
+- An agent vault unlocks without passphrase and without Touch ID for the signed
+  CLI running as the same user (8 hour session, design §4.5).
 
 ### Added
 - macOS hardening is wired into the release path: a data-protection Keychain
@@ -1840,7 +1856,8 @@ Interactive TUI, vault management, and observability release.
 [v2.8.1]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.1
 [v2.8.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.0
 [v0.9.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v0.9.0
-[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.26.0...HEAD
+[v0.26.0]: https://github.com/danieljustus/symaira-vault/compare/v0.25.0...v0.26.0
 [v0.25.0]: https://github.com/danieljustus/symaira-vault/compare/v0.24.1...v0.25.0
 [v0.24.1]: https://github.com/danieljustus/symaira-vault/compare/v0.24.0...v0.24.1
 [v0.24.0]: https://github.com/danieljustus/symaira-vault/compare/v0.23.2...v0.24.0
