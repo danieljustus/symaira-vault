@@ -118,6 +118,16 @@ fn fixture_with_gate(gate_off: bool) -> Fixture {
             format!("{config}security:\n  value_approval: off\n"),
         )
         .expect("gate-off config");
+    } else if cfg!(not(target_os = "macos")) {
+        // Linux keeps an absent config `off` (design D7). The required case
+        // declares the gate there, so the refusal is proven on every CI
+        // platform; macOS keeps the absent config and its `required` default.
+        let config = fs::read_to_string(fixture.vault.join("config.yaml")).expect("config");
+        fs::write(
+            fixture.vault.join("config.yaml"),
+            format!("{config}security:\n  value_approval: required\n"),
+        )
+        .expect("required config");
     }
     // Local, unencrypted state the default archive must not carry.
     fs::write(fixture.vault.join("mcp-tokens.json"), TOKEN_BODY).unwrap();
@@ -296,10 +306,6 @@ fn probe_13_the_default_archive_carries_only_vault_data_and_restores() {
 /// This is the gate being wired, not merely the warning: the refusal happens
 /// before the first byte of the archive is written and names no member content.
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn an_opt_in_backup_of_a_required_vault_is_refused_headless() {
     let fixture = fixture_with_gate(false);
     fixture.append_config(

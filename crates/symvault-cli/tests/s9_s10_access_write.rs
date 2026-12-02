@@ -163,6 +163,16 @@ fn fixture(gate_off: bool) -> Fixture {
             format!("{config}security:\n  value_approval: off\n"),
         )
         .expect("gate-off config");
+    } else if cfg!(not(target_os = "macos")) {
+        // Linux keeps an absent config `off` (design D7). The required case
+        // declares the gate there, so the refusal is proven on every CI
+        // platform; macOS keeps the absent config and its `required` default.
+        let config = fs::read_to_string(fixture.vault.join("config.yaml")).expect("config");
+        fs::write(
+            fixture.vault.join("config.yaml"),
+            format!("{config}security:\n  value_approval: required\n"),
+        )
+        .expect("required config");
     }
     let encrypted = fs::read(fixture.vault.join("identity.age")).expect("identity.age");
     let passphrase = SecretBytes::new(PASSPHRASE.as_bytes());
@@ -358,10 +368,6 @@ fn assert_write_receipt(label: &str, output: &Output, path: &str, field: Option<
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn copy_is_refused_without_approval_before_any_pasteboard_write() {
     let fixture = fixture(false);
     let token = token_of(&fixture, LOGIN);

@@ -127,6 +127,16 @@ fn fixture(gate_off: bool) -> Fixture {
             format!("{config}security:\n  value_approval: off\n"),
         )
         .expect("gate-off config");
+    } else if cfg!(not(target_os = "macos")) {
+        // Linux keeps an absent config `off` (design D7). The required case
+        // declares the gate there, so the refusal is proven on every CI
+        // platform; macOS keeps the absent config and its `required` default.
+        let config = fs::read_to_string(fixture.vault.join("config.yaml")).expect("config");
+        fs::write(
+            fixture.vault.join("config.yaml"),
+            format!("{config}security:\n  value_approval: required\n"),
+        )
+        .expect("required config");
     }
     let encrypted = fs::read(fixture.vault.join("identity.age")).expect("identity.age");
     let passphrase = SecretBytes::new(PASSPHRASE.as_bytes());
@@ -304,10 +314,6 @@ fn a_gate_off_vault_releases_the_value_through_every_wired_command() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn a_required_vault_refuses_get_before_it_decrypts() {
     let fixture = fixture(false);
     assert_refused(
@@ -360,10 +366,6 @@ fn get_never_matches_a_value_to_choose_the_entry() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn masked_structured_output_needs_no_approval() {
     let fixture = fixture(false);
     let masked = fixture.run(&["get", "s5/login", "--json"]);
@@ -380,10 +382,6 @@ fn masked_structured_output_needs_no_approval() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn a_required_vault_refuses_export_without_creating_the_output_file() {
     let fixture = fixture(false);
     let output = fixture.root.join("export.json");
@@ -403,10 +401,6 @@ fn a_required_vault_refuses_export_without_creating_the_output_file() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn a_required_vault_refuses_edit_before_the_editor_and_leaves_the_entry() {
     let fixture = fixture(false);
     let before = fs::read(fixture.entry_file("s5/login")).expect("entry");
@@ -416,10 +410,6 @@ fn a_required_vault_refuses_edit_before_the_editor_and_leaves_the_entry() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn a_required_vault_refuses_file_get_and_use() {
     let fixture = fixture(false);
     let out = fixture.root.join("attachment.bin");
@@ -456,10 +446,6 @@ fn a_required_vault_refuses_file_get_and_use() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn a_required_vault_refuses_run_before_the_child_starts() {
     let fixture = fixture(false);
     let marker = fixture.root.join("child-ran");
@@ -478,10 +464,6 @@ fn a_required_vault_refuses_run_before_the_child_starts() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn a_required_vault_refuses_config_get_of_a_secret_key() {
     let fixture = fixture(false);
     let config_file = fixture.vault.join("config.yaml");

@@ -226,9 +226,17 @@ fn fixture_with_gate(
     gate: GateSetup,
 ) -> Fixture {
     let root = tempfile::tempdir().expect("synthetic vault");
+    // The runtime resolves its default gate from this file when it opens.
+    // Linux keeps an absent gate `off` (design D7), so the fixture declares
+    // `required` there to match the macOS default every case is written for.
+    let default_gate = if cfg!(target_os = "macos") {
+        ""
+    } else {
+        "security:\n  value_approval: required\n"
+    };
     fs::write(
         root.path().join("config.yaml"),
-        "authMethod: passphrase\nuseTouchID: false\n",
+        format!("authMethod: passphrase\nuseTouchID: false\n{default_gate}"),
     )
     .unwrap();
     fs::write(
@@ -435,10 +443,6 @@ fn touchid_is_refused_over_mcp() {
 /// `auth_change` fails closed: with no approver and no vault, the call refuses
 /// before the Keychain item is cleared and before `config.yaml` is written.
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn auth_change_without_an_approver_refuses_and_writes_nothing() {
     let backend = Arc::new(FakeBackend::default());
     let mut f = fixture(true, None, Some(backend.clone()));

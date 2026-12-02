@@ -123,10 +123,6 @@ fn approval_pair_rejects_loopback_server_like_go_oracle() {
 /// the OS dialog, so the command must stop at approval: exit 5, no connection
 /// reaching the TCP listener, no code printed and no ownership proof minted.
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn approval_pair_stops_at_the_grant_before_any_enroll_request() {
     let rust_binary = PathBuf::from(env::var_os("CARGO_BIN_EXE_symvault").expect("Rust binary"));
     let guard = tempfile::tempdir().expect("temporary directory");
@@ -141,6 +137,16 @@ fn approval_pair_stops_at_the_grant_before_any_enroll_request() {
         &["init", "--auth", "passphrase"],
     );
     assert!(init.status.success(), "Rust init: {init:?}");
+    if cfg!(not(target_os = "macos")) {
+        // Linux keeps an absent config `off` (design D7): declare the gate so
+        // the refusal is proven there too.
+        let config = fs::read_to_string(vault.join("config.yaml")).expect("config");
+        fs::write(
+            vault.join("config.yaml"),
+            format!("{config}security:\n  value_approval: required\n"),
+        )
+        .expect("required config");
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.set_nonblocking(true).expect("nonblocking");

@@ -123,6 +123,16 @@ fn fixture(gate_off: bool) -> Fixture {
             format!("{config}security:\n  value_approval: off\n"),
         )
         .expect("gate-off config");
+    } else if cfg!(not(target_os = "macos")) {
+        // Linux keeps an absent config `off` (design D7). The required case
+        // declares the gate there, so the refusal is proven on every CI
+        // platform; macOS keeps the absent config and its `required` default.
+        let config = fs::read_to_string(fixture.vault.join("config.yaml")).expect("config");
+        fs::write(
+            fixture.vault.join("config.yaml"),
+            format!("{config}security:\n  value_approval: required\n"),
+        )
+        .expect("required config");
     }
     let encrypted = fs::read(fixture.vault.join("identity.age")).expect("identity.age");
     let passphrase = SecretBytes::new(PASSPHRASE.as_bytes());
@@ -268,10 +278,6 @@ fn stale(token: &str) -> String {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn status_is_a_value_free_document_on_both_gate_states() {
     for gate_off in [true, false] {
         let fixture = fixture(gate_off);
@@ -614,10 +620,6 @@ fn an_entry_without_a_seed_object_has_no_totp_field() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn a_required_vault_refuses_every_release_with_exit_five() {
     let fixture = fixture(false);
     let login_token = version_token(&fixture.run(&["access", "fields", LOGIN, "--json"]));

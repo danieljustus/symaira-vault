@@ -593,14 +593,22 @@ fn install_codex_existing_toml_matches_oracle() {
 /// `access_grant` like `agent token new`. A vault whose gate cannot be answered
 /// writes no token and no registry entry — Go's output must not appear either.
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "macOS gate default: an absent config is required there, Linux keeps it off (D7)"
-)]
 fn install_without_the_grant_writes_no_token() {
     for extra in [&["--force"][..], &["--force", "--http"][..]] {
         let roots = bare_roots();
         seed_agent_config(&roots, "home/.config/hermes/mcp.yaml", "{}\n");
+        if cfg!(not(target_os = "macos")) {
+            // Linux keeps an absent config `off` (design D7): declare the gate
+            // so the refusal is proven there too.
+            std::fs::write(
+                roots.vault.join("config.yaml"),
+                format!(
+                    "vaultDir: {}\nsecurity:\n  value_approval: required\n",
+                    roots.vault.display()
+                ),
+            )
+            .expect("required config");
+        }
         let vault = roots.vault.to_string_lossy().into_owned();
         let mut args: Vec<&str> = vec!["--vault", &vault, "agent", "install", "hermes"];
         args.extend_from_slice(extra);
