@@ -5,6 +5,11 @@
 //! whose migration started but did not finish: that refuses with
 //! `hardening_migration_required` and never touches a legacy item.
 
+// The hardened path this module drives is macOS-only; off macOS only its
+// platform-independent decisions are compiled and unit-tested, so the rest is
+// unused there. macOS keeps the full dead-code lint.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;

@@ -28,7 +28,7 @@ export CARGO_TARGET_DIR
 MIRI_TOOLCHAIN := nightly-2026-09-03
 MIRI_TARGET_DIR := target/miri-2026-09-03
 MIRI_FLAGS := -Zmiri-disable-isolation
-MIRI_TEST_ARGS := --skip config::tests:: --skip config_typed::tests:: --skip go_yaml_depth::
+MIRI_TEST_ARGS := --skip config::tests:: --skip config_typed::tests:: --skip config_secrets:: --skip go_yaml_depth::
 RUST_FUZZ_TOOLCHAIN := nightly-2026-09-03
 # Every cargo-fuzz target in fuzz/fuzz_targets (override to run a subset).
 RUST_FUZZ_TARGETS ?= age_envelope import_csv import_csv_mapping import_bitwarden import_1pux import_cxf import_pass_entry import_normalize_path
@@ -687,7 +687,7 @@ rust-test:
 	$(CARGO) test --workspace --doc --all-features --locked
 
 rust-miri:
-	# config/config_typed tests parse through yaml-edit, whose rowan 0.16 thin Arc
+	# config/config_typed/config_secrets tests parse through yaml-edit, whose rowan 0.16 thin Arc
 	# trips Miri under Stacked and Tree Borrows (rust-analyzer/rowan#108, open
 	# upstream; symvault-core itself is #![deny(unsafe_code)]).
 	# go_yaml_depth tests need documents past the 10000-level limit and run for

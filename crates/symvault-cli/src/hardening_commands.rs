@@ -8,6 +8,11 @@
 //! approvals, HK5's OS presence prompt and HK4's signed CLI are fail-closed:
 //! this slice provides the engine and the command surface, not the secrets.
 
+// The hardened path this module drives is macOS-only; off macOS only its
+// platform-independent decisions are compiled and unit-tested, so the rest is
+// unused there. macOS keeps the full dead-code lint.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

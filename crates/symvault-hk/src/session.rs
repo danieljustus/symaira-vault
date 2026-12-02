@@ -105,6 +105,7 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
 }
 
+#[cfg(target_os = "macos")]
 fn system_timebase() -> &'static Timebase {
     use std::sync::OnceLock;
     static TIMEBASE: OnceLock<Timebase> = OnceLock::new();

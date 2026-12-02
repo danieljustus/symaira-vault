@@ -20,15 +20,21 @@
 //! shipping path; a debug build only takes the DP path when a test asked for
 //! the double explicitly.
 
+#[cfg(all(target_os = "macos", debug_assertions))]
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(all(target_os = "macos", debug_assertions))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use symvault_crypto::Identity;
+#[cfg(all(target_os = "macos", debug_assertions))]
+use symvault_hk::HkResult;
 use symvault_hk::{
-    Clock, Code, HkError, HkResult, ItemClass, ItemRef, KeychainBackend, KeychainContext,
-    MigrationState, PresenceStore, RotationState, StateRecord, VaultKind,
+    Clock, Code, HkError, ItemClass, ItemRef, KeychainBackend, KeychainContext, MigrationState,
+    PresenceStore, RotationState, StateRecord, VaultKind,
 };
+#[cfg(all(target_os = "macos", debug_assertions))]
 use zeroize::Zeroizing;
 
 /// Fixed session maximum of the agent vault (C-2): start + 8 h, no idle lock.

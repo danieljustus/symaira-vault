@@ -61,7 +61,10 @@ pub(crate) fn helper_registered() -> bool {
     std::env::var("SYMVAULT_HK2B_HELPER").as_deref() == Ok("memory")
 }
 
+// Kept so the shared migration input type-checks off macOS, where nothing
+// constructs it.
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 pub(crate) fn helper_registered() -> bool {
     false
 }

@@ -12,12 +12,72 @@
         }
       }
     },
-    "Approval Device": {
+    "A device identity operation is already in progress.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Freigabegerät"
+            "value": "Ein Vorgang mit der Geräteidentität läuft bereits."
+          }
+        }
+      }
+    },
+    "Add this device’s public key as a recipient on your Mac to share entries.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Füge den öffentlichen Schlüssel dieses Geräts auf deinem Mac als Empfänger hinzu, um Einträge zu teilen."
+          }
+        }
+      }
+    },
+    "An approval is already in progress.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine Freigabe läuft bereits."
+          }
+        }
+      }
+    },
+    "Approval": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Freigabe"
+          }
+        }
+      }
+    },
+    "Approval is unavailable on this device right now.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Freigaben sind auf diesem Gerät gerade nicht verfügbar."
+          }
+        }
+      }
+    },
+    "Approval timed out.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeitüberschreitung bei der Freigabe."
+          }
+        }
+      }
+    },
+    "Approval was denied or cancelled.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Freigabe wurde abgelehnt oder abgebrochen."
           }
         }
       }
@@ -62,22 +122,22 @@
         }
       }
     },
-    "Approve or deny agent requests with Face ID.": {
+    "Approved with Face ID": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Anfragen von Agenten mit Face ID freigeben oder ablehnen."
+            "value": "Mit Face ID freigegeben"
           }
         }
       }
     },
-    "Browse entries and copy values. Changes stay on your Mac.": {
+    "Approved with device passcode (weaker)": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Einträge ansehen und Werte kopieren. Änderungen bleiben auf deinem Mac."
+            "value": "Mit Gerätecode freigegeben (schwächer)"
           }
         }
       }
@@ -88,6 +148,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Scannen mit der Kamera ist auf diesem Gerät nicht verfügbar."
+          }
+        }
+      }
+    },
+    "Cancel": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abbrechen"
+          }
+        }
+      }
+    },
+    "Checking device identity…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geräteidentität wird geprüft …"
           }
         }
       }
@@ -112,16 +192,6 @@
         }
       }
     },
-    "Could not store the device identity (%d).": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Die Geräteidentität konnte nicht gespeichert werden (%d)."
-          }
-        }
-      }
-    },
     "Deny": {
       "localizations": {
         "de": {
@@ -142,22 +212,42 @@
         }
       }
     },
-    "Enrol This iPhone": {
+    "Device identity": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dieses iPhone einrichten"
+            "value": "Geräteidentität"
           }
         }
       }
     },
-    "Enrolling…": {
+    "Device passcode (weaker)": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wird eingerichtet …"
+            "value": "Gerätecode (schwächer)"
+          }
+        }
+      }
+    },
+    "Device passcode protection is weaker than Face ID-only protection.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Schutz per Gerätecode ist schwächer als der Schutz nur mit Face ID."
+          }
+        }
+      }
+    },
+    "Done": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fertig"
           }
         }
       }
@@ -192,22 +282,12 @@
         }
       }
     },
-    "Face ID protection could not be set up. Set a device passcode and enrol Face ID or Touch ID. (%@)": {
+    "Face ID": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Der Face-ID-Schutz konnte nicht eingerichtet werden. Lege einen Gerätecode fest und richte Face ID oder Touch ID ein. (%@)"
-          }
-        }
-      }
-    },
-    "Face ID reads your device identity": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Face ID liest deine Geräteidentität"
+            "value": "Face ID"
           }
         }
       }
@@ -218,6 +298,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Felder"
+          }
+        }
+      }
+    },
+    "Fields: %d": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Felder: %d"
           }
         }
       }
@@ -288,6 +378,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Keine offenen Anfragen"
+          }
+        }
+      }
+    },
+    "No empty identity slot is available. Existing identities were kept.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Es ist kein freier Identitätsplatz verfügbar. Die vorhandenen Identitäten wurden behalten."
           }
         }
       }
@@ -412,22 +512,32 @@
         }
       }
     },
+    "Re-pair this device": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieses Gerät neu koppeln"
+          }
+        }
+      }
+    },
+    "Re-pairing creates a new device identity. Add its public key as a recipient on your Mac to share entries again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neu koppeln erzeugt eine neue Geräteidentität. Füge ihren öffentlichen Schlüssel auf deinem Mac als Empfänger hinzu, um wieder Einträge zu teilen."
+          }
+        }
+      }
+    },
     "Read": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Lesen"
-          }
-        }
-      }
-    },
-    "Read-Only": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nur lesen"
           }
         }
       }
@@ -462,6 +572,46 @@
         }
       }
     },
+    "Required": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Erforderlich"
+          }
+        }
+      }
+    },
+    "Reset": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zurücksetzen"
+          }
+        }
+      }
+    },
+    "Reset this device’s vault identity": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault-Identität dieses Geräts zurücksetzen"
+          }
+        }
+      }
+    },
+    "Reset this device’s vault identity?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault-Identität dieses Geräts zurücksetzen?"
+          }
+        }
+      }
+    },
     "Scan": {
       "localizations": {
         "de": {
@@ -492,12 +642,72 @@
         }
       }
     },
+    "Set a device passcode and enrol Face ID to use this mode, or choose device passcode protection.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lege einen Gerätecode fest und richte Face ID ein, um diesen Modus zu nutzen, oder wähle den Schutz per Gerätecode."
+          }
+        }
+      }
+    },
+    "Set a device passcode before enrolling this device.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lege einen Gerätecode fest, bevor du dieses Gerät einrichtest."
+          }
+        }
+      }
+    },
+    "Settings": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einstellungen"
+          }
+        }
+      }
+    },
     "Show %@": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "%@ anzeigen"
+          }
+        }
+      }
+    },
+    "Some entries could not be opened. Check that they are shared with this iPhone, then refresh.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Einige Einträge ließen sich nicht öffnen. Prüfe, ob sie mit diesem iPhone geteilt sind, und aktualisiere dann."
+          }
+        }
+      }
+    },
+    "Switch to device passcode": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zum Gerätecode wechseln"
+          }
+        }
+      }
+    },
+    "Switch to device passcode?": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zum Gerätecode wechseln?"
           }
         }
       }
@@ -512,32 +722,82 @@
         }
       }
     },
-    "The device identity cannot be read.": {
+    "The active identity slot could not be recorded. The previous identity was kept.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Die Geräteidentität kann nicht gelesen werden."
+            "value": "Der aktive Identitätsplatz konnte nicht gespeichert werden. Die bisherige Identität wurde behalten."
           }
         }
       }
     },
-    "The device identity is not available (%d).": {
+    "The device identity could not be accessed (%d).": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Die Geräteidentität ist nicht verfügbar (%d)."
+            "value": "Auf die Geräteidentität konnte nicht zugegriffen werden (%d)."
           }
         }
       }
     },
-    "The device identity stays on this iPhone, protected by Face ID. Only its public key is shared with your Mac.": {
+    "The device identity is unavailable. Unlock this iPhone and try again.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Die Geräteidentität bleibt auf diesem iPhone, geschützt durch Face ID. Nur ihr öffentlicher Schlüssel wird mit deinem Mac geteilt."
+            "value": "Die Geräteidentität ist nicht verfügbar. Entsperre dieses iPhone und versuche es erneut."
+          }
+        }
+      }
+    },
+    "The device identity read timed out.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zeitüberschreitung beim Lesen der Geräteidentität."
+          }
+        }
+      }
+    },
+    "The device identity read was cancelled.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Lesen der Geräteidentität wurde abgebrochen."
+          }
+        }
+      }
+    },
+    "The device identity stays on this iPhone. Only its public key is shared with your Mac.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Geräteidentität bleibt auf diesem iPhone. Nur ihr öffentlicher Schlüssel wird mit deinem Mac geteilt."
+          }
+        }
+      }
+    },
+    "The legacy and active identities do not match. Both were kept.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die alte und die aktive Identität stimmen nicht überein. Beide wurden behalten."
+          }
+        }
+      }
+    },
+    "The replacement identity could not be verified. The previous identity was kept.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die neue Identität konnte nicht überprüft werden. Die bisherige Identität wurde behalten."
           }
         }
       }
@@ -562,12 +822,62 @@
         }
       }
     },
+    "The vault could not release this value.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Vault konnte diesen Wert nicht freigeben."
+          }
+        }
+      }
+    },
     "This Device": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Dieses Gerät"
+          }
+        }
+      }
+    },
+    "This device identity cannot be read. Try again or re-pair this device. The old item has not been deleted.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Geräteidentität kann nicht gelesen werden. Versuche es erneut oder kopple dieses Gerät neu. Das alte Element wurde nicht gelöscht."
+          }
+        }
+      }
+    },
+    "This entry changed. Refresh it before trying again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieser Eintrag hat sich geändert. Aktualisiere ihn, bevor du es erneut versuchst."
+          }
+        }
+      }
+    },
+    "This entry is no longer available.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieser Eintrag ist nicht mehr verfügbar."
+          }
+        }
+      }
+    },
+    "This field cannot be shown or copied.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieses Feld kann nicht angezeigt oder kopiert werden."
           }
         }
       }
@@ -592,32 +902,22 @@
         }
       }
     },
+    "Type RESET to delete this device’s identity. Your vault on the server is unchanged. You must re-pair this device to use it again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gib RESET ein, um die Identität dieses Geräts zu löschen. Dein Vault auf dem Server bleibt unverändert. Danach musst du dieses Gerät neu koppeln, um es wieder zu nutzen."
+          }
+        }
+      }
+    },
     "Unlock Vault": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Vault entsperren"
-          }
-        }
-      }
-    },
-    "Unlock with Face ID": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mit Face ID entsperren"
-          }
-        }
-      }
-    },
-    "Unlock with Face ID to see your entries.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Entsperre mit Face ID, um deine Einträge zu sehen."
           }
         }
       }
@@ -632,6 +932,36 @@
         }
       }
     },
+    "Use Face ID": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Face ID verwenden"
+          }
+        }
+      }
+    },
+    "Use device passcode instead": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stattdessen Gerätecode verwenden"
+          }
+        }
+      }
+    },
+    "Value gate": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wertfreigabe"
+          }
+        }
+      }
+    },
     "Vault": {
       "localizations": {
         "de": {
@@ -642,22 +972,42 @@
         }
       }
     },
-    "Vault Locked": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vault gesperrt"
-          }
-        }
-      }
-    },
     "Vault Still Locked": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Vault noch gesperrt"
+          }
+        }
+      }
+    },
+    "Vault recipient": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vault-Empfänger"
+          }
+        }
+      }
+    },
+    "Verifying device identity…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geräteidentität wird überprüft …"
+          }
+        }
+      }
+    },
+    "Waiting for approval…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Warte auf Freigabe …"
           }
         }
       }
@@ -688,6 +1038,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "iPhone"
+          }
+        }
+      }
+    },
+    "off (ignored on this device)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "aus (auf diesem Gerät ignoriert)"
           }
         }
       }

@@ -113,6 +113,7 @@ mod hardening_commands;
 mod help_commands;
 mod helper_commands;
 mod history_commands;
+#[cfg(target_os = "macos")]
 mod hk_value_gate;
 mod hk_xpc;
 mod identity_error;

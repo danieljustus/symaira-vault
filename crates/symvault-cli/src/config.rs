@@ -580,14 +580,17 @@ fn set_inner_with_strict(
     let counter_item = gate_counter_item(&canonical);
     #[cfg(target_os = "macos")]
     let dp_keyring_counter = if dp_custody {
-        symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain).1
+        symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain)
+            .1
+            .unwrap_or(0)
     } else {
-        None
+        0
     };
+    // DP custody is macOS-only: `dp_custody` is always false here.
     #[cfg(not(target_os = "macos"))]
-    let dp_keyring_counter = None;
+    let dp_keyring_counter = 0;
     let keyring_counter = if dp_custody {
-        dp_keyring_counter.unwrap_or(0)
+        dp_keyring_counter
     } else {
         keyring
             .and_then(|keyring| keyring.get(&counter_item).ok())

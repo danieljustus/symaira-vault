@@ -46,8 +46,13 @@ mod focus;
 /// `ios-shim-check` compiles the same module on a macOS host so its Objective-C
 /// message sends are type-checked without an iOS toolchain; the framework link
 /// attributes stay iOS-only, so that build never links UIKit. The feature
-/// changes nothing else and is refused in a release build below.
-#[cfg(any(target_os = "ios", feature = "ios-shim-check"))]
+/// changes nothing else and is refused in a release build below. Elsewhere
+/// (Linux CI runs `--all-features`) the Objective-C crates are not dependencies,
+/// so the feature compiles nothing there.
+#[cfg(any(
+    target_os = "ios",
+    all(target_os = "macos", feature = "ios-shim-check")
+))]
 #[allow(unsafe_code)]
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod ios_shim;
