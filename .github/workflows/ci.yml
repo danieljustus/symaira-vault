@@ -193,10 +193,23 @@ jobs:
     if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # The v1 workspace builds the test tree and the llvm-cov tree in this job;
+    # the linker died with a bus error on the full hosted disk. Incremental
+    # caches off and line tables only (file:line stays in panics), plus the
+    # preinstalled SDKs this job never uses removed.
     env:
       CARGO_BUILD_JOBS: '2'
       RUST_TEST_THREADS: '1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
+      - name: Free hosted runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -225,6 +238,10 @@ jobs:
 
       - name: Verify real Unix MCP approval terminal
         run: make mcp-approval-pty-acceptance
+
+      - name: Report remaining runner disk space
+        if: always()
+        run: df -h /
 
   rust-miri:
     name: Rust Miri
