@@ -1,0 +1,12 @@
+{
+  "contract": "tui-driver-equivalence-successors",
+  "note": "Reviewed changes of crates/symvault-store/examples/tui-snapshot.rs after the immutable equivalence evidence was recorded. Each row must keep the digested snapshot bytes; the 15-case tui_contract replay against the recorded Go observation is the executable check.",
+  "snapshot_tool_source": [
+    {
+      "from_sha256": "10f6754f93b2fb7fc79e537ce2f61bcdaecb08b782e449b8098dbcea5530e2f1",
+      "to_sha256": "bbfde3cb0359815cb5f6f6f6e4b35e2e73ad84fa60829e01bbbebafbcbf66eda",
+      "commit": "6e146f91",
+      "reason": "V1 S2b holds entry values in Secret. The tool exposes each value and serializes the same name-ordered map, so the bytes it digests are unchanged; no other line changed."
+    }
+  ]
+}

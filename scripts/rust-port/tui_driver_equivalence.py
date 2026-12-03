@@ -10,6 +10,10 @@ helper and its capture mode are gone; tag `legacy/go-oracle` holds them).
 
 `check` fails when the committed evidence is missing for this OS, is not an identical verdict, or
 no longer describes the driver, the snapshot tool or the recorded observation in the tree.
+
+The evidence itself is immutable. A later change of the snapshot tool source is accepted only
+through a reviewed successor in docs/rust-port/evidence/tui-driver-equivalence.successors.json
+(from digest, to digest, commit, reason), so the proof is never relabelled to new source.
 """
 from pathlib import Path
 import json
@@ -25,6 +29,30 @@ def evidence_path(goos=None):
     return tui.ROOT/'docs/rust-port/evidence'/f'tui-driver-equivalence.{goos or obs.host_goos()}.json'
 
 
+SUCCESSORS = tui.ROOT/'docs/rust-port/evidence'/'tui-driver-equivalence.successors.json'
+
+
+def snapshot_source_accepted(recorded, current):
+    """True when `current` is the recorded snapshot-tool digest or reached from it by reviewed successors."""
+    if recorded == current:
+        return True
+    if not SUCCESSORS.is_file():
+        return False
+    document = json.loads(SUCCESSORS.read_bytes())
+    assert document.get('contract') == 'tui-driver-equivalence-successors', 'not a successor record'
+    steps = {}
+    for row in document['snapshot_tool_source']:
+        assert row['from_sha256'] not in steps, f"two successors for {row['from_sha256']}"
+        assert row.get('commit') and row.get('reason'), 'successor without commit or reason'
+        steps[row['from_sha256']] = row['to_sha256']
+    seen = {recorded}
+    while recorded in steps:
+        recorded = steps[recorded]
+        assert recorded not in seen, 'successor cycle'
+        seen.add(recorded)
+    return recorded == current
+
+
 def check(path):
     if not path.is_file():
         raise AssertionError(f'missing driver equivalence evidence {obs.rel(path)} (recorded once on a Go capture host; see tag legacy/go-oracle)')
@@ -34,9 +62,10 @@ def check(path):
     observation = obs.path(tui.OBS_NAME)
     assert observation.is_file(), f'missing recorded Go observation {obs.rel(observation)}'
     for key, current in [('python_driver_source_sha256', tui.digest(tui.DRIVER)),
-                         ('snapshot_tool_source_sha256', tui.digest(SNAPSHOT_SOURCE)),
                          ('observation_sha256', tui.digest(observation))]:
         assert document.get(key) == current, f'{key}: the evidence describes a different {key.split("_")[0]}'
+    assert snapshot_source_accepted(document.get('snapshot_tool_source_sha256'), tui.digest(SNAPSHOT_SOURCE)), \
+        'snapshot_tool_source_sha256: the evidence describes a different snapshot (no reviewed successor reaches it)'
     print(f"equivalence evidence ok: {document['cases']} cases, {document['snapshots_compared']} store snapshots "
           f"({obs.rel(path)})")
 
