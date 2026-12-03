@@ -74,6 +74,9 @@ jobs:
           SYMVAULT_TEST_KEYRING: memory
         run: make mcp-ordered-fixtures-check
       - name: Test the owning runtime and production CLI assembly
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         run: |
           set -euo pipefail
           cargo fmt --all --check

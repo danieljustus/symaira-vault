@@ -64,7 +64,11 @@
           "if": null,
           "uses": null,
           "with": null,
-          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-head-tests.txt 2>&1 || { cat target/native-head-tests.txt; exit 1; }\ncat target/native-head-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-head-tests.txt browser_consent_page_names_the_flow_and_cannot_approve --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-head-tests.txt 2>&1 || { cat target/native-head-tests.txt; exit 1; }\ncat target/native-head-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-head-tests.txt browser_consent_page_names_the_flow_and_cannot_approve --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Execute actual native HEAD and persistent response boundaries",
@@ -157,7 +161,11 @@
           "if": null,
           "uses": null,
           "with": null,
-          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-origin-tests.txt 2>&1 || { cat target/native-origin-tests.txt; exit 1; }\ncat target/native-origin-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-origin-tests.txt loopback_listener_rejects_foreign_origin_before_authentication --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-origin-tests.txt 2>&1 || { cat target/native-origin-tests.txt; exit 1; }\ncat target/native-origin-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-origin-tests.txt loopback_listener_rejects_foreign_origin_before_authentication --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Execute actual native Host Origin and authenticated recovery controls",
@@ -242,7 +250,11 @@
           "if": null,
           "uses": null,
           "with": null,
-          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-core -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-core --all-targets --locked > target/native-oauth-config-tests.txt 2>&1 || { cat target/native-oauth-config-tests.txt; exit 1; }\ncat target/native-oauth-config-tests.txt\ncargo test -p symvault-mcp --all-targets --locked > target/native-oauth-tests.txt 2>&1 || { cat target/native-oauth-tests.txt; exit 1; }\ncat target/native-oauth-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-oauth-config-tests.txt mcp_tls_settings_survive_config_roundtrip\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-oauth-tests.txt consent_pkce_access_and_refresh_are_connected_and_single_use --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-core -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-core --all-targets --locked > target/native-oauth-config-tests.txt 2>&1 || { cat target/native-oauth-config-tests.txt; exit 1; }\ncat target/native-oauth-config-tests.txt\ncargo test -p symvault-mcp --all-targets --locked > target/native-oauth-tests.txt 2>&1 || { cat target/native-oauth-tests.txt; exit 1; }\ncat target/native-oauth-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-oauth-config-tests.txt mcp_tls_settings_survive_config_roundtrip\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-oauth-tests.txt consent_pkce_access_and_refresh_are_connected_and_single_use --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Execute actual native consent PKCE rotation expiry and restart",
@@ -336,7 +348,11 @@
           "if": null,
           "uses": null,
           "with": null,
-          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-deadline-tests.txt 2>&1 || { cat target/native-deadline-tests.txt; exit 1; }\ncat target/native-deadline-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-deadline-tests.txt keep_alive_idle_timeout_matches_go_source_and_closes_socket --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-deadline-tests.txt 2>&1 || { cat target/native-deadline-tests.txt; exit 1; }\ncat target/native-deadline-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-deadline-tests.txt keep_alive_idle_timeout_matches_go_source_and_closes_socket --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Execute actual native progressing input deadlines and idle reuse",
@@ -424,7 +440,11 @@
           "if": null,
           "uses": null,
           "with": null,
-          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-core --all-targets --locked > target/native-timeout-core-tests.txt 2>&1 || { cat target/native-timeout-core-tests.txt; exit 1; }\ncat target/native-timeout-core-tests.txt\ncargo test -p symvault-mcp --all-targets --locked > target/native-timeout-tests.txt 2>&1 || { cat target/native-timeout-tests.txt; exit 1; }\ncat target/native-timeout-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-timeout-tests.txt keep_alive_idle_timeout_matches_go_source_and_closes_socket --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-timeout-core-tests.txt --results-ok\ncargo test -p symvault-cli --bin symvault --locked mcp_commands::tests > target/native-timeout-cli-owner.txt 2>&1 || { cat target/native-timeout-cli-owner.txt; exit 1; }\ncat target/native-timeout-cli-owner.txt\npython3 - <<'OWNER'\nimport re\nfrom pathlib import Path\ntext=Path('target/native-timeout-cli-owner.txt').read_text()\nrows=re.findall(r'test result: ok\\. (\\d+) passed; 0 failed; (\\d+) ignored',text)\nassert rows and sum(int(n) for n,_ in rows)>0 and all(int(i)==0 for _,i in rows)\nOWNER\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-core --all-targets --locked > target/native-timeout-core-tests.txt 2>&1 || { cat target/native-timeout-core-tests.txt; exit 1; }\ncat target/native-timeout-core-tests.txt\ncargo test -p symvault-mcp --all-targets --locked > target/native-timeout-tests.txt 2>&1 || { cat target/native-timeout-tests.txt; exit 1; }\ncat target/native-timeout-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-timeout-tests.txt keep_alive_idle_timeout_matches_go_source_and_closes_socket --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-timeout-core-tests.txt --results-ok\ncargo test -p symvault-cli --bin symvault --locked mcp_commands::tests > target/native-timeout-cli-owner.txt 2>&1 || { cat target/native-timeout-cli-owner.txt; exit 1; }\ncat target/native-timeout-cli-owner.txt\npython3 - <<'OWNER'\nimport re\nfrom pathlib import Path\ntext=Path('target/native-timeout-cli-owner.txt').read_text()\nrows=re.findall(r'test result: ok\\. (\\d+) passed; 0 failed; (\\d+) ignored',text)\nassert rows and sum(int(n) for n,_ in rows)>0 and all(int(i)==0 for _,i in rows)\nOWNER\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Execute actual native configured read deadlines and default fallbacks",
@@ -517,7 +537,11 @@
           "if": null,
           "uses": null,
           "with": null,
-          "run": "set -euo pipefail\npython3 scripts/rust-port/test_http_write_contract.py\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-write-tests.txt 2>&1 || { cat target/native-write-tests.txt; exit 1; }\ncat target/native-write-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-write-tests.txt keep_alive_idle_timeout_matches_go_source_and_closes_socket --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --bin symvault --locked mcp_commands::tests > target/native-write-cli-owner.txt 2>&1 || { cat target/native-write-cli-owner.txt; exit 1; }\ncat target/native-write-cli-owner.txt\npython3 - <<'OWNER'\nimport re\nfrom pathlib import Path\ntext=Path('target/native-write-cli-owner.txt').read_text()\nrows=re.findall(r'test result: ok\\. (\\d+) passed; 0 failed; (\\d+) ignored',text)\nassert rows and sum(int(n) for n,_ in rows)>0 and all(int(i)==0 for _,i in rows)\nOWNER\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\npython3 scripts/rust-port/test_http_write_contract.py\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-write-tests.txt 2>&1 || { cat target/native-write-tests.txt; exit 1; }\ncat target/native-write-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-write-tests.txt keep_alive_idle_timeout_matches_go_source_and_closes_socket --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --bin symvault --locked mcp_commands::tests > target/native-write-cli-owner.txt 2>&1 || { cat target/native-write-cli-owner.txt; exit 1; }\ncat target/native-write-cli-owner.txt\npython3 - <<'OWNER'\nimport re\nfrom pathlib import Path\ntext=Path('target/native-write-cli-owner.txt').read_text()\nrows=re.findall(r'test result: ok\\. (\\d+) passed; 0 failed; (\\d+) ignored',text)\nassert rows and sum(int(n) for n,_ in rows)>0 and all(int(i)==0 for _,i in rows)\nOWNER\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Verify actual TLS backpressure and reject a disabled deadline",
@@ -609,7 +633,11 @@
           "if": null,
           "uses": null,
           "with": null,
-          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-framing-tests.txt 2>&1 || { cat target/native-framing-tests.txt; exit 1; }\ncat target/native-framing-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-framing-tests.txt loopback_listener_rejects_foreign_origin_before_authentication --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-framing-tests.txt 2>&1 || { cat target/native-framing-tests.txt; exit 1; }\ncat target/native-framing-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-framing-tests.txt loopback_listener_rejects_foreign_origin_before_authentication --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Execute actual native request chunks limits trailers and persistent framing",
@@ -697,7 +725,11 @@
           "if": null,
           "uses": null,
           "with": null,
-          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-tls-tests.txt 2>&1 || { cat target/native-tls-tests.txt; exit 1; }\ncat target/native-tls-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-tls-tests.txt mtls_listener_requires_valid_client_certificate --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-tls-tests.txt 2>&1 || { cat target/native-tls-tests.txt; exit 1; }\ncat target/native-tls-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-tls-tests.txt mtls_listener_requires_valid_client_certificate --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Execute actual native verified TLS and mTLS controls",
@@ -745,7 +777,7 @@
         "PYTHONDONTWRITEBYTECODE": "1"
       },
       "timeout_minutes_original": 40,
-      "file_sha256": "54a40bd8ed0c4328bccec0f6267ca446294ca936fa0db091ac4b94896fedf2ae",
+      "file_sha256": "96dece33ef71cbc706247fb1de81a4b57263b98863d7eacb9a29cc57752c85fc",
       "group": "mcp",
       "mac_step_indexes": [
         0,
@@ -797,7 +829,11 @@
         },
         {
           "name": "Test the owning runtime and production CLI assembly",
-          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\n# Keep raw stderr separate from libtest's named verdicts.\nif cargo test -p symvault-mcp --all-targets --locked > target/native-mcp-tests.txt 2> target/native-mcp-tests.stderr.txt; then\n  cargo_test_status=0\nelse\n  cargo_test_status=$?\nfi\npython3 - <<'PY'\nimport sys\nfrom pathlib import Path\nsys.stdout.write(Path('target/native-mcp-tests.txt').read_text())\nsys.stderr.write(Path('target/native-mcp-tests.stderr.txt').read_text())\nPY\nif [[ \"$cargo_test_status\" -ne 0 ]]; then\n  exit \"$cargo_test_status\"\nfi\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-mcp-tests.txt tier_overrides_never_reach_handlers_or_storage explicit_operator_allowlist_restricts_discovery_and_direct_calls command_capability_denial_preserves_rpc_error_without_dispatch oversized_stdio_frame_is_drained_with_bounded_storage exact_frame_limit_is_accepted_and_next_request_recovers_after_oversize oversized_unterminated_fragment_keeps_the_eof_contract public_http_adapter_bounds_oversized_json_before_deserialization nonmcp_oversized_prefixes_preserve_accepted_main_wire_response oversized_body_errors_follow_admission_without_creating_sessions cancelled_stdio_answers_the_frame_it_was_blocked_on_then_stops stdio_cancelled_before_the_first_read_answers_nothing --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked api_template_fixture > target/native-mcp-cli-tests.txt 2> target/native-mcp-cli-tests.stderr\ncat target/native-mcp-cli-tests.txt\ncat target/native-mcp-cli-tests.stderr\npython3 - <<'PY'\nfrom pathlib import Path\ntext = Path('target/native-mcp-cli-tests.txt').read_text()\nassert 'test result: ok. 2 passed; 0 failed; 0 ignored;' in text\nfor case in ['cli_runtime_executes_source_bound_api_template_fixture', 'api_template_fixture_slow_setup_preserves_serving_budget']:\n    assert f'test {case} ... ok' in text\nPY\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\n# Keep raw stderr separate from libtest's named verdicts.\nif cargo test -p symvault-mcp --all-targets --locked > target/native-mcp-tests.txt 2> target/native-mcp-tests.stderr.txt; then\n  cargo_test_status=0\nelse\n  cargo_test_status=$?\nfi\npython3 - <<'PY'\nimport sys\nfrom pathlib import Path\nsys.stdout.write(Path('target/native-mcp-tests.txt').read_text())\nsys.stderr.write(Path('target/native-mcp-tests.stderr.txt').read_text())\nPY\nif [[ \"$cargo_test_status\" -ne 0 ]]; then\n  exit \"$cargo_test_status\"\nfi\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-mcp-tests.txt tier_overrides_never_reach_handlers_or_storage explicit_operator_allowlist_restricts_discovery_and_direct_calls command_capability_denial_preserves_rpc_error_without_dispatch oversized_stdio_frame_is_drained_with_bounded_storage exact_frame_limit_is_accepted_and_next_request_recovers_after_oversize oversized_unterminated_fragment_keeps_the_eof_contract public_http_adapter_bounds_oversized_json_before_deserialization nonmcp_oversized_prefixes_preserve_accepted_main_wire_response oversized_body_errors_follow_admission_without_creating_sessions cancelled_stdio_answers_the_frame_it_was_blocked_on_then_stops stdio_cancelled_before_the_first_read_answers_nothing --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked api_template_fixture > target/native-mcp-cli-tests.txt 2> target/native-mcp-cli-tests.stderr\ncat target/native-mcp-cli-tests.txt\ncat target/native-mcp-cli-tests.stderr\npython3 - <<'PY'\nfrom pathlib import Path\ntext = Path('target/native-mcp-cli-tests.txt').read_text()\nassert 'test result: ok. 2 passed; 0 failed; 0 ignored;' in text\nfor case in ['cli_runtime_executes_source_bound_api_template_fixture', 'api_template_fixture_slow_setup_preserves_serving_budget']:\n    assert f'test {case} ... ok' in text\nPY\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Execute actual Go and Rust native profiles and hostile stdio",
@@ -840,7 +876,7 @@
         "PYTHONDONTWRITEBYTECODE": "1"
       },
       "timeout_minutes_original": 40,
-      "file_sha256": "a2b77779711723615c3b338bf03d00735d2fe7ea5d5a1091c071ce45140eb21a",
+      "file_sha256": "13af45ef2a5d47dd3fb70d22428f24762617348fd3e175962a92caf16e24ecf9",
       "group": "mcp",
       "mac_step_indexes": [
         0,
@@ -879,7 +915,11 @@
         },
         {
           "name": "Test owning runtime and production CLI assembly",
-          "run": "set -euo pipefail\ncargo fmt --all --check\npython3 scripts/rust-port/test_http_process_contract.py\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-http-tests.txt 2>&1 || { cat target/native-http-tests.txt; exit 1; }\ncat target/native-http-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-http-tests.txt http::tests::oversized_body_errors_follow_admission_without_creating_sessions http::tests::nonmcp_oversized_prefixes_preserve_accepted_main_wire_response http::tests::public_http_adapter_bounds_oversized_json_before_deserialization --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\npython3 scripts/rust-port/test_http_process_contract.py\ncargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-http-tests.txt 2>&1 || { cat target/native-http-tests.txt; exit 1; }\ncat target/native-http-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-http-tests.txt http::tests::oversized_body_errors_follow_admission_without_creating_sessions http::tests::nonmcp_oversized_prefixes_preserve_accepted_main_wire_response http::tests::public_http_adapter_bounds_oversized_json_before_deserialization --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture\ncargo build -p symvault-cli --bin symvault --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Observe actual native HTTP bytes and stalled clients",
@@ -1141,7 +1181,7 @@
         "PYTHONDONTWRITEBYTECODE": "1"
       },
       "timeout_minutes_original": 40,
-      "file_sha256": "6bf9d3cffc38dcdfb868d716162ea3cd5f6b54662ed2f19ec179ac9ecd4d401c",
+      "file_sha256": "b99eab53fe942de74f6e7310e1790be926c0d457526c713411ae6a70dab56b96",
       "group": "rest",
       "mac_step_indexes": [
         0,
@@ -1180,7 +1220,11 @@
         },
         {
           "name": "Test actual DNS sockets TLS and request context",
-          "run": "set -euo pipefail\ncargo fmt --all --check\npython3 scripts/rust-port/test_api_transport_contract.py -v\ncargo clippy -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-api-tests.txt 2>&1 || { cat target/native-api-tests.txt; exit 1; }\ncat target/native-api-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-api-tests.txt actual_dns_accepts_public_answers_and_rejects_mixed_private_and_oversize cancelled_dns_releases_the_actual_owned_udp_socket cancelling_pending_api_headers_closes_upstream_and_joins progressing_api_body_still_reaches_absolute_deadline actual_dns_https_verifies_chain_hostname_and_redacts_positive_control protocol_context_cancels_actual_encrypted_api_request --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo build -p symvault-mcp --example api_transport_probe --locked\n"
+          "run": "set -euo pipefail\ncargo fmt --all --check\npython3 scripts/rust-port/test_api_transport_contract.py -v\ncargo clippy -p symvault-mcp --all-targets --all-features --locked -- -D warnings\ncargo test -p symvault-mcp --all-targets --locked > target/native-api-tests.txt 2>&1 || { cat target/native-api-tests.txt; exit 1; }\ncat target/native-api-tests.txt\npython3 scripts/rust-port/gate_area_check.py log-ok target/native-api-tests.txt actual_dns_accepts_public_answers_and_rejects_mixed_private_and_oversize cancelled_dns_releases_the_actual_owned_udp_socket cancelling_pending_api_headers_closes_upstream_and_joins progressing_api_body_still_reaches_absolute_deadline actual_dns_https_verifies_chain_hostname_and_redacts_positive_control protocol_context_cancels_actual_encrypted_api_request --sum-passed \"$(make -s print-AREA_MCP_TEST_COUNT)\"\ncargo build -p symvault-mcp --example api_transport_probe --locked\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Compare actual immutable Go and Rust encrypted API handlers",
@@ -1545,7 +1589,7 @@
         "RUSTUP_TOOLCHAIN": "1.98.1"
       },
       "timeout_minutes_original": 25,
-      "file_sha256": "79a108a27775c5bb641643c01f7013be7ffa3fe5e98d546a6edee39610936ddc",
+      "file_sha256": "dc3f876e3228a0e58f6b728d22c0c34e888e5c91ae484a962508ee39fb779b1e",
       "group": "rest",
       "mac_step_indexes": [
         0,
@@ -1588,7 +1632,11 @@
         },
         {
           "name": "Execute Rust policy and request regressions",
-          "run": "set -euo pipefail\ncargo test -p symvault-store --lib --all-features > rust-read-store.log 2>&1\ncargo test -p symvault-cli --bin symvault template_resolutions_share_the_operation_allowance > rust-read-template.log 2>&1\ncargo test -p symvault-mcp --lib run_command_secret_refs_share_one_resource_allowance > rust-read-mcp.log 2>&1\npython3 -c 'from pathlib import Path; required={\"rust-read-store.log\":[\"actual_go_resource_policy_observations_match_rust\",\"recovery_resource_failures_preserve_journal_and_originals\"],\"rust-read-template.log\":[\"template_resolutions_share_the_operation_allowance\"],\"rust-read-mcp.log\":[\"run_command_secret_refs_share_one_resource_allowance\"]}; [(__import__(\"re\").search(r\"test .*\"+name+r\" \\.\\.\\. ok\",Path(path).read_text()) or (_ for _ in ()).throw(AssertionError(name))) for path,names in required.items() for name in names]'\n"
+          "run": "set -euo pipefail\ncargo test -p symvault-store --lib --all-features > rust-read-store.log 2>&1\ncargo test -p symvault-cli --bin symvault template_resolutions_share_the_operation_allowance > rust-read-template.log 2>&1\ncargo test -p symvault-mcp --lib run_command_secret_refs_share_one_resource_allowance > rust-read-mcp.log 2>&1\npython3 -c 'from pathlib import Path; required={\"rust-read-store.log\":[\"actual_go_resource_policy_observations_match_rust\",\"recovery_resource_failures_preserve_journal_and_originals\"],\"rust-read-template.log\":[\"template_resolutions_share_the_operation_allowance\"],\"rust-read-mcp.log\":[\"run_command_secret_refs_share_one_resource_allowance\"]}; [(__import__(\"re\").search(r\"test .*\"+name+r\" \\.\\.\\. ok\",Path(path).read_text()) or (_ for _ in ()).throw(AssertionError(name))) for path,names in required.items() for name in names]'\n",
+          "env": {
+            "CI": "1",
+            "SYMVAULT_TEST_KEYRING": "memory"
+          }
         },
         {
           "name": "Upload native policy evidence",

@@ -148,6 +148,8 @@ jobs:
           RUST_TEST_THREADS: "1"
           TZ: "UTC"
           PYTHONDONTWRITEBYTECODE: "1"
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         run: |
           set -euo pipefail
           cargo fmt --all --check
@@ -234,6 +236,8 @@ jobs:
           RUST_TEST_THREADS: "1"
           TZ: "UTC"
           PYTHONDONTWRITEBYTECODE: "1"
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         run: |
           set -euo pipefail
           cargo fmt --all --check
@@ -650,6 +654,8 @@ jobs:
           RUST_TEST_THREADS: "1"
           TZ: "UTC"
           PYTHONDONTWRITEBYTECODE: "1"
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         run: |
           set -euo pipefail
           cargo fmt --all --check
@@ -773,6 +779,8 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.vault_read_policy != 'false' && steps.vault_read_policy-2.outcome == 'success' }}"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         run: |
           set -euo pipefail
           cargo test -p symvault-store --lib --all-features > rust-read-store.log 2>&1

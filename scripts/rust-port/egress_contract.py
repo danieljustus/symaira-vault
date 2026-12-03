@@ -227,8 +227,26 @@ def template(root, peer, *, auth="bearer", port=None, scheme=None, substitutions
     (directory / (name+".yaml")).write_text(json.dumps(definition), encoding="utf-8")
 
 
+# ADR 0040 (S5 divergence row 1), ADR 0044: the recorded seed vault predates the v1
+# value gate and has no `security` block, which resolves to `required` on macOS (off on
+# Linux), so a headless value read is refused there. The recorded seed bytes stay as
+# recorded; only the disposable copy the live binary runs on carries the documented
+# gate-off block (the projection `cli::mcp_authz_matrix::project_gate_off` applies).
+GATE_OFF_CONFIG = b'security:\n    value_approval: off\n'
+
+
+def project_gate_off(config_path):
+    """Append the documented gate-off block to a disposable copy of a recorded seed config."""
+    config = config_path.read_bytes()
+    assert b'security:' not in config, 'recorded fixture config already carries security settings'
+    config_path.write_bytes(config + (b'' if config.endswith(b'\n') else b'\n') + GATE_OFF_CONFIG)
+
+
 def material_seeder(files):
-    return lambda root, home: observations.unpack_tree(files, root)
+    def seed(root, home):
+        observations.unpack_tree(files, root)
+        project_gate_off(root / "config.yaml")
+    return seed
 
 
 def runtime_cases(binary, seeder, home, records, identities):

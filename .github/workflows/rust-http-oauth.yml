@@ -55,6 +55,9 @@ jobs:
       - name: Install pinned Rust
         run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
       - name: Test owning config runtime and CLI assembly
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         run: |
           set -euo pipefail
           cargo fmt --all --check

@@ -325,8 +325,26 @@ def compare(go, rust):
             assert left == right, (name, left, right)
 
 
+# ADR 0040 (S5 divergence row 1), ADR 0044: the recorded seed vault predates the v1
+# value gate and has no `security` block, which resolves to `required` on macOS (off on
+# Linux), so a headless value read is refused there. The recorded seed bytes stay as
+# recorded; only the disposable copy the live binary runs on carries the documented
+# gate-off block (the projection `cli::mcp_authz_matrix::project_gate_off` applies).
+GATE_OFF_CONFIG = b'security:\n    value_approval: off\n'
+
+
+def project_gate_off(config_path):
+    """Append the documented gate-off block to a disposable copy of a recorded seed config."""
+    config = config_path.read_bytes()
+    assert b'security:' not in config, 'recorded fixture config already carries security settings'
+    config_path.write_bytes(config + (b'' if config.endswith(b'\n') else b'\n') + GATE_OFF_CONFIG)
+
+
 def material_seed(files):
-    return lambda home: observations.unpack_tree(files, home)
+    def seed(home):
+        observations.unpack_tree(files, home)
+        project_gate_off(home / "vault" / "config.yaml")
+    return seed
 
 
 def main():

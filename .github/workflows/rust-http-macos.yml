@@ -107,6 +107,9 @@ jobs:
         run: |
           echo 'shared macOS prologue complete'
       - name: "[HTTP HEAD] Test owning runtime and CLI assembly"
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         id: head-0
         if: "${{ !cancelled() && needs.select.outputs.head != 'false' && steps.prologue.outcome == 'success' }}"
         run: |
@@ -159,6 +162,9 @@ jobs:
           git clean -fd --quiet
           test -z "$(git status --porcelain=v1 --untracked-files=normal)"
       - name: "[HTTP Host/Origin] Test owning runtime and CLI assembly"
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         id: origin-0
         if: "${{ !cancelled() && needs.select.outputs.origin != 'false' && steps.prologue.outcome == 'success' }}"
         run: |
@@ -201,6 +207,9 @@ jobs:
           git clean -fd --quiet
           test -z "$(git status --porcelain=v1 --untracked-files=normal)"
       - name: "[HTTP OAuth] Test owning config runtime and CLI assembly"
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         id: oauth-0
         if: "${{ !cancelled() && needs.select.outputs.oauth != 'false' && steps.prologue.outcome == 'success' }}"
         run: |
@@ -261,6 +270,9 @@ jobs:
           git clean -fd --quiet
           test -z "$(git status --porcelain=v1 --untracked-files=normal)"
       - name: "[HTTP absolute read deadlines] Test owning runtime and CLI assembly"
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         id: deadline-0
         if: "${{ !cancelled() && needs.select.outputs.deadline != 'false' && steps.prologue.outcome == 'success' }}"
         run: |
@@ -303,6 +315,9 @@ jobs:
           git clean -fd --quiet
           test -z "$(git status --porcelain=v1 --untracked-files=normal)"
       - name: "[HTTP configured deadlines] Test owning runtime and CLI assembly"
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         id: timeout-0
         if: "${{ !cancelled() && needs.select.outputs.timeout != 'false' && steps.prologue.outcome == 'success' }}"
         run: |
@@ -356,6 +371,9 @@ jobs:
           git clean -fd --quiet
           test -z "$(git status --porcelain=v1 --untracked-files=normal)"
       - name: "[HTTP absolute write deadlines] Test owning runtime and CLI assembly"
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         id: write-0
         if: "${{ !cancelled() && needs.select.outputs.write != 'false' && steps.prologue.outcome == 'success' }}"
         run: |
@@ -416,6 +434,9 @@ jobs:
           git clean -fd --quiet
           test -z "$(git status --porcelain=v1 --untracked-files=normal)"
       - name: "[HTTP request framing] Test owning runtime and CLI assembly"
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         id: framing-0
         if: "${{ !cancelled() && needs.select.outputs.framing != 'false' && steps.prologue.outcome == 'success' }}"
         run: |
@@ -458,6 +479,9 @@ jobs:
           git clean -fd --quiet
           test -z "$(git status --porcelain=v1 --untracked-files=normal)"
       - name: "[HTTP live TLS/mTLS] Test owning runtime and CLI assembly"
+        env:
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         id: tls-0
         if: "${{ !cancelled() && needs.select.outputs.tls != 'false' && steps.prologue.outcome == 'success' }}"
         run: |
