@@ -645,6 +645,15 @@ UPDATE_FIXTURES := crates/symvault-cli/tests/fixtures/update-apply-nonrelease cr
 update-fixtures-check:
 	$(MAKE) --no-print-directory fixtures-verify FIXTURE="$(UPDATE_FIXTURES)"
 	python3 scripts/rust-port/frozen_generator_replay.py replay update
+# The suite's test environment (RUST_TEST_ENV) for every recipe port-contract
+# runs. rust-pairing.yml strips CI and SYMVAULT_TEST_KEYRING so the documented
+# entrypoint never depends on what the runner exports. Since the v1 value gate
+# the gate-off fixtures (clipboard auto-clear, tui::) need the memory keyring:
+# a hosted macOS runner otherwise reads its login keychain, cannot rule out
+# gate material, keeps an unsealed `off` at `required` and waits 60 s for a
+# sheet (rust-pairing run 47064821126). The target sets both itself.
+port-contract: export CI := 1
+port-contract: export SYMVAULT_TEST_KEYRING := memory
 port-contract: fixtures-verify reencrypt-journal-differential export-cli-fixtures-check mcp-call-fixtures-check focus-differential desktop-differential get-clipboard-differential clipboard-linux-differential mcp-prompts-differential mcp-render-differential config-cli-differential config-rewrite-differential yaml-syntax-cli-differential error-taxonomy-cli-differential output-modes-cli-differential yaml-scalar-differential import-cli-differential mcp-list-fixtures-check oracle-reachability-check port-fixtures-check keyring-key-fixtures-check biometric-differential core-fixtures-check policy-fixtures-check mcp-init-fixtures-check mcp-http-init-differential mcp-stdio-fixtures-check git-winner-fixtures-check git-offline-fixtures-check git-io-differential cfg-fixtures-check cfg-precedence-fixtures-check cfg-bytes-fixtures-check cfg-sections-fixtures-check store-metadata-fixtures-check rust-007-fixtures-check sync-io-differential crypto-differential cli-help-differential token-lookup-fixtures-check tool-registry-hash-differential ffi-differential
 
 # TOOLHASH-001: Go-recorded tool-registry hash + call-time drift refusal. The
@@ -956,7 +965,13 @@ AREA_KDF_MIGRATION_TESTS := 10
 # 472 from f2fba6b1 (+2: tests/tools_call_store.rs empty agent scope search
 # access-error tests; the area gates first ran on it with the CoreKit v0.27.0
 # lock change and measured 472 passed on every MCP/HTTP area).
-AREA_MCP_TEST_COUNT := 472
+# 579 on Linux, 581 on macOS from the v1 value gate (0.26.0): the S5 to S19
+# gate, OAuth handoff and auth-guard tests were only gated locally until the
+# first CI run of v1/release-0.26.0 measured 579 passed on every ubuntu area
+# (7985751e). Two value_gate tests exist only on macOS (`#[cfg(target_os =
+# "macos")]`, seal semantics), so macOS measures 581 with 0 ignored (local
+# `cargo test -p symvault-mcp --all-targets --locked`, same commit).
+AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),581,579)
 
 # `make -s print-<VARIABLE>` prints a variable's value, for the workflows that must
 # not repeat the constants above.
@@ -1108,7 +1123,7 @@ toolhash-process-contract:
 # workflow's total; the config, CLI-owner and API-template-fixture runs.
 MCP_NAMED_TESTS := \
 	loopback_listener_rejects_foreign_origin_before_authentication \
-	browser_consent_requires_the_vault_passphrase_before_issuing_a_code \
+	browser_consent_page_names_the_flow_and_cannot_approve \
 	keep_alive_idle_timeout_matches_go_source_and_closes_socket \
 	mtls_listener_requires_valid_client_certificate \
 	consent_pkce_access_and_refresh_are_connected_and_single_use \
@@ -1341,7 +1356,8 @@ tui-named-tests:
 		encrypted_browser_masks_sensitive_values_until_explicit_reveal \
 		browser_filters_navigation_and_canceled_delete_preserve_encrypted_entries \
 		successful_copy_owns_ttl_and_quit_cleanup_even_with_disabled_timer \
-		all_sensitive_fields_and_terminal_escape_surfaces_remain_masked \
+		every_field_is_masked_until_an_approved_reveal \
+		terminal_escape_surfaces_remain_stripped_and_copy_prefers_the_password \
 		updated_sort_compares_instants_and_generator_does_not_write_entry
 
 # kdf-resource-policy.yml (Rust legs; the four historical Go KDF envelopes are

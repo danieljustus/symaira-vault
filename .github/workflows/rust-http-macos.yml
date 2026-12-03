@@ -115,7 +115,7 @@ jobs:
           cargo clippy -p symvault-cli -p symvault-mcp --all-targets --all-features --locked -- -D warnings
           cargo test -p symvault-mcp --all-targets --locked > target/native-head-tests.txt 2>&1 || { cat target/native-head-tests.txt; exit 1; }
           cat target/native-head-tests.txt
-          python3 scripts/rust-port/gate_area_check.py log-ok target/native-head-tests.txt browser_consent_requires_the_vault_passphrase_before_issuing_a_code --sum-passed "$(make -s print-AREA_MCP_TEST_COUNT)"
+          python3 scripts/rust-port/gate_area_check.py log-ok target/native-head-tests.txt browser_consent_page_names_the_flow_and_cannot_approve --sum-passed "$(make -s print-AREA_MCP_TEST_COUNT)"
           cargo test -p symvault-cli --test mcp_commands_contract --locked cli_runtime_executes_source_bound_api_template_fixture
           cargo build -p symvault-cli --bin symvault --locked
       - name: "[HTTP HEAD] Execute actual native HEAD and persistent response boundaries"

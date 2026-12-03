@@ -99,6 +99,10 @@ jobs:
             sudo apt-get install --no-install-recommends -y xvfb xclip
           fi
       - name: Full owning CLI and platform checks without ignored credential tests
+        env:
+          # The suite's test environment (Makefile RUST_TEST_ENV).
+          CI: '1'
+          SYMVAULT_TEST_KEYRING: memory
         run: |
           set -euo pipefail
           manifest="$GITHUB_WORKSPACE/Cargo.toml"
@@ -110,7 +114,7 @@ jobs:
           text=Path('target/tui-evidence/tests.txt').read_text()
           rows=re.findall(r'test result: ok\. (\d+) passed; 0 failed; (\d+) ignored',text)
           assert rows and sum(int(n) for n,_ in rows)>0
-          names=['encrypted_browser_masks_sensitive_values_until_explicit_reveal','browser_filters_navigation_and_canceled_delete_preserve_encrypted_entries','successful_copy_owns_ttl_and_quit_cleanup_even_with_disabled_timer','all_sensitive_fields_and_terminal_escape_surfaces_remain_masked','updated_sort_compares_instants_and_generator_does_not_write_entry']
+          names=['encrypted_browser_masks_sensitive_values_until_explicit_reveal','browser_filters_navigation_and_canceled_delete_preserve_encrypted_entries','successful_copy_owns_ttl_and_quit_cleanup_even_with_disabled_timer','every_field_is_masked_until_an_approved_reveal','terminal_escape_surfaces_remain_stripped_and_copy_prefers_the_password','updated_sort_compares_instants_and_generator_does_not_write_entry']
           for name in names:
               assert f'tui::tests::{name} ... ok' in text
           Path('target/tui-evidence/test-counts.json').write_text(json.dumps({'passed':sum(int(n) for n,_ in rows),'ignored':sum(int(n) for _,n in rows),'required_browser_cases':names},indent=2)+'\n')
