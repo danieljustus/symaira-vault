@@ -128,7 +128,11 @@ def main():
             receipt_controls(args, binary, candidate, summary)
             source = tree/'crates/symvault-cli/src/tui.rs'
             original = source.read_bytes()
-            old, new = b'revealed: false,', b'revealed: true,'
+            # V1: `revealed: true` alone shows nothing (the pane renders values only from an approved
+            # release snapshot), so the default-reveal mutant releases the selected entry on every load.
+            old = b"            }\n        }\n    }\n\n    /// `r`: reveal the selected entry's fields, or mask them again."
+            new = (b"            }\n        }\n        if self.detail.is_some() {\n            self.toggle_reveal();\n        }\n"
+                   b"    }\n\n    /// `r`: reveal the selected entry's fields, or mask them again.")
             assert original.count(old) == 1, 'mutation anchor changed'
             source.write_bytes(original.replace(old, new, 1))
             dirty_receipt = args.receipt.with_name('tui-mutation-dirty.json')

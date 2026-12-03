@@ -398,10 +398,13 @@ class Browser:
     def unlock(self):
         self.wait(lambda: 'passphrase' in self.view().lower(), 'actual hidden unlock prompt')
         self.write(PHRASE+('\r' if os.name == 'nt' else '\n'))
-        self.wait(lambda: 'Entries' in self.view() and PATHS[0] in self.detail()
-                  and 'username: '+MASKED in self.detail(), 'actual encrypted browser')
+        # The field rows render in name order, so once the `username:` row is on screen the `password:`
+        # row's bytes are already in the capture.
+        self.wait(lambda: 'Entries' in self.view() and PATHS[0] in self.detail() and 'username: ' in self.detail(),
+                  'actual encrypted browser')
         assert all(c.encode() not in self.capture for c in CANARIES), 'implicit canary reveal'
         assert b'public-tui-user' not in self.capture, 'ADR 0040: username shown before an approved reveal'
+        self.wait(lambda: 'username: '+MASKED in self.detail(), 'ADR 0040: masked details pane')
         assert PHRASE.encode() not in self.capture, 'unlock passphrase echoed'
 
     def copy(self, value=CANARIES[0]):
