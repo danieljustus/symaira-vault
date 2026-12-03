@@ -163,6 +163,9 @@ mod tests {
             ));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).expect("fixture root");
+            // The resolver returns canonical paths; under a symlinked temp dir
+            // (macOS /var -> /private/var) the raw spelling would never match.
+            let root = fs::canonicalize(&root).expect("canonical fixture root");
             Self { root }
         }
 
