@@ -21,8 +21,9 @@ symvault-store = { path = "../symvault-store", version = "=0.0.0" }
 symvault-sync = { path = "../symvault-sync", version = "=0.0.0" }
 # Diagnostics only: the Go bridge surfaces age's exact error texts, and the
 # shared crypto crate deliberately collapses them into failure classes. This is
-# the same exact pin symvault-crypto uses.
-age = { version = "=0.12.1", default-features = false }
+# the same exact pin symvault-crypto uses. It only parses X25519 identities,
+# which age 0.13 gates behind `legacy-decrypt`.
+age = { version = "=0.13.0", default-features = false, features = ["legacy-decrypt"] }
 serde.workspace = true
 serde_json.workspace = true
 zeroize = { version = "=1.9.1", features = ["alloc"] }
