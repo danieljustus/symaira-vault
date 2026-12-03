@@ -72,6 +72,38 @@ EXCLUDED_CONDITIONS = {"runner.os == 'Linux'", "runner.os == 'Windows'"}
 STEP_OK_CONDITIONS = {"always()", "!cancelled()", "!cancelled() && runner.os == 'macOS'",
                       "runner.os == 'macOS'", "matrix.os == 'macos-latest'"}
 
+# The 2026-12-03 toolchain-currency migration moved every setup-python step to
+# python-version "3.x" (latest stable). The receipts in the baseline stay the
+# untouched originals, so live files are normalised back to the recorded value
+# before hashing and comparison; any other difference still fails.
+RECORDED_PYTHON_VERSION = "3.13"
+PYTHON_VERSION_LINE = re.compile(r"(python-version:\s*)['\"]3\.x['\"]")
+
+
+def restore_recorded_python_text(text):
+    """Undo the python-version bump in a workflow's text, byte for byte."""
+    return PYTHON_VERSION_LINE.sub(
+        lambda m: f"{m.group(1)}'{RECORDED_PYTHON_VERSION}'", text)
+
+
+def restore_recorded_python_with(with_):
+    """Undo the python-version bump in a step's parsed `with` mapping."""
+    if not isinstance(with_, dict):
+        return with_
+    restored = dict(with_)
+    if "python-version" in restored:
+        restored["python-version"] = RECORDED_PYTHON_VERSION
+    return restored
+
+
+def restore_recorded_python_steps(steps):
+    restored = copy.deepcopy(steps)
+    for step in restored:
+        if "with" in step:
+            step["with"] = restore_recorded_python_with(step["with"])
+    return restored
+
+
 
 def load_selector(path=SELECTOR_PATH):
     spec = importlib.util.spec_from_file_location("ci_macos_satellites", path)
@@ -231,7 +263,8 @@ def validate_block(steps, sat, bl, positions, job_env):
         if exp.get("uses"):
             if act.get("uses") != exp["uses"]:
                 errs.append(f"{label}: uses differs")
-            if mac_run_text_json(act.get("with")) != mac_run_text_json(exp.get("with")):
+            if (mac_run_text_json(restore_recorded_python_with(act.get("with")))
+                    != mac_run_text_json(exp.get("with"))):
                 errs.append(f"{label}: with differs")
         if act.get("shell") != exp.get("shell"):
             errs.append(f"{label}: shell differs")
@@ -508,6 +541,7 @@ class LiveWorkflowTests(unittest.TestCase):
                 text = read(f".github/workflows/{file}")
                 self.assertEqual(text.count(new), 1)
                 reverted = text.replace(new, old, 1)
+                reverted = restore_recorded_python_text(reverted)
                 self.assertEqual(hashlib.sha256(reverted.encode("utf-8")).hexdigest(),
                                  bl["satellites"][key]["file_sha256"])
 
@@ -517,7 +551,8 @@ class LiveWorkflowTests(unittest.TestCase):
             with self.subTest(file=file):
                 doc = yaml.safe_load(read(f".github/workflows/{file}"))
                 job = list(doc["jobs"].values())[0]
-                self.assertEqual(job["steps"], bl["satellites"][key]["steps"])
+                self.assertEqual(restore_recorded_python_steps(job["steps"]),
+                                 bl["satellites"][key]["steps"])
                 self.assertEqual(job["runs-on"], "${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}")
                 expr = doc["jobs"][list(doc["jobs"].keys())[0]]["strategy"]["matrix"]["os"]
                 self.assertIn("github.event_name == 'pull_request'", expr)
