@@ -57,9 +57,14 @@ fn unix_platform_approval_pty_acceptance() {
     fs::create_dir(&vault).expect("create synthetic vault");
     fs::set_permissions(&vault, fs::Permissions::from_mode(0o700))
         .expect("restrict synthetic vault permissions");
+    // A documented gate-off fixture vault (design §8.1, ADR 0044 row 4), like
+    // the replay vaults: this acceptance pins the per-agent approval prompts.
+    // With the default (required) value gate, `execute_with_secret` asks for
+    // Touch ID on a real Mac or answers `approval_unavailable` on a headless
+    // runner, so the execute prompt never appears and the driver stalls.
     fs::write(
         vault.join("config.yaml"),
-        "vault:\n  format_version: 1\ndefaultAgent: pty-test\nauthMethod: passphrase\nagents:\n  pty-test:\n    tier: admin\n    approvalMode: prompt\n    requireApproval: true\n    approvalTimeout: 4s\n    canWrite: true\n    canRunCommands: true\n    allowedPaths:\n      - fixture\n    allowed_tools:\n      - set_entry_field\n      - execute_with_secret\n      - secure_input\n      - request_credential\n    allowedExecutables:\n      - \"true\"\n",
+        "vault:\n  format_version: 1\nsecurity:\n  value_approval: off\ndefaultAgent: pty-test\nauthMethod: passphrase\nagents:\n  pty-test:\n    tier: admin\n    approvalMode: prompt\n    requireApproval: true\n    approvalTimeout: 4s\n    canWrite: true\n    canRunCommands: true\n    allowedPaths:\n      - fixture\n    allowed_tools:\n      - set_entry_field\n      - execute_with_secret\n      - secure_input\n      - request_credential\n    allowedExecutables:\n      - \"true\"\n",
     )
     .expect("write synthetic prompt profile");
     fs::write(vault.join("identity.age"), b"synthetic identity marker")
