@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import unittest
 
-from api_transport_contract import assert_pair
+from api_transport_contract import GATE_OFF_CONFIG, assert_pair, project_gate_off
 
 FIXTURE = Path(__file__).resolve().parents[2] / 'testdata/api-darwin-trust/untrusted-root.json'
 HOST = 'dns-api.example.test'
@@ -87,6 +87,24 @@ class CertificateTrustContractTests(unittest.TestCase):
         changed['result']['text'] = 'request failed: upstream request timed out'
         with self.assertRaises(AssertionError):
             self.validate(rust=changed)
+
+
+class GateOffFixtureProjectionTests(unittest.TestCase):
+    """ADR 0044 (S7) harness projection: the frozen corpus replays on a gate-off fixture."""
+
+    def test_the_recorded_config_bytes_are_kept_and_the_block_is_appended(self):
+        recorded = b'vault:\n    authMethod: passphrase\nvaultDir: @TREE_ROOT@\n'
+        projected = project_gate_off(recorded)
+        self.assertTrue(projected.startswith(recorded))
+        self.assertEqual(projected[len(recorded):], GATE_OFF_CONFIG)
+        self.assertEqual(projected.count(b'value_approval'), 1)
+        self.assertEqual(project_gate_off(b'vaultDir: @TREE_ROOT@'), b'vaultDir: @TREE_ROOT@\n' + GATE_OFF_CONFIG)
+
+    def test_a_config_that_already_carries_security_settings_is_refused(self):
+        for recorded in [b'security:\n    value_approval: required\n',
+                         b'vault: {}\nsecurity:\n    value_approval: off\n']:
+            with self.subTest(recorded=recorded[:24]), self.assertRaises(AssertionError):
+                project_gate_off(recorded)
 
 
 if __name__ == '__main__':

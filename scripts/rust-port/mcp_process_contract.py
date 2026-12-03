@@ -29,6 +29,13 @@ ROOT = Path(__file__).resolve().parents[2]
 ORACLE = HISTORICAL
 CANARIES = ['public-mcp-secret-6af2', 'public-nested-secret-88d1']
 UNICODE_FIXTURE = 'public-fixture-user\u2028line\u2029paragraph'
+# v1 S7 (ADR 0044 rows 1-2): a value read that received no approved call is refused by the capability every value
+# handler now reads through — crates/symvault-mcp/src/call.rs (`ValueRelease::Missing::require`), with the approval
+# itself owned by crates/symvault-core/src/gate (`ValueGate::require`). Go answered the pre-gate prompt refusal
+# "get_entry_value requires approval but no interactive approval is available"; ADR 0044 row 4 keeps pre-gate
+# refusals only for the handlers it lists, and get_entry_value's is now the capability refusal below.
+LEGACY_VALUE_REFUSAL = ('get_entry_value requires an approved call: value access on this vault needs an approval '
+                        '(design \u00a75.4)')
 
 
 def run(args, cwd, env, data=b'', timeout=120):
@@ -76,6 +83,40 @@ def use_running_interpreter(vault, name, executable=None):
         raise AssertionError((name, 'recorded allowedExecutables entries', text.count(marker), expected))
     if expected and executable != RECORDED_EXECUTABLE:
         path.write_text(text.replace(marker, f'- {executable}\n'), encoding='utf-8')
+
+
+# The recorded seed configs are the pre-gate Go product's configuration: none of them carries a `security` block. Since
+# v1 that means `required` on macOS (design §5.2/§8.1, ADR 0044) and `off` on Linux (D7), so on macOS every gated call
+# would answer `approval_unavailable` and the recorded handler behaviour — what this contract replays — could not be
+# compared at all. The frozen observation bytes stay as recorded; only the working copy a server runs on carries the
+# documented gate-off agent vault (`security.value_approval: off`, design §5.7), exactly as
+# `cli::mcp_authz_matrix::project_gate_off` writes it for the same Go recording (ADR 0040, S5 divergence row 1: "a
+# replay of a Go recording that prints a value can only run against a vault whose own config says value_approval: off").
+GATE_OFF_BLOCK = 'security:\n    value_approval: off\n'
+
+
+def project_gate_off(vault):
+    """Add the documented gate-off block to this working copy (the recorded seed file is never changed)."""
+    path = Path(vault) / 'config.yaml'
+    text = path.read_text(encoding='utf-8')
+    if 'security:' in text:
+        raise AssertionError((str(vault), 'recorded seed config already carries a security block'))
+    path.write_text(text + GATE_OFF_BLOCK, encoding='utf-8')
+
+
+def assert_gate_off(binary, home, env):
+    """`doctor` must resolve the projected vault to `off` before any replay (ADR 0040, S5 divergence row 1)."""
+    result = run([binary, 'doctor', '--json', '--no-network=true', '--only', 'security.value_approval'],
+                 home, env, timeout=120)
+    try:
+        rows = json.loads(result.stdout)['results']
+    except (ValueError, KeyError, TypeError):
+        raise AssertionError(('doctor --json did not report the vault checks', result.returncode,
+                              result.stdout[-2000:].decode(errors='replace')))
+    assert result.returncode == 0 and len(rows) == 1, ('doctor --only security.value_approval', result.returncode, rows)
+    row = rows[0]
+    assert row.get('id') == 'security.value_approval' and row.get('message', '').startswith('off'), \
+        ('projected gate-off block did not resolve to off', row)
 
 
 def profiles():
@@ -243,7 +284,10 @@ def declared_profile_difference(profile, a, b, go_catalog_names):
         return 'canonical-delete-alias-tier'
     if profile=={'allowedPaths':['public']} and name=='get_entry_value':
         assert all(c in json.dumps(a) for c in CANARIES), 'actual legacy value-return control'
-        assert b==tool_error(frame_id,'get_entry_value requires approval but no interactive approval is available')
+        # v1 S7 (ADR 0044 rows 1-2): still refused, still no value bytes, same frame id, healthy stream — only the
+        # refusal text moved to the capability (LEGACY_VALUE_REFUSAL).
+        assert b==tool_error(frame_id,LEGACY_VALUE_REFUSAL)
+        assert not any(c in json.dumps(b) for c in CANARIES), 'actual legacy v1 value refusal releases nothing'
         return 'legacy-missing-value-authorization'
     if platform.system()=='Windows' and profile.get('tier')=='admin' and name in ['delete_entry','symaira_delete','execute_with_secret']:
         operation = 'delete_entry' if name=='symaira_delete' else name
@@ -901,7 +945,9 @@ def main():
         'loaded_go_profiles':recorded['loaded_go_profiles'],'fixture_snapshots':recorded['fixture_snapshots'],'declared_differences':[],
         'normalizations':['JSON object key order and nested JSON text','actual fixture HOME prefix',
                           'paired 16-hex random security data IDs with unchanged label/content',
-                          'validated actual nonnegative command duration_ms, raw values retained'],
+                          'validated actual nonnegative command duration_ms, raw values retained',
+                          'working-copy config.yaml carries the documented gate-off security block (ADR 0040 row 1); '
+                          'the recorded seed and its fixture snapshot are unchanged'],
         'fixture_kdf':{'algorithm':'argon2id','memory_kib':19456,'iterations':2,'lanes':1}, 'requests':messages(Path('__HOME__')),
         'go':recorded['go'],'rust':[],'go_hostile':recorded['go_hostile'],'rust_hostile':[],'differences':[],
         'compiler':recorded['compiler'],'go_observations':provenance(document),**recorded['info']}
@@ -920,6 +966,14 @@ def main():
                 shutil.copytree(seed_home/'vault',home/'vault')
                 assert vault_snapshot(home/'vault')==snapshot, 'actual Go/Rust encrypted input equality'
                 use_running_interpreter(home/'vault', name)
+                project_gate_off(home/'vault')
+                if name == 'legacy':
+                    # One probe is enough: every working copy gets the same block (ADR 0040 row 1). It runs on a
+                    # throwaway copy so the observation home keeps only what the server itself wrote.
+                    probe = base/'gateoff-probe'
+                    probe.mkdir()
+                    shutil.copytree(home/'vault', probe/'vault')
+                    assert_gate_off(rust, probe, isolated(probe))
                 row = observe(rust,home,name,agent,'rust',receipt['rust'])
                 check_profile_row('go',name,go_row)
                 check_profile_row('rust',name,row)

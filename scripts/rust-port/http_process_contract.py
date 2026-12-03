@@ -23,7 +23,9 @@ from mcp_process_contract import add_replay_arguments, ORACLE, checked, inventor
 CONTRACT = 'http-process'
 PORT = 28109  # fixed so request bytes (Host header) are identical in capture and replay
 NORMALIZATION = ['fixed loopback port', 'seed vault and tokens pinned in the file', 'Date header, log timestamps, peer ports',
-                 'per-run metadata marker id (DATA_<16 hex>) replaced by a fixed id of the same length (the contract pairs it with the Rust id)',
+                 'per-run metadata marker id (DATA_<16 hex>) replaced by a fixed id of the same length: the frozen Go '
+                 'recording keeps the pre-v1 fenced usage_hint, while v1 emits no marker at all and its metadata projection '
+                 'is asserted against the ungated allow-list instead (ADR 0044 row 7)',
                  'wall-clock elapsed_seconds: exchange rows 0.0 (the <3s early-invalid bound was asserted at capture); stalled clients '
                  'the midpoint of their asserted bounds (4..8 idle, 9..15 incomplete body)',
                  "Go's incomplete-request-body stalled client races a complete 400 JSON error against a bare EOF; both pass the same assertions "
@@ -228,22 +230,64 @@ def cases(port,tokens):
     return result
 
 
+# ADR 0044 row 7 (S7 value gate) retires the value-derived `has_value` bit from
+# `get_entry_metadata`; the ungated projection is the allow-list in
+# crates/symvault-core/src/metadata.rs (design §5.10 D10, T-M9): entry keys
+# `path`/`version`/`field_count`/`auto_rotate`/`created`/`updated`/`expires_at`,
+# field keys `name`/`kind`/`revealable`/`digits`/`period`/`algorithm`. `fields`
+# and `meta` are the two structural containers the v1 body uses instead
+# (`meta` holds `created`/`updated`/`version`); `usage_hint`, `type`, `tags` and
+# the per-field `handle`/`usage` hints are no longer emitted at all.
+V1_METADATA_KEYS = {'auto_rotate', 'expires_at', 'field_count', 'fields', 'meta', 'path'}
+V1_METADATA_FIELD_KEYS = {'algorithm', 'digits', 'kind', 'name', 'period', 'revealable'}
+V1_METADATA_META_KEYS = {'created', 'updated', 'version'}
+V1_METADATA_WITHHELD_KEYS = ('has_value', 'usage_hint', 'handle', 'usage', 'tags', 'type', 'value')
+
+
 def declared_difference(name, left, right):
     if name=='metadata-token-permitted-call':
+        # V1 value-gate contract for the ungated metadata projection. ADR 0044
+        # row 7 removes `has_value` from every surface and the allow-list above
+        # removes `usage_hint`, so the pre-v1 random-marker pairing no longer
+        # exists on the Rust side. The equivalent v1 assertions are: both sides
+        # answer 200 with a successful metadata frame for the same seeded entry,
+        # both name the same field with the same structural kind, the
+        # version/timestamps agree, the Rust projection carries only allow-listed
+        # keys (never a value, never a value-derived bit) and its body is exactly
+        # the canonical serialization of that projection, and neither body
+        # carries the field value.
         bodies=[base64.b64decode(response['body_base64']) for response in [left,right]]
-        ids=[]
-        for response,body in zip([left,right],bodies,strict=True):
+        metas=[]
+        for implementation,response,body in zip(['go','rust'],[left,right],bodies,strict=True):
             assert response['status_line']=='HTTP/1.1 200 OK'
             frame=json.loads(body)
+            assert not frame['result']['isError'], 'successful ungated metadata read'
             metadata=json.loads(frame['result']['content'][0]['text'])
-            assert not frame['result']['isError'] and metadata['has_value']
-            marker=re.fullmatch(r'<!-- DATA_([0-9a-f]{16}) label=usage_hint --><!-- /DATA_\1 -->',metadata['usage_hint'])
-            assert marker, 'complete paired fresh metadata marker'
-            ids.append(marker[1].encode())
-            assert body.count(ids[-1])==2
-        assert ids[0]!=ids[1], 'independent native marker generation'
-        assert bodies[0].replace(ids[0],ids[1])==bodies[1], 'every non-random body byte must agree'
-        assert left['headers_without_date']==right['headers_without_date'], 'complete metadata-control header multiset'
+            assert metadata['path']=='public/fixture', 'same seeded entry'
+            assert SECRET.encode() not in body, 'metadata never carries the field value'
+            if implementation=='rust':
+                # No hidden or reordered bytes beyond the parsed projection.
+                assert body==json.dumps(frame,separators=(',',':')).encode()+b'\n', 'canonical metadata body'
+            assert response['headers_without_date']==sorted([
+                ('connection','close'),('content-length',str(len(body))),('content-type','application/json')
+            ]), 'complete metadata-control header multiset'
+            metas.append(metadata)
+        go_metadata,rust_metadata=metas
+        structural=lambda metadata:[(field['name'],field['kind']) for field in metadata['fields']]
+        assert structural(go_metadata)==structural(rust_metadata)==[('password','string')], 'same structural field inventory'
+        assert go_metadata['meta']==rust_metadata['meta'], 'same entry version and timestamps'
+        assert go_metadata['has_value'] is True, 'the frozen pre-v1 recording still carries the value-derived bit'
+        assert re.fullmatch(r'<!-- DATA_0123456789abcdef label=usage_hint --><!-- /DATA_0123456789abcdef -->',
+            go_metadata['usage_hint']), 'the frozen pre-v1 recording still carries the fenced hint'
+        assert set(rust_metadata)<=V1_METADATA_KEYS and not set(V1_METADATA_WITHHELD_KEYS)&set(rust_metadata), \
+            'v1 metadata stays inside the ungated allow-list'
+        assert all(set(field)<=V1_METADATA_FIELD_KEYS for field in rust_metadata['fields']), 'v1 field projection allow-list'
+        assert set(rust_metadata['meta'])==V1_METADATA_META_KEYS, 'v1 meta block is created/updated/version only'
+        assert rust_metadata['field_count']==len(rust_metadata['fields'])==1, 'field_count names the structural field inventory'
+        assert rust_metadata['fields'][0]['revealable'] is True, 'a string field is revealable through the gate, never here'
+        # The decision identifier is kept verbatim: gate_area_check's http-process
+        # profile pins the declared-decision vocabulary. What it names is now the
+        # v1 semantic control above instead of a per-run random marker.
         return 'metadata-fresh-marker-semantic-control'
     decisions = {
         'mcp-scoped-before-initialize': ('token-session-isolation',200,

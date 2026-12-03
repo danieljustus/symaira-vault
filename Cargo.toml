@@ -37,6 +37,18 @@ strip = true
 inherits = "release"
 panic = "unwind"
 
+# The Swift replay in `make ffi-differential` (frozen Go fixtures, BackupScopeTests):
+# release codegen plus debug assertions, so the staticlib carries the same fixture
+# seams as the Rust replay (`fixture_backed_gate`, `BootstrapBackend::Fixture`).
+# Since ADR 0060 round 5 a release-grade `ffi` staticlib bootstraps the hardened
+# keychain in `symvault_init_vault`; an unsigned `swift test` host has no DP group
+# and is refused with `keychain_hardening_unavailable` (docs/access-approval.md
+# row 22). That refusal is asserted against the `ffi` profile by ReleaseHostTests.
+# Never used for a shipped artifact.
+[profile.ffi-replay]
+inherits = "ffi"
+debug-assertions = true
+
 # Keep real KDF parameters in integration tests without debug-mode crypto cost.
 [profile.test.package.scrypt]
 opt-level = 3

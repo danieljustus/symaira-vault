@@ -166,11 +166,15 @@ def good_write():
 def good_oauth():
     decisions = sorted(g.OAUTH_DECISIONS)
 
-    def make(_):
-        rows = cases("r", 34) + [row("persisted-rotated-token-health")]
-        ttl = cases("ttl", 10) + [row("ttl-old-access-still-denied")]
+    def make(impl):
+        # The recording keeps its frozen last cases; the Rust half runs the v1
+        # consent contract (ADR 0049), whose last cases name the persisted client.
+        last = "persisted-rotated-token-health" if impl == "go" else "persisted-client-after-restart"
+        tail = "ttl-old-access-still-denied" if impl == "go" else "ttl-poll-after-denial"
+        rows = cases("r", 34) + [row(last)]
+        ttl = cases("ttl", 10) + [row(tail)]
         return {"rows": rows, "ttl_rows": ttl, "processes": procs(3)}
-    return base(semantic_controls=[{"decision": decisions[i % len(decisions)]} for i in range(26)], **per_impl(make))
+    return base(semantic_controls=[{"decision": decisions[i % len(decisions)]} for i in range(46)], **per_impl(make))
 
 
 def good_http_process():

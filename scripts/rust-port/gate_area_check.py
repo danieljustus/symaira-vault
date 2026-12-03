@@ -295,15 +295,19 @@ def http_write(r):
             last_ping(p["rows"], "ping-after", what)
 
 
-OAUTH_DECISIONS = {"fresh-persisted-client", "bound-browser-consent", "fresh-single-use-code",
-                   "fresh-scoped-token-pair", "single-use-browser-confirmation", "server-bound-consent-metadata",
-                   "server-bound-consent-pkce", "server-side-consent-denial", "configured-positive-token-ttls",
-                   "bounded-refresh-after-access-expiry", "bounded-refreshed-runtime-control"}
+# ADR 0049 (S19): the Rust half asserts the v1 consent surface (deny-only page,
+# codes only from a K_gate handoff); the frozen Go half keeps its own cases.
+OAUTH_DECISIONS = {"fresh-persisted-client", "bound-browser-consent", "authorize-request-refused",
+                   "pending-flow-poll", "unknown-or-consumed-flow-refused", "browser-cannot-approve",
+                   "unapproved-flow-yields-no-code", "handoff-mac-required", "handoff-flow-binding",
+                   "no-passphrase-or-tty-approval", "tampered-flow-consumed", "server-side-consent-denial",
+                   "single-use-consumed-flow", "pending-flow-persisted", "persisted-client-usable",
+                   "token-endpoint-refuses-ungranted"}
 RESPONSE_KEYS = {"status_line", "headers", "body_base64", "wire_body_base64", "raw_base64"}
 
 
 def http_oauth(r):
-    size(r["semantic_controls"], 26, "semantic_controls")
+    size(r["semantic_controls"], 46, "semantic_controls")
     eq({x["decision"] for x in r["semantic_controls"]}, OAUTH_DECISIONS, "semantic decisions")
     for impl, o in both(r):
         size(o["rows"], 35, f"{impl} rows")
@@ -312,8 +316,8 @@ def http_oauth(r):
         size(names(rows, "case", impl), 46, f"{impl} distinct cases")
         need(all(RESPONSE_KEYS <= x["response"].keys() for x in rows), f"{impl}: response keys incomplete")
         processes_ok(o["processes"], 3, f"{impl} processes")
-        eq(o["rows"][-1]["case"], "persisted-rotated-token-health", f"{impl} last row")
-        eq(o["ttl_rows"][-1]["case"], "ttl-old-access-still-denied", f"{impl} last ttl row")
+        eq(o["rows"][-1]["case"], "persisted-rotated-token-health" if impl == "go" else "persisted-client-after-restart", f"{impl} last row")
+        eq(o["ttl_rows"][-1]["case"], "ttl-old-access-still-denied" if impl == "go" else "ttl-poll-after-denial", f"{impl} last ttl row")
 
 
 def http_process(r):

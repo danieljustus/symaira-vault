@@ -225,6 +225,64 @@ class ReceiptFinalizationControls(unittest.TestCase):
                 self.assertNotEqual(rejected, expected_clean)
 
 
+class GateOffProjectionTests(unittest.TestCase):
+    """The working-copy gate-off projection of the recorded seed vaults (ADR 0040 row 1, ADR 0044)."""
+
+    RECORDED = ('agents:\n    fixture:\n        allowedPaths:\n            - public\nvault:\n    authMethod: passphrase\n')
+
+    def test_the_documented_block_is_appended_and_the_recorded_text_is_kept(self):
+        with tempfile.TemporaryDirectory() as raw:
+            vault = Path(raw) / 'vault'
+            vault.mkdir()
+            (vault / 'config.yaml').write_text(self.RECORDED, encoding='utf-8')
+            CONTRACT.project_gate_off(vault)
+            text = (vault / 'config.yaml').read_text(encoding='utf-8')
+            self.assertEqual(text, self.RECORDED + CONTRACT.GATE_OFF_BLOCK)
+            self.assertEqual(CONTRACT.GATE_OFF_BLOCK, 'security:\n    value_approval: off\n')
+
+    def test_a_recorded_config_that_already_carries_a_security_block_is_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            vault = Path(raw) / 'vault'
+            vault.mkdir()
+            (vault / 'config.yaml').write_text(self.RECORDED + 'security:\n    value_approval: required\n',
+                                               encoding='utf-8')
+            with self.assertRaises(AssertionError):
+                CONTRACT.project_gate_off(vault)
+
+
+class DeclaredProfileDifferenceTests(unittest.TestCase):
+    """The v1 S7 value-gate refusal of a legacy profile's `get_entry_value` (ADR 0044 rows 1-2)."""
+
+    LEGACY = {'allowedPaths': ['public']}
+    PRE_V1 = 'get_entry_value requires approval but no interactive approval is available'
+
+    @staticmethod
+    def go_frame():
+        """The recorded Go frame: the legacy profile returned the whole entry's values."""
+        return {'jsonrpc': '2.0', 'id': 8, 'result': {'content': [{'type': 'text', 'text': (
+            '{"password": "public-mcp-secret-6af2", '
+            '"nested": {"token": "public-nested-secret-88d1"}}')}], 'isError': False}}
+
+    def test_the_v1_capability_refusal_is_the_declared_legacy_difference(self):
+        self.assertEqual(
+            CONTRACT.declared_profile_difference(
+                self.LEGACY, self.go_frame(), CONTRACT.tool_error(8, CONTRACT.LEGACY_VALUE_REFUSAL), []),
+            'legacy-missing-value-authorization')
+
+    def test_the_pre_v1_prompt_text_is_no_longer_accepted(self):
+        with self.assertRaises(AssertionError):
+            CONTRACT.declared_profile_difference(self.LEGACY, self.go_frame(), CONTRACT.tool_error(8, self.PRE_V1), [])
+
+    def test_a_refusal_that_carries_a_value_or_a_success_is_rejected(self):
+        leaked = CONTRACT.LEGACY_VALUE_REFUSAL + ' public-mcp-secret-6af2'
+        for rust in (CONTRACT.tool_error(8, leaked),
+                     {'jsonrpc': '2.0', 'id': 8, 'result': {'content': [{'type': 'text', 'text': 'leak'}],
+                                                           'isError': False}}):
+            with self.subTest(rust=json.dumps(rust)[:80]):
+                with self.assertRaises(AssertionError):
+                    CONTRACT.declared_profile_difference(self.LEGACY, self.go_frame(), rust, [])
+
+
 def _observation_files(owned=None):
     """Committed observations. Two layouts coexist: this driver's (`contract_args` + `data`, canonical_json) and
     go_observations_common's (`args` + `observations`); `owned` selects this driver's."""

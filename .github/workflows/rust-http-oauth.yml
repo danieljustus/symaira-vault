@@ -71,6 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           rust_cli=target/debug/symvault
+          python3 scripts/rust-port/test_http_oauth_contract.py
           python3 scripts/rust-port/http_oauth_contract.py --rust "$rust_cli" --receipt target/native-http-oauth.json
           python3 scripts/rust-port/gate_area_check.py receipt target/native-http-oauth.json --profile http-oauth
       - name: Preserve original strict HTTP corpus

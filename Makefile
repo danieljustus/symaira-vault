@@ -752,8 +752,12 @@ audit-differential: audit-fixtures-check
 #                          tag legacy/go-oracle)
 #   ffi-differential       the Rust tests (fixture replay, recorded Go<->Rust
 #                          interoperability, C ABI), then on macOS the Swift package test
-#                          against the release-grade staticlib. Off macOS the
-#                          Swift part prints a visible SKIP.
+#                          twice: the fixture replay against the `ffi-replay` staticlib
+#                          (release codegen, debug assertions: the Rust replay's fixture
+#                          seams), and ReleaseHostTests against the release-grade `ffi`
+#                          staticlib, which must refuse init on this unsigned host
+#                          (docs/access-approval.md row 22). Off macOS the Swift part
+#                          prints a visible SKIP.
 SWIFT ?= swift
 FFI_TARGET_ABS := $(abspath $(CARGO_TARGET_DIR))
 ffi-fixtures-check ffi-differential: export SYMVAULT_TEST_KEYRING := memory
@@ -779,9 +783,11 @@ ffi-differential: ffi-fixtures-check
 	python3 scripts/rust-port/go_observations_common.py verify-attestation ffi-differential
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
 		set -eu; \
+		$(CARGO) build -p symvault-ffi --profile ffi-replay --locked; \
 		$(CARGO) build -p symvault-ffi --profile ffi --locked; \
 		cd crates/symvault-ffi/swift && \
-		SYMVAULT_FFI_LIB_DIR=$(FFI_TARGET_ABS)/ffi $(SWIFT) test --scratch-path $(FFI_TARGET_ABS)/ffi-swift; \
+		SYMVAULT_FFI_LIB_DIR=$(FFI_TARGET_ABS)/ffi-replay $(SWIFT) test --scratch-path $(FFI_TARGET_ABS)/ffi-swift-replay && \
+		SYMVAULT_FFI_RELEASE_HOST=1 SYMVAULT_FFI_LIB_DIR=$(FFI_TARGET_ABS)/ffi $(SWIFT) test --scratch-path $(FFI_TARGET_ABS)/ffi-swift --filter ReleaseHostTests; \
 	else \
 		echo "SKIP ffi-differential: Swift package test needs macOS (host: $$(uname -s)); Rust tests passed"; \
 	fi

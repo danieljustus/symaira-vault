@@ -186,7 +186,11 @@ def socket_observation(stream,started):
 
 def slow_output(port,tokens,row,tls=None,budget=30):
     slow_window,drain_limit=budget+4,budget+29
-    body=b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_entry_metadata","arguments":{"path":"public/bulk"}}}'
+    # ADR 0044 (S7) row 7 / T-M3: `get_entry_metadata` is a value-free projection in v1, so the
+    # recorded 25 MiB metadata response no longer exists. The whole-entry reveal is the equivalent
+    # request: it is ungated only by the gate-off fixture below and still emits the bulk entry's
+    # `meta.tags`, i.e. a >10 MiB chunked body that the absolute write deadline must truncate.
+    body=b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_entry_value","arguments":{"path":"public/bulk"}}}'
     data=request('/mcp',port,tokens,body=body)
     row.update(request_sha256=hashlib.sha256(data).hexdigest(),request_base64=base64.b64encode(data).decode(),
                load_average_before=os.getloadavg() if hasattr(os,'getloadavg') else None,
@@ -331,6 +335,22 @@ def observe(binary,home,port,tokens,identities,profile,version,result,budget=30)
 SEED_BULK=b'bulk := &vault.Entry{Data: map[string]any{"notes": "public"}}\n for i := 0; i < 128; i++ { bulk.Metadata.Tags = append(bulk.Metadata.Tags, strings.Repeat("\\\"", 50000)) }\n if err = vault.WriteEntry(*root, "public/bulk", bulk, identity); err != nil { panic(err) }\n '
 
 
+# ADR 0044 (S7) harness-projection rows (`cli_runtime_executes_source_bound_api_template_fixture`,
+# `api_template_fixture_slow_setup_preserves_serving_budget`): a frozen Go corpus pins handler
+# behaviour, which a gate-off vault preserves byte for byte, while the v1 default
+# (`security.value_approval: required`, docs/access-approval.md#agent-vault) answers
+# `approval_unavailable` headlessly for every value read. The recorded bytes are asserted first and
+# stay unchanged; only the disposable copy the Rust server runs on gets the documented gate-off
+# block (the same projection `cli::mcp_authz_matrix::project_gate_off` applies).
+GATE_OFF_CONFIG=b'security:\n    value_approval: off\n'
+
+
+def gate_off_config(recorded):
+    """The documented gate-off fixture config; the recorded config bytes are never replaced."""
+    assert b'\nsecurity:' not in b'\n'+recorded,'recorded config already carries security settings'
+    return recorded+(b'' if recorded.endswith(b'\n') else b'\n')+GATE_OFF_CONFIG
+
+
 def check_write(receipt,implementation,profile,version,certificate_sha):
     """The per-implementation verdict of one profile (unchanged assertions); idempotent apart from declared differences."""
     budget=receipt['profiles'][profile]['write_budget']
@@ -417,6 +437,9 @@ def main():
                     receipt['profiles'][profile]=dict(write_budget=tried,fixture_snapshot=snapshot,unmet_precondition_attempts=unmet)
                     receipt['go'][profile]=entry['go'];receipt['declared_differences']+=entry['declared']
                     home=base/('rust-'+profile+'-'+tried+'-'+str(attempt));home.mkdir();shutil.copytree(seed_home/'vault',home/'vault');assert vault_snapshot(home/'vault')==snapshot
+                    # The recorded seed is verified above; the disposable copy the Rust server runs on gets the
+                    # documented gate-off fixture block (byte-neutral for every compared row, including initialize).
+                    (home/'vault'/'config.yaml').write_bytes(gate_off_config((home/'vault'/'config.yaml').read_bytes()))
                     result=dict(rows=[],processes=[],late_body={},handshake_peer={},slow_output={});receipt['rust'][profile]=result
                     try:observe(rust,home,port,tokens,identities,profile,version,result,budget_seconds(tried))
                     except OutputPreconditionUnmet:

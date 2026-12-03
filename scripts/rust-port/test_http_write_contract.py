@@ -3,6 +3,7 @@
 import base64
 import copy
 import io
+import json
 import platform
 import ssl
 import subprocess
@@ -429,6 +430,50 @@ class StarvedExchange(unittest.TestCase):
                 contract.observe('bin', 'home', 1, {}, None, 'tcp-short', None, result, 1)
         self.assertEqual(caught.exception.details['case'], 'initialize')
         server.close.assert_called_once()
+
+
+class V1GateOffFixtureProjection(unittest.TestCase):
+    """ADR 0044 (S7): the deadline probe runs on the documented gate-off fixture and reads a value."""
+
+    def test_gate_off_config_keeps_the_recorded_bytes(self):
+        recorded = b'mcp:\n    write_timeout: 30s\nauthMethod: passphrase\n'
+        projected = contract.gate_off_config(recorded)
+        self.assertTrue(projected.startswith(recorded))
+        self.assertEqual(projected[len(recorded):], contract.GATE_OFF_CONFIG)
+        self.assertEqual(contract.gate_off_config(b'authMethod: passphrase'), b'authMethod: passphrase\n' + contract.GATE_OFF_CONFIG)
+        self.assertEqual(projected.count(b'value_approval'), 1)
+
+    def test_a_recorded_config_with_security_settings_is_refused(self):
+        for recorded in [b'security:\n    value_approval: required\n', b'mcp:\n    x: 1\nsecurity:\n    value_approval: off\n']:
+            with self.subTest(recorded=recorded[:20]):
+                with self.assertRaises(AssertionError):
+                    contract.gate_off_config(recorded)
+
+    def test_slow_output_asks_for_the_whole_entry_reveal(self):
+        # get_entry_metadata is value-free in v1 (ADR 0044 row 7/T-M3), so it cannot stream the
+        # recorded 25 MiB body; the whole-entry reveal still carries meta.tags.
+        sent = []
+        stream = mock.MagicMock()
+        stream.__enter__.return_value = stream
+        stream.getsockopt.return_value = 4096
+        stream.recv.return_value = b''
+
+        def fake_request(path, port, tokens, **fields):
+            sent.append(fields['body'])
+            return b'public-request'
+
+        row = {}
+        with mock.patch.object(contract.socket, 'socket', return_value=stream), \
+                mock.patch.object(contract, 'request', side_effect=fake_request), \
+                mock.patch.object(contract.time, 'monotonic', return_value=0), \
+                mock.patch.object(contract.time, 'time_ns', return_value=0):
+            contract.slow_output(1, {}, row)
+        self.assertEqual(len(sent), 1)
+        body = json.loads(sent[0])
+        self.assertEqual(body['params']['name'], 'get_entry_value')
+        self.assertEqual(body['params']['arguments'], {'path': 'public/bulk'})
+        self.assertIs(row['peer_terminal_observed'], True)
+        self.assertEqual(row['slow_read_calls'], 0)
 
 
 if __name__ == '__main__':

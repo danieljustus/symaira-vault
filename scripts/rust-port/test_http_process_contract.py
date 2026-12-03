@@ -163,6 +163,61 @@ class DefaultDeadlineContract(unittest.TestCase):
         uncovered = [path for path in contract.candidate_paths() if not any(fnmatch.fnmatchcase(path, pattern) for pattern in paths)]
         self.assertEqual(uncovered, [], 'every fingerprinted candidate input must trigger its native gate')
 
+    def test_metadata_projection_asserts_the_v1_allow_list(self):
+        # Unit control for the v1 metadata branch of `declared_difference`
+        # (ADR 0044 row 7, D10 allow-list). Synthetic bodies, not native evidence:
+        # they pin the v1 shape and prove every widening of it is rejected.
+        go_metadata = {
+            'auto_rotate': False,
+            'fields': [{'handle': 'op://public/fixture/password', 'kind': 'string', 'name': 'password'}],
+            'has_value': True, 'meta': {'created': '2026-11-03T22:40:28Z', 'updated': '2026-11-03T22:40:28Z', 'version': 1},
+            'path': 'public/fixture', 'tags': [], 'type': '',
+            'usage_hint': '<!-- DATA_0123456789abcdef label=usage_hint --><!-- /DATA_0123456789abcdef -->'}
+        rust_metadata = {
+            'auto_rotate': False, 'field_count': 1,
+            'fields': [{'kind': 'string', 'name': 'password', 'revealable': True}],
+            'meta': {'created': '2026-11-03T22:40:28Z', 'updated': '2026-11-03T22:40:28Z', 'version': 1},
+            'path': 'public/fixture'}
+
+        def response(metadata, padding=b''):
+            text = json.dumps(metadata, separators=(',', ':'), sort_keys=True)
+            frame = {'jsonrpc': '2.0', 'id': 5, 'result': {'content': [{'text': text, 'type': 'text'}], 'isError': False}}
+            body = json.dumps(frame, separators=(',', ':')).encode() + b'\n' + padding
+            headers = sorted([('connection', 'close'), ('content-length', str(len(body))), ('content-type', 'application/json')])
+            return {'status_line': 'HTTP/1.1 200 OK', 'headers': [('date', 'Thu, 03 Dec 2026 00:00:00 GMT'), *headers],
+                    'headers_without_date': headers, 'body_base64': base64.b64encode(body).decode(), 'body_utf8': body.decode(),
+                    'raw_base64': base64.b64encode(body).decode(), 'wire_body_base64': base64.b64encode(body).decode(),
+                    'send_reset': False}
+
+        left, right = response(go_metadata), response(rust_metadata)
+        self.assertEqual(contract.declared_difference('metadata-token-permitted-call', left, right),
+                         'metadata-fresh-marker-semantic-control')
+        mutations = [
+            ('has_value-returns', {**rust_metadata, 'has_value': True}, 'allow-list'),
+            ('usage_hint-returns', {**rust_metadata, 'usage_hint': 'hint'}, 'allow-list'),
+            ('type-returns', {**rust_metadata, 'type': 'password'}, 'allow-list'),
+            ('field-value', {**rust_metadata, 'fields': [{'kind': 'string', 'name': 'password', 'revealable': True,
+                                                          'value': contract.SECRET}]}, 'never carries the field value'),
+            ('field-handle', {**rust_metadata, 'fields': [{'handle': 'op://public/fixture/password', 'kind': 'string',
+                                                           'name': 'password', 'revealable': True}]}, 'allow-list'),
+            ('field-count', {**rust_metadata, 'field_count': 2}, 'structural field inventory'),
+            ('field-renamed', {**rust_metadata, 'fields': [{'kind': 'string', 'name': 'notes', 'revealable': True}]},
+             'structural field inventory'),
+            ('version-changed', {**rust_metadata, 'meta': {**rust_metadata['meta'], 'version': 2}}, 'timestamps'),
+            ('other-entry', {**rust_metadata, 'path': 'public/other'}, 'same seeded entry'),
+        ]
+        for name, metadata, reason in mutations:
+            with self.subTest(mutation=name):
+                with self.assertRaisesRegex(AssertionError, reason):
+                    contract.declared_difference('metadata-token-permitted-call', left, response(metadata))
+        with self.subTest(mutation='padded-bytes'):
+            with self.assertRaisesRegex(AssertionError, 'canonical metadata body'):
+                contract.declared_difference('metadata-token-permitted-call', left, response(rust_metadata, b' '))
+        with self.subTest(mutation='go-recording-loses-has_value'):
+            with self.assertRaisesRegex(AssertionError, 'value-derived bit'):
+                contract.declared_difference('metadata-token-permitted-call',
+                                             response({**go_metadata, 'has_value': False}), right)
+
     def test_early_invalid_admission_corpus_retains_partial_input(self):
         # Request-shape unit control; native responses come from the real CLIs.
         rows=dict(contract.cases(48175, {}))

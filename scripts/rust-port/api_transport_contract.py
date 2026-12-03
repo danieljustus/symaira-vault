@@ -270,9 +270,27 @@ def api_template(base_url, private):
             'allowed_methods: [GET]\nallow_private: ' + ('true' if private else 'false') + '\n')
 
 
+# ADR 0044 (S7), harness projection rows (`cli_runtime_executes_source_bound_api_template_fixture`,
+# `api_template_fixture_slow_setup_preserves_serving_budget`): a frozen Go corpus pins handler
+# behaviour, which a gate-off vault preserves byte for byte, while the v1 default
+# (`security.value_approval: required`, docs/access-approval.md#agent-vault) answers
+# `approval_unavailable` headlessly for the credential this template injects. The recorded seed
+# bytes are untouched; only the disposable copy the live probe runs on carries the documented
+# gate-off block (the same projection `cli::mcp_authz_matrix::project_gate_off` applies).
+GATE_OFF_CONFIG = b'security:\n    value_approval: off\n'
+
+
+def project_gate_off(config):
+    """Add the documented gate-off block to a fixture config whose bytes stay as recorded."""
+    assert b'security:' not in config, 'recorded fixture config already carries security settings'
+    return config + (b'' if config.endswith(b'\n') else b'\n') + GATE_OFF_CONFIG
+
+
 def prepare_root(material, root, base_url, private):
     """A vault the Go seed mode wrote (kept as material) plus this case's template."""
     observations.unpack_tree(material, root)
+    config = root / 'config.yaml'
+    config.write_bytes(project_gate_off(config.read_bytes()))
     (root / 'templates').mkdir(mode=0o700)
     (root / 'templates' / 'fixture.yaml').write_text(api_template(base_url, private))
     os.chmod(root / 'templates' / 'fixture.yaml', 0o600)

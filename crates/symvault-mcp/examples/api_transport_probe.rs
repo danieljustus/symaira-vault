@@ -4,12 +4,13 @@ use std::{
     fs,
     io::{self, BufRead, Read},
     path::PathBuf,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 use symvault_mcp::{
-    ReadOnlyRuntimeConfig, RequestContext, StoreReadOnlyRuntime, ToolCallRuntime,
-    broker::ApiTransportOptions,
+    ReadOnlyRuntimeConfig, RequestContext, SharedAuditLogger, StoreReadOnlyRuntime,
+    ToolCallRuntime, broker::ApiTransportOptions,
 };
 
 #[derive(Deserialize)]
@@ -49,7 +50,21 @@ fn main() -> Result<(), String> {
         .transpose()?
         .into_iter()
         .collect();
-    let runtime = StoreReadOnlyRuntime::open(
+    // v1 releases a credential only with a `released` audit row, with the value
+    // gate required or off (ADR 0044 row 1, ADR 0042 row 19); without a logger
+    // every credential-reading case stopped at `audit_unavailable` before it
+    // dialled. Same wiring as `symvault mcp` (mcp_commands.rs), on an in-memory
+    // keyring: this fixture process must never touch the login keychain.
+    let keyring = symvault_core::session::MemoryKeyring::new();
+    let audit = symvault_store::audit::open_with_keyring(
+        "api-native",
+        &spec.root,
+        &keyring,
+        symvault_store::audit::RotationConfig::default(),
+    )
+    .map_err(|error| format!("open fixture audit logger: {error}"))?;
+    let audit: SharedAuditLogger = Arc::new(Mutex::new(audit));
+    let runtime = StoreReadOnlyRuntime::open_with_audit(
         &spec.root,
         identity,
         ReadOnlyRuntimeConfig {
@@ -61,7 +76,7 @@ fn main() -> Result<(), String> {
             ..ReadOnlyRuntimeConfig::default()
         },
         None,
-        None,
+        Some(audit),
     )?
     .with_api_transport_options(ApiTransportOptions {
         upstream_root_certificates: roots,
