@@ -55,7 +55,9 @@ def receipt_controls(args, binary, candidate, summary):
                 'cleanup-failure-masquerading-as-pass': 'failed case observations',
                 'snapshot-rewrites-zero-before-runtime': 'pre-runtime fixture duration changed',
                 'tampered-recorded-go-snapshot': 'encrypted-store differential mismatch',
-                'tampered-recorded-go-keybindings': 'keybinding byte mismatch',
+                'tampered-recorded-go-keybindings': 'rebuild the recorded Go table',
+                'rust-keybindings-keep-adr-0056-rows': 'keybinding byte mismatch',
+                'declared-difference-dropped': 'declared differences changed',
                 'rust-row-forged-as-recording': 'recorded observation',
                 'recorded-go-capture-unchecked': 'recorded Go terminal capture',
                 'recorded-observation-identity': 'recorded Go observation identity'}
@@ -75,6 +77,8 @@ def receipt_controls(args, binary, candidate, summary):
         elif name == 'snapshot-rewrites-zero-before-runtime': mutant['go'][tui.CASES.index('zero-ttl-quit-cleanup')]['before_config']['persisted_clipboard_seconds'] = 30
         elif name == 'tampered-recorded-go-snapshot': mutant['go'][1]['after'][0]['data_sha256'] = 'f'*64
         elif name == 'tampered-recorded-go-keybindings': mutant['go'][-1]['stdout_sha256'] = '0'*64
+        elif name == 'rust-keybindings-keep-adr-0056-rows': mutant['rust'][-1]['stdout_sha256'] = mutant['go'][-1]['stdout_sha256']
+        elif name == 'declared-difference-dropped': mutant['declared_differences'].pop()
         elif name == 'rust-row-forged-as-recording': row['replayed'] = True
         elif name == 'recorded-go-capture-unchecked': mutant['go'][0]['capture_policy_checked_at_capture'] = False
         elif name == 'recorded-observation-identity': mutant['go_observation']['oracle_commit'] = '0'*40

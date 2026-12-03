@@ -46,6 +46,21 @@ CASES = ['browser-navigation-filter-sort-help', 'native-copy-expiry-quit',
 # Actual clipboard-free pinned Go and source-equivalent Rust console captures.
 EXIT_CLASSES = {'locked-wrong-passphrase': {'go': 1, 'rust': 1},
                 'uninitialized': {'go': 3, 'rust': 3}}
+# V1 browser decisions the recorded Go observation predates. Each is asserted live on the Rust side and
+# recorded in the receipt's declared_differences; none weakens a store, exit-class or disclosure check.
+# ADR 0040 row 8: the details pane masks every value, `username` included, until a tui_display reveal.
+MASKED = '\u2022'*4
+# ADR 0056 item 2: tag input is disabled (the prompt only consumes input until Enter/Esc), the two type
+# sort modes are gone, and the public keybinding table drops its `t` row.
+V1_SORTS = [('name\u2193', PATHS[2]), ('updated\u2191', PATHS[0]), ('updated\u2193', PATHS[2]),
+            ('name\u2191', PATHS[0])]
+V1_REMOVED_KEYS = {'t'}
+V1_BROWSER_DIFFERENCES = [
+    {'field': 'details_pane_username', 'go': 'visible', 'rust': 'masked', 'decision': 'ADR-0040'},
+    {'field': 'tag_filter', 'go': 'filters', 'rust': 'disabled', 'decision': 'ADR-0056'},
+    {'field': 'sort_modes', 'go': 6, 'rust': 4, 'decision': 'ADR-0056'}]
+V1_EDITOR_DIFFERENCE = {'field': 'editor_result_display', 'go': 'value', 'rust': 'status', 'decision': 'ADR-0040'}
+V1_KEYBINDING_DIFFERENCE = {'field': 'keybinding_rows', 'go': 'with t', 'rust': 'without t', 'decision': 'ADR-0056'}
 COMMAND_OUTPUT = None
 COMMAND_NUMBER = 0
 CAPTURE_OUTPUT = None
@@ -326,6 +341,11 @@ class Browser:
     def detail(self):
         return '\n'.join(self.rows(42))
 
+    def updated(self):
+        """The details pane's `Updated:` value (border cells stripped), or None."""
+        found = re.search(r'Updated: ([^\u2502]*)', self.detail())
+        return found.group(1).strip() if found else None
+
     def deletion_visible(self):
         # A legitimate "Deleted alpha/login" status is not an entry.
         return PATHS[0] not in self.detail() and '[1/2]' in self.view()
@@ -378,9 +398,10 @@ class Browser:
     def unlock(self):
         self.wait(lambda: 'passphrase' in self.view().lower(), 'actual hidden unlock prompt')
         self.write(PHRASE+('\r' if os.name == 'nt' else '\n'))
-        self.wait(lambda: 'Entries' in self.view() and 'public-tui-user' in self.view(),
-                  'actual encrypted browser')
+        self.wait(lambda: 'Entries' in self.view() and PATHS[0] in self.detail()
+                  and 'username: '+MASKED in self.detail(), 'actual encrypted browser')
         assert all(c.encode() not in self.capture for c in CANARIES), 'implicit canary reveal'
+        assert b'public-tui-user' not in self.capture, 'ADR 0040: username shown before an approved reveal'
         assert PHRASE.encode() not in self.capture, 'unlock passphrase echoed'
 
     def copy(self, value=CANARIES[0]):
@@ -552,17 +573,28 @@ def run_case(case, label, binary, helper, seed, base, provider):
             browser.wait(lambda: CANARIES[0] not in browser.view(), 'explicit redact')
             browser.select(PATHS[-1])
             browser.select(PATHS[0])
-            sorts = [PATHS[2], PATHS[0], PATHS[2], PATHS[1], PATHS[0], PATHS[0]]
-            for selected in sorts:
+            for label_text, selected in V1_SORTS:
                 browser.write('s')
-                browser.wait(lambda: selected in browser.detail(), 'actual selected sort order')
+                browser.wait(lambda: '[sort: '+label_text+']' in browser.view() and selected in browser.detail(),
+                             'actual selected sort order')
             browser.write('?')
             browser.wait(lambda: 'Help' in browser.view() and 'Ctrl+C' in browser.view(), 'actual help')
             browser.write('?'); browser.pump()
-            browser.write('t'); browser.pump(); browser.keys('wo'); browser.write('\r')
-            browser.wait(lambda: '[1/2]' in browser.view() and PATHS[1] not in browser.view(), 'tag prefix filter')
-            browser.write('t'); browser.pump(); browser.write('\x1b')
-            browser.wait(lambda: '[1/3]' in browser.view(), 'tag escape clears query')
+            # ADR 0056: the tag prompt is disabled; it consumes keys until Enter/Esc and never turns them
+            # into a reveal or a copy, and the list keeps every entry. Its status line stays until the next
+            # action, so leaving the prompt is shown by a navigation key acting again.
+            for dismiss in ['\r', '\x1b']:
+                browser.write('t')
+                browser.wait(lambda: 'Tag filtering is unavailable' in browser.view(), 'disabled tag prompt')
+                browser.keys('wjr'); browser.write(dismiss)
+                browser.wait(lambda: '[1/3]' in browser.view() and PATHS[0] in browser.detail()
+                             and PATHS[1] in browser.view(), 'disabled tag prompt kept every entry')
+                assert CANARIES[0] not in browser.view(), 'disabled tag prompt revealed a value'
+                assert clipboard(env, busy_timeout=0) != CANARIES[0].encode(), 'disabled tag prompt copied a value'
+                browser.write('j')
+                browser.wait(lambda: PATHS[1] in browser.detail() and '[2/3]' in browser.view(),
+                             'disabled tag prompt dismissed')
+                browser.select(PATHS[0])
             browser.write('/'); browser.pump(); browser.keys('alp'); browser.write('\x1b')
             browser.wait(lambda: '[1/1]' in browser.view() and PATHS[1] not in browser.view(), 'name escape retains query')
             browser.resize()
@@ -589,6 +621,8 @@ def run_case(case, label, binary, helper, seed, base, provider):
             if case.startswith('add-'):
                 browser.write('a'); browser.pump(); browser.keys('delta/new'); browser.write('\r')
             else:
+                updated_before = browser.updated()
+                assert updated_before, 'details pane shows no Updated timestamp'
                 browser.write('e')
                 browser.wait(lambda: 'y/N' in browser.view(), 'edit confirmation')
                 browser.write('y')
@@ -607,9 +641,19 @@ def run_case(case, label, binary, helper, seed, base, provider):
                 row['expiry_seconds'] = browser.expiry(copied)
                 assert not release.exists() and browser.alive(), 'editor finished before expiry observation'
             release.write_text('release\n')
-            expected = {'valid': 'public-tui-edited-user', 'invalid': 'invalid JSON',
-                        'empty': 'empty file', 'failure': 'editor failed'}[mode]
-            browser.wait(lambda: expected in browser.view(), 'actual editor result returned to browser')
+            # ADR 0040: the pane stays masked after an edit. An edit shows in the pane's Updated timestamp
+            # (the copy's expiry status may replace the transient `Updated <path>` line); an add selects the
+            # new entry; a refused document keeps its status.
+            if mode == 'valid' and case.startswith('editor-'):
+                browser.wait(lambda: PATHS[0] in browser.detail() and browser.updated() not in (None, updated_before),
+                             'actual editor result returned to browser')
+            elif mode == 'valid':
+                browser.wait(lambda: 'delta/new' in browser.detail() and '/4]' in browser.view(),
+                             'actual editor result returned to browser')
+            else:
+                expected = {'invalid': 'invalid JSON', 'empty': 'empty file', 'failure': 'editor failed'}[mode]
+                browser.wait(lambda: expected in browser.view(), 'actual editor result returned to browser')
+            assert 'public-tui-edited-user' not in browser.view(), 'ADR 0040: edited value shown without a reveal'
             assert CANARIES[-1] not in browser.view(), 'editor result was implicitly revealed'
             assert not list((home/'tmp').glob('symvault-edit-*')), 'plaintext editor document survived completion'
             row.update(browser.quit())
@@ -887,7 +931,20 @@ def validate_receipt(receipt, candidate, native_os, architecture, sources, binar
             for field in ['before', 'after']:
                 assert json.dumps(go_row[field], sort_keys=True) == json.dumps(rust_row[field], sort_keys=True), 'encrypted-store differential mismatch'
         else:
-            assert go_row['stdout_sha256'] == rust_row['stdout_sha256'], 'keybinding byte mismatch'
+            assert v1_keybinding_sha256(receipt['keybindings'], go_row['stdout_sha256']) == rust_row['stdout_sha256'], \
+                'keybinding byte mismatch'
+    declared = sorted((d['case'], d['field'], d['decision']) for d in receipt['declared_differences'])
+    assert declared == sorted(expected_declared()), 'declared differences changed'
+
+
+def expected_declared():
+    """(case, field, decision) of every Go/Rust difference a passing receipt declares, no more, no fewer."""
+    return ([(c, 'foreground_terminal_restored', 'ADR-0029') for c in CASES if c.startswith(('editor-', 'add-'))]
+            + [('zero-ttl-quit-cleanup', 'clipboard_survived_quit', 'ADR-0029')]
+            + [(CASES[0], d['field'], d['decision']) for d in V1_BROWSER_DIFFERENCES]
+            + [(c, V1_EDITOR_DIFFERENCE['field'], V1_EDITOR_DIFFERENCE['decision'])
+               for c in ['editor-valid-and-expiry', 'add-valid']]
+            + [(CASES[-1], V1_KEYBINDING_DIFFERENCE['field'], V1_KEYBINDING_DIFFERENCE['decision'])])
 
 
 ROW_KEYS = ['case', 'passed', 'exit_code', 'terminal_restored', 'input_restored', 'output_restored', 'console',
@@ -940,6 +997,24 @@ def run_cases(labels, helper, binaries, seeds, base, provider, receipt):
 
 def print_keybindings(binary, home, provider):
     return checked([binary, 'ui', '--print-keybindings'], cwd=home, env=fixture_env(home, provider))
+
+
+def keybinding_table(rows):
+    """`ui --print-keybindings` bytes for `rows`: Key 14 and Action 38 columns, `…` truncation."""
+    def cell(text, width):
+        return (text if len(text) <= width else text[:width-1]+'\u2026').ljust(width)
+    lines = [cell('Key', 14)+'  '+cell('Action', 38), '-'*14+'  '+'-'*38]
+    lines += [cell(row['Key'], 14)+'  '+cell(row['Action'], 38) for row in rows]
+    return ('\n'.join(lines)+'\n').encode()
+
+
+def v1_keybinding_sha256(recorded_rows, go_sha256):
+    """The table V1 must print: the recorded Go table, rebuilt byte-exactly, without the ADR 0056 rows."""
+    assert hashlib.sha256(keybinding_table(recorded_rows)).hexdigest() == go_sha256, \
+        'recorded Go keybinding rows do not rebuild the recorded Go table'
+    kept = [row for row in recorded_rows if row['Key'] not in V1_REMOVED_KEYS]
+    assert len(kept) == len(recorded_rows)-len(V1_REMOVED_KEYS), 'ADR 0056 keybinding rows not in the Go table'
+    return hashlib.sha256(keybinding_table(kept)).hexdigest()
 
 
 def load_observation(path):
@@ -1011,6 +1086,10 @@ def execute(args, receipt):
                     if case.startswith(('editor-', 'add-')):
                         receipt['declared_differences'].append({'case': case, 'field': 'foreground_terminal_restored',
                                                               'go': False, 'rust': True, 'decision': 'ADR-0029'})
+                    if case == CASES[0]:
+                        receipt['declared_differences'].extend(dict(d, case=case) for d in V1_BROWSER_DIFFERENCES)
+                    if case in {'editor-valid-and-expiry', 'add-valid'}:
+                        receipt['declared_differences'].append(dict(V1_EDITOR_DIFFERENCE, case=case))
                     if case == 'zero-ttl-quit-cleanup':
                         receipt['declared_differences'].append({'case': case, 'field': 'clipboard_survived_quit',
                                                               'go': True, 'rust': False, 'decision': 'ADR-0029'})
@@ -1021,8 +1100,10 @@ def execute(args, receipt):
                 output = print_keybindings(rust, base/'keybindings-rust', provider)
                 receipt['rust'].append({'case': CASES[-1], 'exit_code': 0, 'passed': True,
                                         'stdout_sha256': hashlib.sha256(output).hexdigest()})
-                assert next(r for r in receipt['go'] if r['case'] == CASES[-1])['stdout_sha256'] == \
-                    receipt['rust'][-1]['stdout_sha256'], 'actual public keybinding table bytes differ'
+                go_keys = next(r for r in receipt['go'] if r['case'] == CASES[-1])['stdout_sha256']
+                assert v1_keybinding_sha256(receipt['keybindings'], go_keys) == receipt['rust'][-1]['stdout_sha256'], \
+                    'actual public keybinding table bytes differ from the Go table without the ADR 0056 rows'
+                receipt['declared_differences'].append(dict(V1_KEYBINDING_DIFFERENCE, case=CASES[-1]))
             assert checked(['git', 'rev-parse', 'HEAD']).decode().strip() == commit
             receipt['candidate_sources_at_end'] = source_inventory()
             assert receipt['candidate_sources_at_end'] == before and digest(rust) == receipt['rust_executable_sha256']

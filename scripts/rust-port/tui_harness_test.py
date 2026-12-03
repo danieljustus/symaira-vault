@@ -21,6 +21,8 @@ import tui_mutation_test as mutations
 
 STRUCTURAL_BYTES = b'public-safe-terminal'
 STRUCTURAL_SHA = hashlib.sha256(STRUCTURAL_BYTES).hexdigest()
+SYNTHETIC_KEYBINDINGS = [{'Key': 's', 'Action': 'Cycle sort mode'}, {'Key': 't', 'Action': 'Filter by tag'},
+                         {'Key': '/', 'Action': 'Filter by name'}]
 
 
 class HarnessTests(unittest.TestCase):
@@ -82,6 +84,13 @@ class HarnessTests(unittest.TestCase):
                     # The Go side is the committed observation: normalized rows, no timings or document sizes.
                     row = dict(tui.normalize_row(row), replayed=True, capture_policy_checked_at_capture=True)
                 r[label].append(row)
+        # Synthetic keybinding rows: the Go table carries the ADR 0056 `t` row, the Rust table does not.
+        r['keybindings'] = SYNTHETIC_KEYBINDINGS
+        r['go'][-1]['stdout_sha256'] = hashlib.sha256(tui.keybinding_table(SYNTHETIC_KEYBINDINGS)).hexdigest()
+        r['rust'][-1]['stdout_sha256'] = hashlib.sha256(tui.keybinding_table(
+            [row for row in SYNTHETIC_KEYBINDINGS if row['Key'] not in tui.V1_REMOVED_KEYS])).hexdigest()
+        r['declared_differences'] = [{'case': case, 'field': field, 'decision': decision}
+                                     for case, field, decision in tui.expected_declared()]
         return r
 
     def validate(self, r):
@@ -325,7 +334,30 @@ class RecordedGoObservationTests(unittest.TestCase):
         r = self.valid_structural_receipt(); r['go'][tui.CASES.index('uninitialized')]['exit_code'] = 99
         with self.assertRaises(AssertionError): self.validate(r)
         r = self.valid_structural_receipt(); r['go'][-1]['stdout_sha256'] = '0'*64
+        with self.assertRaisesRegex(AssertionError, 'rebuild the recorded Go table'): self.validate(r)
+        r = self.valid_structural_receipt(); r['keybindings'] = r['keybindings'][:1]+r['keybindings'][2:]
+        with self.assertRaisesRegex(AssertionError, 'rebuild the recorded Go table'): self.validate(r)
+
+    def test_rust_keybinding_table_must_drop_exactly_the_adr_0056_rows(self):
+        r = self.valid_structural_receipt(); r['rust'][-1]['stdout_sha256'] = r['go'][-1]['stdout_sha256']
         with self.assertRaisesRegex(AssertionError, 'keybinding byte mismatch'): self.validate(r)
+        r = self.valid_structural_receipt()
+        r['rust'][-1]['stdout_sha256'] = hashlib.sha256(tui.keybinding_table(SYNTHETIC_KEYBINDINGS[2:])).hexdigest()
+        with self.assertRaisesRegex(AssertionError, 'keybinding byte mismatch'): self.validate(r)
+        self.assertEqual(tui.keybinding_table([{'Key': 'k', 'Action': 'A'*40}]).splitlines()[-1].decode(),
+                         'k'+' '*13+'  '+'A'*37+'\u2026')
+
+    def test_declared_differences_are_exactly_the_versioned_decisions(self):
+        valid = self.valid_structural_receipt(); self.validate(valid)
+        for index in range(len(valid['declared_differences'])):
+            with self.subTest(dropped=index):
+                r = copy.deepcopy(valid); del r['declared_differences'][index]
+                with self.assertRaisesRegex(AssertionError, 'declared differences changed'): self.validate(r)
+        r = copy.deepcopy(valid)
+        r['declared_differences'].append({'case': tui.CASES[0], 'field': 'exit_code', 'decision': 'ADR-0040'})
+        with self.assertRaisesRegex(AssertionError, 'declared differences changed'): self.validate(r)
+        r = copy.deepcopy(valid); r['declared_differences'][0]['decision'] = 'ADR-0056'
+        with self.assertRaisesRegex(AssertionError, 'declared differences changed'): self.validate(r)
 
     def test_only_the_go_side_may_be_a_recording(self):
         r = self.valid_structural_receipt(); r['rust'][2]['replayed'] = True
