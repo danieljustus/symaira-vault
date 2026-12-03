@@ -138,7 +138,7 @@ jobs:
 
   release:
     name: Release
-    runs-on: macos-15
+    runs-on: xcode-27
     needs: [rust-gates]
     environment: release
     steps:
@@ -147,6 +147,12 @@ jobs:
         # persist-credentials absichtlich nicht deaktiviert: Job lädt Release-Artefakte hoch (GoReleaser/gh release).
         with:
           fetch-depth: 0
+
+      - name: Select newest stable Xcode
+        run: |
+          XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_[0-9]*.app' ! -iname '*beta*' | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE/Contents/Developer" xcodebuild -version
 
       - name: Import signing certificate
         id: signing
@@ -322,6 +328,12 @@ jobs:
         # persist-credentials absichtlich nicht deaktiviert: Job lädt Release-Artefakte hoch (GoReleaser/gh release).
         with:
           fetch-depth: 0
+
+      - name: Select newest stable Xcode
+        run: |
+          XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_[0-9]*.app' ! -iname '*beta*' | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE/Contents/Developer" xcodebuild -version
 
       - name: Set up Rust (pinned toolchain + Apple targets for SymvaultFFI)
         run: |

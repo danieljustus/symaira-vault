@@ -415,6 +415,12 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Select newest stable Xcode
+        run: |
+          XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_[0-9]*.app' ! -iname '*beta*' | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE/Contents/Developer" xcodebuild -version
+
       - name: Require Xcode 26 or newer for native icon builds
         run: |
           set -euo pipefail

@@ -116,7 +116,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.mcp_process != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
         env:
           RUST_TEST_THREADS: "1"
           TZ: "UTC"
@@ -222,7 +222,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.mcp_http_process != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
         env:
           RUST_TEST_THREADS: "1"
           TZ: "UTC"
@@ -321,7 +321,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.broker_connect != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
       - name: "[CONNECT] Execute four native socket regressions"
         id: "broker_connect-2"
         if: "${{ !cancelled() && needs.select.outputs.broker_connect != 'false' && steps.broker_connect-1.outcome == 'success' }}"
@@ -383,7 +383,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.broker_egress != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
       - name: "[Egress broker] Execute actual native TLS and lifetime regressions"
         id: "broker_egress-2"
         if: "${{ !cancelled() && needs.select.outputs.broker_egress != 'false' && steps.broker_egress-1.outcome == 'success' }}"
@@ -483,7 +483,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.intake_cli != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
           SYMVAULT_TEST_KEYRING: "memory"
@@ -558,7 +558,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.serve_cli != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
           SYMVAULT_TEST_KEYRING: "memory"
@@ -636,7 +636,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.api_transport != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
           RUST_TEST_THREADS: "1"
@@ -704,7 +704,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.kdf_policy != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
       - name: "[KDF policy] Check frozen historical KDF envelope fixtures and retained dependency"
@@ -758,7 +758,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.vault_read_policy != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
       - name: "[Read policy] Verify frozen Go observations"
@@ -841,7 +841,7 @@ jobs:
         if: "${{ !cancelled() && needs.select.outputs.cli_artifacts != 'false' && steps.prologue.outcome == 'success' }}"
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
         env:
           RUSTUP_TOOLCHAIN: "1.98.1"
           SYMVAULT_TEST_KEYRING: "memory"
