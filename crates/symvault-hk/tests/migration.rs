@@ -1121,7 +1121,7 @@ impl PresencePrompt for SequencePrompt {
 fn cancelled_presence_sheet_is_declined_once_and_deletes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeKeychain::new();
-    seed(&backend, dir.path(), Combo::L1L2L3);
+    let seeded = seed(&backend, dir.path(), Combo::L1L2L3);
     let prompt = Arc::new(SequencePrompt {
         grants: AtomicUsize::new(0),
         allowed: 0,
@@ -1136,10 +1136,11 @@ fn cancelled_presence_sheet_is_declined_once_and_deletes_nothing() {
         1,
         "no re-prompt loop"
     );
-    for item in legacy_items(dir.path())
-        .into_iter()
-        .filter(|item| matches!(item.id, LegacyId::L1 | LegacyId::L2 | LegacyId::L3))
-    {
+    // Check the seeded items, not every inventory candidate: under a symlinked
+    // temp dir (macOS /var -> /private/var) the inventory also lists the raw
+    // spelling, which this test never installed (M-K).
+    assert_eq!(seeded.len(), 3);
+    for item in seeded {
         assert!(backend.exists(&item.item_ref()).unwrap(), "{}", item.name());
     }
 }
