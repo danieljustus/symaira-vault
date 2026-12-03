@@ -65,7 +65,7 @@ final class ValueWorkerSpy: @unchecked Sendable {
 
 @MainActor
 @Suite struct VaultApprovalServiceTests {
-    @Test func tI1RealF22ListsAllowListedMetadataAndNothingElse() throws {
+    @Test(.enabled(if: ffiRunsTheIOSVaultPath, "iOS vault path: the macOS release slice refuses a pre-HK fixture vault (ADR 0060 round 5)")) func tI1RealF22ListsAllowListedMetadataAndNothingElse() throws {
         let fixture = try S6cVaultFixture()
         let listing = try fixture.core.listMetadata(identity: fixture.identity)
         let entry = try #require(listing.entries.first)
@@ -84,7 +84,7 @@ final class ValueWorkerSpy: @unchecked Sendable {
         #expect(!raw.contains("fixture"))
     }
 
-    @Test func tI1AnUnsharedEntryDoesNotHideSharedMetadata() throws {
+    @Test(.enabled(if: ffiRunsTheIOSVaultPath, "iOS vault path: the macOS release slice refuses a pre-HK fixture vault (ADR 0060 round 5)")) func tI1AnUnsharedEntryDoesNotHideSharedMetadata() throws {
         let fixture = try S6cVaultFixture()
         let other = try fixture.core.generateIdentity()
         let recipient = try fixture.core.publicKey(for: other)
@@ -95,7 +95,7 @@ final class ValueWorkerSpy: @unchecked Sendable {
         #expect(listing.unavailableCount == 1 && listing.warning != nil)
     }
 
-    @Test func tI2And4SeparateCallsAndLabelTheWeakerApproval() async throws {
+    @Test(.enabled(if: ffiRunsTheIOSVaultPath, "iOS vault path: the macOS release slice refuses a pre-HK fixture vault (ADR 0060 round 5)")) func tI2And4SeparateCallsAndLabelTheWeakerApproval() async throws {
         for method in [ApprovedVaultValue.Method.biometry, .devicePassword] {
             let fixture = try S6cVaultFixture()
             let entry = try fixture.metadata()
@@ -111,7 +111,7 @@ final class ValueWorkerSpy: @unchecked Sendable {
         }
     }
 
-    @Test func tI3T4AndT13TypedRefusalHasNoValueAndIsNotRetried() async throws {
+    @Test(.enabled(if: ffiRunsTheIOSVaultPath, "iOS vault path: the macOS release slice refuses a pre-HK fixture vault (ADR 0060 round 5)")) func tI3T4AndT13TypedRefusalHasNoValueAndIsNotRetried() async throws {
         let fixture = try S6cVaultFixture()
         let entry = try fixture.metadata()
         for code in ["approval_denied", "approval_unavailable", "approval_timeout"] {
@@ -125,7 +125,7 @@ final class ValueWorkerSpy: @unchecked Sendable {
         }
     }
 
-    @Test func tI11And13TwoHundredCallsOneWorkerAndMainActorHeartbeat() async throws {
+    @Test(.enabled(if: ffiRunsTheIOSVaultPath, "iOS vault path: the macOS release slice refuses a pre-HK fixture vault (ADR 0060 round 5)")) func tI11And13TwoHundredCallsOneWorkerAndMainActorHeartbeat() async throws {
         let fixture = try S6cVaultFixture()
         let entry = try fixture.metadata()
         let identity = fixture.identity

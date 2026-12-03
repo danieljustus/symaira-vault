@@ -31,6 +31,7 @@ final class MobileVaultCoreTests: XCTestCase {
     /// iCloud backup) before the core opens or writes the vault, and the Rust
     /// gate then really writes its pre-migration backup there.
     func testBackupDirectoryIsExcludedFromBackupAndUsedByTheDataSafetyGate() throws {
+        try XCTSkipUnless(ffiRunsTheIOSVaultPath, iOSVaultPathOnly)
         let vault = directory.appendingPathComponent("vault")
         let chosen = backups.appendingPathComponent("nested")
         let core = MobileVaultCore(vaultDirectory: vault, backupDirectory: chosen)
@@ -112,6 +113,7 @@ final class MobileVaultCoreTests: XCTestCase {
     /// export; the app lists paths and writes entries. Field values are read
     /// one per approval through `symvault_read_value_json` in slice S6b.
     func testInitWriteListVerify() throws {
+        try XCTSkipUnless(ffiRunsTheIOSVaultPath, iOSVaultPathOnly)
         let vault = directory.appendingPathComponent("vault")
         let core = MobileVaultCore(vaultDirectory: vault, backupDirectory: backups)
         try core.initVault(passphrase: "correct horse")
@@ -132,6 +134,7 @@ final class MobileVaultCoreTests: XCTestCase {
     /// Failures keep the surface callers saw from the gomobile `NSError`: a
     /// `.frameworkError` whose text (also `localizedDescription`) is the core's.
     func testErrorsSurfaceAsFrameworkErrorWithCoreText() throws {
+        try XCTSkipUnless(ffiRunsTheIOSVaultPath, iOSVaultPathOnly)
         let vault = directory.appendingPathComponent("vault")
         let core = MobileVaultCore(vaultDirectory: vault, backupDirectory: backups)
         try core.initVault(passphrase: "right")
@@ -142,5 +145,22 @@ final class MobileVaultCoreTests: XCTestCase {
             }
             XCTAssertFalse(text.isEmpty)
         }
+    }
+
+    /// macOS host: the release slice refuses to create a vault without the DP group
+    /// (ADR 0060 round 5, access-approval.md row 22), keeps the `.frameworkError`
+    /// surface with the core's text and leaves no vault file behind.
+    func testMacOSReleaseSliceRefusesVaultCreationOnAnUnsignedHost() throws {
+        try XCTSkipIf(ffiRunsTheIOSVaultPath, "macOS release slice only")
+        let vault = directory.appendingPathComponent("vault")
+        let core = MobileVaultCore(vaultDirectory: vault, backupDirectory: backups)
+        XCTAssertThrowsError(try core.initVault(passphrase: "correct horse")) { error in
+            guard case MobileVaultCoreError.frameworkError(let text) = error else {
+                return XCTFail("expected frameworkError, got \(error)")
+            }
+            XCTAssertEqual(text, "keychain_hardening_unavailable")
+        }
+        let left = (try? FileManager.default.contentsOfDirectory(atPath: vault.path)) ?? []
+        XCTAssertEqual(left, [], "a refused init must not leave vault files")
     }
 }
