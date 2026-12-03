@@ -49,6 +49,17 @@ coverage/
 # build directory with a symlink to a faster volume, which reports as an
 # untracked file; ignore that form too so the checkout stays clean.
 /target
+# Receipts and logs the macOS satellite jobs write to the checkout root
+# (rust-macos-satellites.yml chains several contracts in one job; each later
+# contract refuses an untracked file as a dirty candidate).
+/native-connect.json
+/native-intake-cli.json
+/native-serve-cli.json
+/native-api-transport.json
+/native-cli-artifacts.json
+/native-cli-go-artifacts.json
+/kdf-rust-migration.log
+/rust-read-*.log
 fuzz/artifacts/
 fuzz/target/
 crates/*/target/
