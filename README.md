@@ -6,6 +6,8 @@
 [![Release](https://img.shields.io/github/v/release/danieljustus/symaira-vault)](https://github.com/danieljustus/symaira-vault/releases/latest)
 [![License](https://img.shields.io/github/license/danieljustus/symaira-vault)](https://opensource.org/licenses/Apache-2.0)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/danieljustus/symaira-vault/badge)](https://scorecard.dev/viewer/?uri=github.com/danieljustus/symaira-vault)
+[![Downloads](https://img.shields.io/github/downloads/danieljustus/symaira-vault/total)](https://github.com/danieljustus/symaira-vault/releases)
+[![Dependency status](https://deps.rs/repo/github/danieljustus/symaira-vault/status.svg)](https://deps.rs/repo/github/danieljustus/symaira-vault)
 
 ![Symaira Vault hero](docs/assets/symvault-hero.png)
 
