@@ -192,7 +192,12 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # main took 41 min before v1 (run of 2026-11-27). The v1 workspace needs
+    # about 12 min for value-inventory-check, 11 min for the first nextest pass
+    # (3293 tests) and 6 min to build the llvm-cov tree before the coverage
+    # pass starts; 45 cancelled that pass in three runs (PR #1656). 90 matches
+    # the native leg and only catches real hangs.
+    timeout-minutes: 90
     # The v1 workspace builds the test tree and the llvm-cov tree in this job;
     # the linker died with a bus error on the full hosted disk. Incremental
     # caches off and line tables only (file:line stays in panics), plus the
