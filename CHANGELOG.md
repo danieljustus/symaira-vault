@@ -16,6 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.26.1] - 2026-12-04
+
+First published build of the 0.26 line. It contains everything listed under
+v0.26.0 below; the v0.26.0 tag has no release because its release run failed
+before publishing (#1671).
+
+### Fixed
+- Release pipeline: shell completions and man pages are generated with a
+  debug-profile build. Since 0.26.0 a release macOS binary outside the signed
+  wrapper refuses every command, so the macOS release job could not run it to
+  generate them. The shipped binaries are unchanged, and the completions are
+  byte-identical to v0.25.0 (#1671).
+
 ## [v0.26.0] - 2026-12-02
 
 Security release: macOS Keychain hardening with a signed helper, per-value
