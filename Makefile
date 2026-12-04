@@ -1868,6 +1868,14 @@ mcp-secure-input-differential: mcp-secure-input-fixtures-check
 	$(CARGO) test -p symvault-platform --lib --locked -- approval::tests::stdio_prompt_signal_cancel_maps_to_go_context_canceled --exact
 
 .PHONY: mcp-approval-pty-acceptance
+# The acceptance vault declares the documented gate-off fixture state. Like
+# port-contract, the target sets the suite's test environment itself: Actions
+# exports CI=true, not CI=1, so without it a macOS runner asks its keychain for
+# DP gate material, a keychain-less runner session fails closed, the unsealed
+# `off` stays `required` and `execute_with_secret` is refused (PR run
+# 47211708129).
+mcp-approval-pty-acceptance: export CI := 1
+mcp-approval-pty-acceptance: export SYMVAULT_TEST_KEYRING := memory
 mcp-approval-pty-acceptance:
 	python3 scripts/rust-port/mcp-approval-pty.py -- $(CARGO) test -p symvault-cli --test mcp_commands_contract --locked -- --ignored --exact unix_platform_approval_pty_acceptance --nocapture
 
