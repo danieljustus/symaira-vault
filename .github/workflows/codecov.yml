@@ -1,0 +1,66 @@
+name: Coverage
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  codecov:
+    permissions:
+      contents: read
+      id-token: write
+    name: Coverage upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: '2'
+      RUST_TEST_THREADS: '1'
+      # Mirrors the Makefile: cargo-llvm-cov's default %p profile name makes
+      # every process a differential test spawns write its own profraw file
+      # (#1601); %4m merges online into four pool files per instrumented binary.
+      LLVM_PROFILE_FILE_NAME: symaira-vault-%4m.profraw
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.98.1 --profile minimal --component llvm-tools-preview
+
+      - name: Install coverage tools
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-nextest@0.9.143,cargo-llvm-cov@0.9.0
+          fallback: none
+
+      # Main can carry unrelated failing tests (#1653, #1668). --ignore-run-fail
+      # runs the whole suite, still writes lcov.info, and exits 0, so coverage
+      # never depends on the test verdict of an unrelated area.
+      - name: Run workspace coverage (LCOV)
+        run: cargo llvm-cov nextest --workspace --all-features --locked --ignore-run-fail --lcov --output-path lcov.info
+
+      - name: Upload coverage to Codecov
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          files: lcov.info
+          disable_search: true
+          fail_ci_if_error: false
