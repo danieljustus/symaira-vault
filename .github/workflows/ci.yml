@@ -18,7 +18,6 @@ on:
 
 permissions:
   contents: read
-  security-events: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -42,6 +41,9 @@ jobs:
       RUNNER_INVENTORY_TOKEN: ${{ secrets.RUNNER_INVENTORY_TOKEN }}
 
   changes:
+    permissions:
+      contents: read
+      security-events: write
     name: Changed areas
     runs-on: ubuntu-latest
     outputs:
@@ -81,6 +83,9 @@ jobs:
 
   # ── Always-run jobs (PR + main) ──────────────────────────────────────────
   dependency-scan:
+    permissions:
+      contents: read
+      security-events: write
     name: Dependency Scan
     needs: [changes]
     if: needs.changes.outputs.code != 'false'
@@ -131,6 +136,9 @@ jobs:
           fi
 
   lint:
+    permissions:
+      contents: read
+      security-events: write
     name: Lint
     needs: [changes]
     if: needs.changes.outputs.code != 'false'
@@ -151,6 +159,9 @@ jobs:
   # builds the Rust CLI from Cargo.lock (rustPlatform.buildRustPackage); there is
   # no vendorHash to verify any more.
   flake-vendorhash:
+    permissions:
+      contents: read
+      security-events: write
     name: Flake vendorHash
     needs: [changes]
     if: needs.changes.outputs.code != 'false'
@@ -170,6 +181,9 @@ jobs:
           nix --extra-experimental-features 'nix-command flakes' run .# -- version
 
   port-contract:
+    permissions:
+      contents: read
+      security-events: write
     name: Rust port contract
     needs: [changes]
     if: needs.changes.outputs.code != 'false'
@@ -188,6 +202,9 @@ jobs:
         run: make port-contract
 
   rust:
+    permissions:
+      contents: read
+      security-events: write
     name: Rust
     needs: [changes]
     if: needs.changes.outputs.code != 'false'
@@ -249,6 +266,9 @@ jobs:
         run: df -h /
 
   rust-miri:
+    permissions:
+      contents: read
+      security-events: write
     name: Rust Miri
     needs: [changes]
     if: needs.changes.outputs.code != 'false'
@@ -270,6 +290,9 @@ jobs:
         run: make rust-miri
 
   rust-fuzz:
+    permissions:
+      contents: read
+      security-events: write
     name: Rust fuzz (main/schedule)
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -292,6 +315,9 @@ jobs:
   # Keep native Rust in the PR run so migration batches need no duplicate
   # workflow_dispatch of the entire CI matrix.
   rust-native:
+    permissions:
+      contents: read
+      security-events: write
     name: Rust native (${{ matrix.os }})
     needs: [changes, decide]
     if: needs.changes.outputs.code != 'false'
@@ -381,6 +407,9 @@ jobs:
         run: make mcp-approval-pty-acceptance
 
   keychain-native:
+    permissions:
+      contents: read
+      security-events: write
     name: Keychain native (macOS, hosted)
     needs: [changes, decide]
     # Runs only when rust-native went to the self-hosted runner, which skips it.
@@ -401,6 +430,9 @@ jobs:
 
   # ── PR-fast jobs ─────────────────────────────────────────────────────────
   build-pr:
+    permissions:
+      contents: read
+      security-events: write
     name: Build (linux-amd64) — PR
     if: github.event_name == 'pull_request' && needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
@@ -429,6 +461,9 @@ jobs:
           retention-days: 1
 
   macos-vaultcore:
+    permissions:
+      contents: read
+      security-events: write
     name: Vaultcore (macOS)
     needs: [ubuntu-editors]
     if: >-
@@ -522,6 +557,9 @@ jobs:
         run: swift test
 
   ubuntu-editors:
+    permissions:
+      contents: read
+      security-events: write
     name: Editors (Ubuntu)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -609,6 +647,9 @@ jobs:
 
   # ── Main / schedule only jobs ────────────────────────────────────────────
   build:
+    permissions:
+      contents: read
+      security-events: write
     name: Build
     if: github.event_name != 'pull_request'
     needs: [lint, dependency-scan]
@@ -652,6 +693,9 @@ jobs:
           retention-days: 7
 
   smoke-test:
+    permissions:
+      contents: read
+      security-events: write
     name: Binary Smoke Test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -722,6 +766,9 @@ jobs:
   # jobs are not dependencies here because skipped jobs must not manufacture a
   # false PR prerequisite.
   ci-gate:
+    permissions:
+      contents: read
+      security-events: write
     name: CI Success
     runs-on: ubuntu-latest
     if: ${{ always() && github.event_name == 'pull_request' }}

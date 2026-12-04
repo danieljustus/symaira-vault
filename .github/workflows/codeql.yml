@@ -13,8 +13,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  security-events: write
-  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,6 +20,10 @@ concurrency:
 
 jobs:
   analyze:
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
     name: Analyze (${{ matrix.language }})
     runs-on: ${{ matrix.language == 'swift' && 'xcode-27' || 'ubuntu-latest' }}
     strategy:
