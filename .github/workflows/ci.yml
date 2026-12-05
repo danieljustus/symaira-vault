@@ -743,16 +743,24 @@ jobs:
 
           echo "Testing list command..."
           LIST_OUTPUT=$(SYMVAULT_PASSPHRASE="$PASSPHRASE" $BIN --vault "$VAULT_DIR" list)
-          if ! echo "$LIST_OUTPUT" | grep -q "test"; then
+          if ! grep -q "test" <<<"$LIST_OUTPUT"; then
             echo "ERROR: List output does not contain 'test'"
             exit 1
           fi
           echo "List command successful"
 
+          # `find` searches paths and field names by default; matching values
+          # needs `--scope values` and an approval (design §6.8).
           echo "Testing find command..."
-          FIND_OUTPUT=$(SYMVAULT_PASSPHRASE="$PASSPHRASE" $BIN --vault "$VAULT_DIR" find "test-value")
-          if ! echo "$FIND_OUTPUT" | grep -q "test"; then
-            echo "ERROR: Find output does not contain 'test'"
+          # `set "test.entry"` stores entry `test` with the field `entry`.
+          FIND_OUTPUT=$(SYMVAULT_PASSPHRASE="$PASSPHRASE" $BIN --vault "$VAULT_DIR" find "entry")
+          if ! grep -q "^test (matches: entry)" <<<"$FIND_OUTPUT"; then
+            echo "ERROR: Find did not match the field name, got '$FIND_OUTPUT'"
+            exit 1
+          fi
+          VALUE_OUTPUT=$(SYMVAULT_PASSPHRASE="$PASSPHRASE" $BIN --vault "$VAULT_DIR" find "test-value")
+          if [ -n "$VALUE_OUTPUT" ]; then
+            echo "ERROR: The default find scope matched a stored value: '$VALUE_OUTPUT'"
             exit 1
           fi
           echo "Find command successful"
