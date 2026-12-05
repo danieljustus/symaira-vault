@@ -150,16 +150,16 @@
     }
   }
 
-  /// A user-editable review row for one intake file.
-  public struct IntakeReviewDraft: Identifiable, Sendable {
+  /// A read-only summary of one staged intake file.
+  public struct IntakeReviewItem: Identifiable, Sendable {
     public let file: String
     public let sourceName: String
     public let sourceType: String
     public let sha256: String
     public let size: Int64
-    public var targetPath: String
-    public var fields: [String: String]
-    public var keepAttachment: Bool
+    public let targetPath: String
+    public let fieldNames: [String]
+    public let keepsAttachment: Bool
     public let warnings: [String]
 
     public var id: String { file }
@@ -172,16 +172,11 @@
       self.size = result.provenance?.size ?? 0
       self.targetPath = result.suggestions.first(where: { !$0.attachment })?.path
         ?? result.suggestions.first?.path
-        ?? IntakeReviewDraft.stem(from: self.sourceName)
-      var fields: [String: String] = [:]
-      var warnings: [String] = []
-      for s in result.suggestions where !s.attachment {
-        if fields[s.field] == nil { fields[s.field] = "" }
-        if let w = s.warning, !w.isEmpty { warnings.append(w) }
-      }
-      self.fields = fields
-      self.keepAttachment = result.suggestions.contains(where: { $0.attachment })
-      self.warnings = warnings
+        ?? Self.stem(from: self.sourceName)
+      let fieldSuggestions = result.suggestions.filter { !$0.attachment }
+      self.fieldNames = Set(fieldSuggestions.map(\.field)).sorted()
+      self.keepsAttachment = result.suggestions.contains(where: { $0.attachment })
+      self.warnings = fieldSuggestions.compactMap(\.warning).filter { !$0.isEmpty }
     }
 
     public static func stem(from name: String) -> String {

@@ -225,8 +225,8 @@
             ),
           tone: .informative
         )
-        ForEach(intake.drafts) { draft in
-          draftCard(draft)
+        ForEach(intake.reviewItems) { item in
+          reviewCard(item)
         }
         HStack(spacing: SymairaSpacing.medium) {
           Button(L("Discard Batch")) { intake.clear() }
@@ -238,43 +238,38 @@
             }
           }
           .symairaButtonStyle(.primary)
-          .disabled(intake.isBusy || intake.drafts.isEmpty)
+          .disabled(intake.isBusy || intake.reviewItems.isEmpty)
         }
       }
     }
 
-    /// Read-only: `import review promote` moves the staged entries as they are,
-    /// so this card shows what will be written instead of offering edits that
-    /// would be ignored.
-    private func draftCard(_ draft: IntakeReviewDraft) -> some View {
-      SymairaFormSection(draft.sourceName) {
+    /// Shows the read-only metadata that promotion will preserve.
+    private func reviewCard(_ item: IntakeReviewItem) -> some View {
+      SymairaFormSection(item.sourceName) {
         SymairaFormRow(
           L("Target Path"),
           description:
-            "\(draft.sourceType) · \(ByteCountFormatter.string(fromByteCount: draft.size, countStyle: .file))"
+            "\(item.sourceType) · \(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))"
         ) {
-          Text(verbatim: draft.targetPath)
+          Text(verbatim: item.targetPath)
             .symairaText(.monoSmall)
             .foregroundStyle(SymairaTokens.ink)
             .textSelection(.enabled)
         }
         SymairaFormDivider()
         SymairaFormRow(L("Fields")) {
-          Text(
-            verbatim: draft.fields.isEmpty
-              ? L("None") : draft.fields.keys.sorted().joined(separator: ", ")
-          )
-          .symairaText(.monoSmall)
-          .foregroundStyle(SymairaTokens.ink)
+          Text(verbatim: item.fieldNames.isEmpty ? L("None") : item.fieldNames.joined(separator: ", "))
+            .symairaText(.monoSmall)
+            .foregroundStyle(SymairaTokens.ink)
         }
         SymairaFormDivider()
         SymairaFormRow(L("Original File")) {
           SymairaStatusLabel(
-            draft.keepAttachment ? L("Kept as Encrypted Attachment") : L("Not Kept"),
-            tone: draft.keepAttachment ? .positive : .neutral)
+            item.keepsAttachment ? L("Kept as Encrypted Attachment") : L("Not Kept"),
+            tone: item.keepsAttachment ? .positive : .neutral)
         }
-        if !draft.warnings.isEmpty {
-          SymairaNotice(message: draft.warnings.joined(separator: "\n"), tone: .warning)
+        if !item.warnings.isEmpty {
+          SymairaNotice(message: item.warnings.joined(separator: "\n"), tone: .warning)
             .padding(.bottom, SymairaSpacing.small)
         }
       }
