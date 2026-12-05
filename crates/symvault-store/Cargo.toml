@@ -33,7 +33,10 @@ test-support = []
 symvault-store = { path = ".", features = ["test-support"] }
 base64 = "=0.23.1"
 tempfile = "=3.27.0"
-trybuild = "=1.0.126"
+# 1.0.126+ copies the workspace `[profile]` tables through `serde_json::Value`;
+# with the `arbitrary_precision` feature CoreKit enables, the synthesized
+# manifest is invalid TOML. See the Dependabot ignore in .github/dependabot.yml.
+trybuild = "=1.0.116"
 
 [lints]
 workspace = true

@@ -60,6 +60,13 @@ updates:
       # parity (see #1421/#1434).
       - dependency-name: "unicode-normalization"
         versions: [">0.1.22"]
+      # trybuild 1.0.126 copies the workspace `[profile]` tables through
+      # `serde_json::Value`. With the `arbitrary_precision` feature that CoreKit
+      # enables, the synthesized manifest becomes invalid TOML
+      # (`[profile.release.codegen-units]` with a serde_json private key), so
+      # every trybuild UI test fails. Hold 1.0.116 until upstream fixes it.
+      - dependency-name: "trybuild"
+        versions: [">=1.0.117"]
 
   - package-ecosystem: swift
     directory: /client
