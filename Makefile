@@ -137,24 +137,36 @@ LINUX_APPROVAL_BIN ?= $(RUST_RELEASE_BINARY)
 linux-approval-acceptance:
 	python3 -I -B scripts/rust-port/linux_approval_acceptance.py "$(LINUX_APPROVAL_BIN)"
 
+# Generator for completions and manual pages. A release-profile macOS binary
+# refuses every command outside the signed wrapper before parsing its
+# arguments (§4.2.6), so the release job on macOS cannot run it bare. The
+# debug profile compiles that refusal out and is the binary the completion and
+# manpage differentials already check, so its output is the shipped output.
+# Only the generated text is used; the shipped binary stays the release build.
+RUST_GENERATOR_BINARY := $(CARGO_TARGET_DIR)/debug/symvault
+
+.PHONY: rust-cli-generator
+rust-cli-generator:
+	SYMVAULT_VERSION="$(SYMVAULT_VERSION)" $(CARGO) build --locked -p symvault-cli --bin symvault
+
 # Generate shell completions
-completions: rust-cli
+completions: rust-cli-generator
 	@mkdir -p completions
-	$(RUST_RELEASE_BINARY) completion bash > completions/symvault.bash
-	$(RUST_RELEASE_BINARY) completion zsh > completions/symvault.zsh
-	$(RUST_RELEASE_BINARY) completion fish > completions/symvault.fish
+	$(RUST_GENERATOR_BINARY) completion bash > completions/symvault.bash
+	$(RUST_GENERATOR_BINARY) completion zsh > completions/symvault.zsh
+	$(RUST_GENERATOR_BINARY) completion fish > completions/symvault.fish
 
 # Generate manual pages
-manpages: rust-cli
+manpages: rust-cli-generator
 	@mkdir -p docs/man
-	$(RUST_RELEASE_BINARY) generate manpages docs/man
+	$(RUST_GENERATOR_BINARY) generate manpages docs/man
 
 # Generate release manuals in ignored output so GoReleaser does not dirty docs/man.
 # MAN_DIR is overridden by `make release-contract`, which keeps dist/ outside the repo.
 MAN_DIR ?= dist/man
-release-manpages: rust-cli
+release-manpages: rust-cli-generator
 	@mkdir -p $(MAN_DIR)
-	$(RUST_RELEASE_BINARY) generate manpages $(MAN_DIR)
+	$(RUST_GENERATOR_BINARY) generate manpages $(MAN_DIR)
 
 # DIST-001/002: snapshot the release pipeline into an external dist dir and
 # check names, members, checksums, packages, MCPB, SBOM and native runs.

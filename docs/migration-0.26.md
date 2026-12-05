@@ -1,15 +1,15 @@
-# Upgrading to Symaira Vault 0.26.0
+# Upgrading to Symaira Vault 0.26
 
 This guide is for people upgrading an existing Symaira Vault install to the
-0.26.0 release train. It describes the user steps for the macOS Apple-silicon
+0.26 release line. It describes the user steps for the macOS Apple-silicon
 wrapper and the Linux CLI. iOS is updated through TestFlight and is still
 pending device evidence (HK7). No Windows or macOS Intel artefact is published.
 
-> **Status:** 0.26.0 is not tagged or published. The Homebrew cask that replaces
-> the formula and the signed/notarised helper are release-gate items. Commands
-> below describe the intended flow; do not treat them as instructions for an
-> install that already exists on your Mac. See
-> [the draft release note](release-notes-v0.26.0-draft.md) and
+> **Status:** 0.26.1 is the first published build of the 0.26 line. The
+> v0.26.0 tag has no release because its release run failed before publishing;
+> 0.26.1 contains everything listed for 0.26.0 (see the
+> [CHANGELOG](../CHANGELOG.md)). See also
+> [the release note draft](release-notes-v0.26.0-draft.md) and
 > [ADR 0060](adr/0060-hk2b-wiring-decisions.md).
 
 ## 1. Before you upgrade
@@ -41,7 +41,7 @@ the same release; keeping both defeats the wrapper-only precondition.
 # If a formula-installed symvault is present, remove it first.
 brew uninstall --formula symvault        # only if it is installed
 
-# When the 0.26.0 cask is published (release gate item 8):
+# Install the signed, notarised wrapper through the cask:
 brew install --cask danieljustus/tap/symvault
 which symvault                           # must resolve through the cask link
 symvault doctor
@@ -109,12 +109,12 @@ vault has not been fully cut over (`hardening_migration_required`, exit 5).
 ## 4. Linux CLI
 
 There is no helper, data-protection Keychain or macOS prompt on Linux, and
-0.26.0 removes the bare `symvault` Homebrew formula on Linux too: install the
+0.26 removes the bare `symvault` Homebrew formula on Linux too: install the
 release tarball (or the deb/rpm/apk package) instead of `brew install symvault`.
 For a tarball install:
 
 ```bash
-VERSION=0.26.0
+VERSION=0.26.1
 ARCH=amd64                                # or arm64
 curl -fLO "https://github.com/danieljustus/symaira-vault/releases/download/v${VERSION}/symaira-vault_${VERSION}_linux_${ARCH}.tar.gz"
 curl -fLO "https://github.com/danieljustus/symaira-vault/releases/download/v${VERSION}/symaira-vault_${VERSION}_checksums.txt"
