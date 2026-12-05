@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc",
     "test": "jest",
-    "lint": "eslint --ext .ts src/ tests/",
+    "lint": "eslint src/ tests/",
     "clean": "rm -rf out/"
   },
   "dependencies": {

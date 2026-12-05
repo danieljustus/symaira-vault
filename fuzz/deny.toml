@@ -6,16 +6,7 @@ all-features = true
 
 [advisories]
 unmaintained = "workspace"
-ignore = [
-  # Scoped exception approved in #1502; delete together with the audit.toml entry.
-  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 only via age 0.12.1 -> p256 0.13, used by age tag/tagpq recipients that symvault never constructs; remove when age adopts p256 0.14 (#1502)" },
-  # Keep in sync with ../deny.toml. RUSTSEC-2026-0620 affects only the
-  # curve25519-dalek AVX-512 Edwards/Ristretto backend (nightly + AVX-512 CPU);
-  # x25519 x-only multiplication is unaffected, stable 1.98.1 is pinned and no
-  # backend cfg/RUSTFLAGS is set. age 0.12.1 cannot take curve25519-dalek 5.1.0
-  # without forking age/x25519-dalek.
-  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only, unreachable for x25519 x-only on the pinned stable toolchain with no backend cfg; no fork-free upgrade until age accepts x25519-dalek 3" },
-]
+ignore = []
 
 [licenses]
 confidence-threshold = 0.8

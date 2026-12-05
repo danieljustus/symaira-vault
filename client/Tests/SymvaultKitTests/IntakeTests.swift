@@ -153,12 +153,11 @@ import Testing
   let response = try JSONDecoder().decode(IntakeResponse.self, from: data)
   let result = try #require(response.results.first)
 
-  let draft = IntakeReviewDraft(result: result)
-  #expect(draft.sourceName == "login.example.txt")
-  #expect(draft.targetPath == "login.example")
-  #expect(draft.fields.keys.contains("username"))
-  #expect(draft.fields.keys.contains("password"))
-  #expect(draft.keepAttachment == false)
+  let item = IntakeReviewItem(result: result)
+  #expect(item.sourceName == "login.example.txt")
+  #expect(item.targetPath == "login.example")
+  #expect(item.fieldNames == ["password", "username"])
+  #expect(!item.keepsAttachment)
 }
 
 @Test func reviewDraftAttachmentFallback() throws {
@@ -188,10 +187,10 @@ import Testing
   let response = try JSONDecoder().decode(IntakeResponse.self, from: data)
   let result = try #require(response.results.first)
 
-  let draft = IntakeReviewDraft(result: result)
-  #expect(draft.targetPath == "elster")
-  #expect(draft.keepAttachment)
-  #expect(draft.fields.isEmpty)
+  let item = IntakeReviewItem(result: result)
+  #expect(item.targetPath == "elster")
+  #expect(item.keepsAttachment)
+  #expect(item.fieldNames.isEmpty)
 }
 
 @Test func intakeResponseNeverCarriesValues() throws {

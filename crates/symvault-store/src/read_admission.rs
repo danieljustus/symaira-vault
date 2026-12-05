@@ -87,7 +87,7 @@ impl Batch {
     fn charge(counter: &AtomicU64, bytes: usize) -> Result<(), StoreError> {
         const FAILED: u64 = u64::MAX;
         let previous = counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 if used == FAILED {
                     return None;
                 }

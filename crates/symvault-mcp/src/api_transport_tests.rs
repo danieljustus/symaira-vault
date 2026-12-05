@@ -432,7 +432,7 @@ fn actual_dns_https_verifies_chain_hostname_and_redacts_positive_control() {
     let leaf = params.signed_by(&key, &ca).unwrap();
     let config = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

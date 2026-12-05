@@ -42,7 +42,7 @@
     "build": "tsc",
     "watch": "tsc --watch",
     "test": "jest",
-    "lint": "eslint --ext .ts src/ tests/"
+    "lint": "eslint src/ tests/"
   },
   "dependencies": {
     "@symaira/mcp-client": "^1.0.0"

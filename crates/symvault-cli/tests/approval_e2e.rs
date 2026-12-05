@@ -112,7 +112,7 @@ impl Listener {
         server_key: &str,
         client_ca: Option<&str>,
     ) -> Result<Self, String> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certs = certs_dir();
         let tls = load_tls_server_config(
             certs.join(server_certificate),
@@ -885,7 +885,7 @@ struct McpClient {
 
 impl McpClient {
     fn new(port: u16) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = fs::read(certs_dir().join("server.pem")).expect("server certificate");
         let mut identity = fs::read(certs_dir().join("client.pem")).expect("client certificate");
         identity.extend(fs::read(certs_dir().join("client.key")).expect("client key"));
@@ -1164,7 +1164,7 @@ fn real_server_enrolls_a_device_with_a_pinned_fingerprint_and_honours_revocation
     use sha2::{Digest, Sha256};
     use time::format_description::well_known::Rfc3339;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let vault = RealVault::init();
     let server = McpServer::start(&vault);
     let base = format!("https://127.0.0.1:{}", server.port);

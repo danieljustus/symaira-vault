@@ -36,17 +36,20 @@ symvault-gojson = { path = "../symvault-gojson", version = "=0.0.0" }
 yaml-edit = { version = "0.3.5", default-features = false }
 symaira-core-version.workspace = true
 sha1 = "=0.11.0"
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 subtle = "=2.6.1"
-regex = "=1.13.1"
+regex = "=1.13.2"
 unicode_categories = "=0.1.1"
 # NFKC folding for the reserved `_config/` comparison (review S9/S10 I4): a
 # compatibility spelling of the prefix must not reach the reserved namespace on
 # a case-insensitive filesystem. Already in the lock via `url`/`idna`.
 unicode-normalization = "=0.1.22"
-zeroize = { version = "=1.9.1", features = ["alloc"] }
+zeroize = { version = "=1.9.2", features = ["alloc"] }
 
 [dev-dependencies]
+# 1.0.126+ copies the workspace `[profile]` tables through `serde_json::Value`;
+# with the `arbitrary_precision` feature CoreKit enables, the synthesized
+# manifest is invalid TOML. See the Dependabot ignore in .github/dependabot.yml.
 trybuild = "=1.0.116"
 
 [lints]

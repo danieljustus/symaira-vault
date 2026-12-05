@@ -114,10 +114,9 @@ impl Nat {
     fn sub(&self, other: &Self) -> Self {
         let mut result = Vec::with_capacity(self.0.len());
         let mut borrow = 0_i64;
-        for index in 0..self.0.len() {
-            let mut value = i64::from(self.0[index])
-                - i64::from(other.0.get(index).copied().unwrap_or(0))
-                - borrow;
+        for (index, limb) in self.0.iter().enumerate() {
+            let mut value =
+                i64::from(*limb) - i64::from(other.0.get(index).copied().unwrap_or(0)) - borrow;
             if value < 0 {
                 value += 1 << 32;
                 borrow = 1;

@@ -523,6 +523,13 @@ approval, agent vaults and the Homebrew cask. The signed-install acceptance
 - macOS app: the intake review is read-only, because promotion never applied
   the edits it offered (#1612).
 
+### Security
+- age and age-core 0.13.0 (from 0.12.1/0.12.0). Fixes RUSTSEC-2026-0620
+  (curve25519-dalek 4.1.3, now 5.1.0) and RUSTSEC-2026-0387 (crypto-bigint
+  0.5.5, now 0.7.11), so the scoped audit exception from #1502 is removed.
+  The vault format is unchanged: identities and entries stay classic X25519
+  and scrypt until the post-quantum migration (#1661).
+
 ## [v0.25.0] - 2026-11-16
 
 Feature release: text intake from stdin and a macOS service, plus fixes.

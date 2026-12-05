@@ -11,11 +11,42 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The archive cargo reported for the nested build.
+///
+/// The location is not a stable part of cargo's interface: before 1.100 the
+/// staticlib landed at `<target>/<profile>/libsymvault_ffi.a`, and with the
+/// content-addressed `build.build-dir` layout (default since 1.100) every
+/// unit's output lives under `<target>/<profile>/build/<pkg>-<hash>/out/`.
+/// Asking for `--message-format json` and reading `filenames` keeps the test
+/// independent of both layouts.
+fn artifact_library(stdout: &[u8]) -> Option<PathBuf> {
+    stdout
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        // Other crates in the graph carry `staticlib` too (`symvault-hk` does),
+        // so match the package under test by name instead of taking any `.a`.
+        .filter(|message| message["target"]["name"] == "symvault_ffi")
+        .filter_map(|message| message["filenames"].as_array().cloned())
+        .flatten()
+        .filter_map(|name| name.as_str().map(PathBuf::from))
+        .find(|path| path.extension().is_some_and(|extension| extension == "a"))
+}
+
 fn static_library() -> PathBuf {
-    // target/<profile>/deps/<test> -> target/<profile>/libsymvault_ffi.a
+    // `<target>/<profile>/{deps,build}/…/<test>`: the test binary sits in
+    // `deps` on the classic layout and in `build/<pkg>-<hash>/out` with
+    // `build.build-dir`. The first of those two directory names found above the
+    // executable is the marker; the profile is its parent's name.
     let exe = std::env::current_exe().expect("test executable path");
     let profile_dir = exe
-        .parent()
+        .ancestors()
+        .find(|dir| {
+            matches!(
+                dir.file_name().and_then(|name| name.to_str()),
+                Some("deps" | "build")
+            )
+        })
         .and_then(Path::parent)
         .expect("target profile directory");
     // `cargo test` links the crate as an rlib and never writes the staticlib,
@@ -24,7 +55,15 @@ fn static_library() -> PathBuf {
     // tests run).
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut build = Command::new(&cargo);
-    build.args(["build", "-p", "symvault-ffi", "--lib", "--locked"]);
+    build.args([
+        "build",
+        "-p",
+        "symvault-ffi",
+        "--lib",
+        "--locked",
+        "--message-format",
+        "json",
+    ]);
     // ponytail: assumes target/<profile> (no --target triple directory); a
     // cross-target run would need the triple passed through as well.
     if let Some(profile) = profile_dir.file_name().and_then(|name| name.to_str())
@@ -43,7 +82,12 @@ fn static_library() -> PathBuf {
         "cargo build of the staticlib failed:\n{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let library = profile_dir.join("libsymvault_ffi.a");
+    let library = artifact_library(&built.stdout).unwrap_or_else(|| {
+        panic!(
+            "cargo build reported no static library:\n{}",
+            String::from_utf8_lossy(&built.stdout)
+        )
+    });
     assert!(
         library.exists(),
         "{} was not built (crate-type staticlib)",

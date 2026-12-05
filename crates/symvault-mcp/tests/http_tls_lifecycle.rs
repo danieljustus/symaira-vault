@@ -258,11 +258,12 @@ impl Client {
             Version::Tls12 => &[&rustls::version::TLS12],
             Version::Tls13 => &[&rustls::version::TLS13],
         };
-        let builder =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(versions)
-                .unwrap()
-                .with_root_certificates(roots);
+        let builder = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots);
         Arc::new(match identity {
             Some(identity) => builder
                 .with_client_auth_cert(
