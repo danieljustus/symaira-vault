@@ -4328,8 +4328,8 @@ mod tests {
 
     /// ADR 0037 R16 (access-token leg): `testdata/port/mcp/http-oauth-expiry.json`
     /// holds Go's observation through `BearerAuthMiddlewareWithRateLimit` with a
-    /// 400 ms access TTL, observed immediately and after 900 ms. Rust reads
-    /// `now_utc()` in `lookup_token`, so this leg uses the same real clock.
+    /// 400 ms access TTL, observed before and after expiry. Offset the fixture
+    /// issue times so the real HTTP check doesn't depend on runner scheduling.
     #[test]
     fn access_token_expiry_matches_the_go_recording() {
         use symvault_store::token_registry::{NewToken, TOKEN_REGISTRY_FILE, create};
@@ -4376,7 +4376,7 @@ mod tests {
             server.join().expect("server thread");
             response
         };
-        let token = |root: &Path, ttl: Option<time::Duration>| {
+        let token = |root: &Path, ttl, issued_at| {
             create(
                 root,
                 &NewToken {
@@ -4387,21 +4387,23 @@ mod tests {
                     tool_registry_hash: "r16",
                     approved_manifest_hash: None,
                 },
-                time::OffsetDateTime::now_utc(),
+                issued_at,
             )
             .expect("create token")
             .1
         };
 
+        let now = time::OffsetDateTime::now_utc();
+        let ttl = Some(time::Duration::minutes(10));
         let dir = tempfile::tempdir().expect("temp dir");
-        let raw = token(dir.path(), Some(time::Duration::milliseconds(400)));
+        let raw = token(dir.path(), ttl, now);
         let before = call(dir.path(), &raw);
         assert_eq!(
             u64::from(raw_status(&before)),
             go("access-short-immediate")["status"].as_u64().unwrap(),
             "{before}"
         );
-        thread::sleep(Duration::from_millis(900));
+        let raw = token(dir.path(), ttl, now - time::Duration::hours(1));
         let after = call(dir.path(), &raw);
         let want = go("access-short-after-wait");
         assert_eq!(
@@ -4419,8 +4421,7 @@ mod tests {
         assert_eq!(raw_body(&after), want["body"].as_str().unwrap());
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let raw = token(dir.path(), None);
-        thread::sleep(Duration::from_millis(400));
+        let raw = token(dir.path(), None, now - time::Duration::hours(1));
         let forever = call(dir.path(), &raw);
         assert_eq!(
             u64::from(raw_status(&forever)),
