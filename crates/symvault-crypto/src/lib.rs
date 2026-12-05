@@ -143,6 +143,10 @@ impl fmt::Display for Identity {
 }
 
 /// A parsed age X25519 recipient.
+#[expect(
+    deprecated,
+    reason = "age 0.13 deprecates classic X25519; symvault keeps it until the post-quantum migration (#1661)"
+)]
 pub struct Recipient(age::x25519::Recipient);
 impl fmt::Debug for Recipient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -157,6 +161,10 @@ impl fmt::Display for Recipient {
 
 /// Generates a new random age X25519 identity.
 #[must_use]
+#[expect(
+    deprecated,
+    reason = "age 0.13 deprecates classic X25519; symvault keeps it until the post-quantum migration (#1661)"
+)]
 pub fn generate_identity() -> Identity {
     Identity(age::x25519::Identity::generate())
 }

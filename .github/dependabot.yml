@@ -29,7 +29,9 @@ updates:
       interval: daily
     cooldown:
       exclude: ["symaira-core-*"]
-    open-pull-requests-limit: 5
+    # Five was reached by unmerged PRs, which silently blocked the age 0.13
+    # update for days.
+    open-pull-requests-limit: 10
     reviewers:
       - danieljustus
     commit-message:
@@ -37,14 +39,21 @@ updates:
     groups:
       symaira-corekit:
         patterns: ["symaira-core-*"]
-      # Any broader cargo group must exclude the CoreKit crates, or it wins
-      # and Dependabot drops their Git tag bump.
+      # age and age-core are exact pins that must move together (age 0.N
+      # requires age-core ^0.N); a lone bump of either never resolves, so
+      # Dependabot skipped them. Every release, including new 0.x minors.
+      age:
+        patterns: ["age", "age-core"]
+      # Any broader cargo group must exclude the CoreKit and age crates, or it
+      # wins and Dependabot drops their grouped bump.
       cargo-minor-patch:
         update-types:
           - minor
           - patch
         exclude-patterns:
           - "symaira-core-*"
+          - "age"
+          - "age-core"
     ignore:
       # 0.1.22 has Unicode 15 tables, 0.1.25 already Unicode 17; the frozen Go
       # oracle normalizes with Unicode 15, so newer tables break MCP/doctor
