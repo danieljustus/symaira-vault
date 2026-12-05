@@ -5,10 +5,10 @@ This guide is for people upgrading an existing Symaira Vault install to the
 wrapper and the Linux CLI. iOS is updated through TestFlight and is still
 pending device evidence (HK7). No Windows or macOS Intel artefact is published.
 
-> **Status:** 0.26.1 is the first published build of the 0.26 line. The
-> v0.26.0 tag has no release because its release run failed before publishing;
-> 0.26.1 contains everything listed for 0.26.0 (see the
-> [CHANGELOG](../CHANGELOG.md)). See also
+> **Status:** 0.26.2 is the first published build of the 0.26 line. The
+> v0.26.0 and v0.26.1 tags have no published release because their release
+> runs failed before publishing; 0.26.2 contains everything listed for both
+> (see the [CHANGELOG](../CHANGELOG.md)). See also
 > [the release note draft](release-notes-v0.26.0-draft.md) and
 > [ADR 0060](adr/0060-hk2b-wiring-decisions.md).
 
@@ -114,7 +114,7 @@ release tarball (or the deb/rpm/apk package) instead of `brew install symvault`.
 For a tarball install:
 
 ```bash
-VERSION=0.26.1
+VERSION=0.26.2
 ARCH=amd64                                # or arm64
 curl -fLO "https://github.com/danieljustus/symaira-vault/releases/download/v${VERSION}/symaira-vault_${VERSION}_linux_${ARCH}.tar.gz"
 curl -fLO "https://github.com/danieljustus/symaira-vault/releases/download/v${VERSION}/symaira-vault_${VERSION}_checksums.txt"
