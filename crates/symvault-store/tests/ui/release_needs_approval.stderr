@@ -11,8 +11,8 @@ note: method defined here
   |            ^^^^^^^
 help: provide the argument
   |
-5 |     let _ = |store: &Store, identity: &Identity| store.release(/* &symvault_core::gate::approved::ApprovedCall */, "example", identity);
-  |                                                                +++++++++++++++++++++++++++++++++++++++++++++++++++
+5 |     let _ = |store: &Store, identity: &Identity| store.release(/* &ApprovedCall */, "example", identity);
+  |                                                                ++++++++++++++++++++
 
 error[E0061]: this method takes 2 arguments but 1 argument was supplied
  --> tests/ui/release_needs_approval.rs:6:49
@@ -27,5 +27,5 @@ note: method defined here
   |            ^^^^^^^
 help: provide the argument
   |
-6 |     let _ = |session: &ReadSession<'_>| session.release(/* &symvault_core::gate::approved::ApprovedCall */, "example");
-  |                                                         +++++++++++++++++++++++++++++++++++++++++++++++++++
+6 |     let _ = |session: &ReadSession<'_>| session.release(/* &ApprovedCall */, "example");
+  |                                                         ++++++++++++++++++++
