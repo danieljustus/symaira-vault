@@ -673,7 +673,9 @@ jobs:
             echo "Cask token mismatch: expected symvault"; exit 1; }
           grep -q "version \"${VERSION}\"" symvault.rb || {
             echo "Version mismatch: expected ${VERSION} in cask"; exit 1; }
-          grep -q "Symaira-Vault-${VERSION}-macos.zip" symvault.rb || {
+          # scripts/homebrew-cask.sh writes the URL with #{version}
+          # interpolation (tap convention); the version line above pins it.
+          grep -qF '/releases/download/v#{version}/Symaira-Vault-#{version}-macos.zip"' symvault.rb || {
             echo "Asset mismatch: expected the signed wrapper zip"; exit 1; }
           grep -q 'depends_on macos: :sonoma' symvault.rb || {
             echo "macOS floor mismatch: expected symbol form :sonoma"; exit 1; }
