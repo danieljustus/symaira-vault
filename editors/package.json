@@ -17,14 +17,17 @@
   "devDependencies": {
     "typescript": "^5.4.0",
     "@types/node": "^20.0.0",
-    "eslint": "^8.0.0",
+    "eslint": "^9.39.5",
     "@typescript-eslint/parser": "^8.74.0",
     "@typescript-eslint/eslint-plugin": "^8.74.0"
   },
   "overrides": {
     "js-yaml": "4.3.2",
-    "minimatch@^9": "11.0.1",
-    "minimatch@^10": "11.0.1",
-    "glob@>=9": "14.0.4"
+    "minimatch@^9": "11.0.8",
+    "minimatch@^10": "11.0.8",
+    "glob@>=9": "14.0.6",
+    "test-exclude": {
+      "minimatch": "11.0.10"
+    }
   }
 }
