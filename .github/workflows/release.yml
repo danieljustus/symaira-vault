@@ -779,6 +779,9 @@ jobs:
       - name: Assemble wrapper app
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          # build_helper.sh links the symvault-hk staticlib and requires the
+          # Cargo target dir; the CLI above was built into the default one.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           set -euo pipefail
           bash packaging/macos/build_helper.sh --version "$VERSION" \

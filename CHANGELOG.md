@@ -16,11 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [v0.26.1] - 2026-12-04
+## [v0.26.2] - 2026-12-05
 
 First published build of the 0.26 line. It contains everything listed under
-v0.26.0 below; the v0.26.0 tag has no release because its release run failed
-before publishing (#1671).
+v0.26.1 and v0.26.0 below; neither of those tags has a published release,
+because both release runs failed before publishing.
+
+### Fixed
+- Release pipeline: the signed macOS wrapper job hands the Cargo target
+  directory to the helper build, which links the `symvault-hk` staticlib. The
+  v0.26.1 run stopped there before signing, so no wrapper was published. The
+  shipped binaries are unchanged.
+
+## [v0.26.1] - 2026-12-04
+
+Release run failed in the macOS wrapper job before publishing (see v0.26.2).
+It contains everything listed under v0.26.0 below (#1671).
 
 ### Fixed
 - Release pipeline: shell completions and man pages are generated with a
