@@ -8336,11 +8336,22 @@ mod get_clipboard_wiring_tests {
 
     #[test]
     fn negative_zero_needs_the_store_decoder() {
-        // Control for the replay above: a plain serde_json parse loses the sign
-        // of the integer token `-0`, so the cases would pass only by accident
-        // if the store decoder stopped preserving it.
+        // Control for the replay above: `get` must print `-0` exactly like Go,
+        // so every decoder on the way to `format_go_value` has to carry the
+        // sign. Since serde_json 1.0.152 a plain parse keeps it under the
+        // workspace's `arbitrary_precision` feature (the token stays the string
+        // `-0` instead of collapsing to the integer 0); the assertions below
+        // pin that property, so a parser change cannot silently turn the case
+        // into `0`. The store path additionally rewrites the token to `-0.0`
+        // (`keep_negative_zero`), and its assertion keeps that path covered.
         let plain: serde_json::Value = serde_json::from_str("-0").unwrap();
-        assert_eq!(crate::run_commands::format_go_value(&plain), "0");
+        let plain_number = plain.as_f64().expect("a JSON number");
+        assert_eq!(plain_number, 0.0);
+        assert!(
+            plain_number.is_sign_negative(),
+            "serde_json dropped the sign of the number token -0: {plain}"
+        );
+        assert_eq!(crate::run_commands::format_go_value(&plain), "-0");
         let decoded = symvault_store::decode_entry_plaintext(br#"{"data":{"value":-0}}"#, "x")
             .unwrap()
             .data
