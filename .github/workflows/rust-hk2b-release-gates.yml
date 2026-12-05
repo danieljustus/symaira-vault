@@ -42,13 +42,13 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # R6-M4: rust-toolchain.toml declares 1.98.1 but current rustup does not
+      # R6-M4: rust-toolchain.toml declares 1.100.1 but current rustup does not
       # install a missing toolchain on demand. Install it explicitly like the
       # sibling xcode-27 jobs in ci.yml. No extra targets are needed here.
       - name: Install pinned Rust toolchain
         run: |
           set -euo pipefail
-          rustup toolchain install 1.98.1 --profile minimal \
+          rustup toolchain install 1.100.1 --profile minimal \
             --component clippy,rustfmt,llvm-tools-preview
           rustc --version
       - name: Assert native macOS arm64

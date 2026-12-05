@@ -13,7 +13,7 @@ ignore = [
   # 4.1.3, reached only through age 0.12.1 -> x25519-dalek 2.0.1. The advisory
   # states that x-only multiplication (the x25519 path symvault uses) is
   # unaffected and that 4.x selects AVX-512 only with a nightly compiler on an
-  # AVX-512 CPU. Release builds use the pinned stable 1.98.1 toolchain
+  # AVX-512 CPU. Release builds use the pinned stable 1.100.1 toolchain
   # (rust-toolchain.toml, .github/workflows/release.yml:36-37,176-182,311-314)
   # and this repository sets no curve25519_dalek_backend cfg and no RUSTFLAGS.
   # No fork-free upgrade exists: age 0.12.1 is the latest release and requires

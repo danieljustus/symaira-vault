@@ -45,7 +45,7 @@ lockfile bump of `age`/`x25519-dalek`**. Evidence and rationale are in
   x-only multiplication (`x25519-dalek`, `MontgomeryPoint::mul_clamped`) is
   explicitly unaffected. For 4.1.3 the faulty backend needs a nightly compiler
   and an AVX-512 CPU.
-- Build evidence: `rust-toolchain.toml:2` pins stable `1.98.1`;
+- Build evidence: `rust-toolchain.toml:2` pins stable `1.100.1`;
   `.github/workflows/release.yml:36-37,176-182,311-314,378,807` install that
   pinned stable toolchain and build with `--locked`; no `nightly` build of the
   shipped CLI exists. The repository contains no `curve25519_dalek_backend`

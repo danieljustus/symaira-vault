@@ -135,7 +135,8 @@ impl Session {
 fn stable_observation(value: &Value) -> Value {
     let mut value = value.clone();
     if let Some(object) = value.as_object_mut() {
-        for key in ["trees_after_follow"] {
+        {
+            let key = "trees_after_follow";
             if let Some(slot) = object.get_mut(key) {
                 *slot = tree_shape(slot);
             }

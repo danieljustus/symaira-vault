@@ -9,7 +9,7 @@ reason = "crypto-bigint 0.5 only via age 0.12.1 -> p256 0.13 for tag/tagpq recip
 # curve25519-dalek 4.1.3 via age 0.12.1 -> x25519-dalek 2.0.1. Only the
 # AVX-512 Edwards/Ristretto backend is affected; x25519 x-only multiplication
 # is unaffected, 4.x needs nightly + an AVX-512 CPU, release builds pin stable
-# 1.98.1 (rust-toolchain.toml) and set no curve25519_dalek_backend cfg.
+# 1.100.1 (rust-toolchain.toml) and set no curve25519_dalek_backend cfg.
 # No fork-free upgrade: age 0.12.1 requires x25519-dalek ^2, patched >=5.1.0
 # requires x25519-dalek 3. Mirrors .cargo/audit.toml and deny.toml.
 [[IgnoredVulns]]

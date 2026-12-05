@@ -493,7 +493,7 @@ impl LocalApprovalApi {
 
     fn try_acquire_mcp_request(&self) -> Option<ActiveMcpRequest> {
         self.active_mcp_requests
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < MAX_HTTP_MCP_REQUESTS).then_some(count + 1)
             })
             .ok()
@@ -1073,7 +1073,7 @@ where
                 _ => None,
             };
             if active
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                     (count < MAX_HTTP_CONNECTIONS).then_some(count + 1)
                 })
                 .is_err()

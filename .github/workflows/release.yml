@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt,llvm-tools-preview
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt,llvm-tools-preview
 
       - name: Install Rust verification tools
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
@@ -193,9 +193,9 @@ jobs:
           # builder (cargo-zigbuild for the static musl Linux targets). No Go
           # toolchain is needed for the shipped binary. macOS gets its CLI from
           # the signed wrapper built separately in macos-wrapper.
-          rustup toolchain install 1.98.1 --profile minimal \
+          rustup toolchain install 1.100.1 --profile minimal \
             --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
-          rustup default 1.98.1
+          rustup default 1.100.1
           rustc --version
 
       - name: Install Zig and cargo-zigbuild
@@ -281,7 +281,7 @@ jobs:
       - name: Set up Rust (pinned toolchain + Apple targets for SymvaultFFI)
         run: |
           set -euo pipefail
-          rustup toolchain install 1.98.1 --profile minimal \
+          rustup toolchain install 1.100.1 --profile minimal \
             --target aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
           rustc --version
 
@@ -773,8 +773,8 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          rustup toolchain install 1.98.1 --profile minimal --target aarch64-apple-darwin
-          rustup default 1.98.1
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.100.1
           SYMVAULT_VERSION="$VERSION" \
             cargo build --release --locked -p symvault-cli --bin symvault
 

@@ -42,7 +42,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal --component llvm-tools-preview
+        run: rustup toolchain install 1.100.1 --profile minimal --component llvm-tools-preview
 
       - name: Install coverage tools
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
