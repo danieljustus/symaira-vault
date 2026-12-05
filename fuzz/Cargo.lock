@@ -52,7 +52,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95f35d5e320f07d2c0119da5394661991ec1044b79501ba52df3605b3da22b28"
 dependencies = [
  "age-core",
- "base64 0.23.1",
+ "base64",
  "bech32",
  "chacha20poly1305",
  "cipher",
@@ -148,12 +148,6 @@ name = "base32"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "022dfe9eb35f19ebbcb51e0b40a5ab759f46ad60cadf7297e0bd085afb50e076"
-
-[[package]]
-name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "base64"
@@ -1910,7 +1904,7 @@ version = "0.0.0"
 dependencies = [
  "aes-gcm",
  "base32",
- "base64 0.23.1",
+ "base64",
  "getrandom 0.4.3",
  "hmac",
  "regex",
@@ -1936,7 +1930,7 @@ dependencies = [
  "age",
  "age-core",
  "argon2",
- "base64 0.23.1",
+ "base64",
  "chacha20poly1305",
  "getrandom 0.4.3",
  "hkdf",
@@ -1949,7 +1943,7 @@ dependencies = [
 name = "symvault-fuzz"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "libfuzzer-sys",
  "serde_json",
  "symvault-crypto",
@@ -1968,7 +1962,7 @@ dependencies = [
 name = "symvault-store"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "getrandom 0.4.3",
  "hex",
  "hmac",
@@ -1989,7 +1983,7 @@ dependencies = [
 name = "symvault-sync"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "csv",
  "flate2",
  "getrandom 0.4.3",
