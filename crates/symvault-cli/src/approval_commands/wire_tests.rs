@@ -202,7 +202,7 @@ struct RecordedHandler {
 impl RecordedHandler {
     /// Serves `certificate`/`key` (file names below the test certificates).
     fn start(config: HandlerConfig, certificate: &str, key: &str) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certs = Path::new(env!("CARGO_MANIFEST_DIR")).join(CERTS);
         let chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_file_iter(certs.join(certificate))

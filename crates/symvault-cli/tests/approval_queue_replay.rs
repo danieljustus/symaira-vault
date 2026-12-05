@@ -169,7 +169,7 @@ struct ReplayServer {
 
 impl ReplayServer {
     fn start(server_tls: &str, exchanges: Vec<Exchange>) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certs = certs_dir();
         let chain: Vec<CertificateDer<'static>> =
             CertificateDer::pem_file_iter(certs.join("server.pem"))

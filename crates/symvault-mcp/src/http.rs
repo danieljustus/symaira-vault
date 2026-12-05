@@ -383,7 +383,7 @@ pub fn load_tls_server_config(
     }
     let key = PrivateKeyDer::from_pem_file(key_path.as_ref())
         .map_err(|error| format!("read TLS private key: {error}"))?;
-    let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+    let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&crypto_provider))
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("configure TLS protocol versions: {error}"))?;
@@ -4508,7 +4508,7 @@ mod tests {
         }
         let client_config = Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("ring supports safe protocol versions")
@@ -4742,7 +4742,7 @@ mod tests {
                 roots.add(certificate).unwrap();
             }
             let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -5180,7 +5180,7 @@ mod tests {
         }
         let client_config = Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("ring supports safe protocol versions")

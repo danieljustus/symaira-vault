@@ -146,7 +146,7 @@ fn approval_api_request<T: DeserializeOwned>(
     path: &str,
 ) -> Result<T, String> {
     // Select the TLS provider explicitly before the HTTP client needs it.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let (port, bind) = runtime_server(vault)?;
     let ip = bind.parse::<IpAddr>().ok();
@@ -408,7 +408,7 @@ fn load_approval_client_identity(
     );
     let rustls_key = PrivateKeyDer::from_pem_slice(&key_pem)
         .map_err(|_| "load local approval client identity failed".to_owned())?;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     CertifiedKey::from_der(client_der, rustls_key, &provider)
         .and_then(|identity| identity.keys_match())
         .map_err(|_| "load local approval client identity failed".to_owned())?;
@@ -580,7 +580,7 @@ mod tests {
 
     #[test]
     fn published_mtls_record_resolves_dedicated_identity_from_config() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let vault = tempfile::tempdir().expect("vault tempdir");
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../symvault-mcp/tests/fixtures");
         let server_certificate = fixtures.join("tls-server.pem");

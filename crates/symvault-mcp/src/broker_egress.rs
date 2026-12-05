@@ -362,7 +362,7 @@ impl<'a> EgressBroker<'a> {
             .signed_by(&key, &self.ca)
             .map_err(|_| "sign broker leaf")?;
         let private = Zeroizing::new(key.serialize_der());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|_| "configure broker TLS versions")?
