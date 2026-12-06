@@ -1,6 +1,11 @@
-// swift-tools-version:5.9
+// swift-tools-version: 6.4
 //
 // Swift binding and integration test for crates/symvault-ffi (FFI-001).
+//
+// Tools 6.4 puts every target here in the Swift 6 language mode. The wrapper
+// and its tests compile in it without @preconcurrency, @unchecked Sendable or
+// nonisolated(unsafe): the surface is static functions over owned buffers, and
+// the backup-directory scope is thread-local on the Rust side.
 //
 // Two ways to supply the Rust library; the default keeps the macOS
 // `swift test` path of `make ffi-differential` unchanged.

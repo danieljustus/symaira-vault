@@ -210,6 +210,44 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
+  # #1664: unhosted iOS test bundle for an iOS Simulator. The app-hosted bundle
+  # above needs the signed host app: its Keychain cases rely on the app's
+  # entitlements (-34018 without them) and its tI9 case reads the host bundle's
+  # NSFaceIDUsageDescription. This target links the SymvaultIOS package module
+  # instead, needs no signing and no host app, and therefore runs in CI on the
+  # simulator. It compiles the same sources without
+  # SYMVAULT_APP_HOSTED_TESTS, which keeps out exactly the cases that need the
+  # host (SimulatorIdentityKeychainTests, VaultStoreS6cTests and the tI5/tI9/tI10
+  # in VaultApprovalServiceTests).
+  #
+  # The CI job `ios-vaultcore` runs this scheme with
+  # `-only-testing:…/MobileVaultCoreTests -only-testing:…/VaultApprovalServiceTests`:
+  # those hold the vault-path tests that are skipped under `swift test` on
+  # macOS (ADR 0060 round 5, docs/access-approval.md row 22). The Keychain-backed
+  # suites compiled into this bundle (ApprovalSessionStoreTests,
+  # ApprovalsStoreTests) cannot run unhosted — a test bundle without the app's
+  # entitlements gets -34018 on the iOS Keychain — and keep running in
+  # SymvaultIOSAppTests and under `swift test`.
+  SymvaultIOSTestsSimulator:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget:
+      iOS: "17.0"
+    sources:
+      - path: Tests/SymvaultIOSTests
+    dependencies:
+      - package: SymvaultClient
+        product: SymvaultIOS
+      - package: SymvaultClient
+        product: SymvaultFFI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.symaira.vault.ios.tests.simulator
+        GENERATE_INFOPLIST_FILE: YES
+        # SymvaultFFI.xcframework (Rust core, ADR 0031) has no Intel simulator
+        # slice; a generic iOS Simulator build must not try x86_64.
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+
 schemes:
   SymvaultIOSApp:
     build:
@@ -218,3 +256,13 @@ schemes:
     test:
       targets:
         - SymvaultIOSAppTests
+  # The CI job `ios-vaultcore` runs this scheme on the simulator:
+  #   xcodebuild test -scheme SymvaultIOSTestsSimulator \
+  #     -destination 'platform=iOS Simulator,name=iPhone 18 Pro'
+  SymvaultIOSTestsSimulator:
+    build:
+      targets:
+        SymvaultIOSTestsSimulator: all
+    test:
+      targets:
+        - SymvaultIOSTestsSimulator

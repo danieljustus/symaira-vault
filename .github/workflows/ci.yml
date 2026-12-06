@@ -155,6 +155,13 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+      # #1676: client/Sources/SymvaultFFI carries the reviewed wrapper as a real
+      # copy (SwiftPM cannot compile sources outside the package root, and a
+      # tracked symlink is an unsafe checkout path for consumers). This step
+      # fails when that copy drifts from crates/symvault-ffi/swift/Sources/SymvaultFFI.
+      - name: Verify the client copy of the FFI wrapper is byte-identical
+        run: make ffi-wrapper-drift-check
+
   # Job id and display name are kept: they are a required status check. The flake
   # builds the Rust CLI from Cargo.lock (rustPlatform.buildRustPackage); there is
   # no vendorHash to verify any more.
@@ -560,6 +567,113 @@ jobs:
       - name: Swift test
         working-directory: client
         run: swift test
+
+  # ── iOS vault path (Simulator) ────────────────────────────────────────────
+  # Why the iOS vault-path tests cannot run in `macos-vaultcore`: the
+  # release-grade SymvaultFFI slice bootstraps and admits the Data Protection
+  # Keychain group, and an unsigned `swift test` host has none. Creating a
+  # vault is refused with `keychain_hardening_unavailable` and a hand-built
+  # pre-HK fixture vault with `hardening_migration_required` (ADR 0060 round 5;
+  # docs/access-approval.md row 22). iOS has no hardened-keychain bootstrap, so
+  # on an iOS build the same tests take the vault path instead of skipping
+  # themselves (`ffiRunsTheIOSVaultPath`, client/Tests/SymvaultIOSTests/
+  # FFIVaultPath.swift). That is why they need a simulator, and why the three
+  # vault cases in MobileVaultCoreTests and the five tI* cases in
+  # VaultApprovalServiceTests are `.enabled(if:)`/`XCTSkipUnless`-guarded.
+  #
+  # This job builds the SymvaultFFI.xcframework, runs the unhosted
+  # SymvaultIOSTestsSimulator scheme (same sources as the app-hosted bundle,
+  # no host app and no signing) and executes exactly the vault-path suites
+  # against the ios-arm64-simulator slice. The Keychain-backed suites in the
+  # same target (`approvalSessionStore*`, `pairRefreshesTheCachedSession...`)
+  # stay excluded here: without a signed host they fail with -34018, and they
+  # keep running in `SymvaultIOSAppTests` and under `swift test` above.
+  #
+  # Deliberately NOT part of the required `CI Success` aggregation: the
+  # simulator leg is the slowest client job. It runs on client/FFI pull
+  # requests, on main and on the weekly schedule, so a broken vault path still
+  # surfaces on every relevant change. `macos-vaultcore` keeps the macOS
+  # refusal test (testMacOSReleaseSliceRefusesVaultCreationOnAnUnsignedHost).
+  ios-vaultcore:
+    permissions:
+      contents: read
+      security-events: write
+    name: Vaultcore (iOS Simulator)
+    needs: [changes, ubuntu-editors]
+    # Same gates as `macos-vaultcore` (the `changes` code flag plus the
+    # `ubuntu-editors` client/FFI path table), extended to main pushes and the
+    # weekly schedule: on those events `ubuntu-editors` does not run, so its
+    # output is absent and the event name alone decides.
+    if: >-
+      always() &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.code != 'false' &&
+      (github.event_name != 'pull_request' || needs.ubuntu-editors.outputs.client_changed == 'true')
+    # Stays hosted for the same reason as macos-vaultcore: a simulator run needs
+    # a hosted runner's CoreSimulator, not the self-hosted security session.
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
+          persist-credentials: false
+
+      - name: Select newest stable Xcode
+        run: |
+          XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_[0-9]*.app' ! -iname '*beta*' | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE/Contents/Developer" xcodebuild -version
+
+      - name: Set up Rust (pinned toolchain + Apple targets for SymvaultFFI)
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal \
+            --target aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+          rustc --version
+
+      - name: Build the SymvaultFFI XCFramework (iOS Simulator slice)
+        run: |
+          set -euo pipefail
+          make ffi-xcframework
+          # client/Package.swift resolves `CSymvaultFFI` from this copy
+          # (git-ignored). scripts/build-vaultcore.sh performs the same copy
+          # for local builds; the swap keeps a half-written framework from
+          # being resolved.
+          mkdir -p client/.build/mobilecore
+          rm -rf client/.build/mobilecore/SymvaultFFI.xcframework
+          cp -R target/xcframework/SymvaultFFI.xcframework client/.build/mobilecore/
+          test -d client/.build/mobilecore/SymvaultFFI.xcframework/ios-arm64-simulator
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate the Xcode project
+        run: xcodegen --spec client/project.yml --project client
+
+      - name: Run the vault-path tests on an iOS Simulator
+        run: |
+          set -euo pipefail
+          IOS_DERIVED_DATA="$RUNNER_TEMP/SymvaultIOSTestsDerivedData"
+          # The helper picks the newest available iOS runtime's iPhone by UDID:
+          # device names shift with the Xcode image, and a nameless
+          # `platform=iOS Simulator` destination matches nothing. The scheme is
+          # unhosted, so no signing and no host app are involved.
+          DESTINATION="$(scripts/rust-port/ios-simulator-destination.sh)"
+          xcodebuild test \
+            -project client/Symvault.xcodeproj \
+            -scheme SymvaultIOSTestsSimulator \
+            -destination "$DESTINATION" \
+            -derivedDataPath "$IOS_DERIVED_DATA" \
+            -only-testing:SymvaultIOSTestsSimulator/MobileVaultCoreTests \
+            -only-testing:SymvaultIOSTestsSimulator/VaultApprovalServiceTests \
+            | tee "$RUNNER_TEMP/ios-vaultcore-xctest.log"
+          # A green run that ran nothing is not a pass: the eight vault-path
+          # tests must have executed (the macOS-only case in
+          # MobileVaultCoreTests skips by design).
+          grep -qE "Executed 8 tests, with 1 test skipped and 0 failures" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
+          grep -qF "Test run with 5 tests in 1 suite passed" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
 
   ubuntu-editors:
     permissions:

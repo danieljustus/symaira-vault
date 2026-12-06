@@ -1,4 +1,4 @@
-.PHONY: ffi-release-symbols ios-shim-check keyring-key-fixtures-check biometric-fixtures-check biometric-differential all build install test test-fast test-coverage test-coverage-html test-core test-vault test-config test-crypto cover clean lint fmt fmt-check completions manpages release-manpages release-contract release-contract-selftest rust-cli manpages-differential port-fixtures-check core-fixtures-check quota-fixtures-check policy-fixtures-check store-metadata-fixtures-check rust-007-fixtures-check rust-007-differential config-session-differential sync-io-differential git-io-differential pairing-fixtures-check pairing-differential crypto-differential port-contract store-differential audit-fixtures-check audit-differential rust-build rust-check rust-lint rust-test rust-miri rust-features rust-coverage rust-security rust-fuzz-lock rust-fuzz-lock-sync rust-fuzz-smoke rust-fuzz rust-gates rust-gates-core help docs-check ffi-fixtures-check ffi-differential ffi-xcframework ffi-ios-simulator-test deps
+.PHONY: ffi-release-symbols ios-shim-check keyring-key-fixtures-check biometric-fixtures-check biometric-differential all build install test test-fast test-coverage test-coverage-html test-core test-vault test-config test-crypto cover clean lint fmt fmt-check completions manpages release-manpages release-contract release-contract-selftest rust-cli manpages-differential port-fixtures-check core-fixtures-check quota-fixtures-check policy-fixtures-check store-metadata-fixtures-check rust-007-fixtures-check rust-007-differential config-session-differential sync-io-differential git-io-differential pairing-fixtures-check pairing-differential crypto-differential port-contract store-differential audit-fixtures-check audit-differential rust-build rust-check rust-lint rust-test rust-miri rust-features rust-coverage rust-security rust-fuzz-lock rust-fuzz-lock-sync rust-fuzz-smoke rust-fuzz rust-gates rust-gates-core help docs-check ffi-fixtures-check ffi-differential ffi-xcframework ffi-ios-simulator-test ffi-wrapper-drift-check ffi-wrapper-sync deps
 
 # Variables
 # R6-M5: derive default output paths from this Makefile, not the caller's cwd.
@@ -770,6 +770,12 @@ audit-differential: audit-fixtures-check
 #                          staticlib, which must refuse init on this unsigned host
 #                          (docs/access-approval.md row 22). Off macOS the Swift part
 #                          prints a visible SKIP.
+#   ffi-wrapper-drift-check
+#                          the client copy of the wrapper
+#                          (client/Sources/SymvaultFFI) still byte-matches the
+#                          reviewed crate copy; #1676 dropped the tracked symlink
+#                          that used to single-source it.
+#   ffi-wrapper-sync       refresh that copy from the crate, then re-check.
 SWIFT ?= swift
 FFI_TARGET_ABS := $(abspath $(CARGO_TARGET_DIR))
 ffi-fixtures-check ffi-differential: export SYMVAULT_TEST_KEYRING := memory
@@ -778,12 +784,28 @@ ffi-fixtures-check:
 	$(MAKE) --no-print-directory fixtures-verify FIXTURE="testdata/port/ffi/mobilebind.json"
 	python3 scripts/rust-port/go_observations_common.py replay-checked ffi-fixture --file testdata/port/ffi/mobilebind.json
 
+# #1676: the reviewed Swift wrapper lives in
+# crates/symvault-ffi/swift/Sources/SymvaultFFI, where the FFI package builds
+# it and where `swift test` exercises it. client/Package.swift needs the same
+# sources under its own package root; a tracked symlink is an unsafe checkout
+# path, so the client carries a byte-identical copy. These two targets keep the
+# copies honest: `ffi-wrapper-drift-check` is the gate (also run by `lint` in
+# CI), `ffi-wrapper-sync` refreshes the copy from the crate after an edit.
+ffi-wrapper-drift-check:
+	bash scripts/rust-port/check-ffi-wrapper-drift.sh
+
+ffi-wrapper-sync:
+	rm -rf client/Sources/SymvaultFFI
+	mkdir -p client/Sources/SymvaultFFI
+	cp crates/symvault-ffi/swift/Sources/SymvaultFFI/*.swift client/Sources/SymvaultFFI/
+	$(MAKE) --no-print-directory ffi-wrapper-drift-check
+
 # interop.rs replays testdata/port/cli-observations/ffi_interop.json (Go-written data read by Rust). Go
 # decrypting Rust-produced vault data is no longer tested: the `ffi-differential` attestation (a past live Go
 # mobilebind driver run of the same test) is verified in the same target as static, historical evidence.
 # A test that prints SKIP (c_abi under coverage instrumentation) is reported, not hidden.
 FFI_LOG := $(CARGO_TARGET_DIR)/ffi-differential/cargo-test.txt
-ffi-differential: ffi-fixtures-check
+ffi-differential: ffi-fixtures-check ffi-wrapper-drift-check
 	@set -eu; mkdir -p "$(CARGO_TARGET_DIR)/ffi-differential"; \
 	$(CARGO) test -p symvault-ffi --locked -- --nocapture > "$(FFI_LOG)" 2>&1 || { cat "$(FFI_LOG)"; exit 1; }; \
 	cat "$(FFI_LOG)"; \

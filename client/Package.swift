@@ -33,15 +33,17 @@ let package = Package(
         // scripts/build-vaultcore.sh (ios-arm64, ios-arm64-simulator,
         // macos-arm64). It is git-ignored build output. Its `CSymvaultFFI`
         // module is the C header; ADR 0031. Declared below only when present.
-        // Swift wrapper over the C ABI. The sources are the reviewed ones in
-        // crates/symvault-ffi/swift (reached through the Sources/SymvaultFFI
-        // symlink; SwiftPM does not accept a target path outside the package).
+        // Swift wrapper over the C ABI. Its sources are a real copy of the
+        // reviewed wrapper in crates/symvault-ffi/swift/Sources/SymvaultFFI:
+        // SwiftPM does not accept a target path outside the package root, and a
+        // tracked symlink here would be an unsafe checkout path for consumers
+        // (#1676). `make ffi-wrapper-drift-check` keeps the copy byte-identical
+        // (`make ffi-wrapper-sync` refreshes it); edit the crate copy, never
+        // this one.
         .target(
             name: "SymvaultFFI",
             dependencies: hasVaultCoreFramework ? ["CSymvaultFFI"] : [],
             path: "Sources/SymvaultFFI",
-            // The wrapper is written for Swift 5 mode (package tools 5.9).
-            swiftSettings: [.swiftLanguageMode(.v5)],
             linkerSettings: [
                 .linkedLibrary("iconv"),
                 .linkedFramework("Security"),

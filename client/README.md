@@ -22,9 +22,13 @@ macOS packages. Generate it from the repository root with
 requires the pinned Rust toolchain with the `aarch64-apple-ios` and
 `aarch64-apple-ios-sim` targets and full Xcode with the iOS SDK. The framework
 has arm64 slices only, so building needs an Apple silicon Mac (Intel Macs and
-the x86_64 simulator are not supported). The Swift
-wrapper (`Sources/SymvaultFFI`) is a symlink to
-`crates/symvault-ffi/swift/Sources/SymvaultFFI`.
+the x86_64 simulator are not supported). The Swift wrapper
+(`Sources/SymvaultFFI`) is a real copy of the reviewed wrapper in
+`../crates/symvault-ffi/swift/Sources/SymvaultFFI`: SwiftPM cannot compile a
+target whose sources live outside the package root, and a tracked symlink is an
+unsafe checkout path. Edit the crate copy and run `make ffi-wrapper-sync` (from
+the repository root); `make ffi-wrapper-drift-check` — also a step in CI — fails
+when the two differ.
 
 `scripts/build-vaultcore.sh` builds only the Rust `SymvaultFFI.xcframework`.
 The former gomobile core (`Vaultcore.xcframework`) is historical (Go era) and
