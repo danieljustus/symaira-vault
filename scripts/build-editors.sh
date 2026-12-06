@@ -7,25 +7,25 @@ EDITORS_DIR="${PROJECT_ROOT}/editors"
 
 echo "=== Building Symaira Vault Editor Plugins ==="
 
+# Dependencies come from the committed workspace lockfile
+# (editors/package-lock.json) instead of an unpinned `npm install`; the three
+# workspace packages share one hoisted node_modules at editors/.
+cd "${EDITORS_DIR}"
+if [ ! -d "node_modules" ]; then
+  echo "Installing editor workspace dependencies (npm ci)..."
+  npm ci
+fi
+
 echo "Building shared MCP client..."
 cd "${EDITORS_DIR}/mcp-client"
-if [ ! -d "node_modules" ]; then
-  npm install
-fi
 npm run build
 
 echo "Building VS Code extension..."
 cd "${EDITORS_DIR}/vscode"
-if [ ! -d "node_modules" ]; then
-  npm install
-fi
 npm run build
 
 echo "Building Cursor extension..."
 cd "${EDITORS_DIR}/cursor"
-if [ ! -d "node_modules" ]; then
-  npm install
-fi
 npm run build
 
 echo "Verifying Neovim plugin..."
