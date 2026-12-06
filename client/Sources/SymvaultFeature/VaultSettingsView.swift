@@ -1,11 +1,16 @@
 #if os(macOS)
+  import AppKit
   import SwiftUI
   import SymairaTheme
+  import SymairaUpdateCheck
   import SymvaultKit
 
-  /// The native Settings window (⌘,): appearance, runtime, about.
+  /// The native Settings window (⌘,): appearance, runtime, updates, about.
   public struct VaultSettingsView: View {
     private let model: VaultAppModel
+    /// One update state for the app: the Settings section and the launch
+    /// check share it.
+    @ObservedObject private var updates = VaultUpdateModel.shared
     @AppStorage(VaultPreferenceKey.appearance) private var appearance: SymairaAppearance = .system
 
     public init(model: VaultAppModel) {
@@ -54,6 +59,87 @@
           }
 
           SymairaFormSection(
+            L("Updates"),
+            footer:
+              L(
+                "The app checks this project's GitHub releases. A release whose checksum and signature verify installs in place; a Homebrew install is updated with brew instead."
+              )
+          ) {
+            SymairaFormRow(L("Installed Version")) {
+              value(updates.installedVersion ?? L("Unknown"))
+            }
+            SymairaFormDivider()
+            SymairaFormRow(L("Status")) { updateStatus }
+            if let command = updates.decision.homebrewCommand {
+              SymairaFormDivider()
+              SymairaFormRow(L("Homebrew")) { value(command) }
+            }
+            if case .installing(let progress) = updates.phase {
+              SymairaFormDivider()
+              SymairaFormRow(L("Download")) { ProgressView(value: progress).frame(width: 200) }
+            }
+            if case .installed = updates.phase {
+              SymairaFormDivider()
+              SymairaFormRow(L("Installed")) { note(installNote) }
+            }
+            if case .failed(let problem) = updates.phase {
+              SymairaFormDivider()
+              SymairaFormRow(L("Last Attempt")) { note(problemText(problem)) }
+            }
+            if case .error(let message) = updates.status {
+              SymairaFormDivider()
+              SymairaFormRow(L("Reason")) { note(String(message.prefix(400))) }
+            }
+            if case .installed = updates.phase {
+              HStack {
+                Spacer()
+                Button(L("Relaunch"), action: updates.relaunch)
+                  .symairaButtonStyle(.primary)
+              }
+              .padding(.bottom, SymairaSpacing.small)
+            } else if case .available(let release) = updates.status {
+              HStack {
+                if updates.block(for: release) == nil {
+                  Button(L("Install Update")) { Task { await updates.install(release) } }
+                    .symairaButtonStyle(.primary)
+                    .disabled(updates.isBusy)
+                } else {
+                  Button(L("Download")) { openReleasePage(release) }
+                    .symairaButtonStyle(.secondary)
+                }
+                Button(L("Skip This Version")) { updates.skip(release) }
+                  .symairaButtonStyle(.secondary)
+                  .disabled(updates.isBusy)
+                Spacer()
+                Button(L("Check for Updates")) { Task { await updates.checkForUpdates() } }
+                  .symairaButtonStyle(.secondary)
+                  .disabled(updates.isBusy)
+              }
+              .padding(.bottom, SymairaSpacing.small)
+            } else {
+              HStack {
+                Spacer()
+                Button(L("Check for Updates")) { Task { await updates.checkForUpdates() } }
+                  .symairaButtonStyle(.secondary)
+                  .disabled(updates.isBusy)
+              }
+              .padding(.bottom, SymairaSpacing.small)
+            }
+            SymairaFormDivider()
+            SymairaFormRow(L("Check for Updates Automatically")) {
+              Toggle(
+                "",
+                isOn: Binding(
+                  get: { updates.autoCheckEnabled },
+                  set: { updates.autoCheckEnabled = $0 })
+              )
+              .labelsHidden()
+              .toggleStyle(.switch)
+              .centeredOnFormLabel()
+            }
+          }
+
+          SymairaFormSection(
             L("About"),
             footer:
               L(
@@ -68,6 +154,7 @@
       .background(SymairaTokens.canvas)
       .onAppear { appearance.apply() }
       .onChange(of: appearance) { _, value in value.apply() }
+      .task { await updates.checkOnLaunchIfEnabled() }
     }
 
     private func value(_ text: String) -> some View {
@@ -89,6 +176,71 @@
       case .ready: (L("Unlocked"), .positive)
       case .failed: (L("Unavailable"), .critical)
       }
+    }
+
+    /// The checker's verdict, in the form's row.
+    @ViewBuilder private var updateStatus: some View {
+      switch updates.status {
+      case .unknown:
+        value(L("Not Checked Yet"))
+      case .upToDate:
+        SymairaStatusLabel(L("Up To Date"), tone: .positive)
+      case .available(let release):
+        SymairaStatusLabel(L("Version %@ Is Available", release.tagName), tone: .warning)
+      case .skipped(let release):
+        SymairaStatusLabel(L("Version %@ Is Skipped", release.tagName), tone: .neutral)
+      case .installing:
+        SymairaStatusLabel(L("Installing…"), tone: .neutral)
+      case .readyToRelaunch:
+        SymairaStatusLabel(L("Ready To Relaunch"), tone: .positive)
+      case .error:
+        SymairaStatusLabel(L("Check Failed"), tone: .critical)
+      }
+    }
+
+    /// Why an install was refused or failed, next to the actionable step.
+    private func problemText(_ problem: VaultUpdateModel.Problem) -> String {
+      switch problem {
+      case .homebrewManaged(let command):
+        return L("Homebrew manages this copy. Run %@ in Terminal.", command)
+      case .unsupported(let method):
+        return L("A %@ install is not replaced in place. Download the release.", method.rawValue)
+      case .noAsset:
+        return L("This release has no macOS app asset. Download it from the release page.")
+      case .applicationsNotWritable:
+        return L("The Applications folder is not writable for this account.")
+      case .checksum(let detail):
+        return L("The download does not match the release checksum (%@). Nothing was changed.", detail)
+      case .signature(let detail):
+        return L("The release checksums are not signed by this project (%@). Nothing was changed.", detail)
+      case .download:
+        return L("The update could not be downloaded. Nothing was changed.")
+      case .install:
+        return L("The downloaded app could not be installed. Nothing was changed.")
+      case .other(let detail):
+        return L("The update failed: %@", detail)
+      }
+    }
+
+    private var installNote: String {
+      guard case .installed(let path) = updates.phase else { return L("Installed") }
+      return L("Installed in %@. Relaunch to use it.", path)
+    }
+
+    /// A wrapping caption for the outcome of the last attempt; `value` is
+    /// single-line and would truncate the reason.
+    private func note(_ text: String) -> some View {
+      Text(text)
+        .symairaText(.caption)
+        .foregroundStyle(SymairaTokens.ink2)
+        .multilineTextAlignment(.trailing)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: 320, alignment: .trailing)
+    }
+
+    private func openReleasePage(_ release: ReleaseInfo) {
+      guard let url = URL(string: release.htmlURL) else { return }
+      NSWorkspace.shared.open(url)
     }
 
     private var appVersion: String {

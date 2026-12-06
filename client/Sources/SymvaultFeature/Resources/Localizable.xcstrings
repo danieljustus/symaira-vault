@@ -102,6 +102,16 @@
         }
       }
     },
+    "A %@ install is not replaced in place. Download the release.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine Installation vom Typ %@ wird nicht direkt ersetzt. Lade das Release herunter."
+          }
+        }
+      }
+    },
     "API Key": {
       "localizations": {
         "de": {
@@ -292,12 +302,42 @@
         }
       }
     },
+    "Check Failed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prüfung fehlgeschlagen"
+          }
+        }
+      }
+    },
     "Check Runtime": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Runtime prüfen"
+          }
+        }
+      }
+    },
+    "Check for Updates": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nach Updates suchen"
+          }
+        }
+      }
+    },
+    "Check for Updates Automatically": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatisch nach Updates suchen"
           }
         }
       }
@@ -538,6 +578,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Verschiedene Typen"
+          }
+        }
+      }
+    },
+    "Download": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Herunterladen"
           }
         }
       }
@@ -832,6 +882,26 @@
         }
       }
     },
+    "Homebrew": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Homebrew"
+          }
+        }
+      }
+    },
+    "Homebrew manages this copy. Run %@ in Terminal.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Homebrew verwaltet diese Kopie. Führe %@ im Terminal aus."
+          }
+        }
+      }
+    },
     "Import": {
       "localizations": {
         "de": {
@@ -912,6 +982,16 @@
         }
       }
     },
+    "Install Update": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update installieren"
+          }
+        }
+      }
+    },
     "Install command": {
       "localizations": {
         "de": {
@@ -928,6 +1008,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "symvault installieren"
+          }
+        }
+      }
+    },
+    "Installed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installiert"
+          }
+        }
+      }
+    },
+    "Installed Version": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installierte Version"
+          }
+        }
+      }
+    },
+    "Installed in %@. Relaunch to use it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In %@ installiert. Starte die App neu, um sie zu verwenden."
+          }
+        }
+      }
+    },
+    "Installing…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wird installiert…"
           }
         }
       }
@@ -968,6 +1088,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "GRÖSSTE GRUPPEN"
+          }
+        }
+      }
+    },
+    "Last Attempt": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letzter Versuch"
           }
         }
       }
@@ -1138,6 +1268,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Keine dieser Dateien kann importiert werden."
+          }
+        }
+      }
+    },
+    "Not Checked Yet": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Noch nicht geprüft"
           }
         }
       }
@@ -1352,6 +1492,26 @@
         }
       }
     },
+    "Ready To Relaunch": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bereit zum Neustart"
+          }
+        }
+      }
+    },
+    "Reason": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grund"
+          }
+        }
+      }
+    },
     "Recognized": {
       "localizations": {
         "de": {
@@ -1388,6 +1548,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Abgelehnt"
+          }
+        }
+      }
+    },
+    "Relaunch": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neu starten"
           }
         }
       }
@@ -1582,6 +1752,16 @@
         }
       }
     },
+    "Skip This Version": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Version überspringen"
+          }
+        }
+      }
+    },
     "Skipped": {
       "localizations": {
         "de": {
@@ -1702,6 +1882,26 @@
         }
       }
     },
+    "The Applications folder is not writable for this account.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Ordner Programme ist für dieses Konto nicht beschreibbar."
+          }
+        }
+      }
+    },
+    "The app checks this project's GitHub releases. A release whose checksum and signature verify installs in place; a Homebrew install is updated with brew instead.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die App prüft die GitHub-Releases dieses Projekts. Ein Release mit gültiger Prüfsumme und Signatur wird direkt ersetzt; eine Homebrew-Installation wird stattdessen mit brew aktualisiert."
+          }
+        }
+      }
+    },
     "The app found no symvault in its bundle, on PATH or in Homebrew. Install it, then check again.": {
       "localizations": {
         "de": {
@@ -1738,6 +1938,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Der Stapel wurde in den Vault übernommen."
+          }
+        }
+      }
+    },
+    "The download does not match the release checksum (%@). Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Download stimmt nicht mit der Prüfsumme des Releases überein (%@). Es wurde nichts geändert."
+          }
+        }
+      }
+    },
+    "The downloaded app could not be installed. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die geladene App konnte nicht installiert werden. Es wurde nichts geändert."
           }
         }
       }
@@ -1802,6 +2022,16 @@
         }
       }
     },
+    "The release checksums are not signed by this project (%@). Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Prüfsummen des Releases sind nicht von diesem Projekt signiert (%@). Es wurde nichts geändert."
+          }
+        }
+      }
+    },
     "The selection contains no text.": {
       "localizations": {
         "de": {
@@ -1832,6 +2062,26 @@
         }
       }
     },
+    "The update could not be downloaded. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Update konnte nicht geladen werden. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
+    "The update failed: %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Update ist fehlgeschlagen: %@"
+          }
+        }
+      }
+    },
     "The vault is empty. Create an entry, or import credential files from Import.": {
       "localizations": {
         "de": {
@@ -1848,6 +2098,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Der Vault ist leer. Nutze Neuer Eintrag oder importiere Zugangsdateien unter Import."
+          }
+        }
+      }
+    },
+    "This release has no macOS app asset. Download it from the release page.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieses Release enthält kein macOS-App-Asset. Lade es von der Release-Seite herunter."
           }
         }
       }
@@ -1962,6 +2222,26 @@
         }
       }
     },
+    "Up To Date": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aktuell"
+          }
+        }
+      }
+    },
+    "Updates": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates"
+          }
+        }
+      }
+    },
     "Usage Hint": {
       "localizations": {
         "de": {
@@ -2048,6 +2328,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Version"
+          }
+        }
+      }
+    },
+    "Version %@ Is Available": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %@ ist verfügbar"
+          }
+        }
+      }
+    },
+    "Version %@ Is Skipped": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %@ ist übersprungen"
           }
         }
       }

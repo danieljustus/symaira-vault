@@ -29,8 +29,27 @@ Each release includes:
 - `symvault_<version>_<os>_<arch>.rpm` (Fedora/RHEL)
 - `symvault_<version>_<os>_<arch>.apk` (Alpine)
 - `symvault_<version>_linux_<arch>.mcpb` (MCP Bundle for Claude Desktop)
-- `symaira-vault_<version>_checksums.txt` (SHA-256 checksums)
+- `symaira-vault_<version>_checksums.txt` (SHA-256 checksums, keyless
+  cosign-signed; it also lists the macOS app asset)
 - `Symaira-Vault-<version>-macos.zip` (signed/notarised wrapper for the cask)
+- `symaira-vault_<version>_darwin_arm64.dmg` (the macOS app; same signed,
+  notarised and stapled DMG as `Symaira-Vault-v<version>-macos.dmg`)
+
+### In-App Updates (macOS app)
+
+The macOS app checks this project's GitHub releases from Settings ▸ Updates:
+`Check for Updates` asks `releases/latest`, `Skip This Version` remembers the
+tag for this app only, and `Install Update` downloads
+`symaira-vault_<version>_darwin_arm64.dmg`, verifies its SHA-256 against the
+release's `symaira-vault_<version>_checksums.txt`, verifies that manifest's
+cosign signature (keyless, `release.yml@refs/tags/v*`) and only then replaces
+`/Applications/Symaira Vault.app`.
+
+A copy installed by Homebrew is never replaced in place: Homebrew owns it, so
+the app shows the upgrade command instead
+(`brew upgrade --cask danieljustus/tap/symvault`). The check is off until
+`Check for Updates Automatically` is switched on; a manual check always works.
+Sparkle is not used.
 
 ### Homebrew (macOS cask; Linux tarball)
 

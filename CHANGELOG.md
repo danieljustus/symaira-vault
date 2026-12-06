@@ -16,6 +16,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The macOS app has an in-app update check (#1669): Settings ▸ Updates shows
+  the installed version and the release status, can skip a version for this
+  app, and installs a release in place after verifying its SHA-256 against the
+  release's cosign-signed `symaira-vault_<version>_checksums.txt` and that
+  manifest's keyless signature. Homebrew-managed copies are never replaced;
+  they show `brew upgrade --cask danieljustus/tap/symvault`. The check is
+  opt-in and Sparkle is not used. `release.yml` publishes the DMG the app
+  expects as `symaira-vault_<version>_darwin_arm64.dmg` (same bytes as
+  `Symaira-Vault-v<version>-macos.dmg`, whose name stays valid), appends the
+  app asset to the existing checksums manifest and re-signs it with the
+  release-workflow identity. The macOS app build is stamped with the release
+  version instead of the project's `1.0` placeholder.
+
 ### Changed
 - `symvault mcp serve` (and `symvault serve`) runs on a hardened main vault
   again, without holding an identity: every tool call that needs one asks the

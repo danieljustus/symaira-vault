@@ -19,6 +19,9 @@
           .frame(minWidth: 960, minHeight: 620)
           .onAppear { appearance.apply() }
           .onChange(of: appearance) { _, value in value.apply() }
+          // Opt-in update check once per launch (#1669); the checker's disk
+          // cache keeps this off the startup path when the option is off.
+          .task { await VaultUpdateModel.shared.checkOnLaunchIfEnabled() }
       }
       .symairaWorkspaceWindow()
       .windowResizability(.contentMinSize)
