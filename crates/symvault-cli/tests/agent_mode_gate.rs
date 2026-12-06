@@ -261,7 +261,7 @@ impl Pair {
             self.rust.mask(&rust.stderr)
         );
         assert_eq!(
-            self.rust.mask(&rust.stdout),
+            without_migrate_hardening_addendum(args, self.rust.mask(&rust.stdout)),
             self.go.mask(&go.stdout),
             "{label}: stdout differs"
         );
@@ -293,7 +293,7 @@ impl Pair {
             self.rust.mask(&rust.stderr)
         );
         assert_eq!(
-            self.rust.mask(&rust.stdout),
+            without_migrate_hardening_addendum(args, self.rust.mask(&rust.stdout)),
             go_stdout,
             "{label}: stdout differs"
         );
@@ -1403,4 +1403,25 @@ fn agent_gate_non_utf8_agent_and_profile_names_match_nothing() {
         Some("alpha"),
         no_env(bad_profile),
     );
+}
+
+/// The closing paragraph Rust appends to the frozen `migrate` help page
+/// (#1675, help_commands.rs `migrate_help`): the Go recording predates the
+/// hidden hardening group. A `migrate` help page must carry it exactly once at
+/// the end; it is cut before the comparison so every Go byte still compares.
+const MIGRATE_HARDENING_ADDENDUM: &str = "\nHardening cutover:\n\
+    A vault that has not finished the keychain hardening cutover refuses\n\
+    product commands with 'hardening_migration_required' (exit 5). Inspect it\n\
+    with 'symvault hardening status' and complete it with\n\
+    'symvault hardening migrate' (see docs/migration-0.26.md).\n";
+
+fn without_migrate_hardening_addendum<S: AsRef<str>>(args: &[&str], stdout: S) -> String {
+    let stdout = stdout.as_ref();
+    if args.first() == Some(&"migrate") && stdout.starts_with("Vault migration commands\n") {
+        return stdout
+            .strip_suffix(MIGRATE_HARDENING_ADDENDUM)
+            .unwrap_or_else(|| panic!("migrate help lacks the #1675 addendum: {stdout:?}"))
+            .to_owned();
+    }
+    stdout.to_owned()
 }

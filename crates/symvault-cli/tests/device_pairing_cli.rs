@@ -210,11 +210,17 @@ fn assert_catalog_maintenance_preserves_mcp_search(args: &[&str], remove_catalog
         Arc::new(TestAudit),
         Arc::new(MemoryApprovalState::new()),
     )));
-    for tool in ["find_entries", "search"] {
+    // `find_entries` matches paths and field names unless it asks for the
+    // value scope (#1679); `search` is always a value search.
+    for (tool, arguments) in [
+        (
+            "find_entries",
+            serde_json::json!({"query":"catalog-probe","scope":"values"}),
+        ),
+        ("search", serde_json::json!({"query":"catalog-probe"})),
+    ] {
         let _ = take_entry_read_counts();
-        let result = runtime
-            .call(tool, &serde_json::json!({"query":"catalog-probe"}))
-            .unwrap();
+        let result = runtime.call(tool, &arguments).unwrap();
         assert!(!result.is_error, "{tool}: {}", result.text);
         assert!(result.text.contains("in/scope"), "{tool}: {}", result.text);
         assert!(!result.text.contains("outside"), "{tool}: {}", result.text);
