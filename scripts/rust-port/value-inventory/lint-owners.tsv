@@ -23,7 +23,6 @@ crates/symvault-cli/src/main.rs	run_migrate_kdf	unlock the on-disk identity for 
 crates/symvault-cli/src/masking.rs	mask_get_result	build the fixed redacted get projection, not plaintext output
 crates/symvault-cli/src/migrate_kdf_commands.rs	migrate_kdf	verify the identity being re-encrypted before and after migration
 crates/symvault-cli/src/migrate_kdf_commands.rs	migrate_resource_policy_locked	KDF migration unwraps the active identity for re-encryption only
-crates/symvault-cli/src/run_commands.rs	format_go_map	serialize values for the already-approved renderer
 crates/symvault-cli/src/run_commands.rs	format_resolved_value	format the selected value for the approved execution sink
 crates/symvault-cli/src/search_commands.rs	entry_has_host	compare URL only from an authorized value-search entry
 crates/symvault-cli/src/search_commands.rs	find	read entries only for the approved value-search scope
@@ -53,13 +52,13 @@ crates/symvault-ffi/src/gotext/entryjson.rs	scrub_entry	wipe discarded write-sid
 crates/symvault-ffi/src/value.rs	read_value_json_at	F23 unwraps the scalar only after its approved typed release
 crates/symvault-ffi/src/vault.rs	verify_manifest	authenticates manifest ciphertext and returns a boolean, never plaintext
 crates/symvault-mcp/src/broker_egress.rs	forward	unwrap only the broker credential verified by the per-request authorization
-crates/symvault-mcp/src/store_adapter.rs	format_go_secret_map	format a map already obtained through the approved release path
 crates/symvault-mcp/src/store_adapter.rs	get	legacy read port used only in fixture tests; gated runtime requires release
 crates/symvault-mcp/src/store_adapter.rs	is_canary	classify canaries only in fixture tests; runtime uses the released entry
 crates/symvault-mcp/src/store_adapter.rs	list	legacy read port used only in fixture tests; gated runtime requires release
 crates/symvault-mcp/src/store_adapter.rs	project	project already-released entry into the tool response
 crates/symvault-mcp/src/store_adapter.rs	ref_at_path_released	materialize a field from the manifest-bound runtime release only
 crates/symvault-mcp/src/store_adapter.rs	set_field	merge the caller write and never return existing values
+crates/symvault-mcp/src/store_adapter.rs	sole_field_value	materialize the one field of an already-released entry
 crates/symvault-store/src/grant_key.rs	load_or_create_file_key	owner of encrypted local grant-key custody, never entry output
 crates/symvault-store/src/lib.rs	build	construct the encrypted search index inside its storage owner
 crates/symvault-store/src/lib.rs	decode_candidate	storage owner decodes bounded plaintext from its own decrypt
