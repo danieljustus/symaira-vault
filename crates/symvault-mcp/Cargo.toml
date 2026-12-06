@@ -26,7 +26,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 serde_yaml_ng = "=0.10.0"
 reqwest.workspace = true
 rustls = { version = "=0.23.48", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
-rcgen = "=0.14.10"
+rcgen = "=0.14.11"
 zeroize = { version = "=1.9.2", features = ["alloc"] }
 tokio = { version = "=1.54.1", features = ["rt", "time"] }
 # Go 1.26 selects Unicode 15 tables; ICU 2.3 normalizes newer codepoints differently.
