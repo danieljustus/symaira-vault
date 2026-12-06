@@ -301,6 +301,38 @@ fn a_locked_session_never_reaches_the_approver_of_an_adapter_gated_call() {
     );
 }
 
+/// Issue #1649 review round 2: a `run_command` without any vault reference
+/// reads no ciphertext while it is planned, yet its handler still needs the
+/// identity. Under a locked session it must answer `locked` before the gate,
+/// not prompt for the argv and fail afterwards.
+#[test]
+fn a_reference_free_run_command_never_prompts_under_a_locked_session() {
+    let (root, _identity) = vault();
+    let source = LockedSource::new();
+    let approver = Arc::new(CountingApprover::default());
+    let runtime = StoreReadOnlyRuntime::open_with_identity(
+        root.path(),
+        VaultIdentity::PerCall(Arc::clone(&source) as Arc<dyn IdentitySource>),
+        config(),
+        None,
+        None,
+    )
+    .expect("per-call runtime")
+    .with_value_gate(gate(Arc::clone(&approver)));
+
+    let result = runtime.call("run_command", &json!({"command": ["sh", "-c", "echo ok"]}));
+    assert_eq!(
+        approver.availability_calls(),
+        0,
+        "no gate availability probe"
+    );
+    assert_eq!(approver.approve_calls(), 0, "no approval prompt");
+    let result = result.expect("dispatch");
+    assert!(result.is_error, "a locked tool error: {result:?}");
+    assert_eq!(result.text, LOCKED_TOOL_TEXT);
+    assert_eq!(source.asks(), 1, "exactly one identity ask for the call");
+}
+
 /// Refusal classes stay what they were: an `Unavailable` identity failure is not
 /// a `locked` answer, so its own text reaches the agent.
 #[test]

@@ -5545,7 +5545,17 @@ impl StoreReadOnlyRuntime {
         // would then ask for an approval under a locked session. Stop at the
         // common point instead: nothing prompts, and the boundary answers the
         // canonical `locked` result for this call's recorded failure.
-        if let Some(failure) = self.inner.store().identity_failure() {
+        //
+        // An arm that bound no ciphertext (a `run_command` without vault
+        // references) has not asked yet, but its handler needs the identity
+        // after the approval. Ask now on a per-call runtime: the answer is kept
+        // for the rest of this call, so it adds no second ask, and a locked
+        // session stops here instead of prompting first.
+        let store = self.inner.store();
+        if store.keeps_no_identity() && store.identity_failure().is_none() {
+            let _ = store.current_identity();
+        }
+        if let Some(failure) = store.identity_failure() {
             return Err(match failure {
                 crate::identity::IdentityFailure::Locked => {
                     crate::call::PlanStop::Tool(crate::identity::locked_tool_result())
