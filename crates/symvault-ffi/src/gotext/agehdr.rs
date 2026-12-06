@@ -265,6 +265,10 @@ fn parse(data: &[u8]) -> Result<Parsed, Fail> {
 /// Which identity the failing decryption used.
 pub(crate) enum Identity<'a> {
     X25519(&'a age::x25519::Identity),
+    /// ADR 0005 (#1661): the hybrid family a migrated vault uses. Only the
+    /// diagnostic walk needs it; the successful decrypt path never reaches
+    /// `explain`, and no Go recording pins a pq error text.
+    MlKem768X25519(&'a age::pq::Identity),
     /// Kept for the passphrase-sealed identity file that the remaining
     /// exports no longer decrypt (`OpenVaultWithPassphrase` left the ABI in
     /// slice S6); the arm keeps `explain` complete for a future caller.
@@ -323,6 +327,17 @@ fn unwrap_error(stanzas: &[Stanza], identity: &Identity<'_>) -> Option<String> {
                 }
             }
             if !stanzas.iter().any(|stanza| stanza.kind == "X25519") {
+                return Some(NO_MATCH.to_owned());
+            }
+            None
+        }
+        Identity::MlKem768X25519(_) => {
+            // No Go text exists for a malformed pq stanza; the crate's own
+            // structural rules answer through `probe`. Only the "no stanza for
+            // this key" case is fixed here.
+            if !stanzas.iter().any(|stanza| {
+                stanza.kind == symvault_crypto::KeyFamily::MlKem768X25519.stanza_tag()
+            }) {
                 return Some(NO_MATCH.to_owned());
             }
             None
@@ -409,6 +424,7 @@ fn probe(
     };
     let reader = match identity {
         Identity::X25519(key) => decryptor.decrypt(iter::once(*key as &dyn age::Identity)),
+        Identity::MlKem768X25519(key) => decryptor.decrypt(iter::once(*key as &dyn age::Identity)),
         Identity::Passphrase(passphrase) => {
             let secret = SecretString::from(String::from_utf8_lossy(passphrase).into_owned());
             let mut scrypt = age::scrypt::Identity::new(secret);
@@ -427,7 +443,7 @@ fn probe(
             | age::DecryptError::DecryptionFailed,
         ) => {
             let suffix = match identity {
-                Identity::X25519(_) => "",
+                Identity::X25519(_) | Identity::MlKem768X25519(_) => "",
                 Identity::Passphrase(_) => ": incorrect passphrase",
             };
             return Probe::Message(format!("decryption failed: {NO_MATCH}{suffix}"));
@@ -509,6 +525,7 @@ fn authenticates_first_chunks(
     };
     let reader = match identity {
         Identity::X25519(key) => decryptor.decrypt(iter::once(*key as &dyn age::Identity)),
+        Identity::MlKem768X25519(key) => decryptor.decrypt(iter::once(*key as &dyn age::Identity)),
         Identity::Passphrase(passphrase) => {
             let secret = SecretString::from(String::from_utf8_lossy(passphrase).into_owned());
             let mut scrypt = age::scrypt::Identity::new(secret);

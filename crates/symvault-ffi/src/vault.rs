@@ -675,13 +675,29 @@ pub(crate) fn verify_manifest(dir: &str, id_text: &str) -> R<bool> {
         return Err("verify manifest: decrypt manifest: ciphertext is empty".to_owned());
     }
     if decrypt(&bytes, &identity).is_err() {
-        let key = trim_space(id_text)
-            .parse::<age::x25519::Identity>()
-            .map_err(|_| "verify manifest: decrypt manifest: decryption failed".to_owned())?;
-        return Err(format!(
-            "verify manifest: decrypt manifest: {}",
-            agehdr::explain(&bytes, &AgeIdentity::X25519(&key), BOUNDED_PAYLOAD)
-        ));
+        // ADR 0005 (#1661): the diagnostic walk needs the key family the vault
+        // uses; a migrated vault's manifest is written to the hybrid family.
+        let key = trim_space(id_text);
+        let failure = "verify manifest: decrypt manifest: decryption failed".to_owned();
+        let explanation = match symvault_crypto::KeyFamily::of_identity_string(key) {
+            Some(symvault_crypto::KeyFamily::MlKem768X25519) => {
+                let parsed = key
+                    .parse::<age::pq::Identity>()
+                    .map_err(|_| failure.clone())?;
+                agehdr::explain(
+                    &bytes,
+                    &AgeIdentity::MlKem768X25519(&parsed),
+                    BOUNDED_PAYLOAD,
+                )
+            }
+            _ => {
+                let parsed = key
+                    .parse::<age::x25519::Identity>()
+                    .map_err(|_| failure.clone())?;
+                agehdr::explain(&bytes, &AgeIdentity::X25519(&parsed), BOUNDED_PAYLOAD)
+            }
+        };
+        return Err(format!("verify manifest: decrypt manifest: {explanation}"));
     }
     load_vault_config(dir)
         .map_err(|reason| format!("verify manifest: load vault config: {reason}"))?;

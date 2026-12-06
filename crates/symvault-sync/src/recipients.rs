@@ -28,8 +28,13 @@ pub const RECIPIENTS_FILE: &str = "recipients.txt";
 #[derive(Debug)]
 pub enum RecipientsError {
     /// The recipient string is empty, lacks the lowercase `age1` prefix, or is
-    /// not a valid age X25519 recipient.
+    /// not a valid age recipient of either family.
     Invalid,
+    /// The file already lists a recipient of the other key family. A vault is
+    /// encrypted to one family (ADR 0005): an X25519 key cannot be added to a
+    /// hybrid vault, and a hybrid key cannot be added before the vault is
+    /// migrated.
+    MixedFamily,
     /// The recipient is already listed.
     AlreadyExists,
     /// The recipient, or the file itself, is not there.
@@ -48,6 +53,10 @@ impl std::fmt::Display for RecipientsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid => write!(f, "invalid recipient"),
+            Self::MixedFamily => write!(
+                f,
+                "cannot mix X25519 and post-quantum (mlkem768x25519) recipients in one vault"
+            ),
             Self::AlreadyExists => write!(f, "recipient already exists"),
             Self::NotFound => write!(f, "recipient not found"),
             Self::Io(source) => write!(f, "recipients file: {source}"),
@@ -116,7 +125,21 @@ impl RecipientsFile {
         use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 
         let canonical = canonicalize(recipient)?;
+        let family = symvault_crypto::parse_recipient(&canonical)
+            .ok()
+            .map(|parsed| parsed.family());
         let existing = self.load_strings()?.unwrap_or_default();
+        // ADR 0005: a vault is written to one key family, so a device of the
+        // other family cannot be paired into it. Lines that do not parse are
+        // left alone, like every other reader of this file.
+        for line in &existing {
+            let Ok(parsed) = symvault_crypto::parse_recipient(line) else {
+                continue;
+            };
+            if Some(parsed.family()) != family {
+                return Err(RecipientsError::MixedFamily);
+            }
+        }
         if existing.contains(&canonical) {
             return Err(RecipientsError::AlreadyExists);
         }
@@ -281,6 +304,51 @@ mod tests {
             format!("{RECIPIENT}\n")
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// ADR 0005: a hybrid recipient is a first-class device key. It is written
+    /// verbatim, loads back unchanged and removes like any other.
+    #[test]
+    fn a_hybrid_recipient_is_accepted_and_round_trips() {
+        use symvault_crypto::{generate_hybrid_identity, recipient_string};
+
+        let dir = scratch("hybrid");
+        let file = RecipientsFile::new(&dir);
+        let hybrid = recipient_string(&generate_hybrid_identity());
+        assert!(hybrid.starts_with("age1pq1"), "{hybrid}");
+        file.add(&hybrid).unwrap();
+        assert_eq!(
+            fs::read_to_string(file.path()).unwrap(),
+            format!("{hybrid}\n")
+        );
+        assert_eq!(file.load_strings().unwrap().unwrap(), vec![hybrid.clone()]);
+        file.remove(&hybrid).unwrap();
+        assert_eq!(fs::read_to_string(file.path()).unwrap(), "");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// One vault, one key family: the file refuses a device of the other family
+    /// in both directions and leaves the existing content untouched.
+    #[test]
+    fn mixing_key_families_is_refused() {
+        use symvault_crypto::{generate_hybrid_identity, recipient_string};
+
+        let hybrid = recipient_string(&generate_hybrid_identity());
+        for (tag, first, second) in [
+            ("hybrid-then-x25519", hybrid.clone(), RECIPIENT.to_owned()),
+            ("x25519-then-hybrid", RECIPIENT.to_owned(), hybrid.clone()),
+        ] {
+            let dir = scratch(tag);
+            let file = RecipientsFile::new(&dir);
+            file.add(&first).unwrap();
+            let before = fs::read_to_string(file.path()).unwrap();
+            assert!(
+                matches!(file.add(&second), Err(RecipientsError::MixedFamily)),
+                "{tag}"
+            );
+            assert_eq!(fs::read_to_string(file.path()).unwrap(), before, "{tag}");
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
