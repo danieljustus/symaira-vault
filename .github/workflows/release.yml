@@ -201,11 +201,12 @@ jobs:
       - name: Install Zig and cargo-zigbuild
         run: |
           set -euo pipefail
-          # Pinned (keep in sync with the Dockerfile). Zig comes from the
-          # `ziglang` PyPI wheel instead of `brew install zig`, which cannot be
-          # pinned; the shim lets cargo-zigbuild and GoReleaser find `zig`.
+          # Hash-pinned through scripts/zig-requirements.txt, the same file the
+          # Dockerfile installs. Zig comes from the `ziglang` PyPI wheel instead
+          # of `brew install zig`, which cannot be pinned; the shim lets
+          # cargo-zigbuild and GoReleaser find `zig`.
           python3 -m venv "$RUNNER_TEMP/zig-venv"
-          "$RUNNER_TEMP/zig-venv/bin/pip" install --no-cache-dir ziglang==0.17.0
+          "$RUNNER_TEMP/zig-venv/bin/pip" install --no-cache-dir --require-hashes -r scripts/zig-requirements.txt
           printf '#!/bin/sh\nexec "%s" -m ziglang "$@"\n' "$RUNNER_TEMP/zig-venv/bin/python" > "$RUNNER_TEMP/zig-venv/bin/zig"
           chmod +x "$RUNNER_TEMP/zig-venv/bin/zig"
           echo "$RUNNER_TEMP/zig-venv/bin" >> "$GITHUB_PATH"
