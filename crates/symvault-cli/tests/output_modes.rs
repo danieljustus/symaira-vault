@@ -756,6 +756,8 @@ struct Sandbox {
     /// fallback (§5.7); the selected-vault behaviour is pinned by T-K14 in
     /// `config_secret_migration.rs`.
     drop_vault_env: bool,
+    /// The case this sandbox runs, named in snapshot failures (#1618).
+    case_id: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -793,12 +795,14 @@ impl Sandbox {
             vault,
             binary: binary.to_path_buf(),
             drop_vault_env: false,
+            case_id: String::new(),
         }
     }
 
     /// Applies the S18 config-case policy (see [`Sandbox::drop_vault_env`]).
     fn for_case(mut self, case: &Case) -> Self {
         self.drop_vault_env = case.argv.first().is_some_and(|arg| arg == "config");
+        self.case_id.clone_from(&case.id);
         self
     }
 
@@ -1010,9 +1014,18 @@ impl Sandbox {
     }
 
     fn walk(&self, dir: &Path, archives: &[String], out: &mut BTreeMap<String, TreeNode>) {
+        // A path that vanishes during the walk means a process outlived the
+        // command; name the case and the path so a rerun can identify it (#1618).
+        let vanished = |what: &str, path: &Path, error: std::io::Error| -> ! {
+            panic!(
+                "case {}: {what} {}: {error}",
+                self.case_id,
+                path.strip_prefix(&self.root).unwrap_or(path).display()
+            )
+        };
         let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .expect("read sandbox dir")
-            .map(|entry| entry.expect("sandbox entry"))
+            .unwrap_or_else(|error| vanished("read sandbox dir", dir, error))
+            .map(|entry| entry.unwrap_or_else(|error| vanished("sandbox entry in", dir, error)))
             .collect();
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
@@ -1025,7 +1038,9 @@ impl Sandbox {
                 .expect("under root")
                 .to_string_lossy()
                 .replace('\\', "/");
-            let file_type = entry.file_type().expect("file type");
+            let file_type = entry
+                .file_type()
+                .unwrap_or_else(|error| vanished("file type of", &path, error));
             let mut node = TreeNode {
                 kind: "file",
                 content: None,
@@ -1036,7 +1051,12 @@ impl Sandbox {
             #[cfg(unix)]
             if !file_type.is_symlink() {
                 use std::os::unix::fs::PermissionsExt;
-                node.mode = entry.metadata().expect("metadata").permissions().mode() & 0o777;
+                node.mode = entry
+                    .metadata()
+                    .unwrap_or_else(|error| vanished("metadata of", &path, error))
+                    .permissions()
+                    .mode()
+                    & 0o777;
             }
             if file_type.is_symlink() {
                 node.kind = "symlink";
