@@ -6,6 +6,17 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
+// Issue #1646: `rotation-test-hooks` compiles the crash-injection seams
+// (`RotationEngine::with_fault_hook`, `debug_hold_vault_lock`). It is a test
+// feature only; a release build that enables it must fail instead of shipping
+// the seams in the CLI or the FFI staticlib. The release probes in
+// `scripts/rust-port/release-hygiene-check.sh` independently assert the
+// symbols are absent from the shipped artefact.
+#[cfg(all(feature = "rotation-test-hooks", not(debug_assertions)))]
+compile_error!(
+    "feature `rotation-test-hooks` compiles test-only crash seams and must never be enabled in a release build (issue #1646)"
+);
+
 pub mod bootstrap;
 #[allow(unsafe_code)]
 pub mod cabi;
@@ -68,7 +79,7 @@ pub use release_gate::{
     BundlePathCheck, FixedBundleCheck, SystemBundlePath, assert_ready_with, doctor_findings,
     doctor_findings_with, real_bundle_for,
 };
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "rotation-test-hooks"))]
 pub use rotation::debug_hold_vault_lock;
 pub use rotation::{
     AgeCrypto, FaultHook, IdentityCrypto, Journal, Phase, RecoveryOutcome, RotationEngine,
