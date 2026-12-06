@@ -245,10 +245,12 @@ fn auth_set_touchid_refuses_on_a_hardened_main_vault() {
     );
 }
 
-/// `mcp serve --stdio --allow-locked` stays available for a locked hardened
-/// main vault: the identity-free read-only server starts instead of exiting 4.
+/// Issue #1649: `mcp serve --stdio --allow-locked` stays accepted on a hardened
+/// main vault, but the flag no longer reduces the server to the read-only mode.
+/// The server keeps no identity, so it starts without asking the helper
+/// anything; that ask happens per tool call.
 #[test]
-fn a_locked_hardened_vault_serves_the_read_only_mcp_mode() {
+fn a_locked_hardened_vault_serves_the_mcp_without_a_startup_identity() {
     use std::io::Write;
 
     let sandbox = Sandbox::new(true);
@@ -286,18 +288,22 @@ fn a_locked_hardened_vault_serves_the_read_only_mcp_mode() {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(
-        err.contains("starting MCP server in read-only mode"),
-        "{err}"
-    );
-    assert!(
         stdout.contains("\"serverInfo\"") || stdout.contains("\"capabilities\""),
         "initialize answered: {stdout} / {err}"
     );
-    // The read-only mode never prompts and never asks the helper for an identity.
-    assert_eq!(
-        sandbox.session_ops(),
-        vec!["identity"],
-        "identity only, no begin_unlock"
+    assert!(
+        !err.contains("starting MCP server in read-only mode"),
+        "the hardened server no longer falls back to the read-only mode: {err}"
+    );
+    assert!(
+        !err.contains("cannot hold a hardened vault session"),
+        "the 0.26.0 refusal is gone: {err}"
+    );
+    // Nothing asks for an identity before a tool call needs one.
+    assert!(
+        sandbox.session_ops().is_empty(),
+        "no startup identity: {:?}",
+        sandbox.session_ops()
     );
 }
 

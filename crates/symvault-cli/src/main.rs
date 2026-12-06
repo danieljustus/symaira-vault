@@ -6494,34 +6494,34 @@ fn run_mcp(
         }
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
-        // Issue #1648 (0.26.0 behaviour, follow-up #1649): a long-lived MCP
-        // server cannot hold a hardened vault identity. The session ends after
-        // 8 h or with the helper, and every CLI invocation is supposed to ask
-        // the helper; this process would keep serving from one copied identity
-        // forever. Fail closed and keep the identity-free read-only stdio mode.
-        if !(stdio && allow_locked) && crate::hardened_session::required(&vault)? {
-            return Err(crate::hardened_session::refusal(
-                5,
-                "an MCP server cannot hold a hardened vault session (0.26.0 behaviour; per-request identity is tracked in issue #1649): the session ends after 8 h and with the helper. Use per-command CLI verbs, or 'mcp serve --stdio --allow-locked' for the read-only mode",
-            ));
-        }
-        let identity = match device::unlock_vault_for_transport(&vault, !stdio) {
-            Ok(identity) => identity,
-            // The read-only mode covers every typed `locked` answer: the legacy
-            // text and the hardened refusal that carries exit class 4.
-            Err(error)
-                if stdio
-                    && allow_locked
-                    && (error.starts_with("vault locked:")
-                        || crate::hardened_session::split_refusal(&error)
-                            .is_some_and(|(code, _)| code == 4)) =>
-            {
-                eprintln!(
-                    "Vault is locked; starting MCP server in read-only mode. Run 'symvault unlock' to enable vault tools."
-                );
-                return mcp_commands::run_locked_stdio(&vault);
+        // Issue #1649: a hardened main vault keeps no identity in this
+        // process. Every tool call that needs one asks the helper session,
+        // drops the answer when the call returns, and answers `locked` while
+        // no session is active — so the server starts and keeps serving where
+        // 0.26.0 refused with exit 5. The open-time configuration check is the
+        // same one the unlock path performs before it reads an identity.
+        let identity = if crate::hardened_session::required(&vault)? {
+            device::resolve_configuration(&vault, !stdio)?;
+            crate::hardened_session::mcp_identity(&vault)
+        } else {
+            match device::unlock_vault_for_transport(&vault, !stdio) {
+                Ok(identity) => symvault_mcp::VaultIdentity::Held(identity),
+                // The read-only mode covers every typed `locked` answer: the
+                // legacy text and the hardened refusal that carries exit class 4.
+                Err(error)
+                    if stdio
+                        && allow_locked
+                        && (error.starts_with("vault locked:")
+                            || crate::hardened_session::split_refusal(&error)
+                                .is_some_and(|(code, _)| code == 4)) =>
+                {
+                    eprintln!(
+                        "Vault is locked; starting MCP server in read-only mode. Run 'symvault unlock' to enable vault tools."
+                    );
+                    return mcp_commands::run_locked_stdio(&vault);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
         let runtime = runtime_session_manager();
         let keyring = runtime

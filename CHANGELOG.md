@@ -16,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `symvault mcp serve` (and `symvault serve`) runs on a hardened main vault
+  again, without holding an identity: every tool call that needs one asks the
+  signed helper `identity(vault)` once and drops the answer when the call
+  returns, so nothing is cached between calls and a session that ended is never
+  outlived (design r9 §4.2.2, D8). While no helper session is active the
+  affected calls answer a `locked` tool result and never prompt, and the same
+  process serves again after the next `symvault unlock` — no restart. Value
+  tools keep their per-call approval (§5.1). The 0.26.0 exit-5 refusal is gone,
+  and `--stdio --allow-locked` no longer changes a hardened main vault's server;
+  every other vault keeps both behaviours unchanged (#1649).
+
 ### Fixed
 - Sessions follow decision D8 everywhere: `symvault unlock` stores an
   eight-hour maximum with no idle lock instead of Go's 15-minute

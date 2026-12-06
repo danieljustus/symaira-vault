@@ -12,6 +12,7 @@ use crate::call::{
     WriteApprovalDecision, normalize_scope_path, write_approval_decision,
 };
 use crate::call::{PlanStop, ValueRelease};
+use crate::identity::{IdentitySlot, VaultIdentity};
 use crate::policy_context::build_context;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::{Value, json};
@@ -306,7 +307,14 @@ impl MinuteRateLimiter {
 /// platform provider implicitly.
 pub struct StoreReadOnlyAdapter {
     store: Store,
-    identity: Identity,
+    /// Issue #1649: one held identity for plain and agent vaults, or none at
+    /// all between calls for a hardened main vault.
+    identity: IdentitySlot,
+    /// A per-call adapter opened without an identity (hardened main vault) runs
+    /// the open-time journal recovery and legacy migration once, on the first
+    /// call that supplies one. A held adapter opened through [`Store::open`]
+    /// has already done it and leaves this false.
+    deferred_open: Mutex<bool>,
     /// The gate whose fail-closed `released` rows this adapter's value reads
     /// record (design §6.5). The owning runtime installs it once it has built
     /// the gate. Every value release needs the row, whether the capability came
@@ -321,13 +329,62 @@ impl StoreReadOnlyAdapter {
         let store = Store::open(root, &identity).map_err(store_error)?;
         Ok(Self {
             store,
-            identity,
+            identity: IdentitySlot::held(identity),
+            deferred_open: Mutex::new(false),
+            release_gate: Mutex::new(None),
+        })
+    }
+
+    /// Opens the store without an identity (issue #1649): a hardened main vault
+    /// keeps none between tool calls, so the open-time recovery and migration
+    /// run on the first call that supplies one.
+    pub fn open_per_call(
+        root: impl AsRef<Path>,
+        source: Arc<dyn crate::identity::IdentitySource>,
+    ) -> Result<Self, String> {
+        symvault_sync::data_safety::install();
+        let store = Store::open_for_inspection(root).map_err(store_error)?;
+        Ok(Self {
+            store,
+            identity: IdentitySlot::per_call(source),
+            deferred_open: Mutex::new(true),
             release_gate: Mutex::new(None),
         })
     }
 
     pub fn root(&self) -> &Path {
         self.store.root()
+    }
+
+    /// Marks one tool call; the Drop guard drops the identity it used (#1649).
+    pub(crate) fn identity_scope(&self) -> crate::identity::IdentityScope<'_> {
+        self.identity.scope()
+    }
+
+    /// Whether this adapter keeps no identity between calls (a hardened main
+    /// vault, #1649). Only such a runtime turns an identity failure into a
+    /// `locked` tool result; every held runtime keeps its existing errors.
+    pub(crate) fn keeps_no_identity(&self) -> bool {
+        matches!(self.identity, IdentitySlot::PerCall(_))
+    }
+
+    /// The identity of the store operation in flight.
+    ///
+    /// A per-call adapter completes its deferred open on the first answer, with
+    /// the identity every other CLI invocation also opens with.
+    pub(crate) fn current_identity(&self) -> Result<Arc<Identity>, String> {
+        let identity = self.identity.current()?;
+        let mut deferred = self
+            .deferred_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *deferred {
+            self.store
+                .recover_and_migrate_legacy(&identity)
+                .map_err(store_error)?;
+            *deferred = false;
+        }
+        Ok(identity)
     }
 
     /// Installs the gate that owns the `released` rows of this adapter's
@@ -361,8 +418,8 @@ impl StoreReadOnlyAdapter {
     /// One bounded read session for a handler call (design §5.5): every
     /// released reference of one tool call shares the same read allowance,
     /// as the pre-gate `ReadSession` thread did.
-    fn read_session(&self) -> symvault_store::ReadSession<'_> {
-        self.store.read_session(&self.identity)
+    fn read_session<'a>(&'a self, identity: &'a Identity) -> symvault_store::ReadSession<'a> {
+        self.store.read_session(identity)
     }
 
     /// The entry one approved call bound, released through one bounded read
@@ -479,8 +536,9 @@ impl StoreReadOnlyAdapter {
 
 impl ReadOnlyStore for StoreReadOnlyAdapter {
     fn bulk_entry_paths(&self) -> Result<Vec<String>, String> {
+        let identity = self.current_identity()?;
         self.store
-            .scoped_search_paths(&self.identity)
+            .scoped_search_paths(&identity)
             .map_err(store_error)
     }
 
@@ -488,8 +546,9 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
         &self,
         allowed_paths: &[String],
     ) -> Result<Vec<(String, symvault_core::gate::VersionToken)>, String> {
+        let identity = self.current_identity()?;
         self.store
-            .scoped_search_versions(&self.identity, |path| {
+            .scoped_search_versions(&identity, |path| {
                 crate::call::scope_allows(allowed_paths, path)
             })
             .map_err(store_error)
@@ -499,7 +558,8 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
     /// store classifies and drops the values and returns the value-free view
     /// (§5.10).
     fn metadata(&self, path: &str) -> Result<Option<MetadataView>, String> {
-        match self.store.metadata(path, &self.identity) {
+        let identity = self.current_identity()?;
+        match self.store.metadata(path, &identity) {
             Ok(view) => Ok(Some(view)),
             Err(StoreError::EntryNotFound(_)) => Ok(None),
             Err(error) => Err(store_error(error)),
@@ -507,7 +567,8 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
     }
 
     fn list_metadata(&self) -> Result<Vec<MetadataView>, String> {
-        let reader = self.store.read_session(&self.identity);
+        let identity = self.current_identity()?;
+        let reader = self.read_session(&identity);
         let paths = reader.list().map_err(store_error)?;
         paths
             .into_iter()
@@ -529,7 +590,8 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
         reason = "legacy read port used only in fixture tests; gated runtime requires release"
     )]
     fn list(&self) -> Result<Vec<ReadOnlyEntry>, String> {
-        let reader = self.store.read_session(&self.identity);
+        let identity = self.current_identity()?;
+        let reader = self.read_session(&identity);
         let paths = reader.list().map_err(store_error)?;
         paths
             .into_iter()
@@ -555,7 +617,8 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
     fn get(&self, path: &str) -> Result<Option<ReadOnlyEntry>, String> {
         #[cfg(test)]
         tests::API_REVIEW_READS.with(|count| count.set(count.get() + 1));
-        match self.store.get(path, &self.identity) {
+        let identity = self.current_identity()?;
+        match self.store.get(path, &identity) {
             Ok(entry) => Ok(Some(Self::project(path, entry))),
             Err(StoreError::EntryNotFound(_)) => Ok(None),
             Err(error) => Err(store_error(error)),
@@ -571,15 +634,18 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
     )]
     fn is_canary(&self, path: &str) -> bool {
         // Not `get`: this lookup is not a tool read and must not be counted as one.
-        self.store
-            .get(path, &self.identity)
-            .is_ok_and(|entry| entry.canary)
+        self.current_identity().is_ok_and(|identity| {
+            self.store
+                .get(path, &identity)
+                .is_ok_and(|entry| entry.canary)
+        })
     }
 
     /// The ciphertext of one entry for a gate manifest (design §5.6): no
     /// decryption, so a manifest can be built before any prompt.
     fn ciphertext(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
-        match self.store.ciphertext(path, &self.identity) {
+        let identity = self.current_identity()?;
+        match self.store.ciphertext(path, &identity) {
             Ok(bytes) => Ok(bytes),
             Err(error) => Err(store_error(error)),
         }
@@ -598,7 +664,8 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
         #[cfg(test)]
         tests::API_REVIEW_READS.with(|count| count.set(count.get() + 1));
         self.record_release(call)?;
-        match self.store.release(call, path, &self.identity) {
+        let identity = self.current_identity()?;
+        match self.store.release(call, path, &identity) {
             Ok(entry) => Ok(Some(Self::project(path, entry))),
             Err(StoreError::EntryNotFound(_)) => Ok(None),
             Err(error) => Err(store_error(error)),
@@ -609,7 +676,8 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
     /// one shared read allowance for the whole scan (design §5.6), with the
     /// fail-closed `released` row recorded per entry (§6.5).
     fn release_list(&self, call: &ApprovedCall) -> Result<Vec<ReadOnlyEntry>, String> {
-        let reader = self.read_session();
+        let identity = self.current_identity()?;
+        let reader = self.read_session(&identity);
         let mut entries = Vec::new();
         for target in call.targets() {
             if let Some(entry) = self.released_entry(&reader, call, target.path())? {
@@ -620,11 +688,11 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
     }
 
     fn delete_entry(&self, path: &str) -> Result<(), String> {
+        let identity = self.current_identity()?;
         self.store
-            .delete_entry_with_identity(path, &self.identity)
+            .delete_entry_with_identity(path, &identity)
             .map_err(store_error)?;
-        if let Err(error) =
-            symvault_sync::auto_commit_entry(&self.store, &self.identity, path, "Delete")
+        if let Err(error) = symvault_sync::auto_commit_entry(&self.store, &identity, path, "Delete")
         {
             eprintln!("Warning: auto-commit failed: {error}");
         }
@@ -637,6 +705,7 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
     )]
     fn set_field(&self, path: &str, field: &str, value: Value, now: &str) -> Result<(), String> {
         validate_field_lengths(field, &value)?;
+        let identity = self.current_identity()?;
         // Read, edit and publish are one transaction on the vault write lock
         // (review S9/S10 I3): an MCP write and an `access set` of the same entry
         // must not lose one another's update.
@@ -644,7 +713,7 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             .store
             .with_write_lock(|store| {
                 let inner: Result<(), String> = (|| {
-                    let (mut entry, existing) = match store.get(path, &self.identity) {
+                    let (mut entry, existing) = match store.get(path, &identity) {
                         Ok(entry) => (entry, true),
                         Err(StoreError::EntryNotFound(_)) => (Entry::default(), false),
                         Err(error) => return Err(store_error(error)),
@@ -680,7 +749,7 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
                         .write_entry_with_recipients_locked(
                             path,
                             &entry,
-                            &self.identity,
+                            &identity,
                             now,
                             (!existing)
                                 .then(|| WriteRecord {
@@ -697,8 +766,7 @@ impl ReadOnlyStore for StoreReadOnlyAdapter {
             })
             .map_err(store_error)?;
         outcome?;
-        if let Err(error) =
-            symvault_sync::auto_commit_entry(&self.store, &self.identity, path, "Update")
+        if let Err(error) = symvault_sync::auto_commit_entry(&self.store, &identity, path, "Update")
         {
             eprintln!("Warning: auto-commit failed: {error}");
         }
@@ -877,6 +945,22 @@ impl StoreReadOnlyRuntime {
     pub fn open_with_audit(
         root: impl AsRef<Path>,
         identity: Identity,
+        config: ReadOnlyRuntimeConfig,
+        policy: Option<Engine>,
+        audit: Option<SharedAuditLogger>,
+    ) -> Result<Self, String> {
+        Self::open_with_identity(root, VaultIdentity::Held(identity), config, policy, audit)
+    }
+
+    /// Opens a runtime whose identity is either held for the lifetime of the
+    /// process or fetched per tool call.
+    ///
+    /// Issue #1649: a hardened main vault keeps no identity in memory, so its
+    /// adapter is opened without one and every call asks the helper through the
+    /// supplied [`crate::identity::IdentitySource`].
+    pub fn open_with_identity(
+        root: impl AsRef<Path>,
+        identity: VaultIdentity,
         mut config: ReadOnlyRuntimeConfig,
         policy: Option<Engine>,
         audit: Option<SharedAuditLogger>,
@@ -885,7 +969,10 @@ impl StoreReadOnlyRuntime {
             return Err("MCP runtime tool registry is empty".into());
         }
         let reported_root = runtime_vault_dir(root.as_ref());
-        let adapter = StoreReadOnlyAdapter::open(root, identity)?;
+        let adapter = match identity {
+            VaultIdentity::Held(identity) => StoreReadOnlyAdapter::open(root, identity)?,
+            VaultIdentity::PerCall(source) => StoreReadOnlyAdapter::open_per_call(root, source)?,
+        };
         let root = adapter.root().to_path_buf();
         let share_store = ShareStore::read(root.join(SHARE_STORE_FILE))
             .map_err(|error| format!("load share store: {error}"))?;
@@ -987,7 +1074,8 @@ impl StoreReadOnlyRuntime {
         }
         let adapter = StoreReadOnlyAdapter {
             store,
-            identity,
+            identity: IdentitySlot::held(identity),
+            deferred_open: Mutex::new(false),
             release_gate: Mutex::new(None),
         };
         let share_store = ShareStore::read(adapter.root().join(SHARE_STORE_FILE))
@@ -1469,7 +1557,8 @@ impl StoreReadOnlyRuntime {
         // One bounded read session for the whole call: every reference this
         // command resolves shares one read allowance, as the pre-gate
         // `ReadSession` thread did (design §5.5).
-        let reader = adapter.read_session();
+        let identity = adapter.current_identity()?;
+        let reader = adapter.read_session(&identity);
         let mut resolved_paths = BTreeMap::new();
         for (name, reference) in &env_refs {
             let candidate_path = extract_path_from_secret_ref(reference);
@@ -1749,7 +1838,8 @@ impl StoreReadOnlyRuntime {
         let adapter = self.inner.store();
         // One bounded read session for the whole call (design §5.5): every
         // `secret_refs` entry resolves under one shared read allowance.
-        let reader = adapter.read_session();
+        let identity = adapter.current_identity()?;
+        let reader = adapter.read_session(&identity);
         let mut environment = BTreeMap::new();
         let mut secret_values = BTreeMap::new();
         let mut secret_refs = Vec::new();
@@ -3459,10 +3549,39 @@ impl ToolCallRuntime for StoreReadOnlyRuntime {
         self.call_with_context(name, arguments, &crate::RequestContext::default())
     }
 
+    /// Issue #1649: the identity a tool call uses lives for that call only. The
+    /// scope guard drops it when the call returns, so a hardened main vault
+    /// keeps none in memory between calls, and a session that ended answers
+    /// `locked` as a tool result without a prompt.
+    fn call_with_context(
+        &self,
+        name: &str,
+        arguments: &Value,
+        context: &crate::RequestContext,
+    ) -> Result<ToolCallResult, String> {
+        let _scope = self.inner.store().identity_scope();
+        match self.call_scoped(name, arguments, context) {
+            Err(error) => {
+                // Only a runtime that keeps no identity (hardened main vault)
+                // turns an inactive session into a `locked` tool result. Every
+                // other runtime keeps its errors and its exit classes.
+                if self.inner.store().keeps_no_identity()
+                    && let Some(locked) = crate::identity::locked_tool_result(&error)
+                {
+                    return Ok(locked);
+                }
+                Err(error)
+            }
+            other => other,
+        }
+    }
+}
+
+impl StoreReadOnlyRuntime {
     /// The MCP outer sequence (design §5.4): context and rate limit, then the
     /// approval of the gated tool, then the dispatch with the capability, then
     /// the canary observation from the approved snapshot only.
-    fn call_with_context(
+    fn call_scoped(
         &self,
         name: &str,
         arguments: &Value,
@@ -5481,7 +5600,10 @@ impl StoreReadOnlyRuntime {
         // shares the handler's approved snapshot but not its audit row: the
         // fail-closed `released` row is the handler's to record, exactly once.
         let adapter = self.inner.store();
-        let reader = adapter.read_session();
+        let Ok(identity) = adapter.current_identity() else {
+            return CanaryObservation::Unknown;
+        };
+        let reader = adapter.read_session(&identity);
         match reader.release(call, path) {
             Ok(entry) => CanaryObservation::Known(entry.canary),
             Err(_) => CanaryObservation::Unknown,

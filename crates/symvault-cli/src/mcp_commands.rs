@@ -32,7 +32,7 @@ use symvault_core::{
 use symvault_crypto::{Identity, SecretBytes};
 use symvault_mcp::{
     ProtocolHandler, ReadOnlyRuntimeConfig, SharedAuditLogger, StoreReadOnlyRuntime,
-    ToolListConfig, read_only_tool_names, run_stdio_until, unavailable_tool,
+    ToolListConfig, VaultIdentity, read_only_tool_names, run_stdio_until, unavailable_tool,
 };
 use symvault_platform::approval::is_tty_present;
 
@@ -149,7 +149,7 @@ fn locked_secure_input_metadata_available() -> bool {
 pub fn run(
     vault: impl AsRef<Path>,
     agent: Option<&str>,
-    identity: Identity,
+    identity: VaultIdentity,
     keyring: &dyn Keyring,
     stdio: bool,
     bind: &str,
@@ -319,7 +319,7 @@ pub fn run(
             );
         }
         let approval_queue = Arc::new(symvault_mcp::approval::ApprovalQueue::default());
-        let identity_text = symvault_crypto::identity_string(&identity);
+        let handler_identity = HandlerIdentity::new(identity);
         let auth_method = config.effective_auth_method().as_str().to_owned();
         let oauth_agent_name = oauth_agent(&config).to_owned();
         let oauth = config.mcp.as_ref().and_then(|mcp| mcp.oauth.as_ref());
@@ -385,7 +385,7 @@ pub fn run(
         let runtime_status = (touch_id_available, backend, persistent, message);
         let approval_queue_for_agent = approval_queue.clone();
         let handler_for_agent = move |agent: &str| {
-            let identity = identity_from_secret(&identity_text)?;
+            let identity = handler_identity.next()?;
             let profile = config
                 .agents
                 .get(agent)
@@ -990,6 +990,37 @@ fn identity_from_secret(secret: &SecretBytes) -> Result<Identity, String> {
         .map_err(|error| format!("restore unlocked vault identity: {error}"))
 }
 
+/// How one handler of this server obtains its runtime identity (issue #1649).
+///
+/// A plain, pre-migration or agent vault hands every handler the identity this
+/// process unlocked, unchanged. A hardened main vault hands none: the runtime
+/// asks the helper once per tool call and keeps nothing between calls.
+enum HandlerIdentity {
+    /// The process identity, re-parsed for each handler (HTTP builds one per
+    /// request and agent, as before).
+    Held(SecretBytes),
+    /// No identity in the server: ask the helper per tool call.
+    PerCall(Arc<dyn symvault_mcp::IdentitySource>),
+}
+
+impl HandlerIdentity {
+    fn new(identity: VaultIdentity) -> Self {
+        match identity {
+            VaultIdentity::Held(identity) => {
+                Self::Held(symvault_crypto::identity_string(&identity))
+            }
+            VaultIdentity::PerCall(source) => Self::PerCall(source),
+        }
+    }
+
+    fn next(&self) -> Result<VaultIdentity, String> {
+        match self {
+            Self::Held(text) => Ok(VaultIdentity::Held(identity_from_secret(text)?)),
+            Self::PerCall(source) => Ok(VaultIdentity::PerCall(Arc::clone(source))),
+        }
+    }
+}
+
 /// Decision A: the production MCP handler preflights every request on the
 /// vault it was opened for. Failures are stable value-free reason strings.
 struct HkRequestPreflight {
@@ -1009,7 +1040,7 @@ fn build_handler(
     root: &Path,
     agent_name: &str,
     profile: &AgentProfile,
-    identity: Identity,
+    identity: VaultIdentity,
     keyring: &dyn Keyring,
     transport: &str,
     auth_method: &str,
@@ -1028,8 +1059,11 @@ fn build_handler(
     let audit: SharedAuditLogger = Arc::new(Mutex::new(audit));
     let policy = load_policy_engine(root)?;
     let mut settings = runtime_config(root, profile, agent_name, transport);
+    // The grant-signing key is a keyring item; it needs no vault identity, so a
+    // hardened main vault (whose runtime holds none, #1649) keeps the same
+    // grant behaviour as every other vault.
     let signing_key =
-        symvault_store::grant_key::load_or_create_grant_signing_key(root, keyring, Some(&identity))
+        symvault_store::grant_key::load_or_create_grant_signing_key(root, keyring, identity.held())
             .map_err(|error| format!("load grant signing key: {error}"))?;
     settings.transport = transport.to_owned();
     settings.auth_method = auth_method.to_owned();
@@ -1039,7 +1073,7 @@ fn build_handler(
     settings.cache_message.clone_from(&runtime_status.3);
     let command_executor = Arc::new(McpCommandExecutor::new());
     let runtime =
-        StoreReadOnlyRuntime::open_with_audit(root, identity, settings, policy, Some(audit))
+        StoreReadOnlyRuntime::open_with_identity(root, identity, settings, policy, Some(audit))
             .map_err(|error| format!("create MCP runtime: {error}"))?
             .with_grant_signing_key(signing_key)
             .with_command_executor(command_executor)
@@ -1096,7 +1130,7 @@ pub fn build_handler_for_contract_test(
         root,
         agent_name,
         profile,
-        identity,
+        VaultIdentity::Held(identity),
         keyring,
         transport,
         auth_method,
