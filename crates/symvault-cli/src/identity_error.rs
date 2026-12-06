@@ -48,8 +48,16 @@ pub(crate) fn open_identity(
         // `OpenWithPassphrase` refuses before it reads the identity file.
         return Err("passphrase is empty".to_owned());
     }
-    let error = match decrypt_identity(envelope, &SecretBytes::new(passphrase)) {
-        Ok(identity) => return Ok(identity),
+    let secret = SecretBytes::new(passphrase);
+    let error = match decrypt_identity(envelope, &secret) {
+        // ADR 0005 (#1661): a migrated vault keeps its previous X25519 identity
+        // in identity-legacy.age; entries and backups written before the
+        // migration stay readable through it.
+        Ok(identity) => {
+            return Ok(crate::migrate_pq_commands::attach_legacy(
+                vault, identity, &secret,
+            ));
+        }
         Err(error) => error,
     };
     if symvault_crypto::detect_envelope(envelope) == EnvelopeFormat::Argon2id {

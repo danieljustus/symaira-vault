@@ -58,7 +58,8 @@ pub enum DenyClass {
     /// and the migration marker `.symvault-migrated`.
     SymvaultState,
     /// A previous or pending identity (`identity.age.prev`, `identity.age.new`,
-    /// any `*.new`).
+    /// any `*.new`), and the decrypt-only key a post-quantum migration keeps
+    /// (`identity-legacy.age`).
     IdentityVariant,
     /// A conflict copy (`config.conflict-<device>.yaml`, `item.conflict-x.age`).
     ConflictCopy,
@@ -156,7 +157,9 @@ pub fn deny_class(relative: &str) -> Option<DenyClass> {
         ".symvault-migrated" | ".migrated" => return Some(DenyClass::SymvaultState),
         ".lock" => return Some(DenyClass::Lock),
         ".runtime-port" | ".quotas.json" => return Some(DenyClass::RuntimeAccess),
-        "identity.age.prev" | "identity.age.new" => return Some(DenyClass::IdentityVariant),
+        "identity.age.prev" | "identity.age.new" | "identity-legacy.age" => {
+            return Some(DenyClass::IdentityVariant);
+        }
         _ => {}
     }
     // Any copy of the config-secret migration journal, including a rollback or

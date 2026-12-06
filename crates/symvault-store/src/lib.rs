@@ -75,6 +75,11 @@ mod rooted;
 const ENTRIES_DIR: &str = "entries";
 const CONFIG_FILE: &str = "config.yaml";
 const IDENTITY_FILE: &str = "identity.age";
+/// The decrypt-only key a post-quantum migration keeps beside `identity.age`
+/// (ADR 0005, issue #1661). It is a vault file like the identity, not a legacy
+/// root-layout entry: without this, the legacy `*.age` rule would list it as an
+/// entry named `identity-legacy`.
+const LEGACY_IDENTITY_FILE: &str = "identity-legacy.age";
 const RECIPIENTS_FILE: &str = "recipients.txt";
 const MANIFEST_FILE: &str = "manifest.age";
 /// Non-secret layout metadata carried by default backups. Only the boolean
@@ -103,8 +108,8 @@ pub const MAX_VAULT_ENTRY_PATH_DEPTH: usize = 64;
 /// current Rust): a `*.age` file under `entries/`, whose logical name is the
 /// path below `entries/`, and a **legacy** `*.age` file outside `entries/` at
 /// any depth, whose logical name is the whole relative path. The root
-/// `identity.age`/`manifest.age` are vault files, not entries, so they are not
-/// members of this class.
+/// `identity.age`, `identity-legacy.age` and `manifest.age` are vault files, not
+/// entries, so they are not members of this class.
 ///
 /// The backup writer and the restore allow-list read this function instead of
 /// keeping their own copy of the rule (review S17-F2): an archive must carry
@@ -124,7 +129,7 @@ pub fn is_entry_path(relative: &Path) -> bool {
     if depth > MAX_VAULT_ENTRY_PATH_DEPTH {
         return false;
     }
-    fresh || !matches!(name, IDENTITY_FILE | MANIFEST_FILE)
+    fresh || !matches!(name, IDENTITY_FILE | LEGACY_IDENTITY_FILE | MANIFEST_FILE)
 }
 
 /// Whether a vault-relative path is the multi-recipient authority file.

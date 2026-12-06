@@ -1405,6 +1405,16 @@ fn agent_gate_non_utf8_agent_and_profile_names_match_nothing() {
     );
 }
 
+/// The paragraph Rust appends to the frozen `migrate` help page before the
+/// hardening one (#1661, help_commands.rs `migrate_help`): the Go recording
+/// predates `migrate pq`. It is cut, like the hardening paragraph, before the
+/// comparison so every Go byte still compares.
+const MIGRATE_PQ_ADDENDUM: &str = "\nPost-quantum transition:\n\
+    'symvault migrate pq' re-encrypts every entry of a vault from X25519 to\n\
+    hybrid mlkem768x25519 recipients. It writes a verified backup first,\n\
+    keeps the old key in identity-legacy.age for reading older entries, and\n\
+    supports '--dry-run' to preview. See docs/migration-pq.md.\n";
+
 /// The closing paragraph Rust appends to the frozen `migrate` help page
 /// (#1675, help_commands.rs `migrate_help`): the Go recording predates the
 /// hidden hardening group. A `migrate` help page must carry it exactly once at
@@ -1421,6 +1431,8 @@ fn without_migrate_hardening_addendum<S: AsRef<str>>(args: &[&str], stdout: S) -
         return stdout
             .strip_suffix(MIGRATE_HARDENING_ADDENDUM)
             .unwrap_or_else(|| panic!("migrate help lacks the #1675 addendum: {stdout:?}"))
+            .strip_suffix(MIGRATE_PQ_ADDENDUM)
+            .unwrap_or_else(|| panic!("migrate help lacks the #1661 addendum: {stdout:?}"))
             .to_owned();
     }
     stdout.to_owned()

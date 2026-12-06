@@ -124,6 +124,7 @@ mod manpage_commands;
 mod masking;
 mod mcp_commands;
 mod migrate_kdf_commands;
+mod migrate_pq_commands;
 mod oauth_approval;
 mod path_migration_commands;
 mod policy_commands;
@@ -1462,6 +1463,19 @@ enum MigrateCommand {
     Pseudonymize {
         #[arg(short = 'y', long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "yes")]
         yes: bool,
+        #[command(flatten)]
+        _ignored: IgnoredPositionals,
+    },
+    /// Re-encrypt the vault to post-quantum hybrid (mlkem768x25519) recipients.
+    ///
+    /// Writes a verified backup, keeps the previous X25519 identity in
+    /// identity-legacy.age for reading older entries, and re-encrypts every
+    /// entry plus the manifest. See docs/migration-pq.md.
+    Pq {
+        #[arg(short = 'y', long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "yes")]
+        yes: bool,
+        #[arg(long = "dry-run", action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "dry_run")]
+        dry_run: bool,
         #[command(flatten)]
         _ignored: IgnoredPositionals,
     },
@@ -3213,6 +3227,9 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
             yes,
             allow_legacy_kdf,
         ),
+        Some(Command::Migrate {
+            command: MigrateCommand::Pq { yes, dry_run, .. },
+        }) => run_migrate_pq(cli.vault.as_deref(), cli._profile.as_deref(), yes, dry_run),
         Some(Command::Migrate {
             command: MigrateCommand::V4 { yes, dry_run, .. },
         }) => run_migrate_v4(
@@ -6206,6 +6223,90 @@ fn run_migrate_kdf(
         Ok::<(), String>(())
     })();
     finish_vault_result_doubled(result)
+}
+
+/// `symvault migrate pq` — ADR 0005's opt-in post-quantum transition (#1661).
+fn run_migrate_pq(
+    explicit_vault: Option<&Path>,
+    profile: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+) -> ExitCode {
+    let result = (|| {
+        use migrate_pq_commands::PqOutcome;
+        let vault = resolve_vault(explicit_vault, profile)?;
+        require_initialized(&vault)?;
+        let passphrase = session_input::read_passphrase("Passphrase: ")?;
+        let secret = SecretBytes::new(passphrase.as_bytes());
+        if !yes && !dry_run {
+            eprint!(
+                "Re-encrypt this vault from X25519 to hybrid mlkem768x25519 recipients \
+                 (a verified backup is written first; the old key is kept in \
+                 identity-legacy.age for reading older entries) (y/N): "
+            );
+            io::stderr().flush().map_err(|error| error.to_string())?;
+            let mut answer = String::new();
+            if io::stdin()
+                .read_line(&mut answer)
+                .map_err(|error| format!("read confirmation: {error}"))?
+                == 0
+            {
+                return Err("read confirmation: EOF".to_owned());
+            }
+            if !answer.trim().eq_ignore_ascii_case("y") {
+                eprintln!("Canceled");
+                return Ok(());
+            }
+        }
+        match migrate_pq_commands::migrate(&vault, &secret, dry_run)? {
+            PqOutcome::AlreadyHybrid => {
+                println!(
+                    "✓ The vault already encrypts to hybrid mlkem768x25519 recipients.\nNo migration is needed."
+                );
+            }
+            PqOutcome::DryRun(plan) => {
+                print_pq_plan(&plan, "Would re-encrypt");
+                println!("  Backup would be written to {}", plan.backup.display());
+            }
+            PqOutcome::Migrated { plan, members } => {
+                print_pq_plan(&plan, "Re-encrypted");
+                println!(
+                    "  Verified backup: {} ({members} member(s))",
+                    plan.backup.display()
+                );
+                println!(
+                    "  Previous X25519 identity: identity-legacy.age (decrypt-only, same passphrase)"
+                );
+                println!(
+                    "Old ciphertexts remain in git history and earlier backups — see docs/migration-pq.md."
+                );
+                // A cached session holds the pre-migration identity and cannot
+                // read the new entries; end it so the next open uses the hybrid
+                // key (and the helper re-learns it on the next unlock).
+                let runtime = runtime_session_manager();
+                if let Some(vault_string) = vault.to_str() {
+                    let _ = runtime.manager.revoke(vault_string);
+                }
+                if crate::hardened_session::required(&vault).unwrap_or(false) {
+                    crate::hk_xpc::lock_sessions(&vault);
+                }
+            }
+        }
+        Ok(())
+    })();
+    finish_vault_result(result)
+}
+
+fn print_pq_plan(plan: &migrate_pq_commands::PqPlan, verb: &str) {
+    println!(
+        "{verb} {entries} entr{plural} to {count} recipient(s):",
+        entries = plan.entries,
+        plural = if plan.entries == 1 { "y" } else { "ies" },
+        count = plan.recipients.len()
+    );
+    for recipient in &plan.recipients {
+        println!("  {recipient}");
+    }
 }
 
 /// Which `mcp` service action to run.

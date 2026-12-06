@@ -74,11 +74,22 @@ fn documented_help<'a>(path: &str, frozen: Cow<'a, str>) -> Cow<'a, str> {
 /// Issue #1675: `migrate --help` hid the only group that completes a
 /// half-finished hardening cutover. Every frozen byte stays; one closing
 /// paragraph names the same commands the refusal prints.
+///
+/// Issue #1661 appends a second paragraph, before the hardening one, that names
+/// `migrate pq` — the frozen Go page cannot list a subcommand that did not
+/// exist. `agent_mode_gate` cuts both paragraphs before replaying the recording.
 fn migrate_help<'a>(frozen: Cow<'a, str>) -> Cow<'a, str> {
     let mut text = frozen.into_owned();
     if !text.ends_with('\n') {
         text.push('\n');
     }
+    text.push_str(
+        "\nPost-quantum transition:\n\
+         'symvault migrate pq' re-encrypts every entry of a vault from X25519 to\n\
+         hybrid mlkem768x25519 recipients. It writes a verified backup first,\n\
+         keeps the old key in identity-legacy.age for reading older entries, and\n\
+         supports '--dry-run' to preview. See docs/migration-pq.md.\n",
+    );
     text.push_str(
         "\nHardening cutover:\n\
          A vault that has not finished the keychain hardening cutover refuses\n\

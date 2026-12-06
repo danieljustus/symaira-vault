@@ -100,6 +100,10 @@ fn migrate_help_names_the_hardening_cutover_group() {
         assert!(text.contains("symvault hardening status"), "{text}");
         assert!(text.contains("symvault hardening migrate"), "{text}");
         assert!(text.contains("docs/migration-0.26.md"), "{text}");
+        // Issue #1661: the post-quantum paragraph precedes the hardening one.
+        assert!(text.contains("\nPost-quantum transition:\n"), "{text}");
+        assert!(text.contains("symvault migrate pq"), "{text}");
+        assert!(text.contains("docs/migration-pq.md"), "{text}");
         // The frozen flag sections after the addition are untouched.
         assert!(text.contains("  -h, --help   help for migrate\n"), "{text}");
     }
