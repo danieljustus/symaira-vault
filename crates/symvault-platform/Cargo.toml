@@ -26,7 +26,9 @@ base64 = "=0.23.1"
 symvault-core.workspace = true
 zeroize = { version = "=1.9.2", features = ["alloc"] }
 
-[target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+# macOS uses the Go-compatible security helper instead of the keyring crates
+# (os_keyring.rs), so only the other unix targets need them.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
 keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
 keyring-core = "=1.1.0"
 
