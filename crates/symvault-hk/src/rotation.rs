@@ -851,8 +851,9 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
     /// Installs a step-boundary fault hook for deterministic crash tests.
     ///
     /// Issue #1646: a crash-injection seam, not product API. Compiled only with
-    /// `rotation-test-hooks`, which a release build refuses to enable.
-    #[cfg(feature = "rotation-test-hooks")]
+    /// `rotation-test-hooks` in a debug build, which a release build refuses to
+    /// enable and a debug-assertions-off profile never compiles.
+    #[cfg(all(debug_assertions, feature = "rotation-test-hooks"))]
     #[must_use]
     pub fn with_fault_hook(mut self, hook: Arc<FaultHook>) -> Self {
         self.fault = Some(hook);
