@@ -4999,7 +4999,9 @@ impl StoreReadOnlyRuntime {
                 Err(PlanStop::Internal(_)) => Ok(None),
                 Err(PlanStop::Tool(result))
                     if !result.text.contains(" refused: ")
-                        && !result.text.contains("needs approval at this Mac")
+                        && !result
+                            .text
+                            .contains(symvault_core::gate::APPROVAL_UNAVAILABLE_MARKER)
                         && !result.text.ends_with("denied: approval mode is 'deny'")
                         && !result
                             .text
@@ -5880,11 +5882,7 @@ fn adapter_gate_refusal(
     vault: &str,
 ) -> ToolCallResult {
     if matches!(error, symvault_core::gate::GateError::ApprovalUnavailable) {
-        return ToolCallResult::error(format!(
-            "value access on vault \"{vault}\" needs approval at this Mac (Touch ID or account \
-             password). Unattended callers must use a vault with security.value_approval: off — \
-             see docs/access-approval.md#agent-vault."
-        ));
+        return ToolCallResult::error(symvault_core::gate::approval_unavailable_message(vault));
     }
     ToolCallResult::error(format!("{name} refused: {error} ({})", error.reason()))
 }

@@ -1263,7 +1263,7 @@ fn t_k9_a_reference_under_a_non_secret_key_still_needs_the_approval() {
     assert_eq!(refused.status.code(), Some(5), "{}", stderr_of(&refused));
     assert!(refused.stdout.is_empty(), "{}", stdout_of(&refused));
     assert!(
-        stderr_of(&refused).contains("needs approval at this Mac"),
+        stderr_of(&refused).contains("needs approval at this "),
         "{}",
         stderr_of(&refused)
     );
@@ -2376,7 +2376,7 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
         assert_eq!(out.status.code(), Some(5), "{label}: {}", stderr_of(&out));
         assert!(out.stdout.is_empty(), "{label}: {}", stdout_of(&out));
         assert!(
-            stderr_of(&out).contains("needs approval at this Mac"),
+            stderr_of(&out).contains("needs approval at this "),
             "{label}: {}",
             stderr_of(&out)
         );
@@ -2411,7 +2411,7 @@ fn s18_f4_a_sequence_index_does_not_bypass_the_reveal_gate() {
     // key (`0: 42`) is outside the allow-list and therefore opaque.
     let numeric = fixture.run_locked(&["config", "get", "counters.0"]);
     assert!(
-        !stderr_of(&numeric).contains("needs approval at this Mac"),
+        !stderr_of(&numeric).contains("needs approval at this "),
         "a numeric mapping key must not be gated by position: {}",
         stderr_of(&numeric)
     );
@@ -2628,7 +2628,7 @@ fn s18_f5_a_tagged_collection_does_not_bypass_the_reveal_gate() {
         assert_eq!(out.status.code(), Some(5), "{label}: {}", stderr_of(&out));
         assert!(out.stdout.is_empty(), "{label}: {}", stdout_of(&out));
         assert!(
-            stderr_of(&out).contains("needs approval at this Mac"),
+            stderr_of(&out).contains("needs approval at this "),
             "{label}: {}",
             stderr_of(&out)
         );
@@ -2886,7 +2886,7 @@ fn s18_f6_f7_f8_unclassifiable_shapes_are_opaque_on_every_surface() {
             assert_eq!(out.status.code(), Some(5), "{label}: {}", stderr_of(&out));
             assert!(out.stdout.is_empty(), "{label}: {}", stdout_of(&out));
             assert!(
-                stderr_of(&out).contains("needs approval at this Mac"),
+                stderr_of(&out).contains("needs approval at this "),
                 "{label}: {}",
                 stderr_of(&out)
             );

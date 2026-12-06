@@ -257,7 +257,7 @@ fn an_opt_in_backup_asks_the_gate_before_it_reads_the_config() {
     // refusal proves the approval was asked, which can only happen if no
     // secret-bearing content was read first.
     assert_eq!(backup.status.code(), Some(5), "{stderr}");
-    assert!(stderr.contains("needs approval at this Mac"), "{stderr}");
+    assert!(stderr.contains("needs approval at this "), "{stderr}");
     assert!(
         !stderr.contains("config_has_secrets"),
         "the config was read before the approval: {stderr}"

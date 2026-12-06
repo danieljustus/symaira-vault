@@ -406,7 +406,7 @@ fn copy_is_refused_without_approval_before_any_pasteboard_write() {
             .expect("message")
             .to_owned();
         assert!(
-            message.contains("needs approval at this Mac"),
+            message.contains("needs approval at this "),
             "{label}: missing the §5.3 sentence: {message}"
         );
     }

@@ -68,7 +68,10 @@ pub use oauth_flow::{
 pub use operation::{
     ApprovalMethod, ApprovalOutcome, AuditStage, GateOperation, REQUEST_ID_HEX_LEN, RequestId,
 };
-pub use policy::{EffectiveGate, GateOrigin, GatePlatform, SealCheck};
+pub use policy::{
+    APPROVAL_UNAVAILABLE_MARKER, EffectiveGate, GateOrigin, GatePlatform, SealCheck,
+    approval_unavailable_message,
+};
 pub use prompt::{
     APP_NAME, MAX_CONTEXT_CHARS, MAX_FIELD_CHARS, MAX_HOST_SUFFIX_CHARS, MAX_NAME_CHARS,
     MAX_PATH_CHARS, PromptRequest, PromptText, Requester, VERIFIED_TEAM_ID, sanitize_display,

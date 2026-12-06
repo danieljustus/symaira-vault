@@ -1312,11 +1312,7 @@ fn bind_single(
 /// The MCP sentence for a gate refusal (design §5.3, §6.6).
 fn gate_refusal(name: &str, error: GateError, vault: &str) -> ToolCallResult {
     if matches!(error, GateError::ApprovalUnavailable) {
-        return ToolCallResult::error(format!(
-            "value access on vault \"{vault}\" needs approval at this Mac (Touch ID or account \
-             password). Unattended callers must use a vault with security.value_approval: off — \
-             see docs/access-approval.md#agent-vault."
-        ));
+        return ToolCallResult::error(symvault_core::gate::approval_unavailable_message(vault));
     }
     ToolCallResult::error(format!("{name} refused: {error} ({})", error.reason()))
 }

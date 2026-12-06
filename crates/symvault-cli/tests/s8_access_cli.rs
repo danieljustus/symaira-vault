@@ -658,7 +658,7 @@ fn a_required_vault_refuses_every_release_with_exit_five() {
             .expect("message")
             .to_owned();
         assert!(
-            message.contains("needs approval at this Mac"),
+            message.contains("needs approval at this "),
             "{label}: missing the §5.3 sentence: {message}"
         );
         assert!(

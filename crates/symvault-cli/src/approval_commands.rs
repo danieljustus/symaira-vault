@@ -181,6 +181,22 @@ fn is_lan_ipv4(flags: InterfaceFlags, ip: Ipv4Addr) -> bool {
         && !ip.is_link_local()
 }
 
+/// The loopback client that asks the local server for an enroll code: it trusts
+/// only the server's own certificate and never follows redirects or proxies.
+fn pinned_enroll_client(
+    pinned_certificate: reqwest::Certificate,
+) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .tls_backend_rustls()
+        .tls_certs_only([pinned_certificate])
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("create approval HTTP client: {error:#}"))
+}
+
 fn mint_enroll_code(vault: &Path, port: u16) -> Result<EnrollCode, String> {
     let certificate_path = runtime_tls_certificate(vault)?;
     let certificate = symvault_sync::safeio::read_bounded(&certificate_path, 1024 * 1024)
@@ -203,15 +219,7 @@ fn mint_enroll_code(vault: &Path, port: u16) -> Result<EnrollCode, String> {
         .map_err(|error| format!("format approval timestamp: {error}"))?;
     let proof = enroll_proof(&secret, timestamp.as_bytes());
 
-    let client = reqwest::blocking::Client::builder()
-        .tls_backend_rustls()
-        .tls_certs_only([pinned_certificate])
-        .no_proxy()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| format!("create approval HTTP client: {error}"))?;
+    let client = pinned_enroll_client(pinned_certificate)?;
     let url = format!("https://127.0.0.1:{port}{DEVICE_ENROLL_CODE}");
     let mut response = client
         .post(url)
@@ -392,8 +400,8 @@ mod tests {
 
     use super::{
         ENROLL_SECRET, PairingPayload, RUNTIME_PORT, RUNTIME_TLS, enroll_proof, is_lan_ipv4,
-        is_loopback_bind, pair, render_pair_output, render_qr_for_width, select_host,
-        select_pair_host,
+        is_loopback_bind, pair, pinned_enroll_client, render_pair_output, render_qr_for_width,
+        select_host, select_pair_host,
     };
     use getifaddrs::InterfaceFlags;
 
@@ -408,6 +416,20 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("read secret"), secret);
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    /// The enroll client must build in a fresh process on every platform,
+    /// before anything installs a process-wide TLS crypto provider (#1660:
+    /// `create approval HTTP client: builder error` on Linux).
+    #[test]
+    fn the_pinned_enroll_client_builds_without_a_preinstalled_provider() {
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
+            .expect("self-signed certificate");
+        let pem = certified.cert.pem();
+        let pinned = reqwest::Certificate::from_pem(pem.as_bytes()).expect("pin certificate");
+        if let Err(error) = pinned_enroll_client(pinned) {
+            panic!("{error}");
+        }
     }
 
     #[test]

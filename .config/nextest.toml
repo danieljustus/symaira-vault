@@ -1,0 +1,10 @@
+# cargo-nextest configuration (https://nexte.st/docs/configuration/).
+#
+# A hung test must fail on its own instead of blocking the whole run until the
+# CI job times out (#1660: a broker test waited forever on Linux). In CI the
+# first nextest pass takes about 11 minutes and no single test comes close to
+# 30; the slowest frozen-oracle tests reached 22 minutes only on a heavily
+# loaded laptop. A test still running after 15 periods of 120 s is terminated
+# and reported as a timeout.
+[profile.default]
+slow-timeout = { period = "120s", terminate-after = 15 }

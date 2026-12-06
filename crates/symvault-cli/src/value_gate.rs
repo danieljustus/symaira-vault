@@ -1855,12 +1855,9 @@ pub fn entry_ciphertexts(
 #[must_use]
 pub fn refusal_message(error: GateError, vault: &Path) -> String {
     match error {
-        GateError::ApprovalUnavailable => format!(
-            "value access on vault \"{}\" needs approval at this Mac (Touch ID or account password). \
-             Unattended callers must use a vault with security.value_approval: off — \
-             see docs/access-approval.md#agent-vault.",
-            vault.display()
-        ),
+        GateError::ApprovalUnavailable => {
+            symvault_core::gate::approval_unavailable_message(&vault.display().to_string())
+        }
         other => other.to_string(),
     }
 }
@@ -3033,7 +3030,7 @@ mod tests {
         // The §5.3 sentence names the vault and the agent-vault way out, never a
         // value or a field.
         let message = refusal_message(error, dir.path());
-        assert!(message.contains("needs approval at this Mac"), "{message}");
+        assert!(message.contains("needs approval at this "), "{message}");
         assert!(
             message.contains("security.value_approval: off"),
             "{message}"

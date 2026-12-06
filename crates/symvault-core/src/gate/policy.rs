@@ -69,6 +69,36 @@ impl GatePlatform {
             Self::Other => "other",
         }
     }
+
+    /// Who can approve on this platform, as the `approval_unavailable` refusal
+    /// names it: Touch ID on macOS, the passphrase prompt on a terminal on Linux
+    /// (`passphrase_tty`, the only Linux method), and nobody elsewhere (§5.2).
+    #[must_use]
+    pub const fn approver_phrase(self) -> &'static str {
+        match self {
+            Self::MacOs => "Mac (Touch ID or account password)",
+            Self::Linux => "computer (vault passphrase on a terminal)",
+            Self::Other => "computer, and this platform has no approval method",
+        }
+    }
+}
+
+/// The part of the `approval_unavailable` refusal that is the same on every
+/// platform; callers that classify tool results match on it instead of on the
+/// platform-specific approver.
+pub const APPROVAL_UNAVAILABLE_MARKER: &str = "needs approval at this ";
+
+/// The design §5.3 sentence for `approval_unavailable` on the platform this
+/// build runs on. It names the vault and the agent-vault way out, never a value
+/// or a field.
+#[must_use]
+pub fn approval_unavailable_message(vault: &str) -> String {
+    format!(
+        "value access on vault \"{vault}\" {APPROVAL_UNAVAILABLE_MARKER}{}. Unattended callers \
+         must use a vault with security.value_approval: off — see \
+         docs/access-approval.md#agent-vault.",
+        GatePlatform::current().approver_phrase()
+    )
 }
 
 /// The authenticity verdict for the persisted gate state (design §4.3).
@@ -292,7 +322,10 @@ impl EffectiveGate {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectiveGate, GateOrigin, GatePlatform, SealCheck};
+    use super::{
+        APPROVAL_UNAVAILABLE_MARKER, EffectiveGate, GateOrigin, GatePlatform, SealCheck,
+        approval_unavailable_message,
+    };
     use crate::config::{ApprovalFallback, ValueApproval};
     use crate::gate::json::ValueGateState;
 
@@ -428,5 +461,37 @@ mod tests {
         assert_eq!(GatePlatform::MacOs.as_str(), "macos");
         assert_eq!(GatePlatform::Linux.as_str(), "linux");
         assert_eq!(GatePlatform::Other.as_str(), "other");
+    }
+
+    #[test]
+    fn the_unavailable_refusal_names_the_approver_of_this_platform() {
+        // macOS keeps the Touch ID sentence; Linux names the terminal
+        // passphrase (#1660), the only Linux method.
+        assert!(
+            GatePlatform::MacOs
+                .approver_phrase()
+                .starts_with("Mac (Touch ID")
+        );
+        assert!(
+            GatePlatform::Linux
+                .approver_phrase()
+                .contains("passphrase on a terminal")
+        );
+        assert!(!GatePlatform::Linux.approver_phrase().contains("Mac"));
+        assert!(
+            GatePlatform::Other
+                .approver_phrase()
+                .contains("no approval method")
+        );
+        let message = approval_unavailable_message("/v");
+        assert!(message.contains(APPROVAL_UNAVAILABLE_MARKER), "{message}");
+        assert!(
+            message.contains(GatePlatform::current().approver_phrase()),
+            "{message}"
+        );
+        assert!(
+            message.contains("security.value_approval: off"),
+            "{message}"
+        );
     }
 }

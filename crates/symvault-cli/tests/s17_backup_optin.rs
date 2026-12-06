@@ -331,7 +331,7 @@ fn an_opt_in_backup_of_a_required_vault_is_refused_headless() {
             stderr_of(&refused)
         );
         assert!(
-            stderr_of(&refused).contains("needs approval at this Mac"),
+            stderr_of(&refused).contains("needs approval at this "),
             "{case}: {}",
             stderr_of(&refused)
         );

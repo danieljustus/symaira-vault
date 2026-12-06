@@ -231,7 +231,7 @@ fn assert_refused(label: &str, output: &Output) {
         stdout_of(output)
     );
     assert!(
-        stderr.contains("needs approval at this Mac"),
+        stderr.contains("needs approval at this "),
         "{label}: missing the §5.3 sentence: {stderr}"
     );
     assert!(

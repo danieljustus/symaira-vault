@@ -622,7 +622,7 @@ fn install_without_the_grant_writes_no_token() {
         // The §5.3 sentence for an unavailable prompt, printed once with the
         // gate's own exit class.
         assert!(
-            stderr_of(&output).contains("needs approval at this Mac"),
+            stderr_of(&output).contains("needs approval at this "),
             "{extra:?}: {}",
             stderr_of(&output)
         );

@@ -578,7 +578,7 @@ fn rotate_without_the_grant_writes_no_token() {
         stderr_of(&output)
     );
     assert!(
-        stderr_of(&output).contains("needs approval at this Mac"),
+        stderr_of(&output).contains("needs approval at this "),
         "{}",
         stderr_of(&output)
     );
