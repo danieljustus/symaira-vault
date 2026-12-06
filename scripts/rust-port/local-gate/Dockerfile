@@ -8,6 +8,10 @@
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 ARG NIGHTLY=nightly-2026-09-03
+ARG RUST_VERSION=1.100.1
+# Pinned rustup release; the per-target sha256 below comes from
+# https://static.rust-lang.org/rustup/archive/<RUSTUP_VERSION>/<triple>/rustup-init.sha256
+ARG RUSTUP_VERSION=1.29.3
 
 # Git from the git-core PPA: worktrees of this repository use the
 # `relativeworktrees` extension, which needs git >= 2.48.
@@ -26,16 +30,28 @@ ENV PATH=/home/dev/.cargo/bin:$PATH \
     CARGO_HOME=/home/dev/.cargo \
     RUSTUP_HOME=/home/dev/.rustup
 
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1 \
-      --component clippy,rustfmt,llvm-tools-preview \
- && rustup toolchain install "${NIGHTLY}" --profile minimal --component miri,rust-src \
- && curl -fsSL https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash \
- && cargo binstall --no-confirm --locked \
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64|amd64)  rustup_target=x86_64-unknown-linux-gnu;  rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;; \
+        aarch64|arm64) rustup_target=aarch64-unknown-linux-gnu; rustup_sha256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;; \
+        *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${rustup_target}/rustup-init"; \
+    printf '%s  %s\n' "${rustup_sha256}" /tmp/rustup-init > /tmp/rustup-init.sha256; \
+    sha256sum -c /tmp/rustup-init.sha256; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --profile minimal --default-toolchain "${RUST_VERSION}" \
+        --component clippy,rustfmt,llvm-tools-preview; \
+    rm -f /tmp/rustup-init; \
+    rustup toolchain install "${NIGHTLY}" --profile minimal --component miri,rust-src; \
+    curl -fsSL https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash; \
+    cargo binstall --no-confirm --locked \
       cargo-nextest@0.9.143 cargo-deny@0.20.2 cargo-audit@0.22.2 \
-      cargo-hack@0.6.45 cargo-llvm-cov@0.9.0 cargo-fuzz@0.13.2 \
- && git config --global safe.directory '*' \
- && git --version \
- && mkdir -p /home/dev/.cargo/registry /home/dev/target
+      cargo-hack@0.6.45 cargo-llvm-cov@0.9.0 cargo-fuzz@0.13.2; \
+    git config --global safe.directory '*'; \
+    git --version; \
+    mkdir -p /home/dev/.cargo/registry /home/dev/target
 
 # Area process contracts (make local-area, Linux lane): the workflows' own
 # setup -- rust-cli-artifacts.yml (zsh, fish; bash ships with the base),
