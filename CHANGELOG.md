@@ -46,6 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every other vault keeps both behaviours unchanged (#1649).
 
 ### Fixed
+- A hardened main vault's `mcp serve` cannot reach an approval prompt while no
+  helper session is active (#1649). The gated tools the server plans itself — a
+  command over a vault reference, an `execute_api_request`, a payment, a
+  Perplexity send and `approve_share` — answered a `locked` tool result but
+  first asked for a value approval built from the entries they could not read;
+  planning now stops on this call's recorded identity failure, before the gate,
+  so the approver is never invoked. The `locked` answer is decided by that
+  recorded failure instead of by searching the error text, so a path or a
+  message can no longer impersonate it. Concurrent HTTP sessions of one agent
+  keep their own per-call identity, so one call's end no longer drops another's.
 - Sessions follow decision D8 everywhere: `symvault unlock` stores an
   eight-hour maximum with no idle lock instead of Go's 15-minute
   `sessionTimeout` window, so an idle session no longer disappears after

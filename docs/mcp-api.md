@@ -450,8 +450,11 @@ vault locked: no active helper session; run 'symvault unlock' to approve the unl
 
 and nothing prompts. The same running server answers again after the next
 `symvault unlock`, without a restart. Value tools keep their per-call approval
-(see the table above): the approval is asked for that call, and a locked session
-fails before any plaintext is produced.
+(see the table above): the approval is asked for that call only once the call's
+identity is available, so a locked session answers `locked` before an approval
+prompt and before any plaintext is produced. That answer is decided by the
+failure the call recorded — never by the text it carries — so a tool argument or
+a stored message cannot be mistaken for it.
 
 `--stdio --allow-locked` is accepted on such a vault and no longer changes the
 server: it is never reduced to the identity-free read-only mode.

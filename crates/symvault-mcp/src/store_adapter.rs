@@ -387,6 +387,12 @@ impl StoreReadOnlyAdapter {
         Ok(identity)
     }
 
+    /// The failure this call's one identity ask recorded, if it failed
+    /// (issue #1649). A held identity never records one.
+    pub(crate) fn identity_failure(&self) -> Option<crate::identity::IdentityFailure> {
+        self.identity.recorded_failure()
+    }
+
     /// Installs the gate that owns the `released` rows of this adapter's
     /// value reads (design §6.5). The runtime calls this once per gate, so
     /// [`StoreReadOnlyRuntime::with_value_gate`] keeps the release rows on
@@ -3559,16 +3565,21 @@ impl ToolCallRuntime for StoreReadOnlyRuntime {
         arguments: &Value,
         context: &crate::RequestContext,
     ) -> Result<ToolCallResult, String> {
-        let _scope = self.inner.store().identity_scope();
+        let store = self.inner.store();
+        let _scope = store.identity_scope();
         match self.call_scoped(name, arguments, context) {
             Err(error) => {
                 // Only a runtime that keeps no identity (hardened main vault)
                 // turns an inactive session into a `locked` tool result. Every
-                // other runtime keeps its errors and its exit classes.
-                if self.inner.store().keeps_no_identity()
-                    && let Some(locked) = crate::identity::locked_tool_result(&error)
+                // other runtime keeps its errors and its exit classes. The
+                // decision reads the failure this call recorded, never the
+                // error text: a path or a stored message can spell anything.
+                if store.keeps_no_identity()
+                    && store
+                        .identity_failure()
+                        .is_some_and(|failure| failure.is_locked())
                 {
-                    return Ok(locked);
+                    return Ok(crate::identity::locked_tool_result());
                 }
                 Err(error)
             }
@@ -5527,6 +5538,22 @@ impl StoreReadOnlyRuntime {
                 );
             }
             _ => return Ok(None),
+        }
+        // Issue #1649 review M1: the manifest arms above read entry ciphertext
+        // through `if let Ok(Some(..))`, so a call whose one identity ask failed
+        // leaves them with a partial manifest — and `value_gate.require` below
+        // would then ask for an approval under a locked session. Stop at the
+        // common point instead: nothing prompts, and the boundary answers the
+        // canonical `locked` result for this call's recorded failure.
+        if let Some(failure) = self.inner.store().identity_failure() {
+            return Err(match failure {
+                crate::identity::IdentityFailure::Locked => {
+                    crate::call::PlanStop::Tool(crate::identity::locked_tool_result())
+                }
+                crate::identity::IdentityFailure::Unavailable(message) => {
+                    crate::call::PlanStop::Internal(message)
+                }
+            });
         }
         if manifest.is_empty() {
             return Ok(None);

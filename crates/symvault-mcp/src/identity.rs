@@ -10,7 +10,9 @@
 //! the same server answers again after the next `symvault unlock`, without a
 //! restart.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, ThreadId};
 
 use symvault_crypto::Identity;
 
@@ -20,12 +22,6 @@ use crate::call::ToolCallResult;
 /// active (issue #1649): the call did nothing, nothing was read, and no prompt
 /// was shown.
 pub const LOCKED_TOOL_TEXT: &str = "vault locked: no active helper session; run 'symvault unlock' to approve the unlock with Touch ID, then retry";
-
-/// Marks an internal failure that must surface as [`LOCKED_TOOL_TEXT`] instead
-/// of a JSON-RPC error. The control byte never appears in a vault file or an
-/// ordinary message, so a stored value can never impersonate a locked answer;
-/// the mapped text is always the canonical [`LOCKED_TOOL_TEXT`].
-const LOCKED_MARKER: &str = "\u{1}mcp-locked:";
 
 /// Why an [`IdentitySource`] could not answer.
 #[derive(Debug)]
@@ -38,11 +34,40 @@ pub enum IdentityError {
 }
 
 impl IdentityError {
-    fn into_message(self) -> String {
+    fn into_failure(self) -> IdentityFailure {
         match self {
-            Self::Locked => format!("{LOCKED_MARKER}{LOCKED_TOOL_TEXT}"),
-            Self::Unavailable(message) => message,
+            Self::Locked => IdentityFailure::Locked,
+            Self::Unavailable(message) => IdentityFailure::Unavailable(message),
         }
+    }
+}
+
+/// The recorded failure of one tool call's single identity ask.
+///
+/// Issue #1649 review M4: the `locked` answer is keyed on this value for the
+/// call in flight, never on the text a handler ends up carrying. A path or a
+/// stored error string can therefore not impersonate a locked vault, however
+/// it is spelled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdentityFailure {
+    /// No session is active. The call's answer is the canonical
+    /// [`LOCKED_TOOL_TEXT`] and nothing prompts.
+    Locked,
+    /// Any other failure, already phrased as the tool-visible text.
+    Unavailable(String),
+}
+
+impl IdentityFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::Locked => LOCKED_TOOL_TEXT.to_owned(),
+            Self::Unavailable(message) => message.clone(),
+        }
+    }
+
+    /// Whether this failure is an inactive session.
+    pub(crate) fn is_locked(&self) -> bool {
+        matches!(self, Self::Locked)
     }
 }
 
@@ -90,19 +115,22 @@ pub(crate) enum IdentitySlot {
 }
 
 /// The per-call side of [`IdentitySlot`].
+///
+/// Issue #1649 review m3: the state is keyed by the thread that entered the
+/// tool call, not shared by the whole runtime. Concurrent calls of one agent
+/// (two HTTP sessions over the same runtime) therefore never drop each other's
+/// identity when they return.
 pub(crate) struct PerCallIdentity {
     source: Arc<dyn IdentitySource>,
-    state: Mutex<CallIdentity>,
+    state: Mutex<HashMap<ThreadId, CallIdentity>>,
 }
 
 enum CallIdentity {
-    /// No call in flight, or one that has not needed the identity yet.
-    Idle,
     /// The identity installed for the call in flight.
     Ready(Arc<Identity>),
     /// The call's one ask failed. A second store operation of the same call
     /// repeats the failure instead of asking the helper again.
-    Failed(String),
+    Failed(IdentityFailure),
 }
 
 impl IdentitySlot {
@@ -113,7 +141,7 @@ impl IdentitySlot {
     pub(crate) fn per_call(source: Arc<dyn IdentitySource>) -> Self {
         Self::PerCall(PerCallIdentity {
             source,
-            state: Mutex::new(CallIdentity::Idle),
+            state: Mutex::new(HashMap::new()),
         })
     }
 
@@ -128,63 +156,98 @@ impl IdentitySlot {
         }
     }
 
+    /// The failure the call in flight recorded, if its one ask failed. A held
+    /// identity never records one.
+    pub(crate) fn recorded_failure(&self) -> Option<IdentityFailure> {
+        match self {
+            Self::Held(_) => None,
+            Self::PerCall(per_call) => per_call.recorded_failure(),
+        }
+    }
+
     /// Marks one tool call. When the returned guard drops, the identity the
     /// call used is dropped with it, so nothing survives between calls. A held
     /// identity is unaffected.
     pub(crate) fn scope(&self) -> IdentityScope<'_> {
-        IdentityScope { slot: self }
+        IdentityScope {
+            slot: self,
+            thread: thread::current().id(),
+        }
     }
 }
 
 impl PerCallIdentity {
     fn current(&self) -> Result<Arc<Identity>, String> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*state {
-            CallIdentity::Ready(identity) => Ok(Arc::clone(identity)),
-            CallIdentity::Failed(message) => Err(message.clone()),
-            CallIdentity::Idle => match self.source.identity().map_err(IdentityError::into_message)
-            {
-                Ok(identity) => {
-                    let identity = Arc::new(identity);
-                    *state = CallIdentity::Ready(Arc::clone(&identity));
-                    Ok(identity)
-                }
-                Err(message) => {
-                    *state = CallIdentity::Failed(message.clone());
-                    Err(message)
-                }
-            },
+        let thread = thread::current().id();
+        if let Some(recorded) = self.lookup(thread) {
+            return recorded;
+        }
+        // The call's one ask, with the state lock released: a slow helper
+        // answer must not serialize a concurrent call's lookup.
+        match self.source.identity().map_err(IdentityError::into_failure) {
+            Ok(identity) => {
+                let identity = Arc::new(identity);
+                self.record(thread, CallIdentity::Ready(Arc::clone(&identity)));
+                Ok(identity)
+            }
+            Err(failure) => {
+                let message = failure.message();
+                self.record(thread, CallIdentity::Failed(failure));
+                Err(message)
+            }
         }
     }
 
-    fn end_call(&self) {
+    fn lookup(&self, thread: ThreadId) -> Option<Result<Arc<Identity>, String>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.get(&thread) {
+            Some(CallIdentity::Ready(identity)) => Some(Ok(Arc::clone(identity))),
+            Some(CallIdentity::Failed(failure)) => Some(Err(failure.message())),
+            None => None,
+        }
+    }
+
+    fn record(&self, thread: ThreadId, identity: CallIdentity) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        *state = CallIdentity::Idle;
+        state.insert(thread, identity);
+    }
+
+    fn recorded_failure(&self) -> Option<IdentityFailure> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.get(&thread::current().id()) {
+            Some(CallIdentity::Failed(failure)) => Some(failure.clone()),
+            Some(CallIdentity::Ready(_)) | None => None,
+        }
+    }
+
+    fn end_call(&self, thread: ThreadId) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.remove(&thread);
     }
 }
 
 /// Drops the identity of a finished tool call.
 pub(crate) struct IdentityScope<'a> {
     slot: &'a IdentitySlot,
+    /// The call the scope was opened for: its state alone is dropped, so a
+    /// concurrent call's identity survives this guard.
+    thread: ThreadId,
 }
 
 impl Drop for IdentityScope<'_> {
     fn drop(&mut self) {
         if let IdentitySlot::PerCall(per_call) = self.slot {
-            per_call.end_call();
+            per_call.end_call(self.thread);
         }
     }
 }
 
-/// Maps a locked internal failure to the tool result an agent sees (#1649).
-///
-/// A handler may wrap the identity failure with its own context (`get entry:
-/// …`), so the marker is searched anywhere; the answer is always the canonical
-/// [`LOCKED_TOOL_TEXT`], never the wrapped text.
-pub(crate) fn locked_tool_result(error: &str) -> Option<ToolCallResult> {
-    error
-        .contains(LOCKED_MARKER)
-        .then(|| ToolCallResult::error(LOCKED_TOOL_TEXT.to_owned()))
+/// The tool result of a call whose identity ask found no active session
+/// (#1649). The answer is always the canonical [`LOCKED_TOOL_TEXT`]; nothing
+/// re-reads handler text to decide that, so no path or stored error can
+/// impersonate it (review M4).
+pub(crate) fn locked_tool_result() -> ToolCallResult {
+    ToolCallResult::error(LOCKED_TOOL_TEXT.to_owned())
 }
 
 #[cfg(test)]
@@ -345,19 +408,66 @@ mod tests {
     }
 
     #[test]
-    fn only_the_locked_marker_becomes_a_tool_result() {
-        let locked = IdentityError::Locked.into_message();
-        let result = locked_tool_result(&locked).expect("locked maps to a tool result");
+    fn only_the_recorded_locked_flag_becomes_a_tool_result() {
+        let locked = IdentityError::Locked.into_failure();
+        assert!(locked.is_locked());
+        assert_eq!(
+            locked.message(),
+            super::LOCKED_TOOL_TEXT,
+            "the locked text carries no marker of its own"
+        );
+        let result = locked_tool_result();
         assert!(result.is_error);
         assert_eq!(result.text, LOCKED_TOOL_TEXT);
-        // A handler wraps the failure with its own context; the answer stays
-        // canonical.
-        let wrapped = locked_tool_result(&format!("get entry: {locked}"))
-            .expect("a wrapped locked failure still maps");
-        assert_eq!(wrapped.text, LOCKED_TOOL_TEXT);
-        assert!(
-            locked_tool_result("read error: permission denied").is_none(),
-            "an ordinary failure stays a JSON-RPC error"
+        // An ordinary failure is not a locked answer, and neither is text that
+        // merely spells the old internal marker: the mapping reads the recorded
+        // failure of the call, never a string.
+        let unavailable = IdentityError::Unavailable("helper: io error".into()).into_failure();
+        assert!(!unavailable.is_locked());
+        assert_eq!(
+            unavailable.message(),
+            "helper: io error",
+            "an unavailable failure keeps its own text"
         );
+    }
+
+    /// Issue #1649 review m3: two concurrent calls of one adapter each own
+    /// their identity, so one call's end cannot clear the other's.
+    #[test]
+    fn a_finished_call_does_not_clear_a_concurrent_call_s_identity() {
+        let (dir, identity) = vault_with_entry();
+        let source = CountingSource::answering(identity);
+        let adapter = Arc::new(adapter(dir.path(), Arc::clone(&source)));
+
+        let (a_ready_tx, a_ready_rx) = std::sync::mpsc::channel();
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+        let first = {
+            let adapter = Arc::clone(&adapter);
+            std::thread::spawn(move || {
+                let _scope = adapter.identity_scope();
+                let first = adapter.current_identity().expect("the first call");
+                a_ready_tx.send(()).expect("signal the second call");
+                b_done_rx.recv().expect("wait for the second call");
+                // The second call has ended and dropped its own scope.
+                let again = adapter
+                    .current_identity()
+                    .expect("the first call still holds its identity");
+                (first, again)
+            })
+        };
+        a_ready_rx.recv().expect("the first call is ready");
+        {
+            let _scope = adapter.identity_scope();
+            adapter
+                .current_identity()
+                .expect("the second call asks for its own identity");
+        }
+        b_done_tx.send(()).expect("signal the first call");
+        let (first, again) = first.join().expect("join the first call");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the first call reuses the identity it asked for"
+        );
+        assert_eq!(source.asks(), 2, "one ask per call, no cache across calls");
     }
 }

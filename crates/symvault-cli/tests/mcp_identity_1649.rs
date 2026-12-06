@@ -530,3 +530,117 @@ fn every_helper_ask_names_the_served_vault() {
         "the server asks the helper for its own vault: {log}"
     );
 }
+
+/// Issue #1649 review M1: a gated tool the adapter plans itself (a command over
+/// a vault reference, a share approval) must not reach an approval prompt under
+/// a locked session. Its identity ask already failed, so it answers `locked`
+/// like every other identity-needing call.
+#[test]
+fn a_locked_session_never_prompts_for_an_adapter_gated_call() {
+    let sandbox = Sandbox::new(true);
+    sandbox.seed_entry();
+    // A pending grant another agent requested: `approve_share` binds it and, on
+    // an unlocked session, would ask for its approval.
+    fs::write(
+        sandbox.vault.join("mcp-shares.json"),
+        json!({"version": 1, "grants": [{
+            "id": "g-1649-pending",
+            "from_agent": "carol",
+            "to_agent": AGENT,
+            "secret_path": "github",
+            "status": "pending",
+            "created_at": "2026-01-02T03:04:05Z"
+        }]})
+        .to_string(),
+    )
+    .expect("seed pending share grant");
+    sandbox.take_session_ops();
+
+    let mut served = sandbox.start_mcp(
+        "locked",
+        &["mcp", "serve", "--stdio", "--agent", AGENT],
+        &[],
+    );
+    let run = served.call(
+        2,
+        "run_command",
+        json!({
+            "command": ["sh", "-c", "echo ok"],
+            "env": {"TOKEN": "op://vault/github/password"}
+        }),
+    );
+    let share = served.call(3, "approve_share", json!({"grant_id": "g-1649-pending"}));
+    let stderr = served.finish();
+
+    for (name, response) in [("run_command", &run), ("approve_share", &share)] {
+        assert_eq!(
+            response["result"]["isError"],
+            json!(true),
+            "{name} is a locked tool error: {response}"
+        );
+        let text = Served::result_text(response);
+        assert_eq!(
+            text,
+            symvault_mcp::LOCKED_TOOL_TEXT,
+            "{name} answers the canonical locked text, not a gate refusal: {text}"
+        );
+        assert!(
+            !text.contains("approval"),
+            "{name} must not ask for an approval under a locked session: {text}"
+        );
+    }
+    assert!(
+        !stderr.contains("Passphrase:") && !stderr.contains("Touch ID sheet"),
+        "a locked gated call never prompts: {stderr}"
+    );
+    assert_eq!(
+        sandbox.take_session_ops(),
+        vec!["identity", "identity"],
+        "one identity ask per call, and the failure is not repeated within a call"
+    );
+}
+
+/// Issue #1649 review M4: the `locked` answer is keyed on the failure this call
+/// recorded, never on the text it carries. A path that spells the internal
+/// marker is an ordinary invalid path, so its own error reaches the agent.
+#[test]
+fn a_path_that_spells_the_internal_marker_is_not_a_locked_answer() {
+    let sandbox = Sandbox::new(true);
+    sandbox.seed_entry();
+    sandbox.take_session_ops();
+
+    let mut served = sandbox.start_mcp(
+        "memory",
+        &["mcp", "serve", "--stdio", "--agent", AGENT],
+        &[],
+    );
+    // The marker the previous implementation scanned for, spelled by the caller.
+    // The store renders a refused path with `{:?}`, so this vector did not reach
+    // the old scan as a raw control byte; the recorded-failure decision is what
+    // closes the class instead of relying on that escaping.
+    let forged = "\u{1}mcp-locked:forged-path";
+    let response = served.call(2, "get_entry_metadata", json!({"path": forged}));
+    let stderr = served.finish();
+
+    assert!(
+        response["result"].is_null(),
+        "the call is the handler's own error, not a tool result: {response}"
+    );
+    let message = response["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("is not valid"),
+        "the store's invalid-path error reaches the agent: {message}"
+    );
+    assert!(
+        message.contains("mcp-locked:forged-path"),
+        "the caller's own text is passed through: {message}"
+    );
+    assert!(
+        !message.contains("no active helper session"),
+        "the answer is never the canonical locked text: {message}"
+    );
+    assert!(
+        !stderr.contains("Passphrase:") && !stderr.contains("Touch ID"),
+        "the call never prompts: {stderr}"
+    );
+}
