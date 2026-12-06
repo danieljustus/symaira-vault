@@ -563,17 +563,37 @@ jobs:
             "app-checksums/$MANIFEST.sig" \
             "app-checksums/$MANIFEST.pem"
 
-          # Read back what the app will actually fetch.
-          mkdir -p app-checksums-readback
-          gh release download "$TAG" --pattern "$MANIFEST*" --dir app-checksums-readback
-          cmp "app-checksums/$MANIFEST" "app-checksums-readback/$MANIFEST"
-          grep -qx "$APP_SHA  $APP_ASSET" "app-checksums-readback/$MANIFEST"
-          cosign verify-blob \
-            --certificate "app-checksums-readback/$MANIFEST.pem" \
-            --signature "app-checksums-readback/$MANIFEST.sig" \
-            --certificate-identity "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "app-checksums-readback/$MANIFEST"
+          # Transient window, by design of the release API: the manifest, its
+          # .sig and its .pem are three separate uploads, so for a moment a
+          # reader can fetch the new manifest with the previous signature (or
+          # no certificate yet). An app that checks in that window reports a
+          # signature failure and the user retries; nothing is installed
+          # unverified. A changing manifest can never be swapped atomically
+          # over release assets, so the readback below retries instead of
+          # failing on that state.
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            rm -rf app-checksums-readback
+            mkdir -p app-checksums-readback
+            gh release download "$TAG" --pattern "$MANIFEST*" --dir app-checksums-readback
+            if cmp -s "app-checksums/$MANIFEST" "app-checksums-readback/$MANIFEST" \
+              && grep -qx "$APP_SHA  $APP_ASSET" "app-checksums-readback/$MANIFEST" \
+              && cosign verify-blob \
+                --certificate "app-checksums-readback/$MANIFEST.pem" \
+                --signature "app-checksums-readback/$MANIFEST.sig" \
+                --certificate-identity "$IDENTITY" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                "app-checksums-readback/$MANIFEST"; then
+              ok=1
+              break
+            fi
+            echo "readback attempt $attempt did not verify yet, retrying"
+            sleep 5
+          done
+          [ "$ok" -eq 1 ] || {
+            echo "::error::the published in-app update assets never verified"
+            exit 1
+          }
           echo "in-app update assets verified: $APP_ASSET $APP_SHA"
 
       - name: Attest the in-app update assets
@@ -792,7 +812,13 @@ jobs:
       attestations: write  # Required for build provenance attestation
     name: macOS Wrapper (Developer ID, notarised)
     runs-on: macos-15
-    needs: [rust-gates, release]
+    # gui-release publishes the in-app update assets of the macOS app
+    # (symaira-vault_<version>_darwin_arm64.dmg and the extended, re-signed
+    # checksums manifest) into this draft. Waiting for it here means the
+    # publish step below can only flip the draft after those assets exist, and
+    # a failed GUI job leaves the release a draft instead of making
+    # /releases/latest point at a release the app cannot install (#1669).
+    needs: [rust-gates, release, gui-release]
     environment: release
     steps:
       - name: Checkout code
@@ -929,10 +955,28 @@ jobs:
         # V-m4: the draft is published only after the signed/notarised zip is
         # attached. GoReleaser's assets and checksums remain on the same
         # release; `gh release edit --draft=false` flips only the draft flag.
+        #
+        # The in-app update assets come from gui-release, which this job needs,
+        # so a failed GUI job never publishes. The asset check makes that a
+        # hard gate rather than an ordering assumption: a release that made
+        # /releases/latest without the app asset or its signed checksums would
+        # offer every app an update it cannot verify or install (#1669).
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          ASSETS="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
+          for required in \
+            "symaira-vault_${VERSION}_darwin_arm64.dmg" \
+            "symaira-vault_${VERSION}_checksums.txt" \
+            "symaira-vault_${VERSION}_checksums.txt.sig" \
+            "symaira-vault_${VERSION}_checksums.txt.pem"; do
+            grep -qxF "$required" <<< "$ASSETS" || {
+              echo "::error::refusing to publish: the release is missing $required"
+              exit 1
+            }
+          done
           gh release edit "$GITHUB_REF_NAME" --draft=false
 
       - name: Open Homebrew cask pull request

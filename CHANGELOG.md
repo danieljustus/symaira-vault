@@ -27,8 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expects as `symaira-vault_<version>_darwin_arm64.dmg` (same bytes as
   `Symaira-Vault-v<version>-macos.dmg`, whose name stays valid), appends the
   app asset to the existing checksums manifest and re-signs it with the
-  release-workflow identity. The macOS app build is stamped with the release
-  version instead of the project's `1.0` placeholder.
+  release-workflow identity. The draft is published only after the GUI job's
+  assets are in it: the wrapper job now waits for `gui-release` and refuses to
+  flip the draft while the app asset, manifest, signature or certificate is
+  missing. The macOS app build is stamped with the release version instead of
+  the project's `1.0` placeholder.
 
 ### Changed
 - `symvault mcp serve` (and `symvault serve`) runs on a hardened main vault

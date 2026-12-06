@@ -30,19 +30,24 @@
     }
 
     /// Why a check or install was refused or failed, as data. The view
-    /// localizes it; no English prose is built here.
+    /// localizes every case; no English prose is built here.
     public enum Problem: Equatable, Sendable {
       case homebrewManaged(command: String)
       case unsupported(method: InstallMethod)
       case noAsset
       case applicationsNotWritable
-      /// The manifest or the downloaded bytes did not match.
-      case checksum(String)
-      /// The cosign signature on the checksums did not verify.
-      case signature(String)
+      /// The release carries no checksums manifest.
+      case missingChecksums
+      /// The manifest has no parseable entry for the app asset.
+      case unreadableChecksums
+      /// The downloaded bytes and the manifest disagree; `asset` is the file
+      /// name from the release, not a sentence.
+      case checksumMismatch(asset: String)
+      /// The cosign signature on the manifest did not verify.
+      case signatureRejected
       case download
       case install
-      case other(String)
+      case other
     }
 
     /// Everything the install decision and the installer read from the
@@ -50,6 +55,8 @@
     public struct Environment: Sendable {
       public var appURL: URL
       public var installMethod: @Sendable (String) -> InstallMethod
+      /// Whether Homebrew owns *this* bundle, not merely whether the cask is
+      /// installed somewhere on the machine.
       public var isCaskManaged: @Sendable () -> Bool
 
       public init(
@@ -67,8 +74,7 @@
           appURL: bundleURL,
           installMethod: { UpdateApplier.detectInstallMethod(at: $0) },
           isCaskManaged: {
-            VaultHomebrewCask.isInstalled(token: VaultUpdatePolicy.caskToken)
-              || VaultHomebrewCask.isInsideCaskroom(bundleURL)
+            VaultHomebrewCask.manages(bundle: bundleURL, token: VaultUpdatePolicy.caskToken)
           })
       }
     }
@@ -79,6 +85,11 @@
     /// observe one object.
     @Published public private(set) var status: AppUpdateStatus = .unknown
     @Published public private(set) var phase: Phase = .idle
+    /// Diagnostic output of the last failed install (a bounded cosign stderr
+    /// line, or the transport error's description). It is machine output, not
+    /// copy: the view shows it in a mono row and no localized sentence
+    /// interpolates it.
+    @Published public private(set) var diagnostics: String?
 
     private let checker: AppUpdateChecker
     private let preferences: UserDefaultsAutoUpdatePreferenceStore
@@ -189,14 +200,17 @@
           binaryName: "symaira-vault",
           identityRegexp: VaultUpdatePolicy.cosignIdentityRegexp))
       phase = .installing(progress: 0)
+      diagnostics = nil
       do {
         let installed = try await applier.applyBundle(
           release: release, targetPath: environment.appURL.path)
         phase = .installed(path: installed.path)
       } catch let error as UpdateApplierError {
+        diagnostics = Self.diagnostic(for: error)
         phase = .failed(Problem(error))
       } catch {
-        phase = .failed(.other(error.localizedDescription))
+        diagnostics = error.localizedDescription
+        phase = .failed(.other)
       }
     }
 
@@ -216,15 +230,13 @@
       case .noMatchingAsset:
         self = .noAsset
       case .missingChecksumsAsset:
-        self = .checksum("checksums.txt is missing from the release")
+        self = .missingChecksums
       case .unparseableChecksums:
-        self = .checksum("checksums.txt holds no parseable entry")
-      case .checksumMismatch(let assetName, let got, let expected):
-        self = .checksum("\(assetName): \(got) != \(expected)")
-      case .cosignVerificationFailed(let message):
-        self = .signature(message)
-      case .cosignVerificationFailedDiagnostic(let stderr):
-        self = .signature(Self.firstLine(of: stderr))
+        self = .unreadableChecksums
+      case .checksumMismatch(let assetName, _, _):
+        self = .checksumMismatch(asset: assetName)
+      case .cosignVerificationFailed, .cosignVerificationFailedDiagnostic:
+        self = .signatureRejected
       case .unsupportedInstallMethod(let method, _):
         self = .unsupported(method: method)
       case .applicationsNotWritable:
@@ -233,8 +245,31 @@
         self = .download
       case .destinationNotWritable, .dmgMountFailed, .appBundleNotFound, .appBundleCopyFailed:
         self = .install
+      case .subprocessTimeout:
+        self = .other
+      }
+    }
+  }
+
+  extension VaultUpdateModel {
+    /// The one line of machine output worth keeping for a failure: cosign's
+    /// first stderr line (it names a missing CLI or a rejected signature), the
+    /// expected/got hashes of a mismatch, or the transport's description.
+    /// Shown as diagnostic text, never inside a localized sentence.
+    static func diagnostic(for error: UpdateApplierError) -> String? {
+      switch error {
+      case .cosignVerificationFailed(let message):
+        return message
+      case .cosignVerificationFailedDiagnostic(let stderr):
+        return firstLine(of: stderr)
+      case .checksumMismatch(let assetName, let got, let expected):
+        return "\(assetName): sha256 \(got) != \(expected)"
+      case .downloadFailed(let detail), .dmgMountFailed(let detail):
+        return detail
       case .subprocessTimeout(let detail):
-        self = .other(detail)
+        return detail
+      default:
+        return nil
       }
     }
 

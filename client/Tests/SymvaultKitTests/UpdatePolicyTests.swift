@@ -55,6 +55,38 @@
     #expect(VaultUpdatePolicy.appAsset(in: devTag) == nil)
   }
 
+  @Test func theReleaseHasExactlyOneDarwinArm64Asset() {
+    // The asset set a v0.27.0 release publishes: goreleaser's CLI archives and
+    // checksums, the wrapper cask zip, the app DMG under its old and its
+    // updater name. `UpdateApplier` takes the *first* asset that is not a
+    // checksums file and carries the OS and the architecture in its name, so
+    // exactly one may match, and it must be the app.
+    let release = makeRelease(
+      tag: "v0.27.0",
+      assetNames: [
+        "Symaira-Vault-0.27.0-macos.zip",
+        "Symaira-Vault-0.27.0-macos.zip.sha256",
+        "Symaira-Vault-v0.27.0-macos.dmg",
+        "symaira-vault_0.27.0_checksums.txt",
+        "symaira-vault_0.27.0_checksums.txt.pem",
+        "symaira-vault_0.27.0_checksums.txt.sig",
+        "symaira-vault_0.27.0_linux_amd64.tar.gz",
+        "symaira-vault_0.27.0_linux_amd64.tar.gz.sbom.json",
+        "symaira-vault_0.27.0_linux_arm64.tar.gz",
+        "symvault_0.27.0_linux_amd64.deb",
+        "symvault_0.27.0_linux_arm64.deb",
+        "symvault_0.27.0_linux_amd64.mcpb",
+        "symaira-vault_0.27.0_darwin_arm64.dmg",
+      ])
+
+    let selectable = release.assets.filter {
+      let name = $0.name.lowercased()
+      return !name.contains("checksums") && name.contains("darwin") && name.contains("arm64")
+    }
+    #expect(selectable.map(\.name) == [VaultUpdatePolicy.appAssetName(version: "0.27.0")])
+    #expect(VaultUpdatePolicy.appAsset(in: release)?.name == selectable.first?.name)
+  }
+
   // MARK: - Install method
 
   @Test func releaseInstallUpdatesItself() {
@@ -92,14 +124,17 @@
       .appendingPathComponent("vault-cask-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: home) }
 
-    let receipt = home.appendingPathComponent("Caskroom/symvault/0.27.0", isDirectory: true)
+    // A synthetic root: the machine's real Caskroom may or may not have the
+    // token, and the test must not read it.
+    let root = home.appendingPathComponent("Caskroom", isDirectory: true)
+    let receipt = root.appendingPathComponent("symvault/0.27.0", isDirectory: true)
     try FileManager.default.createDirectory(at: receipt, withIntermediateDirectories: true)
-    let roots = VaultHomebrewCask.roots(environment: [:], home: home.path)
+    let roots = [root.path]
 
     #expect(VaultHomebrewCask.isInstalled(token: "symvault", roots: roots))
     #expect(!VaultHomebrewCask.isInstalled(token: "other", roots: roots))
     // An empty receipt folder is not an install.
-    let empty = home.appendingPathComponent("Caskroom/other", isDirectory: true)
+    let empty = root.appendingPathComponent("other", isDirectory: true)
     try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
     #expect(!VaultHomebrewCask.isInstalled(token: "other", roots: roots))
     // The prefix from the environment is checked first, as Homebrew sets it.
@@ -107,6 +142,42 @@
       VaultHomebrewCask.roots(
         environment: ["HOMEBREW_PREFIX": "/opt/custom"], home: "/Users/example"
       ).first == "/opt/custom/Caskroom")
+  }
+
+  @Test func homebrewHintIsScopedToTheRunningBundle() throws {
+    let home = FileManager.default.temporaryDirectory
+      .appendingPathComponent("vault-cask-bundle-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let manager = FileManager.default
+    let root = home.appendingPathComponent("Caskroom", isDirectory: true)
+
+    // Homebrew links Caskroom/<token>/<version>/<AppName>.app to the copy it
+    // installed; the receipt alone says nothing about a bundle elsewhere.
+    let receipt = root.appendingPathComponent("symvault/0.27.0", isDirectory: true)
+    try manager.createDirectory(at: receipt, withIntermediateDirectories: true)
+    let installed = home.appendingPathComponent("Applications/Symaira Vault.app")
+    try manager.createDirectory(at: installed, withIntermediateDirectories: true)
+    try manager.createSymbolicLink(
+      atPath: receipt.appendingPathComponent("Symaira Vault.app").path,
+      withDestinationPath: installed.path)
+    let roots = [root.path]
+
+    #expect(VaultHomebrewCask.manages(bundle: installed, token: "symvault", roots: roots))
+
+    // A GUI app downloaded elsewhere on the same machine keeps updating
+    // itself: the receipt is for the app at `installed`, not for this copy.
+    let downloaded = home.appendingPathComponent("Downloads/Symaira Vault.app")
+    try manager.createDirectory(at: downloaded, withIntermediateDirectories: true)
+    #expect(!VaultHomebrewCask.manages(bundle: downloaded, token: "symvault", roots: roots))
+
+    // A bundle that lives inside a Caskroom is Homebrew's by path.
+    #expect(
+      VaultHomebrewCask.manages(
+        bundle: receipt.appendingPathComponent("Symaira Vault.app"),
+        token: "symvault", roots: roots))
+
+    // No receipt for the token: nothing is claimed.
+    #expect(!VaultHomebrewCask.manages(bundle: installed, token: "other", roots: roots))
   }
 
   // MARK: - Skipped versions

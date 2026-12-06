@@ -60,6 +60,11 @@
     /// install. Existence is checked by exact name: the folder a release also
     /// carries the CLI wrapper zip and the DMG under its older name, and only
     /// this one is the GUI app.
+    ///
+    /// `UpdateApplier` itself selects the *first* asset whose name carries the
+    /// OS and the architecture, so this name must stay the only
+    /// darwin/arm64 asset in the release; `UpdatePolicyTests` pins that against
+    /// the published asset list.
     public static func appAsset(in release: ReleaseInfo) -> Asset? {
       guard let version = version(fromTag: release.tagName) else { return nil }
       let name = appAssetName(version: version)
@@ -172,6 +177,59 @@
     public static func isInsideCaskroom(_ url: URL) -> Bool {
       url.pathComponents.contains("Caskroom")
         || url.resolvingSymlinksInPath().pathComponents.contains("Caskroom")
+    }
+
+    /// Whether Homebrew owns *this* app bundle.
+    ///
+    /// A receipt folder for the token proves only that the cask is installed
+    /// somewhere on the machine — a `symvault` CLI cask next to an app
+    /// downloaded from the DMG is the normal case, and offering that app a
+    /// "brew upgrade" would be wrong. So the bundle counts as Homebrew's only
+    /// when it lives inside a Caskroom, or when a receipt's `app` artifact
+    /// resolves to exactly this bundle: Homebrew links
+    /// `Caskroom/<token>/<version>/<AppName>.app` to the copy it installed.
+    ///
+    /// The residual is the reverse case: an app copied over the path a cask
+    /// recorded is treated as Homebrew-managed, because that path is then the
+    /// only evidence there is, and refusing to overwrite a Homebrew-owned path
+    /// is the safe direction.
+    public static func manages(
+      bundle: URL,
+      token: String,
+      roots: [String] = roots(),
+      fileManager: FileManager = .default
+    ) -> Bool {
+      if isInsideCaskroom(bundle) { return true }
+      let bundlePath = bundle.standardizedFileURL.path
+      return roots.contains { root in
+        receiptArtifacts(
+          receipt: root + "/" + token,
+          appName: bundle.lastPathComponent,
+          fileManager: fileManager
+        ).contains(bundlePath)
+      }
+    }
+
+    /// The paths a token's receipts point at, one link per installed version,
+    /// named after the app artifact. A receipt version staged as a directory
+    /// instead of a link is the Caskroom copy itself and is covered by
+    /// ``isInsideCaskroom(_:)``.
+    static func receiptArtifacts(
+      receipt: String, appName: String, fileManager: FileManager
+    ) -> [String] {
+      guard let versions = try? fileManager.contentsOfDirectory(atPath: receipt) else {
+        return []
+      }
+      return versions.filter { !$0.hasPrefix(".") }.compactMap { version in
+        let artifact = receipt + "/" + version + "/" + appName
+        guard let destination = try? fileManager.destinationOfSymbolicLink(atPath: artifact)
+        else { return nil }
+        let absolute =
+          destination.hasPrefix("/")
+          ? destination
+          : receipt + "/" + version + "/" + destination
+        return URL(fileURLWithPath: absolute).standardizedFileURL.path
+      }
     }
   }
 #endif

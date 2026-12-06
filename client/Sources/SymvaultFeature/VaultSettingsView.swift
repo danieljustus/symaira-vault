@@ -76,7 +76,7 @@
             }
             if case .installing(let progress) = updates.phase {
               SymairaFormDivider()
-              SymairaFormRow(L("Download")) { ProgressView(value: progress).frame(width: 200) }
+              SymairaFormRow(L("Progress")) { ProgressView(value: progress).frame(width: 200) }
             }
             if case .installed = updates.phase {
               SymairaFormDivider()
@@ -85,6 +85,11 @@
             if case .failed(let problem) = updates.phase {
               SymairaFormDivider()
               SymairaFormRow(L("Last Attempt")) { note(problemText(problem)) }
+            }
+            if let diagnostics = updates.diagnostics, case .failed = updates.phase {
+              SymairaFormDivider()
+              // Machine output (cosign's line, a transport error), not copy.
+              SymairaFormRow(L("Details")) { value(diagnostics) }
             }
             if case .error(let message) = updates.status {
               SymairaFormDivider()
@@ -154,7 +159,6 @@
       .background(SymairaTokens.canvas)
       .onAppear { appearance.apply() }
       .onChange(of: appearance) { _, value in value.apply() }
-      .task { await updates.checkOnLaunchIfEnabled() }
     }
 
     private func value(_ text: String) -> some View {
@@ -204,21 +208,43 @@
       case .homebrewManaged(let command):
         return L("Homebrew manages this copy. Run %@ in Terminal.", command)
       case .unsupported(let method):
-        return L("A %@ install is not replaced in place. Download the release.", method.rawValue)
+        return L(
+          "Installation method: %@. The app does not replace this copy. Download the release.",
+          installMethodName(method))
       case .noAsset:
         return L("This release has no macOS app asset. Download it from the release page.")
       case .applicationsNotWritable:
         return L("The Applications folder is not writable for this account.")
-      case .checksum(let detail):
-        return L("The download does not match the release checksum (%@). Nothing was changed.", detail)
-      case .signature(let detail):
-        return L("The release checksums are not signed by this project (%@). Nothing was changed.", detail)
+      case .missingChecksums:
+        return L(
+          "The release has no checksums file, so the download cannot be checked. Nothing was changed."
+        )
+      case .unreadableChecksums:
+        return L(
+          "The release checksums file holds no entry for this app. Nothing was changed.")
+      case .checksumMismatch(let asset):
+        return L("%@ does not match the release checksum. Nothing was changed.", asset)
+      case .signatureRejected:
+        return L("The release checksums are not signed by this project. Nothing was changed.")
       case .download:
         return L("The update could not be downloaded. Nothing was changed.")
       case .install:
         return L("The downloaded app could not be installed. Nothing was changed.")
-      case .other(let detail):
-        return L("The update failed: %@", detail)
+      case .other:
+        return L("The update failed. Nothing was changed.")
+      }
+    }
+
+    /// How this copy was installed, in the form's language; `InstallMethod`
+    /// itself only carries machine tokens.
+    private func installMethodName(_ method: InstallMethod) -> String {
+      switch method {
+      case .directDownload: return L("Release Download")
+      case .homebrew: return L("Homebrew")
+      case .goInstall: return L("Go Install")
+      case .packageManager: return L("Package Manager")
+      case .buildFromSource: return L("Source Build")
+      case .unknown: return L("Unknown Method")
       }
     }
 

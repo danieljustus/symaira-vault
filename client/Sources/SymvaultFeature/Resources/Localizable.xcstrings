@@ -12,6 +12,16 @@
         }
       }
     },
+    "%@ does not match the release checksum. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ stimmt nicht mit der Prüfsumme des Releases überein. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
     "%d characters": {
       "localizations": {
         "de": {
@@ -98,16 +108,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "8 Stunden"
-          }
-        }
-      }
-    },
-    "A %@ install is not replaced in place. Download the release.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Eine Installation vom Typ %@ wird nicht direkt ersetzt. Lade das Release herunter."
           }
         }
       }
@@ -562,6 +562,16 @@
         }
       }
     },
+    "Details": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Details"
+          }
+        }
+      }
+    },
     "Discard Batch": {
       "localizations": {
         "de": {
@@ -822,6 +832,16 @@
         }
       }
     },
+    "Go Install": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go-Installation"
+          }
+        }
+      }
+    },
     "Group and name, for example hosting/cloud86.": {
       "localizations": {
         "de": {
@@ -1008,6 +1028,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "symvault installieren"
+          }
+        }
+      }
+    },
+    "Installation method: %@. The app does not replace this copy. Download the release.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installationsart: %@. Die App ersetzt diese Kopie nicht. Lade das Release herunter."
           }
         }
       }
@@ -1402,6 +1432,16 @@
         }
       }
     },
+    "Package Manager": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paketmanager"
+          }
+        }
+      }
+    },
     "Passphrase": {
       "localizations": {
         "de": {
@@ -1468,6 +1508,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Profil"
+          }
+        }
+      }
+    },
+    "Progress": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fortschritt"
           }
         }
       }
@@ -1558,6 +1608,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Neu starten"
+          }
+        }
+      }
+    },
+    "Release Download": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Release-Download"
           }
         }
       }
@@ -1782,6 +1842,16 @@
         }
       }
     },
+    "Source Build": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quellcode-Build"
+          }
+        }
+      }
+    },
     "Stage for Review": {
       "localizations": {
         "de": {
@@ -1942,16 +2012,6 @@
         }
       }
     },
-    "The download does not match the release checksum (%@). Nothing was changed.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Der Download stimmt nicht mit der Prüfsumme des Releases überein (%@). Es wurde nichts geändert."
-          }
-        }
-      }
-    },
     "The downloaded app could not be installed. Nothing was changed.": {
       "localizations": {
         "de": {
@@ -2022,12 +2082,32 @@
         }
       }
     },
-    "The release checksums are not signed by this project (%@). Nothing was changed.": {
+    "The release checksums are not signed by this project. Nothing was changed.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Die Prüfsummen des Releases sind nicht von diesem Projekt signiert (%@). Es wurde nichts geändert."
+            "value": "Die Prüfsummen des Releases sind nicht von diesem Projekt signiert. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
+    "The release checksums file holds no entry for this app. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Prüfsummendatei des Releases enthält keinen Eintrag für diese App. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
+    "The release has no checksums file, so the download cannot be checked. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Release enthält keine Prüfsummendatei, daher kann der Download nicht geprüft werden. Es wurde nichts geändert."
           }
         }
       }
@@ -2072,12 +2152,12 @@
         }
       }
     },
-    "The update failed: %@": {
+    "The update failed. Nothing was changed.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Das Update ist fehlgeschlagen: %@"
+            "value": "Das Update ist fehlgeschlagen. Es wurde nichts geändert."
           }
         }
       }
@@ -2168,6 +2248,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Unbekannt"
+          }
+        }
+      }
+    },
+    "Unknown Method": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unbekannte Methode"
           }
         }
       }
