@@ -3,7 +3,9 @@
 # .github/workflows/ci.yml. Keep the pins in sync with that workflow.
 # ponytail: same Ubuntu 24.04 as ubuntu-latest, but arm64 instead of x86_64;
 # the final hosted CI run on the closing PR remains the x86_64 evidence.
-FROM ubuntu:24.04
+# ubuntu:24.04 is pinned by tag and index digest (the digest moves when the tag
+# is republished; refresh both together). Keep in sync with ubuntu-latest.
+FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 ARG NIGHTLY=nightly-2026-09-03
 
