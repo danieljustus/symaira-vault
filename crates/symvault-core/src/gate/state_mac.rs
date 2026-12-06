@@ -43,6 +43,12 @@ fn lexical_canonical(path: &Path) -> PathBuf {
 
 /// Domain tag of the gate-state MAC. Changing it invalidates every old MAC.
 pub const GATE_STATE_DOMAIN: &[u8] = b"symvault-gate-state-v1";
+/// Domain tag of the `.hk-migration.json` state-record MAC (issue #1637).
+///
+/// Separate from [`GATE_STATE_DOMAIN`] so a gate-state MAC can never be replayed
+/// as a record MAC (or the reverse): the domain is length-prefixed into the
+/// signed bytes.
+pub const HK_STATE_DOMAIN: &[u8] = b"symvault-hk-state-v1";
 /// Hex-encoded HMAC-SHA-256 tag length.
 pub const GATE_MAC_HEX_LEN: usize = 64;
 
@@ -331,6 +337,41 @@ fn from_hex(value: &str) -> Option<Vec<u8>> {
 /// is deferred rather than silently broken here.
 fn mac(key: &GateMacKey, state: &GateState) -> Option<[u8; 32]> {
     key.gate_state_mac(&state.canonical_bytes())
+}
+
+/// `mac = HMAC-SHA-256(K_gate, domain || payload)`, lowercase hex.
+///
+/// The HK state record (`.hk-migration.json`, issue #1637) is signed with this
+/// so its `vault_kind`, migration state and rotation marker cannot be edited by
+/// hand: only a process that can read `K_gate` — the signed CLI after cutover —
+/// can produce a tag that verifies. Both fields are length-prefixed exactly
+/// like [`GateState::canonical_bytes`], so no payload can shift into the domain.
+#[must_use]
+pub fn seal_record(key: &GateMacKey, domain: &[u8], payload: &[u8]) -> String {
+    let mut canonical = Vec::with_capacity(domain.len() + payload.len() + 8);
+    push_field(&mut canonical, domain);
+    push_field(&mut canonical, payload);
+    key.gate_state_mac(&canonical).map_or_else(
+        || panic!("HMAC-SHA-256 accepts a non-empty gate key"),
+        |tag| to_hex(&tag),
+    )
+}
+
+/// Constant-time verification of [`seal_record`]. A malformed or truncated tag
+/// is `false`, never an error: an unauthenticated record is indistinguishable
+/// from an absent one at every decision that matters.
+#[must_use]
+pub fn verify_record(key: &GateMacKey, domain: &[u8], payload: &[u8], supplied: &str) -> bool {
+    let Some(bytes) = from_hex(supplied) else {
+        return false;
+    };
+    let mut canonical = Vec::with_capacity(domain.len() + payload.len() + 8);
+    push_field(&mut canonical, domain);
+    push_field(&mut canonical, payload);
+    let Some(expected) = key.gate_state_mac(&canonical) else {
+        return false;
+    };
+    bool::from(bytes.as_slice().ct_eq(&expected))
 }
 
 /// Name of HK3's metadata-only state record (§4.4.2). Readers that do not

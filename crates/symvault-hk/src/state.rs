@@ -201,6 +201,12 @@ pub struct StateRecord {
     /// Item names written by this run; the only pre-cutover rollback list.
     #[serde(default)]
     pub written_targets: Vec<String>,
+    /// HMAC-SHA-256 over this record and the vault id, keyed by `K_gate`
+    /// (issue #1637). Absent on a record written before the MAC existed or by
+    /// a process without `K_gate`; such a record is "no valid record" at every
+    /// decision that reads `vault_kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
@@ -229,6 +235,7 @@ impl Default for StateRecord {
             error_codes: Vec::new(),
             migration_prompts: 0,
             written_targets: Vec::new(),
+            mac: None,
             created_at: None,
             updated_at: None,
         }
@@ -264,6 +271,57 @@ impl StateRecord {
     pub fn clear_marker(&mut self) {
         self.rotation = RotationMarker::default();
     }
+
+    /// Bytes the record MAC covers: the canonical vault id, a NUL separator and
+    /// the record JSON without its `mac` member.
+    ///
+    /// Every field is covered, so flipping `vault_kind`, `state`, `generation`
+    /// or the rotation marker breaks the tag; the vault id binds the record to
+    /// one vault directory, so a record copied from an agent vault into a main
+    /// vault never verifies there.
+    fn mac_payload(&self, vault: &Path) -> HkResult<Vec<u8>> {
+        let mut unsigned = self.clone();
+        unsigned.mac = None;
+        let json = serde_json::to_vec(&unsigned).map_err(|_| HkError::new(Code::Io))?;
+        let mut payload = Vec::with_capacity(17 + json.len());
+        payload.extend_from_slice(crate::store::vault_id(vault).as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&json);
+        Ok(payload)
+    }
+
+    /// Seals the record in place with `K_gate` (issue #1637).
+    ///
+    /// The signed CLI is the only writer that holds `K_gate` on release macOS;
+    /// a write from a process without it leaves `mac` absent, and the record
+    /// then counts as "no valid record" for the agent-vault `off` decision.
+    pub fn seal(&mut self, vault: &Path, key: &symvault_core::gate::GateMacKey) -> HkResult<()> {
+        let payload = self.mac_payload(vault)?;
+        self.mac = Some(symvault_core::gate::state_mac::seal_record(
+            key,
+            symvault_core::gate::state_mac::HK_STATE_DOMAIN,
+            &payload,
+        ));
+        Ok(())
+    }
+
+    /// True only when `mac` verifies in constant time against this record and
+    /// `vault`. A missing or malformed tag is `false`.
+    #[must_use]
+    pub fn verify_mac(&self, vault: &Path, key: &symvault_core::gate::GateMacKey) -> bool {
+        let Some(mac) = self.mac.as_deref() else {
+            return false;
+        };
+        let Ok(payload) = self.mac_payload(vault) else {
+            return false;
+        };
+        symvault_core::gate::state_mac::verify_record(
+            key,
+            symvault_core::gate::state_mac::HK_STATE_DOMAIN,
+            &payload,
+            mac,
+        )
+    }
 }
 
 /// Path of the state record in a vault directory.
@@ -296,10 +354,77 @@ pub fn read_state(vault: &Path) -> HkResult<Option<StateRecord>> {
     Ok(Some(record))
 }
 
+/// Reads the vault's DP `K_gate` for the record MAC (issue #1637), by the
+/// record's kind. `None` when this build or vault has no such item: a Linux
+/// build, a fixture backend, or a pre-cutover vault. macOS-only because the DP
+/// store is; the runtime keyring is never read from here.
+#[cfg(target_os = "macos")]
+fn dp_gate_key(vault: &Path, kind: VaultKind) -> Option<symvault_core::gate::GateMacKey> {
+    use crate::store::{KeychainBackend, KeychainContext};
+    let class = match kind {
+        VaultKind::Main => crate::store::ItemClass::GateKey,
+        VaultKind::Agent => crate::store::ItemClass::AgentGateKey,
+    };
+    crate::macos::SecurityKeychain
+        .read(
+            &crate::store::ItemRef::new(vault, class),
+            KeychainContext::none(),
+        )
+        .ok()
+        .and_then(|bytes| symvault_core::gate::GateMacKey::new(bytes.to_vec()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn dp_gate_key(_vault: &Path, _kind: VaultKind) -> Option<symvault_core::gate::GateMacKey> {
+    None
+}
+
 /// Writes a state record atomically with mode 0600 and fsync.
+///
+/// Issue #1637: when this process can read the vault's DP `K_gate`, the record is
+/// sealed first, so every write the signed CLI (bootstrap, migration, rotation,
+/// repair) performs produces an authenticated record and a legacy unsealed
+/// record is re-sealed by the next such write. A build or vault without the key
+/// writes the record unsealed; such a record is "no valid record" at the `off`
+/// decision until a later authenticated write. Use [`write_state_sealed`] when
+/// the caller already holds the key.
 pub fn write_state(vault: &Path, record: &StateRecord) -> HkResult<()> {
-    let bytes = serde_json::to_vec(record).map_err(|_| HkError::new(Code::Io))?;
+    let mut record = record.clone();
+    if let Some(key) = dp_gate_key(vault, record.vault_kind) {
+        record.seal(vault, &key)?;
+    }
+    let bytes = serde_json::to_vec(&record).map_err(|_| HkError::new(Code::Io))?;
     atomic_write(&state_path(vault), &bytes)
+}
+
+/// Seals `record` with `K_gate` and writes it (issue #1637).
+///
+/// The MAC covers every field and the vault id, so the next reader that holds
+/// `K_gate` can tell a record the signed CLI wrote from one an attacker edited.
+/// A legacy record (no MAC) is re-sealed here by the next authenticated write.
+pub fn write_state_sealed(
+    vault: &Path,
+    record: &mut StateRecord,
+    key: &symvault_core::gate::GateMacKey,
+) -> HkResult<()> {
+    record.seal(vault, key)?;
+    write_state(vault, record)
+}
+
+/// Reads a state record and requires its MAC (issue #1637).
+///
+/// `None` means "no valid record": the file is absent, a legacy record carries
+/// no MAC, or a field (including `vault_kind`) changed after the record was
+/// sealed. That is the same answer as an absent record for every decision that
+/// trusts `vault_kind` — on release macOS the agent-vault `off` gate refuses.
+pub fn read_state_sealed(
+    vault: &Path,
+    key: &symvault_core::gate::GateMacKey,
+) -> HkResult<Option<StateRecord>> {
+    let Some(record) = read_state(vault)? else {
+        return Ok(None);
+    };
+    Ok(record.verify_mac(vault, key).then_some(record))
 }
 
 /// Shared atomic, symlink-refusing write for metadata files.

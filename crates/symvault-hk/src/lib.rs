@@ -92,7 +92,7 @@ pub use session::{
 };
 pub use state::{
     MigrationState, PassphrasePresence, RotationState, STATE_FILE, StateRecord, VaultKind,
-    is_fresh_target, read_state, write_state,
+    is_fresh_target, read_state, read_state_sealed, write_state, write_state_sealed,
 };
 pub use store::{
     ACCESS_GROUP,
