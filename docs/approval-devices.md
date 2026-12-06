@@ -126,6 +126,33 @@ back.
 for the unrelated vault-content sync device registry — it re-encrypts every
 vault entry. Don't confuse the two.
 
+## Running the approval server under launchd
+
+Approval only works while the server is running, and the phone polls it — so on
+a Mac that stays on, run it as a LaunchAgent instead of a terminal window.
+
+```bash
+# Bind and port are read from the `mcp` section of the config file the service
+# installer uses (~/.symvault/config.yaml), not from flags:
+#   mcp:
+#     port: 8443
+#     bind: 192.168.1.42      # or the overlay address
+symvault mcp install
+symvault mcp status
+```
+
+`mcp install` writes `~/Library/LaunchAgents/com.symvault.mcp.plist` with
+`serve --port <port> --bind <bind>`, `RunAtLoad` and `KeepAlive`, so the server
+survives logout and restarts after a crash. Re-run `mcp install` after changing
+the bind, then pair again with `approval-pair --host <new-address>` (the phone
+pins the certificate, which does not change, but its stored address does).
+
+If the vault does not live at `~/.symvault` or you prefer to edit the job by
+hand, `scripts/launchd/com.symvault.mcp.lan.plist.example` is the same shape
+with a fixed vault path; copy it to `~/Library/LaunchAgents/` and load it with
+`launchctl load`. Do not install it as part of a test run on a machine you do
+not own.
+
 ## Security model
 
 - **Enrollment requires proof of vault ownership.** Minting a pairing code
@@ -146,6 +173,44 @@ vault entry. Don't confuse the two.
 - **Tokens expire after 90 days** and can be revoked at any time via
   `approval-revoke`.
 
+## Approving from outside your LAN
+
+A phone that is not on the same Wi-Fi (mobile data, another building) can still
+approve — put both devices on one private overlay network first, for example
+Tailscale, WireGuard or ZeroTier. The overlay gives the Mac and the phone
+addresses that route to each other from anywhere; nothing else about pairing
+changes.
+
+1. Find the Mac's overlay address (`tailscale ip -4` for Tailscale; overlay
+   networks typically hand out `100.64.0.0/10`).
+2. Bind the running server to that address (a concrete IP, never a wildcard):
+
+   ```bash
+   symvault mcp --bind 100.100.100.100 --port 8443
+   ```
+
+3. Pair with the same address, because auto-detection deliberately ignores
+   overlay ranges:
+
+   ```bash
+   symvault device approval-pair --host 100.100.100.100
+   ```
+
+Both flags accept any concrete address, overlay ranges included. Auto-detection
+does **not**: `100.64.0.0/10` (RFC 6598, the range these overlays allocate) is
+excluded from the LAN-address candidates, so a Tailscale address can never end
+up in a QR code by accident. Pass `--host` explicitly, or use the macOS app's
+"Pair iPhone" sheet, which does the same.
+
+- Bonjour is link-local and normally does not cross an overlay network, so the
+  phone will not list the Mac in "Nearby Macs" there. Scan the QR code or paste
+  the text instead.
+- The phone must keep the overlay client active to approve; a request otherwise
+  fails to reach the server and the app shows its unreachable state.
+- The trust model is unchanged off the LAN: the code is still minted over the
+  server's loopback listener against proof of vault ownership, and the phone
+  still pins the certificate fingerprint from the pairing payload.
+
 ## LAN exposure implications
 
 Binding to a LAN IP (wildcard binds such as `0.0.0.0` are refused) does not
@@ -155,3 +220,9 @@ beyond loopback on a network you trust (e.g. a home LAN, not a shared
 coworking or conference network). Because a concrete `--bind <lan-ip>` is
 mandatory, only the chosen interface is exposed, even when the machine has
 more than one network interface.
+
+The same applies to an overlay network, and it is easy to underestimate: a
+Tailscale or ZeroTier address is reachable by every device on that overlay, not
+only by your phone. Use the overlay's own access control (for example tailnet
+ACLs that allow the phone only) and keep in mind that "the overlay is private"
+is a policy you configure, not a property of the bind.

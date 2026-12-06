@@ -196,11 +196,22 @@ fn detect_lan_ipv4() -> Result<Vec<Ipv4Addr>, String> {
     Ok(addresses)
 }
 
+/// `100.64.0.0/10` is RFC 6598 carrier-grade NAT space. Overlay networks such
+/// as Tailscale, WireGuard and ZeroTier hand out addresses there: a phone on
+/// the same Wi-Fi cannot reach them, so auto-detection must not advertise one
+/// in a pairing payload. The address stays a valid explicit `--host`/`--bind`
+/// target — that is how an off-LAN phone pairs (see `docs/approval-devices.md`).
+fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
 fn is_lan_ipv4(flags: InterfaceFlags, ip: Ipv4Addr) -> bool {
     flags.contains(InterfaceFlags::UP)
         && !flags.contains(InterfaceFlags::LOOPBACK)
         && !ip.is_loopback()
         && !ip.is_link_local()
+        && !is_cgnat_ipv4(ip)
 }
 
 /// The loopback client that asks the local server for an enroll code: it trusts
@@ -434,9 +445,9 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::{
-        ENROLL_SECRET, PairingPayload, RUNTIME_PORT, RUNTIME_TLS, enroll_proof, is_lan_ipv4,
-        is_loopback_bind, pair, pinned_enroll_client, render_pair_json, render_pair_output,
-        render_qr_for_width, select_host, select_pair_host,
+        ENROLL_SECRET, PairingPayload, RUNTIME_PORT, RUNTIME_TLS, enroll_proof, is_cgnat_ipv4,
+        is_lan_ipv4, is_loopback_bind, pair, pinned_enroll_client, render_pair_json,
+        render_pair_output, render_qr_for_width, select_host, select_pair_host,
     };
     use getifaddrs::InterfaceFlags;
 
@@ -529,6 +540,40 @@ mod tests {
         ));
         assert!(!is_lan_ipv4(up, Ipv4Addr::LOCALHOST));
         assert!(!is_lan_ipv4(up, Ipv4Addr::new(169, 254, 10, 2)));
+    }
+
+    /// #1681: an overlay address (Tailscale/WireGuard/ZeroTier hand out
+    /// `100.64.0.0/10`) is never auto-detected — a phone on the same Wi-Fi
+    /// cannot reach it. It stays valid as an explicit `--host` value, and
+    /// `symvault mcp --bind` accepts it as a concrete IP.
+    #[test]
+    fn overlay_cgnat_addresses_are_explicit_only() {
+        let up = InterfaceFlags::UP;
+        for overlay in ["100.64.0.1", "100.100.100.100", "100.127.255.254"] {
+            let ip: Ipv4Addr = overlay.parse().expect("IPv4");
+            assert!(is_cgnat_ipv4(ip), "{overlay}");
+            assert!(!is_lan_ipv4(up, ip), "{overlay} must not be auto-detected");
+        }
+        for lan in ["100.63.255.255", "100.128.0.1", "192.168.1.42", "10.0.0.8"] {
+            let ip: Ipv4Addr = lan.parse().expect("IPv4");
+            assert!(!is_cgnat_ipv4(ip), "{lan}");
+            assert!(is_lan_ipv4(up, ip), "{lan}");
+        }
+        // The explicit flag bypasses detection, so an overlay address is still a
+        // valid pairing host once the phone joins the same overlay.
+        assert_eq!(
+            select_host(Some(" 100.100.100.100 "), || {
+                panic!("explicit --host must bypass interface detection")
+            })
+            .unwrap(),
+            "100.100.100.100"
+        );
+        // Detection that sees only an overlay interface reports "no LAN address"
+        // rather than selecting the overlay one.
+        assert_eq!(
+            select_pair_host(Vec::new()).unwrap_err(),
+            "could not auto-detect a LAN address; pass --host <ip> explicitly"
+        );
     }
 
     #[test]

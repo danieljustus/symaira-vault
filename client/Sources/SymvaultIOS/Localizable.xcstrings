@@ -1101,6 +1101,76 @@
           }
         }
       }
+    },
+    "Can't Reach Your Mac": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac nicht erreichbar"
+          }
+        }
+      }
+    },
+    "No answer from %@. Make sure your Mac is on and 'symvault serve' is running, then try again.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keine Antwort von %@. Stelle sicher, dass dein Mac läuft und 'symvault serve' aktiv ist, und versuche es dann erneut."
+          }
+        }
+      }
+    },
+    "your Mac": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "deinem Mac"
+          }
+        }
+      }
+    },
+    "Approval needed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Freigabe erforderlich"
+          }
+        }
+      }
+    },
+    "An agent request is waiting. Open Symaira Vault to review it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Eine Agent-Anfrage wartet. Öffne Symaira Vault, um sie zu prüfen."
+          }
+        }
+      }
+    },
+    "Approvals needed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Freigaben erforderlich"
+          }
+        }
+      }
+    },
+    "%d agent requests are waiting. Open Symaira Vault to review them.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%d Agent-Anfragen warten. Öffne Symaira Vault, um sie zu prüfen."
+          }
+        }
+      }
     }
   }
 }

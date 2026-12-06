@@ -47,7 +47,9 @@ struct ApprovalsListView: View {
             }
             .frame(maxWidth: .infinity)
         } else {
-            if approvalsStore.pending.isEmpty {
+            if approvalsStore.pending.isEmpty && approvalsStore.unreachable {
+                unreachableState
+            } else if approvalsStore.pending.isEmpty {
                 SymairaEmptyState(
                     icon: .shieldCheck,
                     title: L("No Pending Requests"),
@@ -61,6 +63,23 @@ struct ApprovalsListView: View {
             }
             pairingSection
         }
+    }
+
+    /// #1681: a failed poll is not "nothing to approve". Name the endpoint the
+    /// app is using so a moved Mac or a stopped server is visible at a glance.
+    private var unreachableState: some View {
+        SymairaEmptyState(
+            icon: .device,
+            title: L("Can't Reach Your Mac"),
+            message: ApprovalEndpoint.unreachableMessage(
+                endpoint: approvalsStore.pairedServer ?? L("your Mac"))
+        ) {
+            Button(L("Try Again")) {
+                Task { await approvalsStore.refresh() }
+            }
+            .symairaButtonStyle(.primary)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     /// Where this device is paired, with a way out when that Mac is no

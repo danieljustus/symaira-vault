@@ -182,6 +182,12 @@ targets:
         # pairing payload).
         NSBonjourServices:
           - _symvault._tcp
+        # #1681: one background refresh poll so a pending request also reaches
+        # the user when the app is not in the foreground (no APNs).
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.symaira.vault.ios.approvals-refresh
         UIApplicationSupportsIndirectInputEvents: true
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:

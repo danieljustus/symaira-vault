@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example LaunchAgent for an approval server that must stay reachable from a
+  phone (#1681). Replace:
+
+    /usr/local/bin/symvault   absolute path of the symvault binary
+    192.168.1.42              the concrete LAN, overlay (100.64.0.0/10) or
+                              tunnel address the phone can reach; wildcard
+                              binds (0.0.0.0, ::) are refused
+    /Users/you                your home directory
+
+  Install it yourself: it is a reference file, not an installer target.
+
+    cp scripts/launchd/com.symvault.mcp.lan.plist.example \
+       ~/Library/LaunchAgents/com.symvault.mcp.plist
+    launchctl unload ~/Library/LaunchAgents/com.symvault.mcp.plist
+    launchctl load   ~/Library/LaunchAgents/com.symvault.mcp.plist
+
+  `symvault mcp install` renders the same shape from the `mcp` section of
+  ~/.symvault/config.yaml; use this file when the vault lives elsewhere or the
+  service must be edited by hand.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.symvault.mcp</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/symvault</string>
+        <string>serve</string>
+        <string>--port</string>
+        <string>8443</string>
+        <string>--bind</string>
+        <string>192.168.1.42</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>SYMVAULT_VAULT</key>
+        <string>/Users/you/.symvault</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/you/Library/Logs/symvault-mcp.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/you/Library/Logs/symvault-mcp.err.log</string>
+</dict>
+</plist>

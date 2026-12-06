@@ -14,6 +14,10 @@ final class ApprovalsStore: ObservableObject {
     @Published var pending: [ApprovalRequest] = []
     @Published var isBusy = false
     @Published var error: String?
+    /// True when the last refresh could not reach the paired Mac (#1681). The
+    /// list screen then names the endpoint instead of showing an empty
+    /// "no pending requests" state, which would read as "all clear".
+    @Published private(set) var unreachable = false
 
     private let client: ApprovalDeviceClient
     private var pollTask: Task<Void, Never>?
@@ -80,6 +84,7 @@ final class ApprovalsStore: ObservableObject {
         hasLoadedSession = true
         pending = []
         error = nil
+        unreachable = false
     }
 
     func pair(with payload: ApprovalPairingPayload, deviceName: String) async {
@@ -122,12 +127,15 @@ final class ApprovalsStore: ObservableObject {
     func refresh() async {
         guard let session = currentSession() else {
             pending = []
+            unreachable = false
             return
         }
         do {
             pending = try await client.fetchPendingApprovals(session: session)
+            unreachable = false
         } catch {
             self.error = error.localizedDescription
+            unreachable = true
         }
     }
 
