@@ -250,16 +250,20 @@ check_precommit() {
 }
 
 install_precommit() {
-    log_info "Installing pre-commit..."
-    if command_exists pip3; then
-        pip3 install --user pre-commit
-    elif command_exists brew; then
-        brew install pre-commit
-    else
-        log_warn "Could not install pre-commit automatically."
-        log_info "Please install manually: https://pre-commit.com/#install"
-        return 1
+    log_info "Installing pre-commit from scripts/dev-requirements.txt (hash-pinned)..."
+    if command_exists pip3 &&
+        pip3 install --user --require-hashes -r "${REPO_ROOT}/scripts/dev-requirements.txt"; then
+        log_success "pre-commit installed"
+        return 0
     fi
+    if command_exists brew; then
+        log_warn "Hash-pinned pip install failed; falling back to Homebrew."
+        brew install pre-commit
+        return 0
+    fi
+    log_warn "Could not install pre-commit automatically."
+    log_info "Please install manually: https://pre-commit.com/#install"
+    return 1
 }
 
 install_precommit_hooks() {
