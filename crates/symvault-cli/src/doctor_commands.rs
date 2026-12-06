@@ -291,6 +291,11 @@ const ALL_CHECKS: &[CheckDef] = &[
         run: check_layout_metadata,
     },
     CheckDef {
+        id: "crypto.pq.readiness",
+        tags: &[],
+        run: check_pq_readiness,
+    },
+    CheckDef {
         id: "vault.manifest.intact",
         tags: &[],
         run: check_manifest_intact,
@@ -4036,6 +4041,175 @@ fn check_layout_metadata(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResul
     }
 }
 
+/// ADR 0005: report a vault that still encrypts to X25519 recipients. The row
+/// warns, never fails: X25519 is not broken today, and the operator decides
+/// when to run `symvault migrate pq`. It disappears once the vault is hybrid,
+/// and stays silent on a vault without encrypted material, so a healthy vault
+/// gains no line.
+fn check_pq_readiness(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    const ID: &str = "crypto.pq.readiness";
+    const NAME: &str = "Post-quantum readiness";
+    let classic_recipients = classic_recipient_count(vault_dir);
+    let families = vault_stanza_families(vault_dir);
+    if families.classic || classic_recipients > 0 {
+        let subject = match (families.classic, classic_recipients) {
+            (true, 0) => "the vault manifest is encrypted to X25519 recipients".to_owned(),
+            (true, count) => format!(
+                "the vault manifest is encrypted to X25519 and {count} stored recipient(s) are X25519-only"
+            ),
+            (false, 1) => "1 stored recipient is X25519-only".to_owned(),
+            (false, count) => {
+                format!("{count} stored recipients are X25519-only")
+            }
+        };
+        return DoctorResult::new(
+            ID,
+            NAME,
+            Status::Warn,
+            format!("{subject}; entries stay readable but are not post-quantum safe"),
+            false,
+        )
+        .with_hint("run `symvault migrate pq` to re-encrypt the vault to hybrid recipients");
+    }
+    if families.hybrid {
+        return DoctorResult::new(
+            ID,
+            NAME,
+            Status::Ok,
+            "entries are encrypted with hybrid ML-KEM-768 + X25519 recipients",
+            false,
+        );
+    }
+    DoctorResult::new(
+        ID,
+        NAME,
+        Status::Ok,
+        "no encrypted material to classify yet",
+        false,
+    )
+    .omit_when_ok()
+}
+
+/// How many `recipients.txt` lines name a classic X25519 recipient.
+fn classic_recipient_count(vault_dir: &Path) -> usize {
+    let Ok(content) = fs::read_to_string(vault_dir.join("recipients.txt")) else {
+        return 0;
+    };
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| {
+            symvault_crypto::KeyFamily::of_recipient_string(line)
+                == Some(symvault_crypto::KeyFamily::X25519)
+        })
+        .count()
+}
+
+/// Which recipient families the vault's own ciphertext uses, read from the
+/// manifest header (or the first entry when no manifest exists). Doctor must
+/// not decrypt, and the age header names the family in the clear.
+struct StanzaFamilies {
+    classic: bool,
+    hybrid: bool,
+}
+
+fn vault_stanza_families(vault_dir: &Path) -> StanzaFamilies {
+    let mut families = StanzaFamilies {
+        classic: false,
+        hybrid: false,
+    };
+    for candidate in [
+        Some(vault_dir.join("manifest.age")),
+        first_entry_file(vault_dir),
+    ] {
+        let Some(path) = candidate else { continue };
+        let Some(header) = read_age_header(&path) else {
+            continue;
+        };
+        for tag in header_stanza_tags(&header) {
+            match tag.as_str() {
+                "X25519" => families.classic = true,
+                "mlkem768x25519" => families.hybrid = true,
+                _ => {}
+            }
+        }
+        if families.classic || families.hybrid {
+            return families;
+        }
+    }
+    families
+}
+
+/// The first `*.age` file below `entries/`, in sorted order.
+fn first_entry_file(vault_dir: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
+        if depth > 4 {
+            return None;
+        }
+        let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        for path in paths {
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            if metadata.is_dir() {
+                if let Some(found) = walk(&path, depth + 1) {
+                    return Some(found);
+                }
+            } else if metadata.is_file() && path.extension().is_some_and(|ext| ext == "age") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    walk(&vault_dir.join("entries"), 0)
+}
+
+/// The age header of `path` as text, bounded to the header's own extent.
+fn read_age_header(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).ok()?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let read = file.read(&mut buffer[filled..]).ok()?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+        if let Some(end) = age_header_end(&buffer[..filled]) {
+            return Some(String::from_utf8_lossy(&buffer[..end]).into_owned());
+        }
+    }
+    age_header_end(&buffer[..filled])
+        .map(|end| String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
+
+/// The offset just past the `--- <mac>` footer line, if it was read.
+fn age_header_end(bytes: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        offset += line.len();
+        if line.starts_with(b"---") {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+/// The recipient stanza tags of an age header, grease excluded.
+fn header_stanza_tags(header: &str) -> Vec<String> {
+    header
+        .lines()
+        .filter_map(|line| line.strip_prefix("-> "))
+        .map(|rest| rest.split(' ').next().unwrap_or_default().to_owned())
+        .filter(|tag| !tag.is_empty() && !tag.ends_with("-grease"))
+        .collect()
+}
+
 fn check_manifest_intact(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     const ID: &str = "vault.manifest.intact";
     const NAME: &str = "Entry manifest integrity";
@@ -5031,5 +5205,72 @@ attributes:\n\
         keyring_entry_delete(&service, account).unwrap();
         assert!(!exists());
         keyring_entry_delete(&service, account).unwrap();
+    }
+
+    fn manifest_for(identity: &symvault_crypto::Identity) -> Vec<u8> {
+        let recipient =
+            symvault_crypto::parse_recipient(&symvault_crypto::recipient_string(identity))
+                .expect("recipient");
+        symvault_crypto::encrypt(b"{}", &[recipient]).expect("encrypt manifest")
+    }
+
+    #[test]
+    fn pq_readiness_warns_on_a_classic_manifest_and_silences_a_hybrid_one() {
+        let tmp = tempfile::tempdir().expect("vault dir");
+        let classic = symvault_crypto::generate_identity();
+        fs::write(tmp.path().join("manifest.age"), manifest_for(&classic)).expect("manifest");
+        let result = check_pq_readiness(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Warn);
+        assert!(result.message.contains("X25519"), "{}", result.message);
+        assert_eq!(
+            result.hint.as_deref(),
+            Some("run `symvault migrate pq` to re-encrypt the vault to hybrid recipients")
+        );
+
+        let hybrid = symvault_crypto::generate_hybrid_identity();
+        fs::write(tmp.path().join("manifest.age"), manifest_for(&hybrid)).expect("manifest");
+        let result = check_pq_readiness(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Ok);
+        assert!(!result.omit_when_ok);
+        assert!(result.message.contains("mlkem768x25519") || result.message.contains("hybrid"));
+    }
+
+    #[test]
+    fn pq_readiness_reports_classic_recipients_and_stays_silent_without_material() {
+        let tmp = tempfile::tempdir().expect("vault dir");
+        let classic = symvault_crypto::recipient_string(&symvault_crypto::generate_identity());
+        fs::write(tmp.path().join("recipients.txt"), format!("{classic}\n")).expect("recipients");
+        let result = check_pq_readiness(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Warn);
+        assert!(
+            result.message.contains("1 stored recipient"),
+            "{}",
+            result.message
+        );
+
+        // A hybrid recipient list and no manifest: nothing to report, and the
+        // row disappears from `run_checks`.
+        let hybrid =
+            symvault_crypto::recipient_string(&symvault_crypto::generate_hybrid_identity());
+        fs::write(tmp.path().join("recipients.txt"), format!("{hybrid}\n")).expect("recipients");
+        let result = check_pq_readiness(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Ok);
+        assert!(result.omit_when_ok);
+        let ids: Vec<String> = run_checks(tmp.path(), &DoctorOptions::default())
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert!(!ids.iter().any(|id| id == "crypto.pq.readiness"), "{ids:?}");
+    }
+
+    #[test]
+    fn pq_readiness_reads_the_entry_family_when_no_manifest_exists() {
+        let tmp = tempfile::tempdir().expect("vault dir");
+        let entries = tmp.path().join("entries");
+        fs::create_dir_all(entries.join("mail")).expect("entries dir");
+        let classic = symvault_crypto::generate_identity();
+        fs::write(entries.join("mail/one.age"), manifest_for(&classic)).expect("entry");
+        let result = check_pq_readiness(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Warn);
     }
 }
