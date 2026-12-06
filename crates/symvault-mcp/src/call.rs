@@ -252,6 +252,36 @@ pub(crate) fn registry_drift_refusal(agent: &str) -> ToolCallResult {
     ))
 }
 
+/// The field a secret reference that names no field resolves to.
+///
+/// `symvault run --env NAME=<entry>` and the command tools inject one value per
+/// reference, so a bare entry reference must resolve to exactly one field.
+/// Go rendered the whole entry instead (`map[password:...]`), which put several
+/// values into one variable in a shape nothing can consume. The rule here is
+/// shared by the CLI and the MCP adapter: an entry with one field yields that
+/// field, anything else is refused with the field *names* (never a value).
+pub fn sole_entry_field(fields: impl IntoIterator<Item = String>) -> Result<String, Vec<String>> {
+    let mut fields: Vec<String> = fields.into_iter().collect();
+    if fields.len() == 1 {
+        return Ok(fields.remove(0));
+    }
+    fields.sort();
+    Err(fields)
+}
+
+/// The refusal text for a bare reference over an entry that has no single
+/// field. `reference` is the user's spelling; the field names are metadata.
+pub fn sole_entry_field_error(reference: &str, fields: &[String]) -> String {
+    if fields.is_empty() {
+        return format!("secret ref {reference:?} names no field and the entry has no fields");
+    }
+    let hint = reference.strip_suffix('.').unwrap_or(reference);
+    format!(
+        "secret ref {reference:?} names no field; the entry has fields: {} (use {hint}.<field>)",
+        fields.join(", ")
+    )
+}
+
 /// Result of executing an already authorized MCP command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandExecution {
@@ -3307,6 +3337,7 @@ mod scope_tests {
 mod params_duplicate_tests {
     use super::{
         ArgumentsError, PlanStop, decode_arguments, parse_params, search_discovery_refusal,
+        sole_entry_field, sole_entry_field_error,
     };
 
     fn arguments_of(params: &str) -> serde_json::Value {
@@ -3366,6 +3397,36 @@ mod params_duplicate_tests {
             args(r#"{"t\u0079pe":"nope","type":"ok"}"#),
             serde_json::json!({"type": "ok"}),
             "an escaped key is the same key once unquoted"
+        );
+    }
+
+    /// #1619: an environment mapping that names no field resolves to the only
+    /// field of a one-field entry and is refused (with the field names, never a
+    /// value) for anything else.
+    #[test]
+    fn a_bare_entry_reference_needs_exactly_one_field() {
+        assert_eq!(
+            sole_entry_field(["password".to_owned()]),
+            Ok("password".to_owned())
+        );
+        assert_eq!(
+            sole_entry_field(["token".to_owned(), "password".to_owned()]),
+            Err(vec!["password".to_owned(), "token".to_owned()]),
+            "the refusal carries the sorted field names"
+        );
+        assert_eq!(sole_entry_field(std::iter::empty()), Err(Vec::new()));
+
+        let error = sole_entry_field_error(
+            "apple-developer/notary-key",
+            &["issuer".to_owned(), "password".to_owned()],
+        );
+        assert_eq!(
+            error,
+            "secret ref \"apple-developer/notary-key\" names no field; the entry has fields: issuer, password (use apple-developer/notary-key.<field>)"
+        );
+        assert_eq!(
+            sole_entry_field_error("service.", &["password".to_owned(), "token".to_owned()]),
+            "secret ref \"service.\" names no field; the entry has fields: password, token (use service.<field>)"
         );
     }
 

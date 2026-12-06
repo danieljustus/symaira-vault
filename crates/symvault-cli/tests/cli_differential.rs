@@ -703,9 +703,28 @@ fn init_list_get_match_go_cli_on_a_disposable_vault() {
     });
     assert_success(&go_generate, "Go generate store");
     assert_success(&rust_generate, "Rust generate store");
+    // #1624 (declared deviation, docs/rust-port/upstream-go-bugs.md): Go stores
+    // `generated.password` as an entry literally named `generated.password`;
+    // Rust sets field `password` on entry `generated`, like `set` and
+    // `run --env` read the same notation. Project only those two values of
+    // the Go result onto the fixed layout; every other key still compares.
+    let mut go_generate_json = first_json_output(&go_generate, "Go generate store");
+    let go_file = go_generate_json["file"]
+        .as_str()
+        .expect("Go generate file")
+        .to_owned();
+    assert!(
+        go_file.ends_with("/entries/generated.password.age"),
+        "{go_file}"
+    );
+    go_generate_json["file"] = serde_json::Value::String(
+        go_file.replace("/entries/generated.password.age", "/entries/generated.age"),
+    );
+    assert_eq!(go_generate_json["path"], "generated.password");
+    go_generate_json["path"] = serde_json::Value::String("generated".to_owned());
     assert_eq!(
         first_json_output(&rust_generate, "Rust generate store"),
-        first_json_output(&go_generate, "Go generate store")
+        go_generate_json
     );
 
     let go_json = run(

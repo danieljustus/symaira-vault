@@ -2261,20 +2261,24 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
                 let execute = |proxy_environment: BTreeMap<String, String>| {
                     let mut values = environment.values.clone();
                     values.extend(proxy_environment);
-                    run_commands::run_process(run_commands::ProcessOptions {
-                        command: &command,
-                        environment: &values,
-                        files: &std::collections::BTreeMap::new(),
-                        extra_environment: &[],
-                        generic_redaction: true,
-                        passthrough: &passthrough,
-                        working_directory: working_dir
-                            .as_deref()
-                            .filter(|path| !path.as_os_str().is_empty()),
-                        timeout,
-                        redactions: &redactions,
-                        whitelist: run_commands::RUN_ENV_WHITELIST,
-                    })
+                    run_commands::run_process_streaming(
+                        run_commands::ProcessOptions {
+                            command: &command,
+                            environment: &values,
+                            files: &std::collections::BTreeMap::new(),
+                            extra_environment: &[],
+                            generic_redaction: true,
+                            passthrough: &passthrough,
+                            working_directory: working_dir
+                                .as_deref()
+                                .filter(|path| !path.as_os_str().is_empty()),
+                            timeout,
+                            redactions: &redactions,
+                            whitelist: run_commands::RUN_ENV_WHITELIST,
+                        },
+                        // #1623: forward each masked line while the child runs.
+                        Arc::new(run_commands::StdioSink),
+                    )
                 };
                 let result = if broker {
                     broker_commands::with_broker(
@@ -2299,8 +2303,9 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
                         run_commands::format_timeout(timeout.unwrap_or_default())
                     ));
                 }
-                print!("{}", result.stdout);
-                eprint!("{}", result.stderr);
+                // The child's output already streamed through `StdioSink` as
+                // each masked line arrived (#1623); `result.stdout` stays the
+                // bounded capture for callers that need it.
                 if result.exit_code != 0 {
                     return Err(format!("command exited with code {}", result.exit_code));
                 }
@@ -5592,19 +5597,23 @@ fn run_generate(
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
         let identity = device::unlock_vault(&vault)?;
+        // #1624: `--store path.field` names the field on `path`, exactly as
+        // `set` and `run --env` read the same spelling. The entry name never
+        // keeps the field suffix.
+        let (entry_path, field) = write_commands::entry_path_and_field(store_path);
         write_commands::set_fields(
             &vault,
             &identity,
-            store_path,
+            entry_path,
             BTreeMap::from([(
-                String::from("password"),
+                field.to_owned(),
                 serde_json::Value::String(password.to_string()),
             )]),
         )?;
         let store = symvault_store::Store::open_with_legacy_migration(&vault, &identity)
             .map_err(|error| error.to_string())?;
         let file = store
-            .configured_entry_path(store_path, &identity)
+            .configured_entry_path(entry_path, &identity)
             .map_err(|error| error.to_string())?;
         // Go prints entryStoragePath(v.Dir, ...) — the RAW vault dir as
         // requested. Store::open canonicalizes its root for the fd-based
@@ -5617,7 +5626,7 @@ fn run_generate(
         let file = file.to_string_lossy();
         utility_commands::render_stored(
             &mut io::stdout().lock(),
-            store_path,
+            entry_path,
             &file,
             password.as_str(),
             utility_commands::OutputOptions {

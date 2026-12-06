@@ -53,6 +53,7 @@ pub mod value_gate;
 pub use call::{
     CommandExecution, CommandExecutor, ReadOnlyEntry, ReadOnlyRuntime, ReadOnlyRuntimeConfig,
     ReadOnlyStore, ReadOnlyUnavailableTool, ToolCallResult, ToolCallRuntime, ValueRelease,
+    sole_entry_field, sole_entry_field_error,
 };
 pub use store_adapter::{
     SharedAuditLogger, StoreReadOnlyAdapter, StoreReadOnlyRuntime, read_only_tool_names,

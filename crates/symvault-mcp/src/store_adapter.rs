@@ -413,7 +413,7 @@ impl StoreReadOnlyAdapter {
                     return Err("secret ref target changed during resolution".into());
                 }
                 if candidate_field.is_empty() {
-                    return Ok(format_go_secret_map(&entry.data));
+                    return sole_field_value(reference, expected_path, &entry.data);
                 }
                 return Ok(format_go_secret_value(value.expose_secret()));
             }
@@ -424,7 +424,7 @@ impl StoreReadOnlyAdapter {
         let entry = self
             .released_entry(reader, call, reference)?
             .ok_or_else(|| format!("entry not found: {reference}"))?;
-        Ok(format_go_secret_map(&entry.data))
+        sole_field_value(reference, expected_path, &entry.data)
     }
 
     /// [`Self::ref_path`] over the approved snapshot.
@@ -4845,16 +4845,30 @@ fn sanitize_approval_summary(input: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
+/// The value of the single field a bare entry reference names (#1619).
+///
+/// A reference without `.field` must never render the whole entry: the Go
+/// `map[...]` text is not a usable variable value and mixes every field into
+/// one. The shared [`crate::sole_entry_field`] rule picks the field, and a
+/// multi-field entry is refused with its field names only.
 #[allow(
     clippy::disallowed_methods,
-    reason = "format a map already obtained through the approved release path"
+    reason = "materialize the one field of an already-released entry"
 )]
-fn format_go_secret_map(values: &symvault_store::EntryData) -> String {
-    let values = values
-        .iter()
-        .map(|(key, value)| format!("{key}:{}", format_go_secret_value(value.expose_secret())))
-        .collect::<Vec<_>>();
-    format!("map[{}]", values.join(" "))
+fn sole_field_value(
+    reference: &str,
+    path: &str,
+    values: &symvault_store::EntryData,
+) -> Result<String, String> {
+    match crate::sole_entry_field(values.keys().cloned()) {
+        Ok(field) => {
+            let value = values
+                .get(&field)
+                .ok_or_else(|| format!("field not found in secret ref {path}.{field}"))?;
+            Ok(format_go_secret_value(value.expose_secret()))
+        }
+        Err(fields) => Err(crate::sole_entry_field_error(reference, &fields)),
+    }
 }
 
 fn format_go_secret_value(value: &Value) -> String {
@@ -7510,6 +7524,178 @@ mod tests {
         let result = runtime.call("run_command", &arguments).expect("dispatch");
         assert!(!result.is_error);
         assert!(result.text.contains("\"exit_code\":0"));
+    }
+
+    struct NeverCommandExecutor;
+
+    impl CommandExecutor for NeverCommandExecutor {
+        fn run(
+            &self,
+            _command: &[String],
+            _environment: &BTreeMap<String, String>,
+            _files: &BTreeMap<String, Vec<u8>>,
+            _additional_redactions: &[Vec<u8>],
+            _working_directory: Option<&Path>,
+            _timeout: Duration,
+        ) -> Result<CommandExecution, String> {
+            panic!("a refused secret reference must not reach the executor");
+        }
+    }
+
+    struct SingleFieldCommandExecutor;
+
+    impl CommandExecutor for SingleFieldCommandExecutor {
+        fn run(
+            &self,
+            command: &[String],
+            environment: &BTreeMap<String, String>,
+            files: &BTreeMap<String, Vec<u8>>,
+            additional_redactions: &[Vec<u8>],
+            _working_directory: Option<&Path>,
+            _timeout: Duration,
+        ) -> Result<CommandExecution, String> {
+            assert_eq!(command, ["sh", "-c", "echo ok"]);
+            assert_eq!(
+                environment,
+                &BTreeMap::from([("GITHUB_PASSWORD".into(), "synthetic-notary-password".into())]),
+                "a bare reference must inject the only field's value, not a map"
+            );
+            assert!(files.is_empty());
+            assert_eq!(
+                additional_redactions,
+                [b"synthetic-notary-password".to_vec()]
+            );
+            Ok(CommandExecution {
+                stdout: "ok\n".into(),
+                stderr: String::new(),
+                exit_code: 0,
+                timed_out: false,
+                duration: Duration::from_millis(1),
+            })
+        }
+    }
+
+    /// #1619: `run_command`'s env map value that names no field must inject the
+    /// only field of a one-field entry, never the Go `map[...]` rendering.
+    #[test]
+    fn run_command_uses_the_only_field_of_a_bare_entry_reference() {
+        let directory = tempdir().expect("temporary vault directory");
+        fs::create_dir(directory.path().join("entries")).expect("entries directory");
+        fs::write(
+            directory.path().join("config.yaml"),
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+        )
+        .expect("vault config");
+        fs::write(directory.path().join("identity.age"), b"fixture marker")
+            .expect("identity marker");
+        let identity = symvault_crypto::generate_identity();
+        Store::open(
+            symvault_store::data_safety::test_support_pre_marked(directory.path()),
+            &identity,
+        )
+        .expect("open store")
+        .write_new_entry(
+            "notary",
+            &Entry {
+                path: "notary".into(),
+                data: EntryData::from([("password".into(), json!("synthetic-notary-password"))]),
+                ..Entry::default()
+            },
+            &identity,
+        )
+        .expect("write single-field entry");
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
+            directory.path(),
+            identity,
+            ReadOnlyRuntimeConfig {
+                available_tools: vec!["run_command".into()],
+                can_run_commands: true,
+                allowed_executables: vec!["sh".into()],
+                allowed_paths: vec!["*".into()],
+                ..ReadOnlyRuntimeConfig::default()
+            },
+            None,
+            Some(test_audit(directory.path())),
+        )
+        .expect("runtime")
+        .with_command_executor(Arc::new(SingleFieldCommandExecutor));
+        let arguments =
+            json!({"command":["sh", "-c", "echo ok"], "env":{"GITHUB_PASSWORD":"notary"}});
+
+        runtime
+            .authorize("run_command", &arguments)
+            .expect("authorized");
+        let result = runtime.call("run_command", &arguments).expect("dispatch");
+        assert!(!result.is_error, "{}", result.text);
+        assert!(result.text.contains("\"exit_code\":0"));
+    }
+
+    /// #1619: several fields under a bare reference are refused with the field
+    /// names only — no value, no `map[...]` — before the executor runs.
+    #[test]
+    fn run_command_refuses_a_bare_multi_field_reference_without_map_text() {
+        let directory = tempdir().expect("temporary vault directory");
+        fs::create_dir(directory.path().join("entries")).expect("entries directory");
+        fs::write(
+            directory.path().join("config.yaml"),
+            b"vault:\n  format_version: 2\nsecurity:\n  value_approval: off\n",
+        )
+        .expect("vault config");
+        fs::write(directory.path().join("identity.age"), b"fixture marker")
+            .expect("identity marker");
+        let identity = symvault_crypto::generate_identity();
+        Store::open(
+            symvault_store::data_safety::test_support_pre_marked(directory.path()),
+            &identity,
+        )
+        .expect("open store")
+        .write_new_entry(
+            "multi",
+            &Entry {
+                path: "multi".into(),
+                data: EntryData::from([
+                    ("password".into(), json!("synthetic-secret")),
+                    ("token".into(), json!("synthetic-token")),
+                ]),
+                ..Entry::default()
+            },
+            &identity,
+        )
+        .expect("write multi-field entry");
+        let runtime = StoreReadOnlyRuntime::open_with_audit(
+            directory.path(),
+            identity,
+            ReadOnlyRuntimeConfig {
+                available_tools: vec!["run_command".into()],
+                can_run_commands: true,
+                allowed_executables: vec!["sh".into()],
+                allowed_paths: vec!["*".into()],
+                ..ReadOnlyRuntimeConfig::default()
+            },
+            None,
+            Some(test_audit(directory.path())),
+        )
+        .expect("runtime")
+        .with_command_executor(Arc::new(NeverCommandExecutor));
+        let arguments = json!({"command":["sh", "-c", "echo ok"], "env":{"TOKEN":"multi"}});
+
+        runtime
+            .authorize("run_command", &arguments)
+            .expect("authorized");
+        let result = runtime.call("run_command", &arguments).expect("dispatch");
+        assert!(result.is_error, "{}", result.text);
+        assert!(result.text.contains("names no field"), "{}", result.text);
+        assert!(
+            result
+                .text
+                .contains("the entry has fields: password, token"),
+            "{}",
+            result.text
+        );
+        assert!(result.text.contains("use multi.<field>"), "{}", result.text);
+        assert!(!result.text.contains("synthetic-secret"), "{}", result.text);
+        assert!(!result.text.contains("synthetic-token"), "{}", result.text);
+        assert!(!result.text.contains("map["), "{}", result.text);
     }
 
     #[test]

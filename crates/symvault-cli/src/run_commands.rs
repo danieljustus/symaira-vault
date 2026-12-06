@@ -8,10 +8,13 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -49,6 +52,19 @@ pub(crate) const RUN_ENV_WHITELIST: &[&str] = &[
 ];
 
 const MAX_PROCESS_OUTPUT: usize = 100 * 1024;
+
+/// How long the readers get after the child exited without making progress.
+/// A reader that keeps draining (a fast producer, a starved thread) extends it;
+/// a reader blocked on a pipe a descendant inherited is dropped after this.
+const READER_GRACE: Duration = Duration::from_millis(250);
+
+/// The same grace while a sink streams the child's output (#1623).
+///
+/// `run` promises to forward every line the child wrote, and a starved reader
+/// under a loaded machine can sleep far longer than [`READER_GRACE`] between two
+/// reads of a shell that writes line by line. Only a stream that is still open
+/// because a descendant inherited the pipe pays this bound.
+const STREAMING_READER_GRACE: Duration = Duration::from_millis(2000);
 
 /// Production MCP adapter: delegates child lifecycle/capture/redaction to the
 /// shared runner after the MCP-owned store boundary resolves explicit refs.
@@ -94,6 +110,48 @@ impl CommandExecutor for McpCommandExecutor {
             timed_out: result.timed_out,
             duration: result.duration,
         })
+    }
+}
+
+/// One of the child's two output streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// Line-oriented outlet for child output (#1623).
+///
+/// Each call receives one complete line that already passed the same masking
+/// the captured result gets: the known injected values, then — when the caller
+/// enabled it — the shared pattern scanner. A line is written as soon as it is
+/// read, so a long-running service logs while it runs; the returned
+/// [`ProcessResult`] still carries the bounded capture.
+pub(crate) trait OutputSink: Send + Sync {
+    /// Writes one masked line. `text` keeps the trailing `\n` unless it is the
+    /// unterminated tail of the stream.
+    fn line(&self, stream: OutputStream, text: &str);
+}
+
+/// Writes each line to this process's standard streams and flushes, so a
+/// redirected or piped `symvault run` shows the child's output immediately.
+pub(crate) struct StdioSink;
+
+impl OutputSink for StdioSink {
+    fn line(&self, stream: OutputStream, text: &str) {
+        let result = match stream {
+            OutputStream::Stdout => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(text.as_bytes()).and_then(|()| out.flush())
+            }
+            OutputStream::Stderr => {
+                let mut out = std::io::stderr().lock();
+                out.write_all(text.as_bytes()).and_then(|()| out.flush())
+            }
+        };
+        // A closed pipe (for example `| head`) must not stop the drain: the
+        // child still owns the pipes and would block on a full one.
+        let _ = result;
     }
 }
 
@@ -301,6 +359,7 @@ pub(crate) fn resolve_secret_ref_from_entries(
             && entry.data.contains_key(candidate_field)
         {
             return format_resolved_value(
+                reference,
                 candidate_path,
                 (!candidate_field.is_empty()).then_some(candidate_field),
                 entry,
@@ -308,7 +367,7 @@ pub(crate) fn resolve_secret_ref_from_entries(
         }
     }
     match entries.get(reference) {
-        Some(Ok(entry)) => format_resolved_value(reference, None, entry),
+        Some(Ok(entry)) => format_resolved_value(reference, reference, None, entry),
         Some(Err(error)) if !error.starts_with("entry not found:") => {
             Err(format!("cannot resolve secret ref {reference}: {error}"))
         }
@@ -328,7 +387,12 @@ fn resolve_error(reference: &str, error: StoreError) -> String {
     clippy::disallowed_methods,
     reason = "format the selected value for the approved execution sink"
 )]
-fn format_resolved_value(path: &str, field: Option<&str>, entry: &Entry) -> Result<String, String> {
+fn format_resolved_value(
+    reference: &str,
+    path: &str,
+    field: Option<&str>,
+    entry: &Entry,
+) -> Result<String, String> {
     if let Some(field) = field {
         let value = entry
             .data
@@ -336,25 +400,16 @@ fn format_resolved_value(path: &str, field: Option<&str>, entry: &Entry) -> Resu
             .ok_or_else(|| format!("field not found in secret ref {path}.{field}"))?;
         return Ok(format_go_value(value.expose_secret()));
     }
-    Ok(format_go_map(&entry.data))
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "serialize values for the already-approved renderer"
-)]
-fn format_go_map(values: &symvault_store::EntryData) -> String {
-    let mut rendered = String::from("map[");
-    for (index, (key, value)) in values.iter().enumerate() {
-        if index > 0 {
-            rendered.push(' ');
-        }
-        rendered.push_str(key);
-        rendered.push(':');
-        rendered.push_str(&format_go_value(value.expose_secret()));
-    }
-    rendered.push(']');
-    rendered
+    // #1619: `--env NAME=<entry>` without `.field` must never receive the Go
+    // `map[...]` rendering of the entry. The shared rule takes the only field
+    // of a one-field entry and refuses anything else with its field names.
+    let field = symvault_mcp::sole_entry_field(entry.data.keys().cloned())
+        .map_err(|fields| symvault_mcp::sole_entry_field_error(reference, &fields))?;
+    let value = entry
+        .data
+        .get(&field)
+        .ok_or_else(|| format!("field not found in secret ref {path}.{field}"))?;
+    Ok(format_go_value(value.expose_secret()))
 }
 
 pub(crate) fn format_go_value(value: &Value) -> String {
@@ -502,22 +557,42 @@ pub(crate) mod child_group {
         }
 
         fn forward(&self, signal: i32) {
+            if let Some(pid) = self.wait()
+                && let Some(signal) = rustix::process::Signal::from_named_raw(signal)
+            {
+                let _ = rustix::process::kill_process_group(pid, signal);
+            }
+        }
+
+        /// The pid once a spawn is registered, waiting out the fork window.
+        fn wait(&self) -> Option<rustix::process::Pid> {
             let deadline = Instant::now() + SPAWN_WAIT;
             let mut group = self.0.load(Ordering::SeqCst);
             while group == SPAWNING && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(1));
                 group = self.0.load(Ordering::SeqCst);
             }
-            if group > 0
-                && let Some(pid) = rustix::process::Pid::from_raw(group)
+            // `NONE` (0) and a still-pending `SPAWNING` (-1) are not pids.
+            (group > 0)
+                .then_some(group)
+                .and_then(rustix::process::Pid::from_raw)
+        }
+
+        fn forward_registered(&self, signal: i32) {
+            if let Some(pid) = self.wait()
                 && let Some(signal) = rustix::process::Signal::from_named_raw(signal)
             {
-                let _ = rustix::process::kill_process_group(pid, signal);
+                let _ = rustix::process::kill_process(pid, signal);
             }
         }
     }
 
     static SLOT: Slot = Slot::new();
+
+    /// The single unbounded child, which shares this process's group: a signal
+    /// aimed at `symvault run` alone must reach the child's pid, never the
+    /// group (that would signal the CLI itself).
+    static CHILD: Slot = Slot::new();
 
     /// Registration of one child's group; cleared on drop.
     pub(crate) struct Guard(());
@@ -545,6 +620,35 @@ pub(crate) mod child_group {
     /// Delivers `signal` to the registered child group, if any.
     pub(crate) fn forward(signal: i32) {
         SLOT.forward(signal);
+    }
+
+    /// Registration of the unbounded child's pid; cleared on drop.
+    pub(crate) struct ChildGuard(());
+
+    /// Marks an unbounded spawn as imminent (#1623). The child stays in this
+    /// process's group, so the signal goes to its pid when
+    /// [`forward_registered`] runs.
+    pub(crate) fn begin_child() -> ChildGuard {
+        CHILD.begin();
+        ChildGuard(())
+    }
+
+    impl ChildGuard {
+        /// Registers the spawned child's pid.
+        pub(crate) fn set(&self, pid: u32) {
+            CHILD.set(pid);
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            CHILD.clear();
+        }
+    }
+
+    /// Delivers `signal` to the registered unbounded child's pid, if any.
+    pub(crate) fn forward_registered(signal: i32) {
+        CHILD.forward_registered(signal);
     }
 
     #[cfg(test)]
@@ -580,6 +684,22 @@ pub(crate) mod child_group {
             let status = child.wait().expect("child ends");
             assert_eq!(status.signal(), Some(libc::SIGTERM));
         }
+
+        #[test]
+        fn forward_registered_signals_the_child_pid_without_its_group() {
+            // The unbounded `run` child shares this process's group, so the
+            // signal must go to its pid: signalling the group would hit us.
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep");
+            let slot = Slot::new();
+            slot.begin();
+            slot.set(child.id());
+            slot.forward_registered(libc::SIGTERM);
+            let status = child.wait().expect("child ends");
+            assert_eq!(status.signal(), Some(libc::SIGTERM));
+        }
     }
 }
 
@@ -591,6 +711,23 @@ pub(crate) mod child_group {
 /// Go's result-plus-error semantics while attachment commands can keep their
 /// existing string error API.
 pub(crate) fn run_process(options: ProcessOptions<'_>) -> Result<ProcessResult, String> {
+    run_process_with_output(options, None)
+}
+
+/// [`run_process`] that also forwards each masked line to `output` as soon as
+/// the child writes it (#1623). `run` uses this so a long-running service logs
+/// while it runs.
+pub(crate) fn run_process_streaming(
+    options: ProcessOptions<'_>,
+    output: Arc<dyn OutputSink>,
+) -> Result<ProcessResult, String> {
+    run_process_with_output(options, Some(output))
+}
+
+fn run_process_with_output(
+    options: ProcessOptions<'_>,
+    output: Option<Arc<dyn OutputSink>>,
+) -> Result<ProcessResult, String> {
     if options.command.is_empty() {
         return Err("command must contain at least one element".to_owned());
     }
@@ -619,6 +756,13 @@ pub(crate) fn run_process(options: ProcessOptions<'_>) -> Result<ProcessResult, 
     // for the pid; cleared on every exit path when the guard drops.
     #[cfg(unix)]
     let group_guard = options.timeout.is_some().then(child_group::begin);
+    // An unbounded child shares this process's group (a terminal Ctrl-C reaches
+    // it), so a signal aimed at `symvault run` alone must be forwarded to the
+    // child's pid instead (#1623). Only the `run` path registers it: the
+    // attachment and MCP callers keep the old lifecycle.
+    #[cfg(unix)]
+    let child_guard =
+        (options.timeout.is_none() && output.is_some()).then(child_group::begin_child);
     child_command.env_clear();
     for &key in options.whitelist {
         if let Some(value) = std::env::var_os(key) {
@@ -686,6 +830,10 @@ pub(crate) fn run_process(options: ProcessOptions<'_>) -> Result<ProcessResult, 
     if let Some(guard) = &group_guard {
         guard.set(child.id());
     }
+    #[cfg(unix)]
+    if let Some(guard) = &child_guard {
+        guard.set(child.id());
+    }
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
@@ -708,8 +856,44 @@ pub(crate) fn run_process(options: ProcessOptions<'_>) -> Result<ProcessResult, 
             return Err(cleanup_after_command_error(&mut materialized_files, error));
         }
     };
-    let stdout_reader = thread::spawn(|| read_process_output(stdout));
-    let stderr_reader = thread::spawn(|| read_process_output(stderr));
+    // #1623: with a sink, every line is masked and written as soon as it is
+    // read. Both threads own their redaction copy so they stay detached (a
+    // timed-out descendant may keep the pipe open).
+    let stream_redactions = output
+        .is_some()
+        .then(|| Arc::new(options.redactions.to_vec()));
+    let generic_redaction = options.generic_redaction;
+    let progress = Arc::new(AtomicU64::new(0));
+    let stdout_reader = {
+        let sink = output.clone();
+        let redactions = stream_redactions.clone();
+        let progress = Arc::clone(&progress);
+        thread::spawn(move || {
+            read_process_output(
+                stdout,
+                OutputStream::Stdout,
+                sink.as_deref(),
+                redactions.as_deref().map(Vec::as_slice),
+                generic_redaction,
+                &progress,
+            )
+        })
+    };
+    let stderr_reader = {
+        let sink = output.clone();
+        let redactions = stream_redactions.clone();
+        let progress = Arc::clone(&progress);
+        thread::spawn(move || {
+            read_process_output(
+                stderr,
+                OutputStream::Stderr,
+                sink.as_deref(),
+                redactions.as_deref().map(Vec::as_slice),
+                generic_redaction,
+                &progress,
+            )
+        })
+    };
     let started = Instant::now();
     let mut timed_out = false;
     let status = loop {
@@ -769,8 +953,13 @@ pub(crate) fn run_process(options: ProcessOptions<'_>) -> Result<ProcessResult, 
         });
     }
 
+    let reader_grace = if output.is_some() {
+        STREAMING_READER_GRACE
+    } else {
+        READER_GRACE
+    };
     let ((stdout, stdout_truncated), (stderr, stderr_truncated)) =
-        join_process_readers(stdout_reader, stderr_reader);
+        join_process_readers(stdout_reader, stderr_reader, &progress, reader_grace);
     let stdout = redact_process_output(&stdout, options.redactions, options.generic_redaction);
     let stderr = redact_process_output(&stderr, options.redactions, options.generic_redaction);
     if let Err(error) = materialized_files.cleanup() {
@@ -1020,15 +1209,28 @@ fn is_sensitive_env_name(name: &str) -> bool {
     .any(|token| joined.contains(token) || normalized.split('_').any(|part| part == *token))
 }
 
+/// Join both readers, giving a reader that is still making progress as long as
+/// it needs; a reader blocked on a pipe a descendant inherited is dropped after
+/// [`READER_GRACE`] without progress, exactly as before.
 fn join_process_readers(
     stdout_reader: thread::JoinHandle<(Vec<u8>, bool)>,
     stderr_reader: thread::JoinHandle<(Vec<u8>, bool)>,
+    progress: &AtomicU64,
+    grace: Duration,
 ) -> ((Vec<u8>, bool), (Vec<u8>, bool)) {
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while (!stdout_reader.is_finished() || !stderr_reader.is_finished())
-        && Instant::now() < deadline
-    {
-        thread::sleep(Duration::from_millis(5));
+    let mut deadline = Instant::now() + grace;
+    let mut seen = progress.load(Ordering::Relaxed);
+    while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+        let now = Instant::now();
+        let current = progress.load(Ordering::Relaxed);
+        if current != seen {
+            seen = current;
+            deadline = now + grace;
+        }
+        if now >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
     }
     let stdout = if stdout_reader.is_finished() {
         stdout_reader.join().unwrap_or_default()
@@ -1045,22 +1247,76 @@ fn join_process_readers(
     (stdout, stderr)
 }
 
-fn read_process_output(mut reader: impl Read) -> (Vec<u8>, bool) {
+/// Read one child stream, bounded at [`MAX_PROCESS_OUTPUT`], and — when a sink
+/// is present — forward each masked line as soon as it is complete (#1623).
+///
+/// The byte cap from #634 is applied twice: the retained capture keeps the
+/// first [`MAX_PROCESS_OUTPUT`] bytes, and one forwarded line may not exceed it
+/// either. A line past that bound is written as its capped prefix plus the
+/// newline that ends it, the excess is dropped, and the result is flagged as
+/// truncated; the reader keeps draining so the child never blocks.
+fn read_process_output(
+    mut reader: impl Read,
+    stream: OutputStream,
+    sink: Option<&dyn OutputSink>,
+    redactions: Option<&[Vec<u8>]>,
+    generic_redaction: bool,
+    progress: &AtomicU64,
+) -> (Vec<u8>, bool) {
     let mut captured = Vec::with_capacity(MAX_PROCESS_OUTPUT);
     let mut buffer = [0u8; 8192];
     let mut truncated = false;
+    let mut line = Vec::new();
+    let mut overlong = false;
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
+                progress.fetch_add(count as u64, Ordering::Relaxed);
+                let chunk = &buffer[..count];
                 let remaining = MAX_PROCESS_OUTPUT.saturating_sub(captured.len());
-                captured.extend_from_slice(&buffer[..count.min(remaining)]);
+                captured.extend_from_slice(&chunk[..count.min(remaining)]);
                 truncated |= count > remaining;
+                let Some(sink) = sink else { continue };
+                for &byte in chunk {
+                    if byte == b'\n' {
+                        let mut text = masked_line(&line, redactions, generic_redaction);
+                        text.push('\n');
+                        sink.line(stream, &text);
+                        line.clear();
+                        overlong = false;
+                    } else if overlong {
+                        // Past the per-line masking limit: drain without
+                        // buffering, the prefix was already forwarded.
+                    } else if line.len() >= MAX_PROCESS_OUTPUT {
+                        let text = masked_line(&line, redactions, generic_redaction);
+                        sink.line(stream, &text);
+                        line.clear();
+                        overlong = true;
+                        truncated = true;
+                    } else {
+                        line.push(byte);
+                    }
+                }
             }
             Err(_) => break,
         }
     }
+    if let Some(sink) = sink
+        && !line.is_empty()
+    {
+        let text = masked_line(&line, redactions, generic_redaction);
+        sink.line(stream, &text);
+    }
     (captured, truncated)
+}
+
+/// The masked text of one line without its terminator.
+fn masked_line(line: &[u8], redactions: Option<&[Vec<u8>]>, generic_redaction: bool) -> String {
+    match redactions {
+        Some(redactions) => redact_process_output(line, redactions, generic_redaction),
+        None => String::from_utf8_lossy(line).into_owned(),
+    }
 }
 
 fn redact_process_output(output: &[u8], redactions: &[Vec<u8>], generic_redaction: bool) -> String {
@@ -1424,13 +1680,39 @@ mod tests {
             resolve_secret_ref(vault.path(), &identity, "github.com.token").unwrap(),
             "dotted-secret"
         );
+        // #1619: a reference that names no field is refused with the field
+        // names, never rendered as the Go `map[...]` text.
+        let error = resolve_secret_ref(vault.path(), &identity, "service")
+            .expect_err("a multi-field entry has no implicit field");
+        assert!(error.contains("names no field"), "{error}");
+        assert!(
+            error.contains("password") && error.contains("count"),
+            "{error}"
+        );
+        assert!(!error.contains("synthetic-secret"), "{error}");
+        assert!(!error.contains("map["), "{error}");
+    }
+
+    #[test]
+    fn bare_reference_uses_the_only_field_of_a_single_field_entry() {
+        let (vault, identity) = temporary_vault();
+        write_test_entry(
+            vault.path(),
+            &identity,
+            "notary-key",
+            BTreeMap::from([(
+                "password".to_owned(),
+                Value::String("synthetic-secret".into()),
+            )]),
+        );
+
         assert_eq!(
-            resolve_secret_ref(vault.path(), &identity, "service").unwrap(),
-            "map[:empty-field count:42 enabled:true password:synthetic-secret unset:<nil>]"
+            resolve_secret_ref(vault.path(), &identity, "notary-key").unwrap(),
+            "synthetic-secret"
         );
         assert_eq!(
-            resolve_secret_ref(vault.path(), &identity, "service.").unwrap(),
-            "map[:empty-field count:42 enabled:true password:synthetic-secret unset:<nil>]"
+            resolve_secret_ref(vault.path(), &identity, "notary-key.password").unwrap(),
+            "synthetic-secret"
         );
     }
 
@@ -1724,6 +2006,110 @@ mod tests {
 
         assert_eq!(result.stdout, "secret=***\n");
         assert_eq!(result.exit_code, 0);
+    }
+
+    /// #1623: a sink receives each line as its reader completes it, masked with
+    /// the same boundary the capture uses, and the two streams stay separate.
+    #[cfg(unix)]
+    #[test]
+    fn streaming_sink_receives_masked_lines_per_stream() {
+        use std::sync::Mutex;
+
+        struct RecordingSink(Mutex<Vec<(OutputStream, String)>>);
+
+        impl OutputSink for RecordingSink {
+            fn line(&self, stream: OutputStream, text: &str) {
+                self.0
+                    .lock()
+                    .expect("recording sink lock")
+                    .push((stream, text.to_owned()));
+            }
+        }
+
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let command = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'out=%s\\n' \"$TOKEN\"; printf 'err=%s\\n' \"$TOKEN\" >&2".to_owned(),
+        ];
+        let environment =
+            BTreeMap::from([("TOKEN".to_owned(), "synthetic-secret-value".to_owned())]);
+        let redactions = vec![b"synthetic-secret-value".to_vec()];
+        let result = run_process_streaming(
+            ProcessOptions {
+                command: &command,
+                environment: &environment,
+                files: &BTreeMap::new(),
+                extra_environment: &[],
+                passthrough: &[],
+                working_directory: None,
+                timeout: Some(Duration::from_secs(30)),
+                redactions: &redactions,
+                generic_redaction: false,
+                whitelist: &[],
+            },
+            sink.clone(),
+        )
+        .expect("child command should succeed");
+
+        assert_eq!(result.exit_code, 0);
+        let lines = sink.0.lock().expect("recording sink lock");
+        // The two streams are read by their own threads, so only each stream's
+        // own content and separation are guaranteed here.
+        assert!(lines.contains(&(OutputStream::Stdout, "out=***\n".to_owned())));
+        assert!(lines.contains(&(OutputStream::Stderr, "err=***\n".to_owned())));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    /// #1623 keeps the #634 bound as a per-line length limit: one overlong
+    /// line is forwarded as its capped prefix, the excess is dropped, and the
+    /// reader keeps draining.
+    #[cfg(unix)]
+    #[test]
+    fn streaming_sink_caps_one_line_and_flags_truncation() {
+        use std::sync::Mutex;
+
+        struct CountingSink(Mutex<Vec<usize>>);
+
+        impl OutputSink for CountingSink {
+            fn line(&self, _stream: OutputStream, text: &str) {
+                self.0.lock().expect("counting sink lock").push(text.len());
+            }
+        }
+
+        let sink = Arc::new(CountingSink(Mutex::new(Vec::new())));
+        let command = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "i=0; while [ $i -lt 20 ]; do printf '%010000d' 0; i=$((i+1)); done; printf '\\n'"
+                .to_owned(),
+        ];
+        let result = run_process_streaming(
+            ProcessOptions {
+                command: &command,
+                environment: &BTreeMap::new(),
+                files: &BTreeMap::new(),
+                extra_environment: &[],
+                passthrough: &[],
+                working_directory: None,
+                timeout: Some(Duration::from_secs(30)),
+                redactions: &[],
+                generic_redaction: false,
+                whitelist: &["PATH"],
+            },
+            sink.clone(),
+        )
+        .expect("child command should succeed");
+
+        assert_eq!(result.exit_code, 0);
+        assert!(
+            result.stdout_truncated,
+            "the capture and line cap both apply"
+        );
+        let lines = sink.0.lock().expect("counting sink lock");
+        assert_eq!(lines.len(), 2, "prefix, then the terminating newline");
+        assert_eq!(lines[0], MAX_PROCESS_OUTPUT);
+        assert_eq!(lines[1], 1);
     }
 
     #[test]

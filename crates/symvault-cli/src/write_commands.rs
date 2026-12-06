@@ -67,6 +67,21 @@ pub fn set_entry(
     Ok(path)
 }
 
+/// Splits a `<entry>[.<field>]` query exactly the way `set` does: the suffix
+/// after the last dot is the field, an absent or empty suffix means
+/// `password`, and a leading dot leaves the whole query as the entry name.
+///
+/// `generate --store` reuses this so that `path.field` names the same entry
+/// and field everywhere (#1624).
+#[must_use]
+pub fn entry_path_and_field(query: &str) -> (&str, &str) {
+    let (path, field) = query
+        .rsplit_once('.')
+        .filter(|(path, _)| !path.is_empty())
+        .unwrap_or((query, "password"));
+    (path, if field.is_empty() { "password" } else { field })
+}
+
 /// Validates a `set` request and builds the fields it writes, without
 /// touching the vault: Go runs every one of these checks before `WithVault`
 /// resolves and unlocks it (cmd/crud/set.go).
@@ -79,11 +94,7 @@ pub fn set_entry_data(
     totp_issuer: Option<&str>,
     totp_account: Option<&str>,
 ) -> Result<(String, BTreeMap<String, Value>), String> {
-    let (path, field) = query
-        .rsplit_once('.')
-        .filter(|(path, _)| !path.is_empty())
-        .unwrap_or((query, "password"));
-    let field = if field.is_empty() { "password" } else { field };
+    let (path, field) = entry_path_and_field(query);
     if value.is_empty() && sensitive_field(field) && !allow_empty {
         return Err(format!(
             "cannot set empty value for sensitive field {field:?} (use --allow-empty to override)"

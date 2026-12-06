@@ -461,7 +461,10 @@ impl GoOracle {
         let mut problems = Vec::new();
         let seed = match recorded {
             Some(seed) => {
-                problems.extend(shape_diff(&live_ops, &seed.fs_delta));
+                problems.extend(shape_diff(
+                    &project_recorded_layout(name, &live_ops),
+                    &seed.fs_delta,
+                ));
                 if check_output {
                     match &seed.output {
                         Some(recorded_output) => {
@@ -676,6 +679,41 @@ fn content_matches(path: &str, recorded: &[u8], live: &[u8]) -> bool {
         return true;
     }
     shape_mask(recorded) == shape_mask(live)
+}
+
+/// #1624: projects the layout a live seed produced onto the one its frozen
+/// recording carries.
+///
+/// `generate --store generated.password` now writes field `password` on entry
+/// `generated`, while the Go transcript records the entry `generated.password`.
+/// The transcript is an archived Go recording this workspace cannot regenerate
+/// (no Go toolchain), so its single affected seed is compared after this
+/// rename instead of silently accepting any tree. Only the comparison is
+/// projected: the recorded delta is still what gets installed, so the replay
+/// state the following recorded Go calls see is unchanged.
+fn project_recorded_layout(name: &str, live: &[FsOp]) -> Vec<FsOp> {
+    if name != "rust-generate" {
+        return live.to_vec();
+    }
+    live.iter()
+        .cloned()
+        .map(|mut op| {
+            // Recorded paths carry the vault directory (`root/entries/...`).
+            if let Some(prefix) = op.path.strip_suffix("entries/generated.age") {
+                op.path = format!("{prefix}entries/generated.password.age");
+            } else if op.path.contains(".git/")
+                && let Some(content) = &op.content
+                && let Ok(text) = std::str::from_utf8(&content.decode())
+                && text.contains("Update generated\n")
+            {
+                // COMMIT_EDITMSG and the reflogs name the entry in the
+                // commit subject.
+                let renamed = text.replace("Update generated\n", "Update generated.password\n");
+                op.content = Some(Bytes::encode(renamed.as_bytes()));
+            }
+            op
+        })
+        .collect()
 }
 
 /// Differences between a live set-up run and its recorded delta. Both sides

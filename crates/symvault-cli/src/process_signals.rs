@@ -45,6 +45,15 @@
 //! registered child group: the child never outlives the parent holding the
 //! injected secrets (ADR 0034 item 12, CLI-007).
 //!
+//! An unbounded `run` child stays in this process's group, but a signal sent to
+//! `symvault run` alone (for example `kill <pid>`) reaches only this process in
+//! Go, which leaves the child running and its output unread. Rust forwards
+//! SIGINT/SIGTERM to that child's pid as well (`child_group::forward_registered`,
+//! #1623). This is a declared Rust-safer deviation in
+//! `docs/rust-port/cli-gap-inventory.md`: the child cannot outlive the process
+//! that holds its secrets. Output is unaffected because `run` already wrote
+//! every line it received before the signal arrived.
+//!
 //! `ui` (bubbletea in Go) uses the same set with a signal-aware stop: SIGTERM
 //! quits cleanly (exit 0, terminal restored), an external SIGINT also restores
 //! the terminal but fails with `ui failed: program was killed: program was
@@ -185,8 +194,11 @@ mod unix {
                         (secret.clear_before_exit)();
                     }
                     // Go's child shares the caller's group and gets the same
-                    // signal; a bounded run's child has its own group.
+                    // signal; a bounded run's child has its own group, and an
+                    // unbounded `run` child (#1623) is signalled by pid so the
+                    // secrets die with this process.
                     crate::run_commands::child_group::forward(signal);
+                    crate::run_commands::child_group::forward_registered(signal);
                     if let Some(directory) = &cleanup_dir {
                         // A missing directory means the owner already cleaned
                         // up; neither case may keep the process alive.

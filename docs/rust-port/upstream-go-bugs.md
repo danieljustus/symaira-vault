@@ -232,3 +232,47 @@ backslash forms the earlier Rust boundary denied (86 of 59,467 reviewed pairs); 
 deliberate, stricter deviation (Rust must never be more permissive than Go or than its
 own earlier behaviour); regression tests: `call::scope_tests`. Upstream fix: reject such
 entries at profile load.
+
+## 15. An environment mapping without `.field` injects Go's `map[...]` rendering
+
+- **Where:** Go's `secrets` env resolver and the MCP `run_command` env map resolve a bare entry
+  reference by formatting the whole field map, so `NAME=<entry>` yields `map[password:<value>]` as
+  the variable value. The documented spelling is `NAME=path.field`.
+- **Repro:** a one-field entry `notary/api-key`; `symvault run --env K=notary/api-key -- sh -c
+  'printf %s "$K"'` prints `map[password:...]`. Seen in a TestFlight upload where all three App
+  Store Connect variables carried the map text and `xcodebuild` failed with an ASN.1 error.
+- **Expected:** never put a rendering of the entry into a variable. One field resolves to its
+  value; several are an error that names the fields.
+- **Rust:** the entry's only field is injected; a multi-field entry is refused before the child
+  starts (`secret ref "<entry>" names no field; the entry has fields: <names> (use
+  <entry>.<field>)`). Shared by `symvault run --env`, `--env-file` and the MCP `run_command` env
+  map (`symvault_mcp::sole_entry_field`). Declared deviation in `cli-gap-inventory.md`.
+- **Evidence:** `run_env_field.rs`, `run_commands::tests`, `symvault-mcp` `store_adapter::tests`.
+
+## 16. `generate --store <path>.<field>` creates an entry with a dot in its name
+
+- **Where:** Go's `generate --store` writes the given string as the entry path, while `set` and
+  `run --env` read the same spelling as `<entry>.<field>`.
+- **Repro:** `symvault generate --length 24 --store premium/fewo-owner.password --quiet`, then
+  `symvault set premium/fewo-owner.username --value info@example.org`: `list` shows
+  `premium/fewo-owner` and `premium/fewo-owner.password`, and `run --env P=premium/fewo-owner.password`
+  returns the 38-character map rendering instead of the 24-character password.
+- **Expected:** one notation everywhere; the field lands on `<entry>` and the value keeps `--length`.
+- **Rust:** parses the store path with the same splitter as `set` (`entry_path_and_field`), so no
+  entry whose name carries the field suffix is created. Declared deviation in
+  `cli-gap-inventory.md`; existing dotted entries are out of scope.
+- **Evidence:** `generate_store_field.rs`.
+
+## 17. `run` buffers child output and loses it on a signal
+
+- **Where:** Go's `secrets.RunCommand` assigns both child streams to unbounded buffers and truncates
+  after `cmd.Run()` returns, so a long-running service shows no log; stderr appears after stdout; a
+  SIGTERM to the CLI kills it and the buffered output is gone, while the child keeps running.
+- **Repro:** `symvault run -- sh -c 'echo a; sleep 6; echo b' > out & sleep 3; wc -l out` reports 0
+  lines; `symvault run -- sh -c 'echo a; sleep 6' > out & sleep 2; kill $!; cat out` is empty.
+- **Expected:** forward each line while the child runs, keep stdout and stderr separate, and deliver
+  SIGINT/SIGTERM to the child before exiting.
+- **Rust:** `run` writes each masked line through `run_commands::StdioSink` as it arrives (with #634's
+  100 KiB bound applied per line) and `child_group::forward_registered` signals the unbounded child's
+  pid. Declared deviation in `cli-gap-inventory.md`.
+- **Evidence:** `run_streaming.rs`; `run_commands::tests`.
