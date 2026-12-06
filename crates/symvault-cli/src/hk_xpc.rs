@@ -79,6 +79,9 @@ pub(crate) enum DebugSessionSeam {
     Memory,
     /// `locked`: every session request answers `locked`; nothing prompts.
     Locked,
+    /// `unreachable`: the helper is registered but not loaded, so no process
+    /// answers and every request fails with the transport's `io` (#1654).
+    Unreachable,
 }
 
 /// The debug-only session seam (decision D). `None` keeps the shipping path.
@@ -88,6 +91,7 @@ pub(crate) fn debug_session_seam() -> Option<DebugSessionSeam> {
     match std::env::var("SYMVAULT_HK2B_SESSION").ok()?.as_str() {
         "memory" => Some(DebugSessionSeam::Memory),
         "locked" => Some(DebugSessionSeam::Locked),
+        "unreachable" => Some(DebugSessionSeam::Unreachable),
         _ => None,
     }
 }
@@ -116,6 +120,12 @@ impl SeamSession {
             let _ = writeln!(file, "{operation} {}", vault.display());
         }
     }
+
+    /// A registered helper that is not loaded: no process answers, so the real
+    /// transport reports `io` and every operation fails closed the same way.
+    fn unreachable(&self) -> bool {
+        self.mode == DebugSessionSeam::Unreachable
+    }
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -125,9 +135,12 @@ impl HelperSession for SeamSession {
         vault: &Path,
     ) -> symvault_hk::HkResult<crate::hardened_session::UnlockOutcome> {
         self.record("begin_unlock", vault);
+        if self.unreachable() {
+            return Err(symvault_hk::HkError::new(symvault_hk::Code::Io));
+        }
         match self.mode {
             DebugSessionSeam::Locked => Err(symvault_hk::HkError::new(symvault_hk::Code::Locked)),
-            DebugSessionSeam::Memory => Ok(crate::hardened_session::UnlockOutcome {
+            _ => Ok(crate::hardened_session::UnlockOutcome {
                 already_unlocked: false,
                 expires_in_s: crate::hardened_session::SESSION_TTL.as_secs(),
                 idle_lock: crate::hardened_session::IDLE_LOCK.to_owned(),
@@ -137,6 +150,9 @@ impl HelperSession for SeamSession {
 
     fn identity(&self, vault: &Path) -> symvault_hk::HkResult<zeroize::Zeroizing<Vec<u8>>> {
         self.record("identity", vault);
+        if self.unreachable() {
+            return Err(symvault_hk::HkError::new(symvault_hk::Code::Io));
+        }
         if self.mode == DebugSessionSeam::Locked {
             return Err(symvault_hk::HkError::new(symvault_hk::Code::Locked));
         }
@@ -155,6 +171,9 @@ impl HelperSession for SeamSession {
 
     fn store_identity(&self, vault: &Path, _identity: &[u8]) -> symvault_hk::HkResult<()> {
         self.record("store_identity", vault);
+        if self.unreachable() {
+            return Err(symvault_hk::HkError::new(symvault_hk::Code::Io));
+        }
         if self.mode == DebugSessionSeam::Locked {
             return Err(symvault_hk::HkError::new(symvault_hk::Code::Locked));
         }
@@ -163,6 +182,17 @@ impl HelperSession for SeamSession {
 
     fn lock(&self, vault: &Path) -> symvault_hk::HkResult<()> {
         self.record("lock", vault);
+        if self.unreachable() {
+            return Err(symvault_hk::HkError::new(symvault_hk::Code::Io));
+        }
+        Ok(())
+    }
+
+    fn status(&self, vault: &Path) -> symvault_hk::HkResult<()> {
+        self.record("status", vault);
+        if self.unreachable() {
+            return Err(symvault_hk::HkError::new(symvault_hk::Code::Io));
+        }
         Ok(())
     }
 }

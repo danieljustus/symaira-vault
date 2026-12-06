@@ -5,7 +5,7 @@
 symvault-helper - register, inspect or remove the nested macOS login helper
 
 .SH SYNOPSIS
-\fBsymvault helper status [--json] [--output text|json]\fP
+\fBsymvault helper status [--vault <path>] [--json] [--output text|json]\fP
 
 \fBsymvault helper register [--confirm] [--json]\fP
 
@@ -31,7 +31,15 @@ advertise this group; this page documents it explicitly.
 
 .SH COMMANDS
 \fBstatus\fP
-	Print the helper status name and raw value. No state is changed.
+	Print the helper status name and raw value. No state is changed. When the
+	helper is `enabled`, `status` also answers whether it is actually running:
+	one `status` request over the existing helper protocol (it never prompts and
+	changes nothing) yields `runnable: yes` or `runnable: no` with the typed
+	reason, and the JSON document carries the same fact as `runnable`
+	(true/false, or null when nothing was probed) next to `registered`.
+	`runnable: not probed` means no vault path resolved, so no request named a
+	directory (the helper creates its `.rotation.lock` in the directory a request
+	names); pass `--vault <path>` to have it checked.
 
 \fBregister\fP
 	Call SMAppService.registerAndReturnError: once and print the resulting
@@ -52,18 +60,25 @@ advertise this group; this page documents it explicitly.
 
 \fB--json\fP[=false]
 	Emit one JSON document on stdout with schema_version, ok, command, status,
-	raw and message. Refusals carry code and exit_code.
+	raw, registered, runnable and message. `registered` is
+	`status == enabled`; `runnable` is true/false/null and never inferred from
+	registration. Refusals carry code and exit_code.
+
+\fB--vault\fP=<path>
+	Vault named by the status reachability request (default: the resolved
+	vault, else nothing is probed). The helper creates its `.rotation.lock` in
+	that directory, so the path is never invented.
 
 \fB--output\fP="text"
 	Output format: text or json. Any other value exits 9.
 
 
 .SH EXIT STATUS
-0	status/register/unregister completed (status may still be requires_approval)
+0	status/register/unregister completed (status may still be requires_approval;
+	runnable may still be no: registration and reachability are separate)
 5	unsupported build (debug or non-macOS): JSON code helper_unsupported
 5	no signed bundle or SMAppService refused: JSON code helper_unavailable
 9	invalid verb, flag or output format; missing `--confirm` on register/unregister
-
 
 .SH SEE ALSO
 \fBsymvault-doctor\fP(1), \fBsymvault-hardening\fP(1),

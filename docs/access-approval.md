@@ -354,8 +354,9 @@ Stable refusal texts that callers should handle:
 | `init_vault refuses a symbolic link before '..' in <dir>` | FFI target resolution |
 | `init_vault refuses to leave the filesystem root: <dir>` | FFI target resolution |
 | `resolve: <reason>` | FFI unresolvable target |
-| `hardening_migration_required` | Product commands before cutover (exit 5) |
+| `hardening_migration_required` | Product commands before cutover (exit 5); the next step follows on a second stderr line |
 | `keychain_hardening_unavailable` | Bundle path, DP probe, helper or group failure (exit 5) |
+| `helper_unavailable` | Registered helper not answering a session request (exit 5); run `symvault helper status` and re-register |
 | `rotation_in_progress` / `rotation_incomplete` | Active marker (exit 5) / journal contradiction (exit 1) |
 | `off (unauthenticated)` | Diagnostic label for `off` without a valid MAC |
 
@@ -603,7 +604,7 @@ classes follow [docs/cli-exit-codes.md](cli-exit-codes.md): 1 state/IO drift,
 | `hardening_migration_required` | 5 | The vault is not fully cut over; run `symvault hardening status` and `symvault hardening migrate` first |
 | `keychain_hardening_unavailable` | 5 | Bundle path, DP probe, helper registration or DP group unavailable; there is no legacy fallback |
 | `helper_unsupported` | 5 | `symvault helper` in a debug or non-macOS build cannot call SMAppService; use the signed cask |
-| `helper_unavailable` | 5 | `symvault helper` in a signed build found no wrapper bundle or SMAppService refused |
+| `helper_unavailable` | 5 | Helper not usable: a signed build with no wrapper bundle, SMAppService refused the operation, or the helper is registered but not loaded (a session request answered `io`); run `symvault helper status`, then re-register with `symvault helper register --confirm` |
 | `rotation_in_progress` | 5 | A rotation holds the vault-wide marker; only `status` and `lock` are served and no prompt is shown |
 | `rotation_incomplete` | 1 | Journal/state contradiction; use `symvault doctor` and `hardening verify-presence --recover` |
 | `legacy_items_pending` | 1 | Legacy keychain items remain; cutover or remove them with `hardening purge-legacy --confirm` |

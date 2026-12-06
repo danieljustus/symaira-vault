@@ -13,6 +13,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::json;
@@ -24,6 +25,53 @@ const UNSUPPORTED_MESSAGE: &str =
 
 const FLAG_VALUES: [&str; 6] = ["vault", "profile", "output", "color", "theme", "item"];
 const FLAG_SWITCHES: [&str; 6] = ["json", "quiet", "no-pipe-warning", "help", "v", "confirm"];
+
+/// Issue #1641: `registered` (SMAppService says `enabled`) and `runnable` (the
+/// Mach service actually answers a `Request::Status`) are different facts. A
+/// launch agent can be enabled and still not running.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Reachability {
+    /// Not a `helper status` read of a registered helper, so nothing to probe.
+    NotApplicable,
+    /// Registered, but no vault path was resolvable to name in the request.
+    /// The probe never invents a path: the helper creates its `.rotation.lock`
+    /// in the directory a request names.
+    NotProbed,
+    /// The helper answered `Request::Status`.
+    Answered,
+    /// The helper did not answer; the typed reason is value-free.
+    Unreachable(String),
+}
+
+impl Reachability {
+    /// JSON `runnable`: `true`, `false` or `null` when nothing was probed.
+    fn runnable(&self) -> serde_json::Value {
+        match self {
+            Self::Answered => serde_json::Value::Bool(true),
+            Self::Unreachable(_) => serde_json::Value::Bool(false),
+            Self::NotApplicable | Self::NotProbed => serde_json::Value::Null,
+        }
+    }
+}
+
+/// The never-prompting probe over the existing protocol (`Request::Status`; no
+/// new operation). `Ok(())` means the registered helper answered.
+pub(crate) trait HelperReachability {
+    fn probe(&self, vault: &Path) -> symvault_hk::HkResult<()>;
+}
+
+/// Production selection: the same helper session `unlock` uses. A build with no
+/// reachable session never contacts anything and reports `helper_unsupported`.
+struct SessionReachability;
+
+impl HelperReachability for SessionReachability {
+    fn probe(&self, vault: &Path) -> symvault_hk::HkResult<()> {
+        match crate::hardened_session::session() {
+            Some(session) => session.status(vault),
+            None => Err(symvault_hk::HkError::new(Code::HelperUnsupported)),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Verb {
@@ -59,6 +107,10 @@ struct Invocation {
     /// Explicit acknowledgement for the state-changing verbs. `--confirm` is
     /// now enforced; an accepted-but-ignored flag is not a human gate.
     confirm: bool,
+    /// The vault a reachability probe may name (`--vault`, else the profile's
+    /// vault). `None` means no path was given on the command line.
+    vault: Option<PathBuf>,
+    profile: Option<String>,
 }
 
 #[derive(Debug)]
@@ -116,6 +168,8 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
     let mut json = false;
     let mut output = "text".to_owned();
     let mut confirm = false;
+    let mut vault: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
     let mut index = 1;
     while let Some(word) = words.get(index) {
         match *word {
@@ -130,6 +184,31 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
             }
             word if word.starts_with("--confirm=") => {
                 confirm = word["--confirm=".len()..].eq("true");
+                index += 1;
+            }
+            "--vault" => {
+                vault = Some(PathBuf::from(
+                    words
+                        .get(index + 1)
+                        .ok_or(ClapError("flag needs a value"))?,
+                ));
+                index += 2;
+            }
+            word if word.starts_with("--vault=") => {
+                vault = Some(PathBuf::from(&word["--vault=".len()..]));
+                index += 1;
+            }
+            "--profile" => {
+                profile = Some(
+                    words
+                        .get(index + 1)
+                        .ok_or(ClapError("flag needs a value"))?
+                        .to_string(),
+                );
+                index += 2;
+            }
+            word if word.starts_with("--profile=") => {
+                profile = Some(word["--profile=".len()..].to_owned());
                 index += 1;
             }
             "--output" => {
@@ -156,13 +235,19 @@ fn parse(words: &[&str]) -> Result<Invocation, ClapError> {
         json,
         output,
         confirm,
+        vault,
+        profile,
     })
 }
 
 fn usage() {
     let _ = writeln!(
         io::stderr().lock(),
-        "Usage: symvault helper status|register|unregister [--json] [--output text|json] [--confirm]"
+        "Usage: symvault helper status|register|unregister [--json] [--output text|json] [--confirm] [--vault <path>]"
+    );
+    let _ = writeln!(
+        io::stderr().lock(),
+        "status reports registration and, when a vault path is named, whether the registered helper answers: runnable: yes|no (one Request::Status; nothing prompts)."
     );
 }
 
@@ -246,6 +331,7 @@ fn dispatch(invocation: Invocation) -> ExitCode {
     let probe = symvault_hk::SystemHelperRegistration;
     #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
     let probe = UnsupportedHelper;
+    let reach = SessionReachability;
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     if !matches!(
         symvault_platform::bundle_path::current_wrapper_bundle(),
@@ -253,11 +339,14 @@ fn dispatch(invocation: Invocation) -> ExitCode {
     ) {
         return dispatch_with(
             &probe,
+            &reach,
             Invocation {
                 verb: Verb::Status,
                 json: invocation.json || invocation.output == "json",
                 output: invocation.output,
                 confirm: false,
+                vault: invocation.vault,
+                profile: invocation.profile,
             },
             &mut io::stdout().lock(),
             &mut io::stderr().lock(),
@@ -265,6 +354,7 @@ fn dispatch(invocation: Invocation) -> ExitCode {
     }
     dispatch_with(
         &probe,
+        &reach,
         invocation,
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
@@ -288,6 +378,7 @@ fn format(invocation: &Invocation) -> Result<bool, ExitCode> {
 
 fn dispatch_with(
     probe: &dyn HelperRegistration,
+    reach: &dyn HelperReachability,
     invocation: Invocation,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -338,24 +429,59 @@ fn dispatch_with(
             return ExitCode::from(error.exit_code());
         }
     };
-    emit(invocation.verb, status, json, stdout)
+    let reachability = reachability(reach, &invocation, status);
+    emit(invocation.verb, status, &reachability, json, stdout)
 }
 
-fn emit(verb: Verb, status: HelperStatus, json: bool, stdout: &mut dyn Write) -> ExitCode {
+/// Issue #1641: one never-prompting `Request::Status` after a registered
+/// helper reports `enabled`. `NotProbed` when no vault path resolves: the
+/// helper creates its `.rotation.lock` in the directory a request names, so the
+/// probe never invents one.
+fn reachability(
+    reach: &dyn HelperReachability,
+    invocation: &Invocation,
+    status: HelperStatus,
+) -> Reachability {
+    if invocation.verb != Verb::Status || status != HelperStatus::Enabled {
+        return Reachability::NotApplicable;
+    }
+    let Ok(vault) =
+        crate::resolve_vault_quiet(invocation.vault.as_deref(), invocation.profile.as_deref())
+    else {
+        return Reachability::NotProbed;
+    };
+    match reach.probe(&vault) {
+        Ok(()) => Reachability::Answered,
+        Err(error) => Reachability::Unreachable(error.reason().to_owned()),
+    }
+}
+
+fn emit(
+    verb: Verb,
+    status: HelperStatus,
+    reachability: &Reachability,
+    json: bool,
+    stdout: &mut dyn Write,
+) -> ExitCode {
     let guidance = if status == HelperStatus::RequiresApproval {
         SYSTEM_SETTINGS_HELPER_PATH
     } else {
         ""
     };
     if json {
-        let value = json!({
+        let mut value = json!({
             "schema_version": 1,
             "ok": status == HelperStatus::Enabled || verb != Verb::Status,
             "command": format!("helper {}", verb.as_str()),
             "status": status.as_str(),
             "raw": status.raw(),
+            "registered": status == HelperStatus::Enabled,
+            "runnable": reachability.runnable(),
             "message": guidance,
         });
+        if let Reachability::Unreachable(reason) = reachability {
+            value["reachability_error"] = json!(reason);
+        }
         let _ = writeln!(stdout, "{value}");
     } else {
         let _ = writeln!(
@@ -368,6 +494,27 @@ fn emit(verb: Verb, status: HelperStatus, json: bool, stdout: &mut dyn Write) ->
         if !guidance.is_empty() {
             let _ = writeln!(stdout, "Approve in {guidance}.");
         }
+        match reachability {
+            Reachability::NotApplicable => {}
+            Reachability::NotProbed => {
+                let _ = writeln!(
+                    stdout,
+                    "runnable: not probed (no vault path resolved; pass --vault <path>)"
+                );
+            }
+            Reachability::Answered => {
+                let _ = writeln!(
+                    stdout,
+                    "runnable: yes (the helper answered a status request)"
+                );
+            }
+            Reachability::Unreachable(reason) => {
+                let _ = writeln!(
+                    stdout,
+                    "runnable: no (the helper did not answer: {reason}); run 'symvault helper register --confirm' to re-register it"
+                );
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -377,7 +524,47 @@ fn emit(verb: Verb, status: HelperStatus, json: bool, stdout: &mut dyn Write) ->
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use symvault_hk::FakeHelperRegistration;
+
+    /// Test reachability probe: no launchd, no XPC, and it records every
+    /// contact so a test can prove the probe never runs when it must not.
+    struct FakeReachability {
+        answer: Result<(), Code>,
+        calls: AtomicUsize,
+    }
+
+    impl FakeReachability {
+        fn answering() -> Self {
+            Self {
+                answer: Ok(()),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn failing(code: Code) -> Self {
+            Self {
+                answer: Err(code),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HelperReachability for FakeReachability {
+        fn probe(&self, _vault: &Path) -> symvault_hk::HkResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.answer.map_err(symvault_hk::HkError::new)
+        }
+    }
+
+    /// The inert probe for every case that must not contact the helper.
+    fn no_reach() -> FakeReachability {
+        FakeReachability::answering()
+    }
 
     fn invoke(verb: Verb, json: bool, output: &str) -> Invocation {
         Invocation {
@@ -385,6 +572,19 @@ mod tests {
             json,
             output: output.to_owned(),
             confirm: true,
+            vault: None,
+            profile: None,
+        }
+    }
+
+    fn invoke_for_vault(verb: Verb, json: bool, output: &str, vault: &Path) -> Invocation {
+        Invocation {
+            verb,
+            json,
+            output: output.to_owned(),
+            confirm: true,
+            vault: Some(vault.to_path_buf()),
+            profile: None,
         }
     }
 
@@ -394,7 +594,129 @@ mod tests {
             json,
             output: "text".to_owned(),
             confirm: false,
+            vault: None,
+            profile: None,
         }
+    }
+
+    /// Issue #1641: `enabled` now reports two different facts. A registered
+    /// helper that answers is `runnable: yes`; the JSON carries both fields
+    /// separately so a script can tell registration from reachability.
+    #[test]
+    fn a_registered_helper_reports_runnable_and_answers_one_status_probe() {
+        let vault = tempfile::tempdir().expect("vault");
+        let probe = FakeHelperRegistration::new(HelperStatus::Enabled);
+        let reach = FakeReachability::answering();
+        let mut out = Vec::new();
+        let code = dispatch_with(
+            &probe,
+            &reach,
+            invoke_for_vault(Verb::Status, true, "text", vault.path()),
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["status"], "enabled");
+        assert_eq!(value["registered"], true);
+        assert_eq!(value["runnable"], true);
+        assert_eq!(reach.calls(), 1, "exactly one Request::Status");
+        assert!(probe.calls().is_empty(), "a status read never registers");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            dispatch_with(
+                &probe,
+                &reach,
+                invoke_for_vault(Verb::Status, false, "text", vault.path()),
+                &mut out,
+                &mut Vec::new(),
+            ),
+            ExitCode::SUCCESS
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("helper status: enabled (raw=1)"), "{text}");
+        assert!(text.contains("runnable: yes"), "{text}");
+    }
+
+    /// Issue #1641/#1654: registered but not loaded. The probe reports the
+    /// typed reason and the recovery command, and the registration answer stays
+    /// `enabled` — the two facts are never conflated.
+    #[test]
+    fn a_registered_but_unreachable_helper_is_runnable_no() {
+        let vault = tempfile::tempdir().expect("vault");
+        let probe = FakeHelperRegistration::new(HelperStatus::Enabled);
+        let reach = FakeReachability::failing(Code::Io);
+        let mut out = Vec::new();
+        let code = dispatch_with(
+            &probe,
+            &reach,
+            invoke_for_vault(Verb::Status, true, "text", vault.path()),
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["status"], "enabled");
+        assert_eq!(value["registered"], true);
+        assert_eq!(value["runnable"], false);
+        assert_eq!(value["reachability_error"], "io");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            dispatch_with(
+                &probe,
+                &reach,
+                invoke_for_vault(Verb::Status, false, "text", vault.path()),
+                &mut out,
+                &mut Vec::new(),
+            ),
+            ExitCode::SUCCESS
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("runnable: no"), "{text}");
+        assert!(text.contains("helper register --confirm"), "{text}");
+    }
+
+    /// A helper that is not registered and a mutating verb are never probed:
+    /// the probe exists for one question and must not cost an XPC round trip
+    /// anywhere else.
+    #[test]
+    fn only_a_registered_status_read_probes_reachability() {
+        let vault = tempfile::tempdir().expect("vault");
+        let reach = FakeReachability::answering();
+
+        let pending = FakeHelperRegistration::new(HelperStatus::RequiresApproval);
+        let mut out = Vec::new();
+        assert_eq!(
+            dispatch_with(
+                &pending,
+                &reach,
+                invoke_for_vault(Verb::Status, true, "text", vault.path()),
+                &mut out,
+                &mut Vec::new(),
+            ),
+            ExitCode::SUCCESS
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["registered"], false);
+        assert!(value["runnable"].is_null());
+
+        let enabled = FakeHelperRegistration::new(HelperStatus::Enabled);
+        let mut out = Vec::new();
+        assert_eq!(
+            dispatch_with(
+                &enabled,
+                &reach,
+                invoke_for_vault(Verb::Register, true, "text", vault.path()),
+                &mut out,
+                &mut Vec::new(),
+            ),
+            ExitCode::SUCCESS
+        );
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(value["runnable"].is_null());
+        assert_eq!(reach.calls(), 0, "no probe for register or approval");
     }
 
     #[test]
@@ -403,6 +725,7 @@ mod tests {
         let mut out = Vec::new();
         let code = dispatch_with(
             &probe,
+            &no_reach(),
             invoke(Verb::Status, false, "text"),
             &mut out,
             &mut Vec::new(),
@@ -424,6 +747,7 @@ mod tests {
         let mut out = Vec::new();
         let code = dispatch_with(
             &probe,
+            &no_reach(),
             invoke(Verb::Register, true, "text"),
             &mut out,
             &mut Vec::new(),
@@ -438,6 +762,7 @@ mod tests {
         let mut out = Vec::new();
         let code = dispatch_with(
             &probe,
+            &no_reach(),
             invoke(Verb::Unregister, false, "json"),
             &mut out,
             &mut Vec::new(),
@@ -453,6 +778,7 @@ mod tests {
         let probe = FakeHelperRegistration::new(HelperStatus::Enabled);
         let code = dispatch_with(
             &probe,
+            &no_reach(),
             invoke(Verb::Status, false, "yaml"),
             &mut Vec::new(),
             &mut Vec::new(),
@@ -483,6 +809,7 @@ mod tests {
             // asserts the message); here we assert the decision and no probe.
             let code = dispatch_with(
                 &probe,
+                &no_reach(),
                 unconfirmed(verb, true),
                 &mut Vec::new(),
                 &mut Vec::new(),
@@ -498,6 +825,7 @@ mod tests {
         // asserts the value-free envelope and its message.
         let code = dispatch_with(
             &probe,
+            &no_reach(),
             unconfirmed(Verb::Register, true),
             &mut Vec::new(),
             &mut Vec::new(),
@@ -510,6 +838,7 @@ mod tests {
         assert_eq!(
             dispatch_with(
                 &probe,
+                &no_reach(),
                 unconfirmed(Verb::Status, false),
                 &mut out,
                 &mut Vec::new()
@@ -546,6 +875,7 @@ mod tests {
         let mut err = Vec::new();
         let code = dispatch_with(
             &UnsupportedHelper,
+            &no_reach(),
             invoke(Verb::Register, false, "text"),
             &mut Vec::new(),
             &mut err,
@@ -558,6 +888,7 @@ mod tests {
         let mut out = Vec::new();
         let code = dispatch_with(
             &UnsupportedHelper,
+            &no_reach(),
             invoke(Verb::Status, true, "text"),
             &mut out,
             &mut Vec::new(),
@@ -585,6 +916,7 @@ mod tests {
         let mut err = Vec::new();
         let code = dispatch_with(
             &RefusingBundle,
+            &no_reach(),
             invoke(Verb::Register, false, "text"),
             &mut Vec::new(),
             &mut err,

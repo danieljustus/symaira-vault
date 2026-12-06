@@ -1924,11 +1924,14 @@ fn check_audit_log(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
 }
 
 fn check_update_available(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+    // Issue #1680: nothing here checks for updates, on any build. Saying
+    // "dev build" claimed a build property that is not the reason and is false
+    // on a release install. Name the state and the command that does answer it.
     DoctorResult::new(
         "update.available",
         "Update check",
         Status::Ok,
-        "update check not available (dev build)",
+        "update check not implemented; see `brew outdated --cask symaira-vault`",
         false,
     )
 }
@@ -3503,6 +3506,42 @@ fn check_hardening_state(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResul
     // so the bookkeeping list of the record is the input: bookkeeping-only is
     // exactly what `doctor_failure` (not the `_with_items` variant) means.
     let Some(verdict) = symvault_hk::doctor_failure(Some(&record)) else {
+        // Issue #1675: a record can be terminal for `doctor_failure` and still
+        // refuse every product command, because the hardening cutover never
+        // finished. An all-green doctor then hides a vault that cannot be
+        // opened; report the same decision the refusal is taken from.
+        if symvault_hk::command_decision(Some(&record), "run")
+            == symvault_hk::CommandDecision::MigrationRequired
+        {
+            let mut result = DoctorResult::new(
+                ID,
+                "keychain_hardening",
+                Status::Fail,
+                format!("migration pending ({})", record.state.as_str()),
+                false,
+            );
+            result.hint = Some(
+                "run `symvault hardening status` and complete the cutover with `symvault hardening migrate` (see docs/migration-0.26.md)"
+                    .to_owned(),
+            );
+            return result;
+        }
+        // Issue #1654: `complete` means the helper session owns the identity.
+        // Enabled-but-not-loaded is a failing check, not an all-green doctor.
+        if let Some(reason) = helper_session_failure(vault_dir, &record) {
+            let mut result = DoctorResult::new(
+                ID,
+                "keychain_hardening",
+                Status::Fail,
+                format!("helper registered but not loaded ({reason})"),
+                false,
+            );
+            result.hint = Some(
+                "run `symvault helper status`; re-register with `symvault helper register --confirm` and approve it in System Settings"
+                    .to_owned(),
+            );
+            return result;
+        }
         return DoctorResult::new(ID, "keychain_hardening", Status::Ok, "ok", false);
     };
     // `keychain_hardening: <rest>` / `hardening_state: <rest>` / `rotation: <rest>`
@@ -3516,6 +3555,25 @@ fn check_hardening_state(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResul
             .to_owned(),
     );
     result
+}
+
+/// Issue #1654: a `complete` main vault takes every identity from the helper
+/// session, so a registered helper that is not loaded breaks every command with
+/// a bare `io`. The probe is the protocol's `status` request — it never prompts
+/// and changes nothing — and `None` means this build has no helper platform at
+/// all (debug without the seam, or Linux), so nothing is reported.
+fn helper_session_failure(vault_dir: &Path, record: &symvault_hk::StateRecord) -> Option<String> {
+    if record.vault_kind != symvault_hk::VaultKind::Main
+        || record.state != symvault_hk::MigrationState::Complete
+        || record.rotation.state != symvault_hk::RotationState::None
+    {
+        return None;
+    }
+    let session = crate::hardened_session::session()?;
+    session
+        .status(vault_dir)
+        .err()
+        .map(|error| error.reason().to_owned())
 }
 
 /// Maps one gate row onto a doctor result.

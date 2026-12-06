@@ -57,6 +57,15 @@ fn a_partial_migration_refuses_before_the_legacy_path() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(5), "stderr: {stderr}");
     assert!(stderr.contains("hardening_migration_required"), "{stderr}");
+    // Issue #1675: the stable code alone is not actionable. The first line is
+    // unchanged and the next step follows it.
+    assert!(
+        stderr.contains("Error: hardening_migration_required\n"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("symvault hardening status"), "{stderr}");
+    assert!(stderr.contains("symvault hardening migrate"), "{stderr}");
+    assert!(stderr.contains("docs/migration-0.26.md"), "{stderr}");
 }
 
 #[test]

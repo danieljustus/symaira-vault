@@ -132,14 +132,23 @@ pub(crate) fn split_refusal(error: &str) -> Option<(u8, &str)> {
 
 /// Maps one typed helper failure to a refusal. `locked` is exit 4 (§4.2.2);
 /// an unavailable wrapper stays `keychain_hardening_unavailable` (exit 5).
+///
+/// Issue #1654: a registered helper that is not loaded answers nothing and the
+/// Mach transport reports `io`. That bare code told an operator nothing, so an
+/// `io` from a helper operation now names the helper and the one recovery path.
 #[must_use]
 pub(crate) fn refusal_for(error: HkError) -> String {
     match error.code() {
         Code::Locked => refusal(4, LOCKED_TEXT),
         Code::KeychainHardeningUnavailable => refusal(5, symvault_hk::KEYCHAIN_HARDENING_MESSAGE),
+        Code::Io => refusal(5, HELPER_UNREACHABLE_TEXT),
         other => refusal(other.exit_code(), other.as_str()),
     }
 }
+
+/// Issue #1654: the helper is registered (`SMAppService` says `enabled`) but no
+/// process answers, which is what the transport reports as `io`.
+pub(crate) const HELPER_UNREACHABLE_TEXT: &str = "helper_unavailable: the signed helper is registered but not loaded; run 'symvault helper status', re-register it with 'symvault helper register --confirm', then retry";
 
 /// What `begin_unlock` reported.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -163,6 +172,11 @@ pub(crate) trait HelperSession {
     fn store_identity(&self, vault: &Path, identity: &[u8]) -> HkResult<()>;
     /// Ends the session (§4.2.2, `symvault lock`, rotation R1).
     fn lock(&self, vault: &Path) -> HkResult<()>;
+    /// Answers the protocol's `status` request: never prompts and changes
+    /// nothing. Issues #1641/#1654 use it as the reachability probe that tells
+    /// a registered helper from a loaded one; the protocol needs no new
+    /// operation for that.
+    fn status(&self, vault: &Path) -> HkResult<()>;
 }
 
 /// The protocol client is the production helper session; a test supplies a
@@ -198,6 +212,13 @@ impl<T: XpcTransport> HelperSession for XpcClient<T> {
     fn lock(&self, vault: &Path) -> HkResult<()> {
         match XpcClient::lock(self, vault)? {
             Response::Lock { .. } => Ok(()),
+            other => Err(unexpected_reply(&other)),
+        }
+    }
+
+    fn status(&self, vault: &Path) -> HkResult<()> {
+        match XpcClient::status(self, vault)? {
+            Response::Status { .. } => Ok(()),
             other => Err(unexpected_reply(&other)),
         }
     }
@@ -539,6 +560,22 @@ mod tests {
         assert!(
             manager.load_identity(vault_text, false).is_err(),
             "a hardened unlock must not store a legacy identity session"
+        );
+    }
+
+    /// Issue #1654: the transport reports `io` when no helper process answers —
+    /// exactly the registered-but-not-loaded case. The refusal must name the
+    /// helper and the recovery instead of leaking the bare code.
+    #[test]
+    fn an_unreachable_helper_refusal_names_the_recovery() {
+        let error = refusal_for(HkError::new(Code::Io));
+        let (code, message) = split_refusal(&error).expect("typed refusal");
+        assert_eq!(code, 5);
+        assert!(message.contains("registered but not loaded"), "{message}");
+        assert!(message.contains("symvault helper status"), "{message}");
+        assert!(
+            message.contains("symvault helper register --confirm"),
+            "{message}"
         );
     }
 

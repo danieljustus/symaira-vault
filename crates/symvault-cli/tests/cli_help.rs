@@ -81,6 +81,31 @@ fn device_pairing_help_describes_verified_git_and_manual_transports() {
     }
 }
 
+/// Issue #1675: `migrate --help` hid the hidden `hardening` group that
+/// completes a half-finished cutover. The frozen page keeps every recorded
+/// byte and gains one closing paragraph, on both the flag and the topic form.
+#[test]
+fn migrate_help_names_the_hardening_cutover_group() {
+    let flag = run(&["migrate", "--help"]);
+    let topic = run(&["help", "migrate"]);
+    for output in [&flag, &topic] {
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let text = std::str::from_utf8(&output.stdout).expect("utf-8 help");
+        assert!(
+            text.contains("  symvault migrate [command]\n"),
+            "frozen usage line: {text}"
+        );
+        assert!(text.contains("\nHardening cutover:\n"), "{text}");
+        assert!(text.contains("symvault hardening status"), "{text}");
+        assert!(text.contains("symvault hardening migrate"), "{text}");
+        assert!(text.contains("docs/migration-0.26.md"), "{text}");
+        // The frozen flag sections after the addition are untouched.
+        assert!(text.contains("  -h, --help   help for migrate\n"), "{text}");
+    }
+    assert_eq!(flag.stdout, topic.stdout);
+}
+
 /// Oracle revision the recorded Go help answers come from.
 const ORACLE_COMMIT: &str = go_oracle::CONFIG_CLI_ORACLE;
 

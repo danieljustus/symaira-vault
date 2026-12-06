@@ -7447,6 +7447,11 @@ fn preflight_exempt(command: &Command, resolved_vault: &Path) -> bool {
 }
 
 /// Value-free refusal for a preflight decision (§4.2.10b, §4.2.6).
+///
+/// Issue #1675: the stable code alone is not actionable, so a vault that has
+/// not finished the hardening cutover gets the one next step on a second line.
+/// The `Error: <code>` line and the exit class stay unchanged, so machine
+/// readers and every recorded refusal keep working.
 fn hk_refusal(error: symvault_hk::HkError) -> ExitCode {
     if error.code() == symvault_hk::Code::KeychainHardeningUnavailable {
         let _ = writeln!(
@@ -7456,6 +7461,9 @@ fn hk_refusal(error: symvault_hk::HkError) -> ExitCode {
         );
     } else {
         let _ = writeln!(io::stderr(), "Error: {}", error.reason());
+        if error.code() == symvault_hk::Code::HardeningMigrationRequired {
+            let _ = writeln!(io::stderr(), "{}", hardening_commands::MIGRATION_NEXT_STEP);
+        }
     }
     ExitCode::from(error.exit_code())
 }

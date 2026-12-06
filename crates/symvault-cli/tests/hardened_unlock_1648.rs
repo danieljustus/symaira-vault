@@ -300,3 +300,66 @@ fn a_locked_hardened_vault_serves_the_read_only_mcp_mode() {
         "identity only, no begin_unlock"
     );
 }
+
+/// Issue #1654: a helper that is registered but not loaded answers nothing.
+/// `unlock` must name the helper and the recovery command, not print a bare
+/// `io`; the exit class is the helper-unavailable one.
+#[test]
+fn an_unreachable_helper_is_a_typed_refusal_with_the_recovery_command() {
+    let sandbox = Sandbox::new(true);
+    let out = sandbox.run("unreachable", &["unlock"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert!(
+        !err.contains("Error: io"),
+        "a bare io is not an answer: {err}"
+    );
+    assert!(err.contains("helper_unavailable"), "{err}");
+    assert!(err.contains("registered but not loaded"), "{err}");
+    assert!(err.contains("symvault helper status"), "{err}");
+    assert!(err.contains("symvault helper register --confirm"), "{err}");
+    assert_eq!(
+        sandbox.session_ops(),
+        vec!["begin_unlock"],
+        "the refusal comes from the failing session request, not a prompt"
+    );
+}
+
+/// Issue #1654: `doctor` reports the same state as a failing check, so an
+/// all-green score cannot hide a hardened vault nobody can open.
+#[test]
+fn doctor_fails_when_the_registered_helper_is_not_loaded() {
+    let sandbox = Sandbox::new(true);
+    let out = sandbox.run(
+        "unreachable",
+        &[
+            "doctor",
+            "--only",
+            "hardening.state",
+            "--json",
+            "--no-network",
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{err}");
+    let document: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("doctor did not print JSON ({error}): {stdout}\n{err}"));
+    let row = &document["results"][0];
+    assert_eq!(row["id"], "hardening.state");
+    assert_eq!(row["status"], "fail");
+    assert!(
+        row["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("helper registered but not loaded"),
+        "{row}"
+    );
+    assert!(
+        row["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("symvault helper register --confirm"),
+        "{row}"
+    );
+}

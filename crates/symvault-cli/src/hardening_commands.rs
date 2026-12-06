@@ -35,6 +35,13 @@ const FLAG_GLOBALS: [&str; 5] = ["json", "quiet", "passphrase-presence", "recove
 const CANONICAL_KIND_MESSAGE: &str = "hardening migrate refuses to relabel a canonical vault path; \
                                       use a separate vault for --vault-kind agent";
 
+/// Issue #1675: the one next step for a vault that has not finished the
+/// keychain hardening cutover. `hardening_migration_required` alone tells an
+/// operator nothing to do, so the refusal line in `main` and the `doctor` row
+/// both name these commands, and both keep the machine-readable code stable.
+pub(crate) const MIGRATION_NEXT_STEP: &str =
+    "run 'symvault hardening status' and 'symvault hardening migrate' (see docs/migration-0.26.md)";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Verb {
     Status,

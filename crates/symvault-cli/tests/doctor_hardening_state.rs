@@ -142,6 +142,33 @@ fn complete_record_reports_a_passing_hardening_row() {
     assert_eq!(document["score"]["fail"], 0);
 }
 
+/// Issue #1675: a record that never reached `complete` refuses every product
+/// command with `hardening_migration_required`, so an all-green doctor hid a
+/// vault nobody can open. The row names the pending state and the next step.
+#[test]
+fn a_pending_cutover_fails_doctor_instead_of_reporting_ok() {
+    let sandbox = Sandbox::new();
+    let mut record = complete_record();
+    record["state"] = json!("prepared");
+    sandbox.write_state(record);
+
+    let (code, document, stdout) = sandbox.doctor_json();
+    assert_eq!(
+        code,
+        Some(1),
+        "a FAIL row must not report success: {stdout}"
+    );
+    let row = row(&document, "hardening.state").expect("hardening.state row");
+    assert_eq!(string_field(row, "status"), "fail");
+    assert_eq!(string_field(row, "name"), "keychain_hardening");
+    assert_eq!(string_field(row, "message"), "migration pending (prepared)");
+    let hint = string_field(row, "hint");
+    assert!(hint.contains("symvault hardening status"), "{hint}");
+    assert!(hint.contains("symvault hardening migrate"), "{hint}");
+    assert!(hint.contains("docs/migration-0.26.md"), "{hint}");
+    assert_eq!(document["score"]["fail"], 1);
+}
+
 #[test]
 fn needs_attention_fails_doctor_by_pending_name_only() {
     let sandbox = Sandbox::new();

@@ -65,10 +65,19 @@ The helper is a login agent (`SMAppService`) that publishes the
 `requires_approval`, open **System Settings → General → Login Items &
 Extensions** (the pane name varies by macOS version) and allow
 `Symaira Vault Helper.app` to run in the background. Re-run `helper status`;
-only `enabled` (raw value 1) is a registered helper. Without it, `init`,
+only `enabled` (raw value 1) is a registered helper. Registration and
+reachability are separate answers: a registered helper also reports
+`runnable: yes|no`, one never-prompting `status` request over the helper's
+protocol, so a LaunchAgent that is enabled but not loaded is visible instead of
+looking healthy. `runnable: not probed` means no vault path was resolved; pass
+`--vault <path>` to have it checked. `runnable` is reported only for an
+`enabled` helper; every other status leaves it `null`. Without a usable helper,
+`init`,
 `hardening migrate` and value reads fail closed: `init` names
 `symvault helper register` in its refusal, other surfaces report
-`keychain_hardening_unavailable` (exit 5). The command group is hidden from
+`keychain_hardening_unavailable` (exit 5), and a registered-but-not-loaded
+helper reports `helper_unavailable` (exit 5) naming `symvault helper status`
+and the re-registration command. The command group is hidden from
 frozen help and completion output but has a manual page at
 `docs/man/symvault-helper.1`. `--json` and `--output json` select the same
 status document. Debug and non-macOS builds refuse all three verbs with exit 5
@@ -89,6 +98,10 @@ symvault --version
 items, seals the gate state with a MAC and counter, and then retires the legacy
 items. It refuses rather than guesses when the state record is corrupt or the
 vault has not been fully cut over (`hardening_migration_required`, exit 5).
+Every such refusal prints the next step as a second stderr line —
+`run 'symvault hardening status' and 'symvault hardening migrate' (see
+docs/migration-0.26.md)` — and `symvault doctor` reports the unfinished cutover
+as a failed `hardening.state` check instead of an all-green score.
 
 - `--passphrase-presence` stores the passphrase in a presence-bound slot
   (`.1` or `.2`, with a generation counter). If you omit it, the slot mode is
@@ -151,7 +164,7 @@ session does not extend the expiry.
 | Message | Meaning | Next step |
 |---|---|---|
 | `keychain_hardening_unavailable` (5) | Wrapper path, DP probe, helper approval or DP group unavailable | Install the cask, approve the helper, rerun `doctor` |
-| `hardening_migration_required` (5) | Vault not fully cut over | Run `hardening migrate` |
+| `hardening_migration_required` (5) | Vault not fully cut over | Run `symvault hardening status`, then `symvault hardening migrate`; `doctor` shows the same pending cutover as a failed `hardening.state` row |
 | `legacy_items_pending` (1) | Legacy items remain after cutover | Migrate or use `hardening purge-legacy --item … --confirm` |
 | `rotation_in_progress` (5) | Rotation marker set; only `status` and `lock` are served | Wait for the rotator; do not force the vault open |
 | `rotation_incomplete` (1) | Journal/state contradiction | Follow `doctor`; use `hardening verify-presence --recover` |
