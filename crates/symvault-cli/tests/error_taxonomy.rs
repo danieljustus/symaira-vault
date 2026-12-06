@@ -934,6 +934,39 @@ struct Replay {
     skipped: usize,
 }
 
+/// The note `unlock` prints for a positive `--ttl` since D8 (issue #1647).
+const D8_TTL_NOTE: &str =
+    "note: the session maximum is fixed at 8h0m0s with no idle lock (D8); --ttl is ignored";
+
+/// The recorded initialized `unlock --ttl` cases with a positive duration, the
+/// only ones that print `D8_TTL_NOTE` (zero and negative values mean no override).
+const D8_TTL_NOTE_CASES: &[&str] = &[
+    "typed_duration_unlock_ttl_compound_initialized",
+    "typed_duration_unlock_ttl_fraction_initialized",
+    "typed_duration_unlock_ttl_plus_sign_initialized",
+    "typed_duration_unlock_ttl_leading_dot_initialized",
+    "typed_duration_unlock_ttl_trailing_dot_initialized",
+    "typed_duration_unlock_ttl_micro_initialized",
+    "typed_duration_unlock_ttl_max_initialized",
+    "typed_duration_unlock_ttl_max_compound_initialized",
+    "typed_duration_unlock_ttl_vault_check_initialized",
+];
+
+/// Every D8 projection names a recorded initialized typed-flag scenario.
+#[test]
+fn d8_ttl_note_cases_name_recorded_scenarios() {
+    let fixture = fixture();
+    for name in D8_TTL_NOTE_CASES {
+        assert!(
+            fixture
+                .typed_flags
+                .iter()
+                .any(|case| case.state == "initialized" && case.name == *name),
+            "{name} is not a recorded initialized typed-flag scenario"
+        );
+    }
+}
+
 /// Replays the scenarios recorded for `state`. Known divergences are compared with
 /// their pinned native observation instead of Go's. A scenario tagged for other
 /// platforms is skipped and counted: its output names the recording platform's
@@ -979,6 +1012,14 @@ fn replay_scenarios(
             let warning = "WARNING: legacy MCP token migrated to scoped registry with wildcard (*) tool access (id=tok-__ID__).\n         To restrict scope, run: symvault agent token new <agent> --label <label> --tools <list>\n         Then revoke the legacy token: symvault agent token revoke legacy tok-__ID__\n";
             assert_eq!(expected.stderr.matches(warning).count(), 1, "{}", case.name);
             expected.stderr = expected.stderr.replacen(warning, "", 1);
+            record_difference(&case.name, &expected, actual, failures);
+        } else if state == "initialized" && D8_TTL_NOTE_CASES.contains(&case.name.as_str()) {
+            // #1647: a positive `--ttl` is accepted and ignored with one note
+            // before everything else. Keep every Go byte and add only that note;
+            // Go never printed it, so the projection cannot decay into a no-op.
+            let mut expected = case.observation.clone();
+            assert!(!expected.stderr.contains(D8_TTL_NOTE), "{}", case.name);
+            expected.stderr = format!("{D8_TTL_NOTE}\n{}", expected.stderr);
             record_difference(&case.name, &expected, actual, failures);
         } else {
             record_difference(&case.name, &case.observation, actual, failures);
