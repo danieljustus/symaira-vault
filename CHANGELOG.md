@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tools keep their per-call approval (§5.1). The 0.26.0 exit-5 refusal is gone,
   and `--stdio --allow-locked` no longer changes a hardened main vault's server;
   every other vault keeps both behaviours unchanged (#1649).
+- Build inputs no longer resolve from moving tags or unverified downloads:
+  the container base images (`rust:*`, `alpine:*`, the local-gate `ubuntu:*`)
+  are pinned by digest next to their tag, `ziglang` and the terminal
+  validation tools install from hash-pinned requirements files, the editor
+  plugins build with `npm ci` against the committed workspace lockfile and use
+  the workspace-pinned `vsce`, and `setup-dev.sh` / the local-gate image fetch
+  a pinned `rustup-init` whose sha256 is checked before it runs.
 
 ### Fixed
 - A hardened main vault's `mcp serve` cannot reach an approval prompt while no
