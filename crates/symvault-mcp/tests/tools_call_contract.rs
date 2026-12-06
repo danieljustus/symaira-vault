@@ -172,12 +172,14 @@ fn default_runtime_returns_locked_before_argument_decoding() {
     );
 }
 
+/// `find_entries` asks for the value scope explicitly: the default scope
+/// matches paths and field names only (#1679), and "test" is a value here.
 #[test]
 fn initialized_call_authorizes_then_dispatches_read_only_tools() {
     let runtime = Arc::new(fixture_runtime());
     let mut handler = ProtocolHandler::with_tool_call_runtime("fixture", "0.0.0", runtime.clone());
     let input = format!(
-        "{}{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"health\"}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"symaira_whoami\"}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"find_entries\",\"arguments\":{{\"query\":\"test\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"get_entry_metadata\",\"arguments\":{{\"path\":\"github\"}}}}}}\n",
+        "{}{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"health\"}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"symaira_whoami\"}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"find_entries\",\"arguments\":{{\"query\":\"test\",\"scope\":\"values\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"get_entry_metadata\",\"arguments\":{{\"path\":\"github\"}}}}}}\n",
         initialize()
     );
     let output = run_stream(&input, &mut handler).unwrap();

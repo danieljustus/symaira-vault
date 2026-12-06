@@ -295,11 +295,13 @@ fn initialized_go_fixture_matches_injected_read_only_runtime() {
         .iter()
         .find(|case| case.name == "initialized_read_only_calls")
         .expect("fixture has initialized read-only case");
-    let input = case
-        .input
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
+    let input = with_explicit_value_scope(
+        &case
+            .input
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>(),
+    );
     let mut handler = ProtocolHandler::new(&fixture.server_name, &fixture.server_version);
     handler.set_tool_call_runtime(Some(Arc::new(initialized_runtime())));
     let actual = run_stream(&input, &mut handler).expect("Rust stream dispatch succeeds");
@@ -331,11 +333,13 @@ fn initialized_fixture_negative_control_rejects_mutated_productive_response() {
         .iter()
         .find(|case| case.name == "initialized_read_only_calls")
         .expect("fixture has initialized read-only case");
-    let input = case
-        .input
-        .iter()
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
+    let input = with_explicit_value_scope(
+        &case
+            .input
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>(),
+    );
     let mut handler = ProtocolHandler::new(&fixture.server_name, &fixture.server_version);
     handler.set_tool_call_runtime(Some(Arc::new(initialized_runtime())));
     let actual = run_stream(&input, &mut handler).expect("Rust stream dispatch succeeds");
@@ -378,4 +382,31 @@ fn go_fixture_negative_control_does_not_accept_mutated_response() {
         actual, mutated,
         "a mutated oracle response must fail closed"
     );
+}
+
+/// Adds the explicit `scope: "values"` to every `find_entries` request that
+/// carries a string query, so the Go-recorded value-search answer is compared
+/// against the request that selects it (#1679; the default scope now matches
+/// paths and field names only). Every other line, and every recorded answer,
+/// is untouched. Same projection as in `tools_call_store.rs`.
+fn with_explicit_value_scope(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.lines() {
+        let rewritten = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .filter(|message| {
+                message["method"] == "tools/call"
+                    && message["params"]["name"] == "find_entries"
+                    && message["params"]["arguments"]["query"].is_string()
+                    && message["params"]["arguments"].get("scope").is_none()
+            })
+            .map(|mut message| {
+                message["params"]["arguments"]["scope"] =
+                    serde_json::Value::String("values".into());
+                message.to_string()
+            });
+        out.push_str(rewritten.as_deref().unwrap_or(line));
+        out.push('\n');
+    }
+    out
 }
