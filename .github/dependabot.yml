@@ -68,6 +68,23 @@ updates:
       - dependency-name: "trybuild"
         versions: [">=1.0.117"]
 
+  # editors/ holds the VS Code, Cursor and Neovim plugin toolchain (dev
+  # dependencies only). Without this entry its lockfile aged silently until
+  # security alerts piled up (#1666).
+  - package-ecosystem: npm
+    directory: /editors
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      editors-dev:
+        dependency-type: development
+        update-types:
+          - minor
+          - patch
+
   - package-ecosystem: swift
     directory: /client
     schedule:
