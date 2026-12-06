@@ -1223,17 +1223,59 @@ fn check_availability(vault: &Path) -> Result<(), AccessError> {
 }
 
 fn unlock(vault: &Path) -> Result<symvault_crypto::Identity, AccessError> {
-    crate::device::unlock_vault(vault).map_err(|error| {
-        // Issue #1648: a hardened vault's helper session carries its own class
-        // (`locked` 4, `keychain_hardening_unavailable` 5).
-        if let Some((code, message)) = crate::hardened_session::split_refusal(&error) {
-            let reason = if code == 4 { "locked" } else { "unlock_failed" };
-            return AccessError::new(reason, code, message.to_owned());
-        }
-        if error.starts_with("vault locked:") {
-            AccessError::new("locked", 4, error)
+    crate::device::unlock_vault(vault).map_err(unlock_refusal)
+}
+
+/// The one unlock refusal mapping of this group (issue #1648: a hardened
+/// vault's helper session carries its own class — `locked` 4,
+/// `keychain_hardening_unavailable` 5).
+fn unlock_refusal(error: String) -> AccessError {
+    if let Some((code, message)) = crate::hardened_session::split_refusal(&error) {
+        let reason = if code == 4 { "locked" } else { "unlock_failed" };
+        return AccessError::new(reason, code, message.to_owned());
+    }
+    if error.starts_with("vault locked:") {
+        AccessError::new("locked", 4, error)
+    } else {
+        AccessError::new("unlock_failed", 1, error)
+    }
+}
+
+/// The unlock of the two commands that carry their payload on **stdin**
+/// (`access set`, `access create`, issue #1638).
+///
+/// The value is read from the pipe before the vault opens, so the interactive
+/// passphrase prompt would read the already-consumed stream and answer EOF. A
+/// passphrase is therefore never taken from that pipe: these verbs use the
+/// non-interactive policy (a session, Touch ID, or an opt-in environment
+/// passphrase), and a vault without one is `locked` (exit 4) with an empty
+/// stderr rather than a refusal that looked like a passphrase answer.
+fn unlock_stdin_command(vault: &Path) -> Result<symvault_crypto::Identity, AccessError> {
+    crate::device::unlock_vault_for_transport(vault, false).map_err(unlock_refusal)
+}
+
+/// The target of `access migrate` (issue #1678): a different — usually agent —
+/// vault whose session is obtained out of band with
+/// `symvault --vault <dir> unlock`. The preflight runs **before** the source
+/// approval, so a locked target refuses with no prompt, no
+/// `approval.migrate.requested` row and no value release, and never falls back
+/// to a passphrase prompt: an unattended migration has no terminal to answer
+/// one.
+fn open_migration_target(to: &Path) -> Result<symvault_crypto::Identity, AccessError> {
+    crate::device::unlock_vault_for_transport(to, false).map_err(|error| {
+        let refusal = unlock_refusal(error);
+        if refusal.code == "locked" {
+            AccessError::new(
+                "locked",
+                4,
+                format!(
+                    "{}; unlock the target vault first: symvault --vault {} unlock",
+                    refusal.message,
+                    to.display()
+                ),
+            )
         } else {
-            AccessError::new("unlock_failed", 1, error)
+            refusal
         }
     })
 }
@@ -2236,13 +2278,14 @@ fn run_set_with(
     let vault = resolve(globals)?;
     require_initialized(&vault)?;
     // The value is read before the unlock, so a malformed request never asks for
-    // a passphrase (the order `symvault set` uses).
+    // a passphrase (the order `symvault set` uses). The unlock itself is
+    // non-interactive: the pipe already carried the value (#1638).
     let value = if clear {
         None
     } else {
         Some(read_stdin_value()?)
     };
-    let identity = unlock(&vault)?;
+    let identity = unlock_stdin_command(&vault)?;
     let store = open_store(&vault, &identity)?;
     let outcome = store
         .with_write_lock(|store| {
@@ -2330,7 +2373,7 @@ fn run_create_with(
             format!("a {secret_type:?} entry needs the field {required:?}"),
         ));
     }
-    let identity = unlock(&vault)?;
+    let identity = unlock_stdin_command(&vault)?;
     let store = open_store(&vault, &identity)?;
     let outcome = store
         .with_write_lock(|store| {
@@ -2447,6 +2490,14 @@ fn run_migrate(
         ));
     }
 
+    // Issue #1678: the target vault is opened **before** the source approval
+    // is requested. Its session comes from `symvault --vault <dir> unlock`, so
+    // a locked target is refused with that hint and no prompt, no
+    // `approval.migrate.requested`/`granted` row and no value release — the
+    // approval is never spent on a migration that cannot complete.
+    require_initialized(to)?;
+    let target_identity = open_migration_target(to)?;
+
     // One approval of the source field, then a re-read of the approved bytes.
     // Design §6.9 step 2: the sheet must name the destination as well as the
     // source. Both values are paths/entry names, never secret material; they
@@ -2474,8 +2525,6 @@ fn run_migrate(
     // lock. An existing target field is compare-and-set against the token
     // observed before the write; an absent target entry is created with the
     // one scalar field (§6.9 steps 4–6).
-    require_initialized(to)?;
-    let target_identity = unlock(to)?;
     let target_store = open_store(to, &target_identity)?;
     let target_version = target_store
         .ciphertext(to_path, &target_identity)

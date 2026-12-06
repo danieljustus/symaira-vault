@@ -408,6 +408,46 @@ pub trait HkStatePolicy: Send + Sync {
     fn check(&self, vault: &Path, operation: &str) -> HkResult<()>;
 }
 
+/// Severity of one presence prompt's outcome (issue #1655).
+///
+/// `grant`/`grant_for_read` used to report only `bool`, so a human pressing
+/// Cancel was indistinguishable from a Mac that cannot show a sheet at all:
+/// `begin_unlock` answered both with `interaction_not_allowed`. A cancel is a
+/// denial (`approval_denied`, exit 5) and must not be retried; an unavailable
+/// method keeps `interaction_not_allowed` (exit 5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresenceGrant {
+    /// The person approved the sheet.
+    Approved,
+    /// The sheet was shown and cancelled or refused by the person.
+    Denied,
+    /// No sheet could be shown: lockout, no enrolled biometry, no
+    /// interactive session, or an implementation that cannot tell the two
+    /// failures apart.
+    Unavailable,
+}
+
+impl PresenceGrant {
+    /// A bool-only answer read as a decision. `false` maps to
+    /// [`Self::Unavailable`] — an implementation that only reports a bool has
+    /// no evidence of a human cancel, so the stricter `approval_denied` class
+    /// is never invented for it.
+    #[must_use]
+    pub const fn from_granted(granted: bool) -> Self {
+        if granted {
+            Self::Approved
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    /// Whether the prompt produced an approval.
+    #[must_use]
+    pub const fn approved(self) -> bool {
+        matches!(self, Self::Approved)
+    }
+}
+
 /// Presence decision seam. The production helper supplies the OS prompt;
 /// tests supply a deterministic grant/refusal.
 pub trait PresencePrompt: Send + Sync {
@@ -419,6 +459,17 @@ pub trait PresencePrompt: Send + Sync {
     /// the approved `LAContext` to that read; the default is a plain grant.
     fn grant_for_read(&self, reason: &str) -> bool {
         self.grant(reason)
+    }
+
+    /// [`Self::grant_for_read`] with the outcome the caller can classify.
+    ///
+    /// The default reads the bool-only path through
+    /// [`PresenceGrant::from_granted`], so an implementor that cannot
+    /// distinguish a cancel from an unusable method keeps
+    /// `interaction_not_allowed`. The macOS prompt overrides this with the
+    /// `LAError` mapping, where a cancel is [`PresenceGrant::Denied`].
+    fn grant_for_read_decision(&self, reason: &str) -> PresenceGrant {
+        PresenceGrant::from_granted(self.grant_for_read(reason))
     }
 
     /// Drops whatever `grant_for_read` left for the read. `begin_unlock` calls
@@ -638,10 +689,14 @@ impl<B: KeychainBackend, G: GateMacVerifier> HelperService<B, G> {
                     });
                 }
                 let _grant_scope = ReadGrantScope(self.prompt.as_ref());
-                let context = if self.prompt.grant_for_read(PROMPT_REASON) {
-                    KeychainContext::granted()
-                } else {
-                    return Err(HkError::new(Code::InteractionNotAllowed));
+                let context = match self.prompt.grant_for_read_decision(PROMPT_REASON) {
+                    PresenceGrant::Approved => KeychainContext::granted(),
+                    // A shown sheet the human cancelled is a denial, not a
+                    // missing method (#1655).
+                    PresenceGrant::Denied => return Err(HkError::new(Code::ApprovalDenied)),
+                    PresenceGrant::Unavailable => {
+                        return Err(HkError::new(Code::InteractionNotAllowed));
+                    }
                 };
                 // T-HK18: the marker is re-read *after* the prompt, still under
                 // the per-vault gate that `lock` also takes.

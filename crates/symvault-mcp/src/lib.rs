@@ -59,7 +59,7 @@ pub use store_adapter::{
     unavailable_tool,
 };
 pub use tools::ToolListConfig;
-pub use value_gate::{is_gated, value_operation};
+pub use value_gate::{is_gated, is_gated_call, value_operation, value_operation_for_call};
 // The gate's public vocabulary, re-exported for the seams an embedding or a
 // harness has to name (design §5.4): the capability, the policy, the prompt and
 // the audit types.

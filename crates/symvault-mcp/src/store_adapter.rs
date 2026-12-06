@@ -2914,7 +2914,7 @@ impl StoreReadOnlyRuntime {
             // this step (design §5.4 step 4): the policy's `require_biometry`
             // challenge is suppressed there instead of opening a second sheet,
             // and a policy deny above is kept.
-            if crate::value_gate::is_gated(name) {
+            if crate::value_gate::is_gated_call(name, arguments) {
                 return Ok(());
             }
             return self.policy_biometry_challenge(name, path);
@@ -5022,7 +5022,7 @@ impl StoreReadOnlyRuntime {
                 Err(stop) => Err(stop),
             };
         }
-        let Some(operation) = crate::value_gate::value_operation(name) else {
+        let Some(operation) = crate::value_gate::value_operation_for_call(name, arguments) else {
             return Ok(None);
         };
         // A `deny` profile is a zero-prompt veto (design §5.4 step 3): when

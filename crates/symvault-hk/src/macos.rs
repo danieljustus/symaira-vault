@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::{Code, HkError, HkResult},
-    protocol::{PROMPT_REASON, PresencePrompt},
+    protocol::{PROMPT_REASON, PresenceGrant, PresencePrompt},
     store::{Accessibility, ItemRef, KeychainBackend, KeychainContext},
 };
 
@@ -231,8 +231,13 @@ pub struct MacOsPresencePrompt {
     evaluate_retaining: Option<RetainingEvaluator>,
 }
 
-/// Evaluates presence and returns the approved `LAContext`, or `None`.
-type RetainingEvaluator = fn(&str) -> Option<Retained<AnyObject>>;
+/// Evaluates presence and returns the decision and the approved `LAContext`.
+type RetainingEvaluator = fn(
+    &str,
+) -> (
+    symvault_platform::PresenceDecision,
+    Option<Retained<AnyObject>>,
+);
 
 impl Default for MacOsPresencePrompt {
     fn default() -> Self {
@@ -261,17 +266,29 @@ impl PresencePrompt for MacOsPresencePrompt {
     }
 
     fn grant_for_read(&self, reason: &str) -> bool {
+        self.grant_for_read_decision(reason).approved()
+    }
+
+    /// The `LAError` mapping decides whether the person said no (a
+    /// `userCancel`/`systemCancel`/app cancel is `Denied`) or no sheet could be
+    /// shown at all (`Unavailable`) — issue #1655. The approved `LAContext` is
+    /// parked for the one presence-protected read of the same `begin_unlock`.
+    fn grant_for_read_decision(&self, reason: &str) -> PresenceGrant {
         let Some(evaluate) = self.evaluate_retaining else {
-            return self.grant(reason);
+            return PresenceGrant::from_granted(self.grant(reason));
         };
         clear_unlock_grant();
         let composed = format!("{PROMPT_REASON}: {reason}");
         match evaluate(&composed) {
-            Some(context) => {
+            (symvault_platform::PresenceDecision::Approved, Some(context)) => {
                 UNLOCK_GRANT.with(|slot| *slot.borrow_mut() = Some(context));
-                true
+                PresenceGrant::Approved
             }
-            None => false,
+            // An approval always carries the context it authenticated with; a
+            // missing one is a failed setup, never a licence for the read.
+            (symvault_platform::PresenceDecision::Approved, None) => PresenceGrant::Unavailable,
+            (symvault_platform::PresenceDecision::Denied, _) => PresenceGrant::Denied,
+            (symvault_platform::PresenceDecision::Unavailable, _) => PresenceGrant::Unavailable,
         }
     }
 
@@ -302,14 +319,16 @@ fn take_unlock_grant(prompted: bool) -> Option<Retained<AnyObject>> {
     UNLOCK_GRANT.with(|slot| slot.borrow_mut().take())
 }
 
-fn evaluate_policy_retaining(reason: &str) -> Option<Retained<AnyObject>> {
-    match symvault_platform::evaluate_presence_retaining(
+fn evaluate_policy_retaining(
+    reason: &str,
+) -> (
+    symvault_platform::PresenceDecision,
+    Option<Retained<AnyObject>>,
+) {
+    symvault_platform::evaluate_presence_retaining(
         reason,
         std::time::Duration::from_secs(DEFAULT_PRESENCE_TIMEOUT_SECS),
-    ) {
-        (symvault_platform::PresenceDecision::Approved, context) => context,
-        _ => None,
-    }
+    )
 }
 
 fn evaluate_policy(reason: &str) -> bool {
@@ -581,18 +600,40 @@ mod prompt_tests {
         assert_eq!(CALLS.with(Cell::get), 1);
     }
 
-    fn approve_retaining(reason: &str) -> Option<Retained<AnyObject>> {
+    fn approve_retaining(
+        reason: &str,
+    ) -> (
+        symvault_platform::PresenceDecision,
+        Option<Retained<AnyObject>>,
+    ) {
         assert!(
             reason.starts_with(PROMPT_REASON),
             "composed reason: {reason}"
         );
         // SAFETY: `+[NSObject new]` returns a retained, initialised object; it
         // stands in for the evaluated LAContext.
-        Some(unsafe { msg_send![class!(NSObject), new] })
+        (
+            symvault_platform::PresenceDecision::Approved,
+            Some(unsafe { msg_send![class!(NSObject), new] }),
+        )
     }
 
-    fn refuse_retaining(_: &str) -> Option<Retained<AnyObject>> {
-        None
+    fn refuse_retaining(
+        _: &str,
+    ) -> (
+        symvault_platform::PresenceDecision,
+        Option<Retained<AnyObject>>,
+    ) {
+        (symvault_platform::PresenceDecision::Denied, None)
+    }
+
+    fn unavailable_retaining(
+        _: &str,
+    ) -> (
+        symvault_platform::PresenceDecision,
+        Option<Retained<AnyObject>>,
+    ) {
+        (symvault_platform::PresenceDecision::Unavailable, None)
     }
 
     fn retaining(evaluate: super::RetainingEvaluator) -> MacOsPresencePrompt {
@@ -623,6 +664,29 @@ mod prompt_tests {
         assert!(prompt.grant_for_read(PROMPT_REASON));
         assert!(!retaining(refuse_retaining).grant_for_read(PROMPT_REASON));
         assert!(take_unlock_grant(true).is_none());
+    }
+
+    #[test]
+    fn a_cancel_and_an_unusable_policy_are_different_decisions() {
+        use super::PresenceGrant;
+        assert_eq!(
+            retaining(approve_retaining).grant_for_read_decision(PROMPT_REASON),
+            PresenceGrant::Approved
+        );
+        assert_eq!(
+            retaining(refuse_retaining).grant_for_read_decision(PROMPT_REASON),
+            PresenceGrant::Denied
+        );
+        assert_eq!(
+            retaining(unavailable_retaining).grant_for_read_decision(PROMPT_REASON),
+            PresenceGrant::Unavailable
+        );
+        // The bool-only seam cannot tell a cancel from an unusable policy; it
+        // stays fail-closed as `interaction_not_allowed` (#1655).
+        assert_eq!(
+            MacOsPresencePrompt::with_evaluator(deny).grant_for_read_decision(PROMPT_REASON),
+            PresenceGrant::Unavailable
+        );
     }
 
     #[test]

@@ -996,7 +996,8 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         name: &str,
         arguments: &Value,
     ) -> Result<Option<ApprovedCall>, PlanStop> {
-        let Some(mut operation) = crate::value_gate::value_operation(name) else {
+        let Some(mut operation) = crate::value_gate::value_operation_for_call(name, arguments)
+        else {
             return Ok(None);
         };
         // A field-less `get_entry_value` reveals the whole entry: the prompt
@@ -2264,7 +2265,18 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
             Ok(query) => query,
             Err(result) => return Ok(result),
         };
-        let matches = self.find_matching_entries(query, release)?;
+        let scope = match find_scope(arguments) {
+            Ok(scope) => scope,
+            Err(result) => return Ok(result),
+        };
+        let matches = match scope {
+            // The default: paths and field names, which is the ungated
+            // metadata of design §5.10 and needs no approval (§6.8).
+            FindScope::Paths => self.find_named_entries(query)?,
+            // The explicit value scope is the bulk `search_values` operation;
+            // its approval was requested before dispatch.
+            FindScope::Values => self.find_matching_entries(query, release)?,
+        };
         let matches = matches
             .into_iter()
             .map(|entry| ReadOnlyMatch {
@@ -2275,6 +2287,58 @@ impl<S: ReadOnlyStore> ReadOnlyRuntime<S> {
         symvault_gojson::to_string(&matches)
             .map(ToolCallResult::text)
             .map_err(|error| error.to_string())
+    }
+
+    /// The ungated `paths` scope: path matches first, then entries whose field
+    /// **names** contain the query, mirroring `symvault find` (design §6.8).
+    /// Field names are structural metadata; no value is read and no approval is
+    /// requested.
+    fn find_named_entries(&self, query: &str) -> Result<Vec<ReadOnlyMatch>, String> {
+        if scope_grants_nothing(&self.config.allowed_paths) {
+            return Err(
+                "access denied: this agent profile has no allowed paths, so no entry is in scope"
+                    .to_string(),
+            );
+        }
+        let needle = symvault_core::go_to_lower(query);
+        let views = self
+            .store
+            .list_metadata()
+            .map_err(|error| format!("find entries: {error}"))?;
+        let mut path_matches = Vec::new();
+        let mut name_matches = Vec::new();
+        for view in views {
+            let path = view.path();
+            if !self.scope_allows(path) {
+                continue;
+            }
+            if symvault_core::go_to_lower(path).contains(&needle) {
+                path_matches.push(ReadOnlyMatch {
+                    path: path.to_owned(),
+                    fields: vec!["path".to_string()],
+                });
+                continue;
+            }
+            let mut names: Vec<String> = view
+                .fields()
+                .iter()
+                .map(|field| field.name())
+                .filter(|name| symvault_core::go_to_lower(name).contains(&needle))
+                .map(str::to_owned)
+                .collect();
+            names.sort();
+            names.dedup();
+            if !names.is_empty() {
+                name_matches.push(ReadOnlyMatch {
+                    path: path.to_owned(),
+                    fields: names,
+                });
+            }
+        }
+        path_matches.sort_by(|left, right| left.path.cmp(&right.path));
+        name_matches.sort_by(|left, right| left.path.cmp(&right.path));
+        path_matches.extend(name_matches);
+        Ok(path_matches)
     }
 
     fn find_matching_entries(
@@ -2732,6 +2796,37 @@ fn entry_title(path: &str) -> &str {
 /// Copies a TOTP code for `generate_totp`'s clipboard destination: the seconds
 /// until the clipboard clears, or the tool-error text.
 pub(crate) type TotpClipboardCopy<'a> = dyn Fn(&str) -> Result<i64, String> + 'a;
+
+/// Which part of an entry `find_entries` compares (design §6.8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FindScope {
+    /// Paths and field names: structural metadata, ungated. The default.
+    Paths,
+    /// Field values: the bulk `search_values` operation, which keeps its
+    /// approval.
+    Values,
+}
+
+/// Parses the optional `scope` argument of `find_entries`.
+///
+/// A missing scope is [`FindScope::Paths`], the CLI default. An unknown value
+/// is an argument error returned **without** a prompt: the §5.4 order puts
+/// argument validation in front of the gate, and no approval may be requested
+/// for a call that cannot run.
+fn find_scope(arguments: &Value) -> Result<FindScope, ToolCallResult> {
+    match arguments.get("scope") {
+        None => Ok(FindScope::Paths),
+        Some(Value::String(scope)) if scope == "paths" => Ok(FindScope::Paths),
+        Some(Value::String(scope)) if scope == "values" => Ok(FindScope::Values),
+        Some(Value::String(scope)) => Err(ToolCallResult::error(format!(
+            "argument \"scope\" is {scope:?}: use \"paths\" (paths and field names) or \
+             \"values\" (field values, which needs approval)"
+        ))),
+        Some(_) => Err(ToolCallResult::error(
+            "argument \"scope\" is not a string".to_string(),
+        )),
+    }
+}
 
 fn json_text(value: Value) -> Result<ToolCallResult, String> {
     symvault_gojson::to_string(&value)

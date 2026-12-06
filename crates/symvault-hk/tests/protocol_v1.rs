@@ -883,3 +883,75 @@ fn begin_unlock_asks_through_grant_for_read_and_always_ends_the_grant() {
         );
     }
 }
+
+/// Issue #1655: a shown sheet the person cancelled is `approval_denied`
+/// (exit 5), while a prompt that cannot be shown at all stays
+/// `interaction_not_allowed`. The prompt seam carries the decision, so
+/// `begin_unlock` no longer folds every non-grant into one class.
+#[test]
+fn begin_unlock_separates_a_cancelled_prompt_from_an_unavailable_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use symvault_hk::PresenceGrant;
+
+    struct Decision(PresenceGrant, AtomicUsize);
+    impl symvault_hk::protocol::PresencePrompt for Decision {
+        fn grant(&self, _: &str) -> bool {
+            self.0.approved()
+        }
+        fn grant_for_read_decision(&self, reason: &str) -> PresenceGrant {
+            assert!(reason.contains("Symaira Vault"));
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0
+        }
+    }
+
+    for (decision, expected) in [
+        (PresenceGrant::Approved, None),
+        (PresenceGrant::Denied, Some("approval_denied")),
+        (PresenceGrant::Unavailable, Some("interaction_not_allowed")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path();
+        let backend = FakeKeychain::new();
+        let store = PresenceStore::new(&backend);
+        store.create_wrap_key(vault).unwrap();
+        store
+            .store_identity(vault, b"age-secret", KeychainContext::helper_only())
+            .unwrap();
+        let prompt = Arc::new(Decision(decision, AtomicUsize::new(0)));
+        let service = symvault_hk::protocol::HelperService::new(
+            backend,
+            FakeGate,
+            prompt.clone(),
+            Arc::new(TestCrypto),
+            Arc::new(FakeClock::new(1)),
+        );
+        let reply = call(
+            &service,
+            Request::BeginUnlock {
+                vault: vault.to_string_lossy().into_owned(),
+            },
+        );
+        assert_eq!(reply.response.error_code(), expected, "{decision:?}");
+        assert_eq!(prompt.1.load(Ordering::SeqCst), 1, "{decision:?}");
+        if let Some(code) = expected {
+            // Both classes are exit 5, and neither starts a session.
+            assert_eq!(
+                symvault_hk::Code::from_reason(code).map(symvault_hk::Code::exit_code),
+                Some(5),
+                "{code}"
+            );
+            assert!(
+                service
+                    .dispatch(envelope(Request::Identity {
+                        vault: vault.to_string_lossy().into_owned(),
+                    }))
+                    .response
+                    .error_code()
+                    .is_some(),
+                "{decision:?}: no session may start"
+            );
+        }
+    }
+}

@@ -561,6 +561,52 @@ fn normalize(value: &mut Value, actual_root: &str) -> usize {
     }
 }
 
+/// Adds the explicit `scope: "values"` to every `find_entries` request that
+/// carries a string query, so the Go-recorded value-search answer is compared
+/// against the request that selects it (#1679). Every other line is untouched.
+fn with_explicit_value_scope(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.lines() {
+        let rewritten = serde_json::from_str::<Value>(line)
+            .ok()
+            .filter(|message| {
+                message["method"] == "tools/call"
+                    && message["params"]["name"] == "find_entries"
+                    && message["params"]["arguments"]["query"].is_string()
+                    && message["params"]["arguments"].get("scope").is_none()
+            })
+            .map(|mut message| {
+                message["params"]["arguments"]["scope"] = Value::String("values".into());
+                message.to_string()
+            });
+        out.push_str(rewritten.as_deref().unwrap_or(line));
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn the_recorded_find_request_gains_the_value_scope_and_nothing_else() {
+    let recorded = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"find_entries\",\"arguments\":{\"query\":\"test\"}}}\n";
+    let rewritten = with_explicit_value_scope(recorded);
+    let message: Value = serde_json::from_str(rewritten.trim_end()).expect("one JSON line");
+    assert_eq!(message["params"]["arguments"]["scope"], "values");
+    assert_eq!(message["params"]["arguments"]["query"], "test");
+    assert_eq!(rewritten.lines().count(), 1);
+
+    // A null query keeps its argument error, and other tools are untouched.
+    for untouched in [
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"find_entries\",\"arguments\":{\"query\":null}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"health\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    ] {
+        assert_eq!(
+            with_explicit_value_scope(untouched),
+            format!("{untouched}\n")
+        );
+    }
+}
+
 #[test]
 fn actual_encrypted_store_matches_go_initialized_fixture() {
     let fixture: Fixture = serde_json::from_str(include_str!(
@@ -597,6 +643,16 @@ fn actual_encrypted_store_matches_go_initialized_fixture() {
         .iter()
         .map(|line| format!("{line}\n"))
         .collect::<String>();
+    // Deviation from the Go recording, declared for #1679: Go's `find_entries`
+    // was always a value search, and this fixture's `{"query":"test"}` answer
+    // (`Fields` = the fields whose *values* contain "test") is that search.
+    // The Rust tool keeps Go's value search behind the explicit `scope:
+    // "values"` argument and defaults to the ungated path/field-name scope the
+    // CLI uses (design §6.8). The request therefore carries the scope that
+    // selects the recorded behaviour; the recorded answer bytes are compared
+    // unchanged. The default scope is asserted by
+    // `value_gate_matrix::tm2_find_entries_defaults_to_the_ungated_name_scope`.
+    let input = with_explicit_value_scope(&input);
     let mut runtime = runtime;
     let actual = run_stream(&input, &mut runtime)
         .expect("Rust stream dispatch succeeds")

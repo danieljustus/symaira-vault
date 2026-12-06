@@ -616,6 +616,19 @@ fn is_error(response: &Value) -> bool {
     response["result"]["isError"].as_bool().unwrap_or(false)
 }
 
+/// The bulk value-search arguments of one of the two search tools (#1679).
+///
+/// `find_entries` compares stored values only in its explicit `values` scope;
+/// its default scope matches paths and field names and asks nothing. `search`
+/// is a value search on its own.
+fn value_search(tool: &str) -> Value {
+    if tool == "find_entries" {
+        json!({"query": SECRET, "scope": "values"})
+    } else {
+        json!({"query": SECRET})
+    }
+}
+
 fn tool_audit_actions(matrix: &Matrix) -> Vec<String> {
     std::fs::read_to_string(&matrix.audit_path)
         .expect("audit log")
@@ -631,7 +644,9 @@ fn tool_audit_actions(matrix: &Matrix) -> Vec<String> {
 
 #[test]
 fn tm0_the_catalog_mapping_is_exact_for_both_dispatch_layers() {
-    // The sixteen gated names, from ADR 0044's per-tool table.
+    // The fifteen name-gated tools, from ADR 0044's per-tool table.
+    // `find_entries` is deliberately absent: it is gated per call by its
+    // `scope` argument (#1679), not by its name.
     let gated = [
         "get_entry_value",
         "fetch",
@@ -645,7 +660,6 @@ fn tm0_the_catalog_mapping_is_exact_for_both_dispatch_layers() {
         "execute_api_request",
         "perplexity_search",
         "perplexity_ask",
-        "find_entries",
         "search",
         "approve_share",
         "set_auth_method",
@@ -682,6 +696,25 @@ fn tm0_the_catalog_mapping_is_exact_for_both_dispatch_layers() {
             "{name}: the gate mapping and the ADR table disagree"
         );
     }
+    // `find_entries` is the one arg-dependent gate: its default scope is the
+    // ungated §5.10 metadata read, an explicit value scope is `search_values`.
+    assert!(
+        names.contains(&"find_entries"),
+        "the catalog lists find_entries"
+    );
+    assert_eq!(
+        symvault_mcp::value_operation_for_call("find_entries", &json!({"query": "github"})),
+        None,
+        "the default scope must stay ungated"
+    );
+    assert!(
+        symvault_mcp::value_operation_for_call(
+            "find_entries",
+            &json!({"query": "github", "scope": "values"})
+        )
+        .is_some(),
+        "an explicit value scope must ask"
+    );
     // The runtime's own catalog (available_tools) covers both dispatch
     // layers (design §5.4, ADR 0044 row 1): the value reads the inner
     // runtime dispatches, and the adapter-only tools the handler lists
@@ -689,9 +722,12 @@ fn tm0_the_catalog_mapping_is_exact_for_both_dispatch_layers() {
     // handler's own ToolListConfig (pinned by tool_list_contract), so the
     // mapping is asserted over the union instead of one projection.
     let available: Vec<String> = matrix_config("none").available_tools;
-    for name in gated {
+    for name in gated.iter().map(|name| (*name).to_owned()).chain(
+        // The arg-gated bulk search is still a runtime catalog member.
+        std::iter::once("find_entries".to_owned()),
+    ) {
         assert!(
-            available.contains(&name.to_owned()),
+            available.contains(&name),
             "{name} is not in the runtime's catalog"
         );
     }
@@ -772,7 +808,9 @@ fn tm1_every_gated_tool_prompts_once_per_call_and_never_remembers() {
         },
         Case {
             tool: "find_entries",
-            arguments: json!({"query": "matrix-secret"}),
+            // Explicit value scope: the gated bulk search (#1679). The default
+            // scope matches paths and field names and never prompts.
+            arguments: json!({"query": "matrix-secret", "scope": "values"}),
             reveals: false,
             // The bulk approval releases every in-scope entry: six seeded.
             releases_per_call: 6,
@@ -1042,7 +1080,11 @@ fn tm1_a_denied_or_cancelled_call_releases_no_value_on_either_layer() {
         assert!(!adapter.to_string().contains(SECRET), "{class:?}");
         assert_eq!(audit.count(AuditStage::Released), 0, "{class:?}");
         // Bulk.
-        let bulk = call(&runtime, "find_entries", json!({"query": "matrix-secret"}));
+        let bulk = call(
+            &runtime,
+            "find_entries",
+            json!({"query": "matrix-secret", "scope": "values"}),
+        );
         assert!(is_error(&bulk), "{class:?}: {bulk}");
         assert!(!bulk.to_string().contains(SECRET), "{class:?}");
         assert_eq!(audit.count(AuditStage::Released), 0, "{class:?}");
@@ -1071,7 +1113,10 @@ fn tm1_a_deny_profile_is_a_zero_prompt_veto_on_every_gated_tool() {
         ("copy_to_clipboard", json!({"path": "github"})),
         ("autotype", json!({"path": "github", "field": "password"})),
         ("secret_unseal", json!({"handle": "op://github/password"})),
-        ("find_entries", json!({"query": "matrix-secret"})),
+        (
+            "find_entries",
+            json!({"query": "matrix-secret", "scope": "values"}),
+        ),
         ("search", json!({"query": "matrix-secret"})),
         (
             "run_command",
@@ -1145,12 +1190,31 @@ fn tm2_find_and_search_cannot_bypass_the_gate() {
     );
     let runtime = Arc::new(runtime);
     // A malformed call answers the argument error without a prompt.
-    let missing = call(&runtime, "find_entries", json!({}));
+    let missing = call(&runtime, "find_entries", json!({"scope": "values"}));
     assert!(is_error(&missing));
     assert_eq!(approver.calls(), 0, "no prompt before argument validation");
 
-    // A well-formed empty query still covers the in-scope set: it asks.
-    let empty = call(&runtime, "find_entries", json!({"query": ""}));
+    // An unknown scope is an argument error too: no prompt, no value scan.
+    let unknown = call(
+        &runtime,
+        "find_entries",
+        json!({"query": "", "scope": "everywhere"}),
+    );
+    assert!(is_error(&unknown), "{}", text_of(&unknown));
+    assert!(
+        text_of(&unknown).contains("scope"),
+        "the refusal names the argument: {}",
+        text_of(&unknown)
+    );
+    assert_eq!(approver.calls(), 0, "no prompt for a refused scope");
+
+    // A well-formed empty query in the value scope still covers the in-scope
+    // set: it asks.
+    let empty = call(
+        &runtime,
+        "find_entries",
+        json!({"query": "", "scope": "values"}),
+    );
     assert_eq!(approver.calls(), 1, "an empty query is still a value scan");
     assert!(!is_error(&empty), "{}", text_of(&empty));
     assert_eq!(audit.count(AuditStage::Released), 6);
@@ -1172,6 +1236,69 @@ fn tm2_find_and_search_cannot_bypass_the_gate() {
     assert!(is_error(&denied), "{denied}");
     assert!(text_of(&denied).contains("refused"), "{}", text_of(&denied));
     assert!(!denied.to_string().contains(SECRET));
+}
+
+/// #1679: `find_entries` without a scope is the ungated path/field-name search
+/// the CLI defaults to (design §6.8). It asks nobody, releases nothing and
+/// never matches a stored value; the same query with `scope: "values"` keeps
+/// its one approval. That is what stops an MCP caller from spending a Touch ID
+/// prompt (and a 60 s wait in `--allow-locked` mode) on every name lookup.
+#[test]
+fn tm2_find_entries_defaults_to_the_ungated_name_scope() {
+    let (matrix, identity) = vault();
+    let approver = ScriptedApprover::granting();
+    let audit = RecordingAudit::new();
+    let (runtime, _executor, _autotype) = matrix_runtime(
+        &matrix,
+        identity,
+        matrix_gate(
+            Arc::clone(&approver) as Arc<dyn GateApprover>,
+            Arc::clone(&audit) as Arc<dyn GateAudit>,
+        ),
+        "none",
+    );
+    let runtime = Arc::new(runtime);
+
+    // A path match, answered from metadata: no prompt, no release row.
+    let by_path = call(&runtime, "find_entries", json!({"query": "github"}));
+    assert!(!is_error(&by_path), "{}", text_of(&by_path));
+    assert!(
+        text_of(&by_path).contains("\"github\""),
+        "{}",
+        text_of(&by_path)
+    );
+    assert_eq!(approver.calls(), 0, "the name scope never prompts");
+    assert_eq!(audit.count(AuditStage::Released), 0, "nothing is released");
+
+    // A field-name match: `card_number` on `payments/visa`, and the stored card
+    // number itself is not what matched.
+    let by_field = call(&runtime, "find_entries", json!({"query": "card"}));
+    assert!(!is_error(&by_field), "{}", text_of(&by_field));
+    let field_text = text_of(&by_field);
+    assert!(field_text.contains("payments/visa"), "{field_text}");
+    assert!(field_text.contains("card_number"), "{field_text}");
+    assert!(!field_text.contains(CARD), "{field_text}");
+    assert_eq!(approver.calls(), 0, "a name match never prompts");
+
+    // A value-only substring is not found by the default scope at all.
+    let by_value = call(&runtime, "find_entries", json!({"query": SECRET}));
+    assert!(!is_error(&by_value), "{}", text_of(&by_value));
+    assert_eq!(text_of(&by_value), "[]");
+    assert!(!by_value.to_string().contains(SECRET));
+    assert_eq!(approver.calls(), 0, "an unmatched value scan asks nothing");
+    assert_eq!(audit.count(AuditStage::Released), 0);
+
+    // The explicit value scope keeps its one approval and finds the entry by
+    // its stored password.
+    let values = call(
+        &runtime,
+        "find_entries",
+        json!({"query": SECRET, "scope": "values"}),
+    );
+    assert!(!is_error(&values), "{}", text_of(&values));
+    assert_eq!(approver.calls(), 1, "a value scan asks once");
+    assert!(text_of(&values).contains("github"));
+    assert_eq!(audit.count(AuditStage::Released), 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -2046,7 +2173,7 @@ fn bulk_value_search_does_not_decrypt_before_grant_or_outside_scope() {
                 let runtime =
                     scoped_bulk_runtime(&matrix, identity, &approver, mode, RecordingAudit::new());
                 let _ = take_entry_read_counts();
-                let response = call(&runtime, tool, json!({"query": SECRET}));
+                let response = call(&runtime, tool, value_search(tool));
                 let counts = take_entry_read_counts();
                 assert_eq!(approver.calls(), usize::from(mode != "deny"));
                 if mode == "grant" {
@@ -2108,7 +2235,7 @@ fn bulk_value_search_rechecks_scope_changes_during_approval() {
                 let audit = RecordingAudit::new();
                 let runtime =
                     scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
-                let response = call(&runtime, tool, json!({"query": SECRET}));
+                let response = call(&runtime, tool, value_search(tool));
                 assert_eq!(approver.calls(), 1);
                 if change != "add-out-of-scope" {
                     assert!(
@@ -2187,7 +2314,7 @@ fn assert_search_discovery_fails(case: &str) {
         let audit = RecordingAudit::new();
         let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
         let _ = take_entry_read_counts();
-        let response = call(&runtime, tool, json!({"query": SECRET}));
+        let response = call(&runtime, tool, value_search(tool));
         drop(read_hook);
         assert_eq!(approver.calls(), 0, "{tool}/{case}");
         assert_eq!(take_entry_read_counts(), (0, 0), "{tool}/{case}");
@@ -2249,7 +2376,7 @@ fn bulk_search_an_empty_discovered_scope_is_a_success() {
         let audit = RecordingAudit::new();
         let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
         let _ = take_entry_read_counts();
-        let response = call(&runtime, tool, json!({"query": SECRET}));
+        let response = call(&runtime, tool, value_search(tool));
         assert!(
             !is_error(&response) && response.get("error").is_none(),
             "{response}"
@@ -2291,7 +2418,7 @@ fn bulk_search_refuses_swapped_pseudonymized_ciphertext_before_grant() {
         let audit = RecordingAudit::new();
         let runtime = scoped_bulk_runtime(&matrix, identity, &approver, "none", audit.clone());
         let _ = take_entry_read_counts();
-        let response = call(&runtime, tool, json!({"query": SECRET}));
+        let response = call(&runtime, tool, value_search(tool));
         assert_eq!(approver.calls(), 0, "{tool}: {response}");
         assert_eq!(take_entry_read_counts(), (0, 0));
         assert_eq!(audit.count(AuditStage::Released), 0);
@@ -2337,7 +2464,7 @@ fn bulk_search_refuses_an_embedded_name_mismatch_even_when_bytes_are_pinned() {
             let runtime =
                 scoped_bulk_runtime(&matrix, identity, &approver, "none", RecordingAudit::new());
             let _ = take_entry_read_counts();
-            let response = call(&runtime, tool, json!({"query": SECRET}));
+            let response = call(&runtime, tool, value_search(tool));
             assert_eq!(approver.calls(), 1, "{tool}/{layout}: {response}");
             assert_eq!(take_entry_read_counts(), (0, 1));
             assert!(
@@ -2407,7 +2534,7 @@ fn approved_mcp_value_search_on_pseudonymized_vault_binds_logical_targets() {
             );
             // Match the secret value, not the path. The public search contract
             // returns the matching entry (and find_entries names the field).
-            let response = call(&Arc::new(runtime), tool, json!({"query": SECRET}));
+            let response = call(&Arc::new(runtime), tool, value_search(tool));
             let text = text_of(&response);
             assert_eq!(approver.calls(), 1);
             assert!(!response.to_string().contains("replacement-canary"));

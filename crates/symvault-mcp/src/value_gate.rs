@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use serde_json::Value;
 use symvault_core::config::Config;
 use symvault_core::gate::{
     ApprovalAvailability, ApprovalDecision, ApprovalStateStore, AuditStage, EffectiveGate,
@@ -69,6 +70,12 @@ pub use symvault_core::gate::LIMITER_LOCK_FILE;
 /// metadata (§5.10), a write (which has its own write approval), a catalog
 /// lookup, or a handler that refuses the value path outright
 /// (`generate_template` only renders masked output on this runtime).
+///
+/// `find_entries` is **not** in this table: its default scope matches paths and
+/// field names, which is the ungated metadata of §5.10 (design §6.8). Only an
+/// explicit `scope: "values"` compares decrypted values, and that request is
+/// the `search_values` operation — use [`value_operation_for_call`] to see the
+/// gated operation of one concrete call.
 #[must_use]
 pub fn value_operation(name: &str) -> Option<GateOperation> {
     match name {
@@ -84,8 +91,10 @@ pub fn value_operation(name: &str) -> Option<GateOperation> {
         "run_command" | "execute_with_secret" => Some(GateOperation::Run),
         "execute_api_request" => Some(GateOperation::ThirdPartySend),
         "perplexity_search" | "perplexity_ask" => Some(GateOperation::ThirdPartySend),
-        // Bulk value search: the query is matched against field values.
-        "find_entries" | "search" => Some(GateOperation::SearchValues),
+        // Bulk value search: the query is matched against field values. The
+        // legacy `search` tool is always a value search; `find_entries` is one
+        // only for an explicit value scope.
+        "search" => Some(GateOperation::SearchValues),
         // Access and authentication changes.
         "approve_share" => Some(GateOperation::AccessGrant),
         "set_auth_method" => Some(GateOperation::AuthChange),
@@ -93,10 +102,35 @@ pub fn value_operation(name: &str) -> Option<GateOperation> {
     }
 }
 
+/// The gated operation of one **concrete** call, arguments included.
+///
+/// `find_entries` defaults to the ungated path/field-name scope (design §6.8);
+/// an explicit `scope: "values"` is the bulk value search that keeps its one
+/// `search_values` approval. Every other tool is decided by name alone.
+#[must_use]
+pub fn value_operation_for_call(name: &str, arguments: &Value) -> Option<GateOperation> {
+    if name == "find_entries" {
+        return match arguments.get("scope").and_then(Value::as_str) {
+            Some("values") => Some(GateOperation::SearchValues),
+            // The default, `paths`, and any malformed value are ungated here:
+            // the handler refuses a bad scope without a prompt (the §5.4 order
+            // puts argument validation in front of the gate).
+            _ => None,
+        };
+    }
+    value_operation(name)
+}
+
 /// Whether the tool needs an approval before it is dispatched.
 #[must_use]
 pub fn is_gated(name: &str) -> bool {
     value_operation(name).is_some()
+}
+
+/// Whether this concrete call needs an approval before it is dispatched.
+#[must_use]
+pub fn is_gated_call(name: &str, arguments: &Value) -> bool {
+    value_operation_for_call(name, arguments).is_some()
 }
 
 /// Whether this process may present an approval prompt at all (design §5.3).
@@ -620,7 +654,10 @@ pub fn build_gate(
 
 #[cfg(test)]
 mod tests {
-    use super::{McpAudit, approval_availability, effective_gate, is_gated, value_operation};
+    use super::{
+        McpAudit, approval_availability, effective_gate, is_gated, value_operation,
+        value_operation_for_call,
+    };
     use symvault_core::gate::{
         ApprovalAvailability, ApprovalMethod, AuditStage, GateAudit, GateAuditRow, GateOperation,
         Manifest, ManifestTarget, RequestId,
@@ -715,8 +752,25 @@ mod tests {
             Some(GateOperation::Reveal)
         );
         assert_eq!(value_operation("search"), Some(GateOperation::SearchValues));
+        // `find_entries` is a value search only for an explicit value scope
+        // (#1679): the default matches paths and field names, ungated.
+        assert_eq!(value_operation("find_entries"), None);
         assert_eq!(
-            value_operation("find_entries"),
+            value_operation_for_call("find_entries", &serde_json::json!({"query": "x"})),
+            None
+        );
+        assert_eq!(
+            value_operation_for_call(
+                "find_entries",
+                &serde_json::json!({"query": "x", "scope": "paths"})
+            ),
+            None
+        );
+        assert_eq!(
+            value_operation_for_call(
+                "find_entries",
+                &serde_json::json!({"query": "x", "scope": "values"})
+            ),
             Some(GateOperation::SearchValues)
         );
         assert_eq!(value_operation("run_command"), Some(GateOperation::Run));

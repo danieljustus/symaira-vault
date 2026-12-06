@@ -241,7 +241,7 @@ and only the approved scalar is released.
 | `get`, `access reveal` | `reveal` | per field/entry |
 | `access copy`, `copy_to_clipboard` | `copy` | per field; concealed pasteboard, never stdout |
 | `access totp`, `generate_totp` | `totp` | one prompt per generated code, never for the seed |
-| `find --scope values`, `search` | `search_values` | one bulk prompt before any decrypt; default `--scope paths` is ungated |
+| `find --scope values`, `search`, MCP `find_entries` with `scope: "values"` | `search_values` | one bulk prompt before any decrypt; the default scope — `find`, and MCP `find_entries` without a `scope` — matches paths and field names only and is ungated |
 | `run`, `run_command`, `execute_with_secret` | `run` | one prompt naming all references and sanitised argv |
 | `edit`, `file get`, `file use`, `export` | `edit`/`file_export`/`file_use`/`export` | per operation before the value reaches an editor, file or child |
 | `template generate` | `template_render` | one prompt over the template digest and every referenced entry |
@@ -553,12 +553,19 @@ Create and fill the agent vault once, from an interactive shell:
 
 ```
 symvault init ~/.symvault-agent
+symvault --vault ~/.symvault-agent unlock --ttl 8h       # session for the migrate target
 symvault --vault ~/.symvault-agent config set security.value_approval off
 symvault --vault ~/.symvault-agent access status          # value_gate: off
 symvault access fields <path>                             # on the main vault
 symvault --vault ~/.symvault access migrate <path> --field <name> \
   --expect-version <token> --to ~/.symvault-agent --to-path <path>
 ```
+
+`access migrate` opens the target vault **before** it asks for the source
+approval. That unlock is non-interactive — the target session is the one
+`symvault --vault ~/.symvault-agent unlock` established — so a locked target is
+refused with `locked` (exit 4) and a hint naming that command, and no approval
+is requested, granted or spent on a migration that could not complete.
 
 `access migrate` prompts once on the main vault, re-hashes the approved source
 bytes, and writes only that one scalar into the target with compare-and-set. It

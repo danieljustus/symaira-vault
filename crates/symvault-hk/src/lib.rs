@@ -59,7 +59,8 @@ pub use migration::{
 };
 pub use protocol::{
     GateMacVerifier, HelperService, NOT_OFFERED, NoPrompt, PROMPT_REASON, PROTOCOL_VERSION,
-    PresencePrompt, Request, RequestEnvelope, Response, ResponseEnvelope, UnavailableGate,
+    PresenceGrant, PresencePrompt, Request, RequestEnvelope, Response, ResponseEnvelope,
+    UnavailableGate,
 };
 #[cfg(target_os = "macos")]
 pub use release_gate::assert_production_ready;
