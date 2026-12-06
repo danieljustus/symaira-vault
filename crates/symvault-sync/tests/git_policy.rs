@@ -1171,12 +1171,15 @@ fn a_pull_invokes_the_transport_only_once() {
     .expect("wrapper");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).expect("executable");
     // Git evaluates the configured upload-pack as a shell command in the caller's repo.
+    // Run the wrapper through `sh` instead of exec'ing it: a sibling test that forks
+    // while `fs::write` still holds the descriptor makes a direct exec fail with
+    // ETXTBSY (#1688). `sh` only opens the file for reading.
     git(
         vault.path(),
         &[
             "config",
             "remote.origin.uploadpack",
-            "./.git/count-upload-pack",
+            "sh ./.git/count-upload-pack",
         ],
     );
     let result = vault.repo.pull("origin");

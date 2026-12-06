@@ -135,7 +135,19 @@ fn pass_content_matches_source_bound_go_fixture() {
         // Compare the serialized entries: the Go oracle records the text Go's
         // JSON encoder emits, while the Rust entry also keeps the raw bytes
         // of an invalid-UTF-8 value (`raw_value_len`) for Go's field limit.
-        let actual = symvault_sync::importer::import_pass_with_gpg(&store, &gpg).unwrap();
+        // A sibling test that forks while the script above was open for
+        // writing can make the exec fail with ETXTBSY until its child execs
+        // (#1688); retry only that error, briefly.
+        let mut attempts = 0;
+        let actual = loop {
+            match symvault_sync::importer::import_pass_with_gpg(&store, &gpg) {
+                Err(error) if attempts < 200 && error.to_string().ends_with("text file busy") => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert_eq!(
             serde_json::to_value(&actual).unwrap(),
             serde_json::to_value(&expected).unwrap()

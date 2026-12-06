@@ -388,6 +388,30 @@ mod tests {
     #[cfg(unix)]
     use std::io::Write;
 
+    /// Runs the importer against a fake `gpg` script that the test has just
+    /// written. A sibling test that forks while that write descriptor is open
+    /// keeps a copy until its child execs, and exec'ing the script then fails
+    /// with ETXTBSY ("text file busy") on Linux (#1688). The window closes as
+    /// soon as that child execs, so retry only that error, briefly; every other
+    /// result, including a real decrypt failure, is returned unchanged.
+    #[cfg(unix)]
+    fn import_with_fresh_script(
+        root: &Path,
+        gpg: &Path,
+    ) -> Result<Vec<ImportedEntry>, ImportError> {
+        let mut attempts = 0;
+        loop {
+            let result = import_pass_with_gpg(root, gpg);
+            match &result {
+                Err(error) if attempts < 200 && error.to_string().ends_with("text file busy") => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => return result,
+            }
+        }
+    }
+
     #[test]
     fn parser_matches_pass_metadata_and_line_rules() {
         let entry = parse_pass_entry(
@@ -507,7 +531,9 @@ mod tests {
             let gpg = temp.path().join("gpg");
             fs::write(&gpg, format!("#!/bin/sh\n{script}\n")).unwrap();
             fs::set_permissions(&gpg, fs::Permissions::from_mode(0o700)).unwrap();
-            let error = import_pass_with_gpg(&store, &gpg).unwrap_err().to_string();
+            let error = import_with_fresh_script(&store, &gpg)
+                .unwrap_err()
+                .to_string();
             assert_eq!(
                 error,
                 format!(
@@ -543,7 +569,7 @@ mod tests {
         )
         .unwrap();
 
-        let entries = import_pass_with_gpg(root, &gpg).unwrap();
+        let entries = import_with_fresh_script(root, &gpg).unwrap();
         assert_eq!(entries.len(), 3);
         assert!(entries.iter().any(|entry| entry.path == "nested/example"));
         assert!(
@@ -559,7 +585,7 @@ mod tests {
         );
 
         fs::write(root.join("nested/failure.gpg"), b"ciphertext").unwrap();
-        let error = import_pass_with_gpg(root, &gpg).unwrap_err();
+        let error = import_with_fresh_script(root, &gpg).unwrap_err();
         assert!(error.to_string().contains("decrypt failed"));
     }
 }
