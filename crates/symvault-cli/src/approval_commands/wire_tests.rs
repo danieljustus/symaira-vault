@@ -539,6 +539,15 @@ impl GateApprover for ScriptedApproval {
 }
 
 fn run_pair(vault: &Path, server: &RecordedHandler, quiet: bool) -> (Result<(), String>, String) {
+    run_pair_in(vault, server, quiet, false)
+}
+
+fn run_pair_in(
+    vault: &Path,
+    server: &RecordedHandler,
+    quiet: bool,
+    json: bool,
+) -> (Result<(), String>, String) {
     assert!(
         crate::is_test_or_ci(),
         "the audit sink must use the memory keyring"
@@ -554,6 +563,7 @@ fn run_pair(vault: &Path, server: &RecordedHandler, quiet: bool) -> (Result<(), 
         vault,
         Some(PAIR_HOST),
         quiet,
+        json,
         |vault| ManifestApproval::with_approver(vault, approver),
         |text| output.push_str(text),
     );
@@ -621,6 +631,49 @@ fn approved_pair_exchanges_proof_for_recorded_enroll_code() {
     quiet.expect("quiet mode still exchanges the proof for the code");
     assert!(quiet_output.is_empty(), "quiet mode wrote pairing output");
     assert_eq!(server.requests.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn approved_pair_json_reports_the_recorded_enroll_code_without_qr_art() {
+    let pin = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(CERTS)
+        .join("server.pem");
+    let fingerprint = certificate_fingerprint(&pin);
+    let server = RecordedHandler::start(
+        HandlerConfig {
+            secret: SERVER_SECRET.to_vec(),
+            fingerprint: fingerprint.clone(),
+        },
+        "server.pem",
+        "server.key",
+    );
+    let vault = pairing_vault(server.port, &pin);
+    fs::write(vault.path().join(ENROLL_SECRET), SERVER_SECRET).expect("synthetic secret");
+
+    let (paired, output) = run_pair_in(vault.path(), &server, false, true);
+    paired.expect("the Go handler accepts the valid proof");
+    let oracle: serde_json::Value =
+        serde_json::from_str(&recorded_response("mint_ok").body).expect("Go 200 JSON");
+    let report: serde_json::Value =
+        serde_json::from_str(&output).expect("--json prints one JSON document");
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "host": PAIR_HOST,
+            "port": server.port,
+            "code": oracle["code"].as_str().expect("Go code"),
+            "fingerprint": fingerprint,
+            "expires_at": oracle["expires_at"].as_str().expect("Go expiry"),
+        })
+    );
+    assert!(
+        !output.chars().any(|glyph| matches!(glyph, '█' | '▀' | '▄')),
+        "--json must not carry the terminal QR art"
+    );
+    assert!(
+        !output.contains("=== Approval Device Pairing ==="),
+        "--json must not carry the human-readable block"
+    );
 }
 
 #[test]

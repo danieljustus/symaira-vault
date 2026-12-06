@@ -49,11 +49,13 @@
     public var destination: VaultDestination = .overview
     public let store: VaultStore
     public let intake: IntakeStore
-    /// Set by the New Entry command; the workspace presents the editor.
+    /// Set by the New Entry command; the editor is presented over the workspace.
     var editorContext: EntryEditorContext?
     var deleteCandidate: String?
     /// Text from the macOS service, shown once the vault is unlocked.
     var selectionIntake: SelectionIntakeItem?
+    /// The "Pair iPhone" sheet (#1614).
+    var pairingPresented = false
 
     public init(client: VaultClient = VaultClient()) {
       store = VaultStore(client: client)
@@ -86,6 +88,12 @@
     public func requestDeleteSelected() {
       guard canUseVault, let path = store.selectedPath else { return }
       deleteCandidate = path
+    }
+
+    /// "Pair iPhone" needs the runtime and the running server, not an unlocked
+    /// vault, so the command stays available while the gate is shown.
+    public func pairIPhone() {
+      pairingPresented = true
     }
   }
 

@@ -2151,6 +2151,236 @@
           }
         }
       }
+    },
+    "Pair iPhone": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone koppeln"
+          }
+        }
+      }
+    },
+    "symvault was not found. Check the runtime in Settings.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "symvault wurde nicht gefunden. Prüfe die Laufzeit in den Einstellungen."
+          }
+        }
+      }
+    },
+    "Generating a pairing code…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopplungscode wird erstellt…"
+          }
+        }
+      }
+    },
+    "Pairing Code": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopplungscode"
+          }
+        }
+      }
+    },
+    "Scan this code with Symaira Vault on your iPhone, or paste the text below into the app. A code is valid for a few minutes.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scanne diesen Code mit Symaira Vault auf deinem iPhone oder füge den Text unten in die App ein. Ein Code ist einige Minuten gültig."
+          }
+        }
+      }
+    },
+    "Pairing QR code": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopplungs-QR-Code"
+          }
+        }
+      }
+    },
+    "The QR code could not be drawn. Use the text below.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der QR-Code konnte nicht gezeichnet werden. Verwende den Text unten."
+          }
+        }
+      }
+    },
+    "Mac": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac"
+          }
+        }
+      }
+    },
+    "Code": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Code"
+          }
+        }
+      }
+    },
+    "Expires": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gültig bis"
+          }
+        }
+      }
+    },
+    "Or Enter Manually": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oder manuell eingeben"
+          }
+        }
+      }
+    },
+    "The text carries the one-time code and the certificate fingerprint your iPhone pins; the code alone is not enough to approve anything.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Text enthält den Einmalcode und den Zertifikats-Fingerabdruck, den dein iPhone fixiert; der Code allein reicht für keine Freigabe."
+          }
+        }
+      }
+    },
+    "Copied": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopiert"
+          }
+        }
+      }
+    },
+    "Copy Text": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text kopieren"
+          }
+        }
+      }
+    },
+    "Generate a New Code": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neuen Code erstellen"
+          }
+        }
+      }
+    },
+    "Copy Command": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Befehl kopieren"
+          }
+        }
+      }
+    },
+    "The approval server is not running. Start it, then generate a new code.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Freigabe-Server läuft nicht. Starte ihn und erstelle dann einen neuen Code."
+          }
+        }
+      }
+    },
+    "The server is listening only on this Mac, so your iPhone cannot reach it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Server lauscht nur auf diesem Mac, deshalb kann dein iPhone ihn nicht erreichen."
+          }
+        }
+      }
+    },
+    "The pairing code could not be created.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Kopplungscode konnte nicht erstellt werden."
+          }
+        }
+      }
+    },
+    "Restart the server on the network your iPhone uses and generate a new code afterwards. Keep the same network for approving: the phone pins this server's certificate.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starte den Server im Netzwerk deines iPhones neu und erstelle danach einen neuen Code. Bleibe beim Freigeben im selben Netzwerk: das iPhone fixiert das Zertifikat dieses Servers."
+          }
+        }
+      }
+    },
+    "Start the server on the network your iPhone uses, then generate a new code. On a Mac with an overlay network this is the overlay address.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starte den Server im Netzwerk deines iPhones und erstelle dann einen neuen Code. Auf einem Mac mit Overlay-Netzwerk ist das die Overlay-Adresse."
+          }
+        }
+      }
+    },
+    "If the server moved, restart it on the network your iPhone uses and generate a new code.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wenn der Server umgezogen ist, starte ihn im Netzwerk deines iPhones neu und erstelle einen neuen Code."
+          }
+        }
+      }
+    },
+    "The pairing command failed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Kopplungsbefehl ist fehlgeschlagen."
+          }
+        }
+      }
     }
   }
 }

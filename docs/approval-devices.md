@@ -67,6 +67,38 @@ symvault device approval-pair
   Restart it with `--bind "$(ipconfig getifaddr en0)"` (the Mac's concrete LAN
   IP), then run `approval-pair` again.
 
+### Pairing from the macOS app
+
+The macOS app runs the same command: **Vault > Pair iPhone** (⇧⌘P). It starts
+`symvault device approval-pair --json`, draws the payload as a QR code
+(CoreImage `CIQRCodeGenerator`) and shows the identical text for manual entry,
+so the iPhone can scan or paste either one.
+
+`--json` prints one JSON document instead of the terminal block and QR art:
+
+```json
+{"host":"192.168.1.42","port":8443,"code":"…","fingerprint":"…","expires_at":"…"}
+```
+
+`--json` is the persistent flag every command already accepts; the payload, the
+access grant and the enroll exchange are unchanged. A script can use the same
+output. When the server is loopback-only the sheet shows the CLI's own refusal
+plus the command that restarts the server on the LAN:
+
+```bash
+symvault mcp --bind "$(ipconfig getifaddr en0)" --port 8443
+```
+
+#### Finding the Mac instead of typing its address (optional)
+
+While the "Pair iPhone" sheet is open, the Mac advertises `_symvault._tcp` over
+Bonjour. The iPhone lists the Macs it discovers; picking one fills in **its host
+and port only**. The one-time code and the certificate fingerprint still come
+from the QR code or the pasted text, so discovery supplies no trust: the
+connection is pinned to the fingerprint from the pairing payload exactly as
+before. Only the open sheet advertises — a Mac that is not pairing anything
+stays invisible on the network.
+
 ## Listing and revoking
 
 ```bash

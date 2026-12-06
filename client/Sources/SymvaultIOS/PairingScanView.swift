@@ -11,6 +11,8 @@ struct PairingScanView: View {
     @EnvironmentObject private var approvalsStore: ApprovalsStore
     @Environment(\.dismiss) private var dismiss
 
+    @StateObject private var discovery = MacDiscovery()
+    @State private var selectedMac: DiscoveredMac?
     @State private var manualPayload: String = ""
     @State private var deviceName: String = UIDevice.current.name
     @State private var showScanner = false
@@ -33,7 +35,7 @@ struct PairingScanView: View {
                 }
             }
 
-            SymairaFormSection(L("Scan"), footer: L("On your Mac, start 'symvault serve --bind <Mac IP address>', then run 'symvault device approval-pair' and scan the QR code it shows. iPhone and Mac must be on the same network.")) {
+            SymairaFormSection(L("Scan"), footer: L("On your Mac, choose Vault > Pair iPhone — the Mac starts a server on your network if it is not already running — then scan or paste the code it shows. iPhone and Mac must be on the same network.")) {
                 if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
                     Button {
                         showScanner = true
@@ -49,6 +51,8 @@ struct PairingScanView: View {
                         .padding(.vertical, SymairaSpacing.small)
                 }
             }
+
+            nearbyMacsSection
 
             SymairaFormSection(L("Or Enter Manually"), footer: L("Paste the text shown below the QR code on your Mac.")) {
                 TextField(L("Pairing code"), text: $manualPayload, axis: .vertical)
@@ -71,15 +75,63 @@ struct PairingScanView: View {
                 Task { await pair(scanned) }
             }
         }
+        .task { discovery.start() }
+        .onDisappear { discovery.stop() }
+    }
+
+    /// #1614: Macs that advertise `_symvault._tcp` while their "Pair iPhone"
+    /// sheet is open. Picking one fills in the address; the one-time code and
+    /// the pinned fingerprint still come from the scanned/pasted payload.
+    @ViewBuilder
+    private var nearbyMacsSection: some View {
+        SymairaFormSection(
+            L("Nearby Macs"),
+            footer: L("Picking a Mac only fills in its address. The one-time code still comes from your Mac; the app never trusts a discovered address for the certificate.")
+        ) {
+            if discovery.macs.isEmpty {
+                Text(discovery.unavailableReason
+                     ?? L("No Mac found yet. On your Mac choose Vault > Pair iPhone and keep that window open."))
+                    .symairaText(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, SymairaSpacing.small)
+            } else {
+                ForEach(discovery.macs) { mac in
+                    Button {
+                        selectedMac = (selectedMac == mac) ? nil : mac
+                    } label: {
+                        HStack(spacing: SymairaSpacing.small) {
+                            Image(symairaIcon: .device)
+                                .foregroundStyle(SymairaTokens.ink2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: mac.name).symairaText(.body)
+                                Text(verbatim: mac.endpointDescription)
+                                    .symairaText(.monoSmall)
+                                    .foregroundStyle(SymairaTokens.ink2)
+                            }
+                            Spacer()
+                            if selectedMac == mac {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(SymairaTokens.selected)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, SymairaSpacing.xSmall)
+                    .accessibilityLabel(L("%@, %@", mac.name, mac.endpointDescription))
+                }
+            }
+        }
     }
 
     private func pair(_ raw: String) async {
         guard let data = raw.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
-              let payload = try? JSONDecoder().decode(ApprovalPairingPayload.self, from: data)
+              let parsed = try? JSONDecoder().decode(ApprovalPairingPayload.self, from: data)
         else {
             approvalsStore.error = L("Could not read the pairing code. Copy the exact text shown by 'symvault device approval-pair'.")
             return
         }
+        let payload = PairingEndpoint.merge(parsed, with: selectedMac)
         await approvalsStore.pair(with: payload, deviceName: deviceName)
         if approvalsStore.error == nil {
             dismiss()

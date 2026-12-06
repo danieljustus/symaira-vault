@@ -1383,6 +1383,16 @@ and the same declarations; `crates/symvault-cli/tests/intake_stdin.rs` pins its
 lines. Because it replaces the file arguments, the `intake` argument rule in
 `cobra_usage.rs` is "at least one file, unless `--stdin-as` is set".
 
+`device approval-pair --json` (danieljustus/symaira-vault#1614) is not a new
+flag: `--json` is the persistent root flag, `error-taxonomy.json` already
+records `json_refused: false` for that path, and the Go tree accepts and
+ignores it. The native command now honours it and prints one machine-readable
+JSON document (`host`, `port`, `code`, `fingerprint`, `expires_at`) instead of
+the human block and QR art, so the macOS app and scripts can read the payload.
+Nothing in the frozen tree changes; the recorded `approval-pair-offline.*`
+output-mode cases fail before any output, so they stay byte-identical, and
+`pair (--quiet)` still prints nothing.
+
 ## Deliberate non-claims
 
 - Argument-count probes from the oracle tree are not replayed. Clap and Cobra

@@ -65,11 +65,28 @@ struct PairingPayload<'a> {
     fingerprint: &'a str,
 }
 
-pub(crate) fn pair(vault: &Path, host: Option<&str>, quiet: bool) -> Result<(), String> {
+/// `--json` report: the same fields as [`PairingPayload`] plus the code's
+/// expiry, so a graphical client needs no terminal-width or QR parsing.
+#[derive(Debug, Serialize)]
+struct PairingReport<'a> {
+    host: &'a str,
+    port: u16,
+    code: &'a str,
+    fingerprint: &'a str,
+    expires_at: &'a str,
+}
+
+pub(crate) fn pair(
+    vault: &Path,
+    host: Option<&str>,
+    quiet: bool,
+    json: bool,
+) -> Result<(), String> {
     pair_with(
         vault,
         host,
         quiet,
+        json,
         crate::value_gate::ManifestApproval::for_files,
         |output| print!("{output}"),
     )
@@ -79,6 +96,7 @@ fn pair_with(
     vault: &Path,
     host: Option<&str>,
     quiet: bool,
+    json: bool,
     make_approval: impl FnOnce(&Path) -> crate::value_gate::ManifestApproval,
     write_output: impl FnOnce(&str),
 ) -> Result<(), String> {
@@ -114,7 +132,11 @@ fn pair_with(
         code: &minted.code,
         fingerprint: &minted.fingerprint,
     };
-    let output = render_pair_output(&payload, &minted.expires_at, terminal_width())?;
+    let output = if json {
+        render_pair_json(&payload, &minted.expires_at)?
+    } else {
+        render_pair_output(&payload, &minted.expires_at, terminal_width())?
+    };
     if !quiet {
         write_output(&output);
     }
@@ -337,6 +359,19 @@ fn render_pair_output(
     Ok(output)
 }
 
+fn render_pair_json(payload: &PairingPayload<'_>, expires_at: &str) -> Result<String, String> {
+    let report = PairingReport {
+        host: payload.host,
+        port: payload.port,
+        code: payload.code,
+        fingerprint: payload.fingerprint,
+        expires_at,
+    };
+    serde_json::to_string(&report)
+        .map(|json| format!("{json}\n"))
+        .map_err(|error| format!("encode pairing payload: {error}"))
+}
+
 fn render_qr_for_width(data: &str, width: usize) -> Result<String, String> {
     const MIN_QR_WIDTH: usize = 41;
     if width > 0 && width < MIN_QR_WIDTH {
@@ -400,8 +435,8 @@ mod tests {
 
     use super::{
         ENROLL_SECRET, PairingPayload, RUNTIME_PORT, RUNTIME_TLS, enroll_proof, is_lan_ipv4,
-        is_loopback_bind, pair, pinned_enroll_client, render_pair_output, render_qr_for_width,
-        select_host, select_pair_host,
+        is_loopback_bind, pair, pinned_enroll_client, render_pair_json, render_pair_output,
+        render_qr_for_width, select_host, select_pair_host,
     };
     use getifaddrs::InterfaceFlags;
 
@@ -496,6 +531,31 @@ mod tests {
         assert!(!is_lan_ipv4(up, Ipv4Addr::new(169, 254, 10, 2)));
     }
 
+    #[test]
+    fn json_pairing_output_carries_every_field_without_terminal_art() {
+        let payload = PairingPayload {
+            host: "100.100.100.100",
+            port: 8443,
+            code: "ABCD-EFGH",
+            fingerprint: "sha256:0123456789abcdef",
+        };
+        let json = render_pair_json(&payload, "2026-09-28T12:34:56Z").expect("encode");
+        assert!(json.ends_with('\n'), "one JSON document per line");
+        assert_eq!(json.trim_end().lines().count(), 1);
+        let decoded: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(
+            decoded,
+            serde_json::json!({
+                "host": "100.100.100.100",
+                "port": 8443,
+                "code": "ABCD-EFGH",
+                "fingerprint": "sha256:0123456789abcdef",
+                "expires_at": "2026-09-28T12:34:56Z",
+            })
+        );
+        assert!(!json.contains('█'));
+    }
+
     /// Review S19-I3: the enrollment code is a grant. In a test/CI process no OS
     /// dialog can be presented, so `pair` must stop at the approval — before any
     /// enroll-code request — instead of reaching the network as it used to.
@@ -526,7 +586,7 @@ mod tests {
         )
         .expect("runtime tls");
 
-        let error = pair(vault, Some("192.0.2.10"), true)
+        let error = pair(vault, Some("192.0.2.10"), true, false)
             .expect_err("the approval is unavailable in a test process");
         // §6.6 exit class 5 (`approval_unavailable`): the grant ran and refused.
         // Before the fix this command had no approval at all and fell through to

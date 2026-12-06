@@ -176,6 +176,12 @@ targets:
         NSCameraUsageDescription: "Symaira Vault uses the camera to scan a pairing QR code shown on your Mac."
         NSFaceIDUsageDescription: "Symaira Vault uses Face ID to unlock your device identity and approve each vault value you show or copy, each TOTP code, and agent approval decisions."
         NSLocalNetworkUsageDescription: "Symaira Vault connects to your Mac on the local network to pair as an approval device and to check for pending approval requests."
+        # #1614: the Mac advertises _symvault._tcp while its "Pair iPhone" sheet
+        # is open; the iPhone lists discovered Macs and fills in host and port
+        # only (the one-time code and the pinned fingerprint still come from the
+        # pairing payload).
+        NSBonjourServices:
+          - _symvault._tcp
         UIApplicationSupportsIndirectInputEvents: true
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:

@@ -54,6 +54,9 @@
         EntryEditorView(context: context)
           .environment(store)
       }
+      .sheet(isPresented: $model.pairingPresented) {
+        PairIPhoneSheet(binaryPath: store.runtime?.path)
+      }
       .sheet(item: Binding(get: { gatedSelection }, set: { model.selectionIntake = $0 })) { item in
         SelectionIntakeView(text: item.text)
           .environment(store)

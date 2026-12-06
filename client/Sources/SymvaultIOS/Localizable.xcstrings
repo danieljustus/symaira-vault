@@ -402,16 +402,6 @@
         }
       }
     },
-    "On your Mac, start 'symvault serve --bind <Mac IP address>', then run 'symvault device approval-pair' and scan the QR code it shows. iPhone and Mac must be on the same network.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Starte auf deinem Mac 'symvault serve --bind <IP-Adresse des Mac>', führe dann 'symvault device approval-pair' aus und scanne den angezeigten QR-Code. iPhone und Mac müssen im selben Netzwerk sein."
-          }
-        }
-      }
-    },
     "Or Enter Manually": {
       "localizations": {
         "de": {
@@ -1048,6 +1038,66 @@
           "stringUnit": {
             "state": "translated",
             "value": "aus (auf diesem Gerät ignoriert)"
+          }
+        }
+      }
+    },
+    "On your Mac, choose Vault > Pair iPhone — the Mac starts a server on your network if it is not already running — then scan or paste the code it shows. iPhone and Mac must be on the same network.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wähle auf deinem Mac „Vault“ > „iPhone koppeln“ – der Mac startet bei Bedarf einen Server in deinem Netzwerk – und scanne oder füge den angezeigten Code ein. iPhone und Mac müssen im selben Netzwerk sein."
+          }
+        }
+      }
+    },
+    "Nearby Macs": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Macs in der Nähe"
+          }
+        }
+      }
+    },
+    "No Mac found yet. On your Mac choose Vault > Pair iPhone and keep that window open.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Noch kein Mac gefunden. Wähle auf deinem Mac „Vault“ > „iPhone koppeln“ und lass das Fenster offen."
+          }
+        }
+      }
+    },
+    "Picking a Mac only fills in its address. The one-time code still comes from your Mac; the app never trusts a discovered address for the certificate.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Auswahl eines Macs füllt nur seine Adresse aus. Der Einmalcode kommt weiterhin von deinem Mac; die App vertraut einer gefundenen Adresse nie für das Zertifikat."
+          }
+        }
+      }
+    },
+    "%@, %@": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@, %@"
+          }
+        }
+      }
+    },
+    "Local network discovery is unavailable. Scan the QR code or enter the text instead.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Erkennung im lokalen Netzwerk ist nicht verfügbar. Scanne den QR-Code oder gib den Text ein."
           }
         }
       }

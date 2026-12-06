@@ -3333,7 +3333,7 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
                 DeviceCommand::ApprovalList { .. } => device_approval::list(vault, cli.quiet),
                 DeviceCommand::ApprovalPair { host, .. } => (|| {
                     require_initialized(vault)?;
-                    approval_commands::pair(vault, host.as_deref(), cli.quiet)
+                    approval_commands::pair(vault, host.as_deref(), cli.quiet, cli.json)
                 })(),
                 DeviceCommand::ApprovalRevoke { yes, args } => {
                     if args.len() != 1 {
