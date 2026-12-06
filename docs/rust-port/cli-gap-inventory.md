@@ -1262,6 +1262,35 @@ the Go tree. `scripts/rust-port/cmd/approvalgen` freezes the same contract befor
   CA/key pair; Rust validates first); non-mTLS certificate/key failure texts (Go `crypto/tls`); Windows (the settings replay is
   unix-only because the recorded errno texts are Unix's).
 
+## D8-SESSION: `unlock` stores the eight-hour maximum, not the 15-minute idle TTL, 2026-12-06
+
+Go's CLI stores `config.sessionTimeout` (default 15m) as an idle TTL and
+`sessionMaxLifetime` (default 8h) as the absolute limit, while `doctor` reports
+`idle_lock: none (session maximum 8 h)`. Maintainer decision D8 (2026-11-30)
+settles the product policy: **eight hours from the start, no idle lock, no idle
+extension** — see [docs/rust-port/upstream-go-bugs.md](upstream-go-bugs.md) entry
+18.
+
+- **Rust:** `symvault_core::session::session_lifetime()` is the only pair the CLI
+  stores (maximum, maximum), used by `unlock`, the passphrase unlock of another
+  command and `auth rotate-passphrase`. `unlock` prints one line,
+  `Vault unlocked (session TTL: 8h0m0s, idle lock: none)`, and `doctor` builds
+  its `idle_lock` row from the same constants, so the two cannot drift.
+  `--ttl` is accepted (design §10.3 runs `unlock --ttl 8h`) and ignored with one
+  note; `sessionTimeout`/`sessionMaxLifetime` stay parsed for config parity but
+  no longer install an idle window. The frozen `--help` surface still shows Go's
+  `--ttl` default `15m0s` (command-tree contract), not the stored policy.
+- **Recording:** `testdata/port/cli-observations/cli_unlock_ttl.json` is
+  unchanged (no Go toolchain; fixtures are not regenerated).
+  `cli_unlock_ttl.rs::projected_d8` asserts the recorded Go defaults
+  (`ttl_ns` 900e9 for `default`, 8 h maximum) before replacing only
+  `session`/`identity` TTL fields, the `Vault unlocked` line, the `--ttl` note and
+  `check_after`. Exit codes, stdout, the passphrase warning and every invalid-flag
+  error stay byte-compared.
+- **Clock evidence:** `session_policy_d8_tests` drives the real `SessionManager`
+  with a fake clock: live after 16 idle minutes, live one second before the
+  maximum, expired one second after it.
+
 ## Historical measurement, 2026-09-27
 
 Measured on **2026-09-27** against the Rust CLI built from candidate

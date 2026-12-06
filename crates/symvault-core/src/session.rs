@@ -124,6 +124,21 @@ pub fn load_or_create_gate_key(
 }
 
 pub const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
+
+/// D8 (issue #1647): one session policy for every vault kind — a session ends
+/// at its eight-hour maximum from the start and is never extended by activity.
+pub const SESSION_MAXIMUM: Duration = DEFAULT_MAX_LIFETIME;
+
+/// The only `(idle window, absolute maximum)` pair the CLI stores (D8).
+///
+/// Both windows are the maximum, so `SessionManager`'s `last_access` refresh
+/// can never expire a session for inactivity ahead of the maximum and no
+/// operator knob can install an idle lock. Lives here so the CLI, its tests and
+/// (through [`SESSION_MAXIMUM`]) `doctor` read one number.
+#[must_use]
+pub const fn session_lifetime() -> (Duration, Duration) {
+    (SESSION_MAXIMUM, SESSION_MAXIMUM)
+}
 const GO_ZERO_NANOS: i128 = -62_135_596_800_000_000_000;
 const GO_ZERO_TEXT: &str = "0001-01-01T00:00:00Z";
 

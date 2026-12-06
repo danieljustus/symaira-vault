@@ -23,6 +23,56 @@ use zeroize::Zeroizing;
 /// and the message names the way out without echoing any of it.
 #[cfg(any(target_os = "macos", test))]
 pub const LEGACY_TOUCH_ID_ITEM_ERROR: &str = "the stored Touch ID unlock item was written by an earlier Rust build in a wrapped format that this build (and Go) cannot use; unlock with your passphrase, then run `symvault auth set touchid` to replace it";
+
+/// Issue #1647 / D8: the CLI stores the same session lifetime for every vault
+/// kind — eight hours from the start, never extended by activity.
+pub const SESSION_MAXIMUM: Duration = symvault_core::session::SESSION_MAXIMUM;
+/// D8's answer to `idle_lock`, printed by `unlock` and `doctor` alike.
+pub const IDLE_LOCK: &str = symvault_hk::IDLE_LOCK;
+
+/// The `(idle window, absolute maximum)` pair the CLI stores (D8).
+///
+/// The idle window equals the maximum, so the manager's activity refresh can
+/// never expire a session ahead of the eight-hour maximum: there is no idle
+/// expiry and no idle extension.
+#[must_use]
+pub const fn session_lifetime() -> (Duration, Duration) {
+    symvault_core::session::session_lifetime()
+}
+
+/// `8h0m0s`, the Go duration form `unlock` and `doctor` print.
+#[must_use]
+pub fn session_ttl_text() -> String {
+    symvault_core::config::go_duration_string(
+        i128::try_from(SESSION_MAXIMUM.as_nanos()).unwrap_or(i128::MAX),
+    )
+}
+
+/// The one note a caller gets when it passed `--ttl` (issue #1647).
+///
+/// The maximum is fixed (8 h, no idle lock), so the flag cannot shorten the
+/// session or install an idle lock; it is accepted for compatibility and
+/// ignored, exactly as on a hardened vault.
+pub fn note_fixed_session(ttl_override: Option<Duration>) {
+    if ttl_override.is_none() {
+        return;
+    }
+    eprintln!(
+        "note: the session maximum is fixed at {} with no idle lock (D8); --ttl is ignored",
+        session_ttl_text()
+    );
+}
+
+/// `Vault unlocked (session TTL: 8h0m0s, idle lock: none)` — the one line every
+/// `unlock` prints, so `unlock` and `doctor`'s `idle_lock` row state the same
+/// policy (issue #1647).
+#[must_use]
+pub fn unlocked_session_line() -> String {
+    format!(
+        "Vault unlocked (session TTL: {}, idle lock: {IDLE_LOCK})",
+        session_ttl_text()
+    )
+}
 #[cfg(any(target_os = "macos", test))]
 const BIOMETRIC_REASON: &str = "Unlock Symaira Vault vault";
 #[cfg(any(target_os = "macos", test))]

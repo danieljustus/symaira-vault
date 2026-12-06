@@ -3411,12 +3411,19 @@ fn check_approval(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
 /// `idle_lock: none (session maximum 8 h)` — decision D8, stated so nobody has
 /// to infer it: a session ends on sleep, screen lock, logout, helper exit or the
 /// 8-hour maximum, and there is no idle timeout.
-fn check_session_idle_lock(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
+///
+/// Issue #1647: the number and the `none` come from the same constants `unlock`
+/// prints, so `doctor` and `unlock` cannot state different policies.
+pub(crate) fn check_session_idle_lock(_vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     DoctorResult::new(
         "session.idle_lock",
         "idle_lock",
         Status::Ok,
-        "none (session maximum 8 h)",
+        format!(
+            "{} (session maximum {} h)",
+            crate::session_commands::IDLE_LOCK,
+            crate::session_commands::SESSION_MAXIMUM.as_secs() / 3600
+        ),
         false,
     )
 }

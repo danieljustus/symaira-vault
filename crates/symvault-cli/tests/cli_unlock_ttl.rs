@@ -17,6 +17,16 @@
 //! (`legacy/go-oracle`, `ce2390d7`) into
 //! `testdata/port/cli-observations/cli_unlock_ttl.json`. Recapture: see
 //! docs/rust-port/go-oracle-archive.md ("Recapture").
+//!
+//! Issue #1647 / D8: the recording pins Go's 15-minute `sessionTimeout` idle
+//! window. The product decision is an eight-hour maximum with no idle lock, so
+//! the native session stores the maximum for both windows and prints the one
+//! policy line. The recording is **not** edited: [`projected_d8`] asserts the
+//! exact Go fields first (a liveness control) and replaces only those fields;
+//! every other recorded byte — exit codes, stdout, the passphrase warning,
+//! invalid-flag errors and `unlock --check` before/after — stays compared.
+//! Declared in docs/rust-port/upstream-go-bugs.md and
+//! docs/rust-port/cli-gap-inventory.md (D8-SESSION).
 
 #[path = "common/go_oracle_ext.rs"]
 mod go_oracle_ext;
@@ -194,11 +204,10 @@ fn observe(binary: &Path, rust: &Path, case: &Case) -> Value {
         .args(args)
         .output()
         .expect("unlock");
-    // A session that lives a few seconds may be gone or not by the time it is
-    // checked; only those whose answer is stable are asked.
-    let after = if SHORT_LIVED.contains(&case.name) {
-        Value::Null
-    } else {
+    // Issue #1647 / D8: a successful unlock leaves an eight-hour session, so
+    // the answer is stable for every case and is always asked (the recorded
+    // Go side asked only for TTLs longer than its own run time).
+    let after = {
         let output = base_command(binary, &sandbox)
             .args(["unlock", "--check"])
             .output()
@@ -215,15 +224,6 @@ fn observe(binary: &Path, rust: &Path, case: &Case) -> Value {
 }
 
 const NO_CONFIG: Option<&str> = None;
-
-/// Cases whose TTL is within a second or two of the time the check takes
-/// (`1ns` is always gone and stays in).
-const SHORT_LIVED: &[&str] = &[
-    "sub-second",
-    "fraction",
-    "one-second",
-    "config-timeout-fraction",
-];
 
 struct Case {
     name: &'static str,
@@ -313,6 +313,115 @@ const CASES: &[Case] = &[
     ),
 ];
 
+/// D8's stored pair: eight hours for the idle window and the maximum
+/// (issue #1647).
+const D8_SESSION_NS: i64 = 28_800_000_000_000;
+/// The one `unlock` line D8 prints (same text as the hardened path).
+const D8_LINE: &str = "Vault unlocked (session TTL: 8h0m0s, idle lock: none)";
+/// The note printed for a supplied `--ttl`.
+const D8_NOTE: &str =
+    "note: the session maximum is fixed at 8h0m0s with no idle lock (D8); --ttl is ignored";
+
+/// `--ttl` values this suite passes that Go's `parse_ttl_override` also turns
+/// into `None` (zero or negative), so no note is printed for them.
+const NON_POSITIVE_TTL: &[&str] = &["0", "0s", "-5m", "-1ns"];
+
+/// The last `--ttl` value of the case, mirroring pflag's last-wins.
+fn ttl_flag(case: &Case) -> Option<&'static str> {
+    let mut value = None;
+    let mut arguments = case.args.iter();
+    while let Some(argument) = arguments.next() {
+        if *argument == "--ttl" {
+            value = arguments.next().copied();
+        } else if let Some(inline) = argument.strip_prefix("--ttl=") {
+            value = Some(inline);
+        }
+    }
+    value
+}
+
+/// The D8 expectation for one recorded observation (issue #1647).
+///
+/// Only the session policy is replaced. The recording is still the authority
+/// for everything else, and the liveness assertions below fail the test if the
+/// recording stops being Go's TTL answer (so the projection can never decay
+/// into a no-op).
+fn projected_d8(case: &Case, go: &Value) -> Value {
+    let mut expected = go.clone();
+    if expected["unlock"]["exit_code"].as_i64() != Some(0) {
+        // Invalid `--ttl` and `--check` cases never store a session.
+        return expected;
+    }
+
+    let session = &expected["session"];
+    let identity = &expected["identity"];
+    for (label, record) in [("session", session), ("identity", identity)] {
+        assert!(
+            record.is_object(),
+            "{}: the recording must hold the {label} record",
+            case.name
+        );
+        assert_ne!(
+            record["ttl_ns"].as_i64(),
+            Some(D8_SESSION_NS),
+            "{}: the recording already stores the D8 windows; remove the projection",
+            case.name
+        );
+    }
+    let recorded = expected["unlock"]["stderr"]
+        .as_str()
+        .expect("unlock stderr is text");
+    assert_eq!(
+        recorded.matches("Vault unlocked (session TTL: ").count(),
+        1,
+        "{}: exactly one unlock line",
+        case.name
+    );
+    assert!(
+        !recorded.contains("idle lock:"),
+        "{}: the recording already states the idle lock; remove the projection",
+        case.name
+    );
+
+    if case.name == "default" {
+        // Go's default idle window, the deviation this projection exists for.
+        assert_eq!(
+            session["ttl_ns"].as_i64(),
+            Some(900_000_000_000),
+            "Go's default 15-minute idle TTL"
+        );
+        assert_eq!(
+            session["max_lifetime_ns"].as_i64(),
+            Some(D8_SESSION_NS),
+            "Go's eight-hour maximum"
+        );
+    }
+
+    let note = ttl_flag(case).is_some_and(|value| !NON_POSITIVE_TTL.contains(&value));
+    let mut lines: Vec<String> = recorded.lines().map(str::to_owned).collect();
+    let position = lines
+        .iter()
+        .position(|line| line.starts_with("Vault unlocked (session TTL: "))
+        .expect("the unlock line");
+    lines[position] = D8_LINE.to_owned();
+    if note {
+        lines.insert(0, D8_NOTE.to_owned());
+    }
+    let mut rebuilt = lines.join("\n");
+    rebuilt.push('\n');
+    expected["unlock"]["stderr"] = Value::String(rebuilt);
+    expected["session"]["ttl_ns"] = json!(D8_SESSION_NS);
+    expected["session"]["max_lifetime_ns"] = json!(D8_SESSION_NS);
+    expected["identity"]["ttl_ns"] = json!(D8_SESSION_NS);
+    expected["identity"]["max_lifetime_ns"] = json!(D8_SESSION_NS);
+    expected["check_after"] = json!({
+        "exit_code": 0,
+        "stderr": "Session active\n",
+        "stdout": "",
+    });
+    expected
+}
+
 #[test]
 fn unlock_ttl_matches_go_against_the_keychain() {
     let obs = Observations::begin(
@@ -323,10 +432,9 @@ fn unlock_ttl_matches_go_against_the_keychain() {
     let rust = PathBuf::from(env!("CARGO_BIN_EXE_symvault"));
     for case in CASES {
         let go = obs.observe(case.name, |go_binary| observe(go_binary, &rust, case));
-        if !obs.capturing() {
-            let native = observe(&rust, &rust, case);
-            assert_eq!(native, go, "unlock {}: {:?}", case.name, case.args);
-        }
+        let expected = projected_d8(case, &go);
+        let native = observe(&rust, &rust, case);
+        assert_eq!(native, expected, "unlock {}: {:?}", case.name, case.args);
     }
     assert_eq!(obs.count(), CASES.len());
 }

@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 #[path = "../src/session_commands.rs"]
+#[allow(dead_code)]
 mod session_commands;
 
 use std::{sync::Arc, time::Duration};

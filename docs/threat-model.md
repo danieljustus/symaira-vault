@@ -219,9 +219,12 @@ MCP server could in principle alter them. See backlog item O-10.
 - **Copies and retention:** `crypto.Wipe` overwrites only the supplied byte slice. String conversions, library calls and OS interfaces can retain other copies; wiping one buffer does not erase those copies.
 - **Practical Impact:** Plaintext may remain in process memory until overwritten or process exit. Memory dumps, debugger access and compromised code in the process are outside this protection.
 - **Mitigations:**
-  - **Active sessions use a 15-minute idle TTL and an 8-hour absolute maximum
-    lifetime by default.** Activity refreshes both cache entries together but
-    cannot extend the absolute limit.
+  - **Active sessions use an eight-hour maximum with no idle timeout
+    (decision D8).** The clock starts at `unlock` and activity never extends
+    it; `unlock --ttl` and `config.sessionTimeout` are accepted for
+    compatibility but no longer install a shorter idle window. A keychain
+    session entry expires at that maximum; a helper-backed session also ends
+    on sleep, screen lock, logout or helper exit.
   - OS-keyring caching is used where available to avoid repeated passphrase entry and decryption.
   - At startup, `SniffAndClearEnvPassphrase` copies `SYMVAULT_PASSPHRASE` into a process-local byte buffer and unsets the environment variable to prevent child-process inheritance. The buffer remains until consumed or explicitly cleared; unsetting the variable does not guarantee erasure of the original environment string.
 

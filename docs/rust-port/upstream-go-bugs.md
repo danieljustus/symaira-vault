@@ -276,3 +276,26 @@ entries at profile load.
   100 KiB bound applied per line) and `child_group::forward_registered` signals the unbounded child's
   pid. Declared deviation in `cli-gap-inventory.md`.
 - **Evidence:** `run_streaming.rs`; `run_commands::tests`.
+
+## 18. `unlock` installs a 15-minute idle TTL while the product promises no idle lock
+
+- **Where:** Go's `UnlockVaultForSession` stores `config.sessionTimeout` (default
+  15m) as the cache TTL and `sessionMaxLifetime` (default 8h) as the absolute
+  limit; `symvault unlock` prints `Vault unlocked (session TTL: 15m0s)` and an
+  unused session disappears after fifteen idle minutes, while `doctor` reports
+  `idle_lock: none (session maximum 8 h)`. Maintainer decision D8 (2026-11-30)
+  fixes one policy: eight hours from the start, no idle lock, no idle extension.
+- **Repro:** `symvault unlock`, wait 16 minutes, `symvault unlock --check`:
+  `no active session` (exit 4) even though nothing ended the session.
+- **Expected:** the session answers for the whole eight-hour maximum regardless
+  of use, `unlock` and `doctor` state the same policy, and `--ttl` is reported
+  as inapplicable instead of silently installing a shorter idle window.
+- **Rust:** stores the maximum for both windows (`session_lifetime()`), prints
+  `Vault unlocked (session TTL: 8h0m0s, idle lock: none)`, and accepts `--ttl`
+  with one note that it is ignored. `config.sessionTimeout` and
+  `sessionMaxLifetime` stay parsed for config/byte compatibility but no longer
+  drive the session. Declared deviation in `cli-gap-inventory.md` (D8-SESSION).
+- **Evidence:** `cli_unlock_ttl.rs` (33 Go-recorded cases; the recording is not
+  edited — `projected_d8` asserts the recorded Go TTLs and replaces only the
+  session fields); `session_policy_d8_tests` (injected clock: live after 16 idle
+  minutes, gone one second past 8 h).

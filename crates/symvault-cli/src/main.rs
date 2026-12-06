@@ -4128,16 +4128,9 @@ fn run_auth_rotate_passphrase(
         let vault_string = vault
             .to_str()
             .ok_or_else(|| "vault path is not valid UTF-8".to_owned())?;
-        let ttl = if config.session_timeout.is_zero() {
-            std::time::Duration::from_secs(15 * 60)
-        } else {
-            config.session_timeout
-        };
-        let max_lifetime = if config.session_max_lifetime.is_zero() {
-            std::time::Duration::from_secs(8 * 60 * 60)
-        } else {
-            config.session_max_lifetime
-        };
+        // Issue #1647 / D8: the session this command refreshes has the same
+        // eight-hour maximum and no idle lock as `unlock`.
+        let (ttl, max_lifetime) = session_commands::session_lifetime();
         // Session-cache refresh is best-effort here, matching Go's warn-only
         // handling in rotate-passphrase (unlike `unlock`, where it is fatal).
         // Issue #1648 round 2: a hardened vault never writes these legacy
@@ -6850,6 +6843,12 @@ fn run_unlock(
         }
         // `UnlockVaultForSession` resolves the configuration first, like every open.
         device::resolve_configuration(&vault, true)?;
+        // Issue #1647 / D8: the CLI session is eight hours from the start with
+        // no idle lock, for every vault kind. `config.sessionTimeout` and
+        // `sessionMaxLifetime` stay parsed for config compatibility but no
+        // longer install an idle window here.
+        let (ttl, max_lifetime) = session_commands::session_lifetime();
+        session_commands::note_fixed_session(ttl_override);
         let config = Config::load(vault.join("config.yaml"))
             .map_err(|error| format!("load config: {error}"))?;
         let config_bytes =
@@ -6862,17 +6861,6 @@ fn run_unlock(
                 .map_err(|error| format!("open vault: {error}"))?;
         device::open_unlocked_vault(&vault, &decrypted_identity)
             .map_err(|error| format!("open vault: {error}"))?;
-        let configured_ttl = if config.session_timeout.is_zero() {
-            std::time::Duration::from_secs(15 * 60)
-        } else {
-            config.session_timeout
-        };
-        let ttl = ttl_override.unwrap_or(configured_ttl);
-        let max_lifetime = if config.session_max_lifetime.is_zero() {
-            std::time::Duration::from_secs(8 * 60 * 60)
-        } else {
-            config.session_max_lifetime
-        };
         let vault_string = vault
             .to_str()
             .ok_or_else(|| "vault path is not valid UTF-8".to_owned())?;
@@ -6898,12 +6886,9 @@ fn run_unlock(
         // Go prints `time.Duration.String()` through `cliout.Hintf`, which the
         // `--quiet` flag does not reach: sub-second TTLs keep their fraction
         // (`1.5s`, `999ms`, `1ns`) and the line stays under `--quiet`.
-        eprintln!(
-            "Vault unlocked (session TTL: {})",
-            symvault_core::config::go_duration_string(
-                i128::try_from(ttl.as_nanos()).unwrap_or(i128::MAX)
-            )
-        );
+        // Issue #1647 / D8: every `unlock` states the same session policy as
+        // `doctor`'s `idle_lock` row.
+        eprintln!("{}", session_commands::unlocked_session_line());
         Ok::<(), String>(())
     })();
     finish_session_result(result, true, 3)
@@ -6912,23 +6897,15 @@ fn run_unlock(
 /// Issue #1648 / design §4.2.2: `unlock --check` for a hardened vault. An
 /// active helper session answers `identity` without a prompt; anything else is
 /// the shipping `no active session` (exit 4) with its hint.
-/// One stderr note when a caller passed `--ttl`: the hardened maximum is fixed
-/// (8 h, no idle lock), so the flag cannot change anything (D8, C-2).
+/// One stderr note when a caller passed `--ttl`: the maximum is fixed (8 h, no
+/// idle lock), so the flag cannot change anything (D8, C-2, issue #1647).
 fn note_fixed_session(ttl_override: Option<std::time::Duration>) {
-    if ttl_override.is_none() {
-        return;
-    }
-    eprintln!(
-        "note: a hardened vault's session maximum is fixed at {} with no idle lock (D8); --ttl is ignored",
-        session_ttl_text()
-    );
+    session_commands::note_fixed_session(ttl_override);
 }
 
 /// `8h0m0s`, the Go duration form `doctor` and `unlock` print.
 fn session_ttl_text() -> String {
-    symvault_core::config::go_duration_string(
-        i128::try_from(crate::hardened_session::SESSION_TTL.as_nanos()).unwrap_or(i128::MAX),
-    )
+    session_commands::session_ttl_text()
 }
 
 /// Issue #1648 round 2 / §4.5: `unlock --check` for a hardened agent vault. The
@@ -7021,13 +6998,7 @@ fn unlock_hardened(vault: &Path, ttl_override: Option<std::time::Duration>) -> R
     let identity = crate::hardened_session::identity_with(session.as_ref(), vault)?;
     device::open_unlocked_vault(vault, &identity)
         .map_err(|error| format!("open vault: {error}"))?;
-    eprintln!(
-        "Vault unlocked (session TTL: {}, idle lock: {})",
-        symvault_core::config::go_duration_string(
-            i128::try_from(crate::hardened_session::SESSION_TTL.as_nanos()).unwrap_or(i128::MAX)
-        ),
-        crate::hardened_session::IDLE_LOCK
-    );
+    eprintln!("{}", session_commands::unlocked_session_line());
     Ok(())
 }
 
@@ -8760,5 +8731,100 @@ mod hk2b_r4_init_tests {
                 "agent bootstrap did not write {suffix}"
             );
         }
+    }
+}
+
+/// Issue #1647 / D8: the CLI stores one session lifetime for every vault kind.
+///
+/// Go applied a 15-minute idle TTL from `config.sessionTimeout` while `doctor`
+/// promised `idle_lock: none (session maximum 8 h)`. The policy now lives in
+/// `session_commands`; these tests drive it through the real `SessionManager`
+/// with an injected clock, and check that `unlock` and `doctor` state the same
+/// policy.
+#[cfg(test)]
+mod session_policy_d8_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use symvault_core::session::{Clock, MemoryKeyring, SessionError, SessionManager};
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    struct FakeClock(Mutex<SystemTime>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> SystemTime {
+            *self.0.lock().expect("clock")
+        }
+    }
+
+    fn advance(clock: &FakeClock, by: Duration) {
+        *clock.0.lock().expect("clock") += by;
+    }
+
+    #[test]
+    fn a_cli_session_survives_idle_time_and_ends_at_the_eight_hour_maximum() {
+        let start = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let clock = Arc::new(FakeClock(Mutex::new(start)));
+        let manager = SessionManager::new(Arc::new(MemoryKeyring::new()), clock.clone());
+        let (ttl, max) = session_commands::session_lifetime();
+        manager
+            .save_passphrase("v", b"synthetic session", ttl, max)
+            .expect("save");
+
+        // More than Go's 15-minute idle TTL: the session must still answer.
+        advance(&clock, Duration::from_secs(16 * 60));
+        assert_eq!(
+            manager.load_passphrase("v").expect("16 idle minutes"),
+            b"synthetic session",
+            "D8: no idle expiry"
+        );
+
+        // Activity at 16 minutes is not an extension either: the clock from the
+        // start governs. One second before the maximum it is still live.
+        let remaining = max - Duration::from_secs(16 * 60) - Duration::from_secs(1);
+        advance(&clock, remaining);
+        assert_eq!(
+            manager
+                .load_passphrase("v")
+                .expect("one second before the max"),
+            b"synthetic session"
+        );
+
+        // One second past the eight-hour maximum the session is gone.
+        advance(&clock, Duration::from_secs(2));
+        assert!(
+            matches!(manager.load_passphrase("v"), Err(SessionError::Expired(_))),
+            "D8: the maximum is absolute"
+        );
+    }
+
+    #[test]
+    fn unlock_and_doctor_state_the_same_d8_policy() {
+        let (ttl, max) = session_commands::session_lifetime();
+        assert_eq!(ttl, 8 * HOUR);
+        assert_eq!(max, 8 * HOUR);
+        assert_eq!(ttl, max, "the idle window is the maximum: no idle lock");
+
+        let line = session_commands::unlocked_session_line();
+        assert_eq!(
+            line, "Vault unlocked (session TTL: 8h0m0s, idle lock: none)",
+            "the one line every unlock prints"
+        );
+
+        let row = crate::doctor_commands::check_session_idle_lock(
+            Path::new("."),
+            &crate::doctor_commands::DoctorOptions::default(),
+        );
+        assert_eq!(row.message, "none (session maximum 8 h)");
+        // Both statements name the same maximum and the same absence of an
+        // idle lock, derived from one constant pair.
+        assert!(line.contains(&format!("{}h", ttl.as_secs() / 3600)));
+        assert!(
+            row.message
+                .contains(&format!("maximum {} h", ttl.as_secs() / 3600))
+        );
+        assert!(line.contains(session_commands::IDLE_LOCK));
+        assert!(row.message.starts_with(session_commands::IDLE_LOCK));
     }
 }

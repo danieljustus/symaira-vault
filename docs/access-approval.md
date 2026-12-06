@@ -612,7 +612,7 @@ classes follow [docs/cli-exit-codes.md](cli-exit-codes.md): 1 state/IO drift,
 | `keychain_hardening_unavailable` | 5 | Bundle path, DP probe, helper registration or DP group unavailable; there is no legacy fallback |
 | `helper_unsupported` | 5 | `symvault helper` in a debug or non-macOS build cannot call SMAppService; use the signed cask |
 | `helper_unavailable` | 5 | Helper not usable: a signed build with no wrapper bundle, SMAppService refused the operation, or the helper is registered but not loaded (a session request answered `io`); run `symvault helper status`, then re-register with `symvault helper register --confirm` |
-| `rotation_in_progress` | 5 | A rotation holds the vault-wide marker; only `status` and `lock` are served and no prompt is shown |
+| `rotation_in_progress` | 5 | A rotation holds the vault-wide marker; only `status` and `lock` are served and no prompt is shown. `hardening verify-presence` stays reachable too (design §4.2.10b): it is a read-only presence check of the active slot and never prompts |
 | `rotation_incomplete` | 1 | Journal/state contradiction; use `symvault doctor` and `hardening verify-presence --recover` |
 | `legacy_items_pending` | 1 | Legacy keychain items remain; cutover or remove them with `hardening purge-legacy --confirm` |
 | `approval_unavailable` | 5 | No usable method here (headless, non-Aqua, unusable terminal, unsupported platform); no value was released |

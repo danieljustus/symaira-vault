@@ -159,12 +159,13 @@ sequenceDiagram
     end
 ```
 
-**Default idle TTL:** 15 minutes
+**Default idle TTL:** none (decision D8). Both stored windows are the 8-hour
+maximum, so inactivity never ends a session early and activity never extends it.
 
 **Default maximum lifetime:** 8 hours. Identity and passphrase cache entries
-share the session entry's `SavedAt`, `LastAccess`, idle TTL, and maximum lifetime
-so repeated activity cannot extend a cached session indefinitely. Read-only
-probes such as health checks do not refresh either entry.
+share the session entry's `SavedAt`, `LastAccess`, idle window, and maximum
+lifetime so repeated activity cannot extend a cached session indefinitely.
+Read-only probes such as health checks do not refresh either entry.
 
 ### `internal/config/` — Configuration
 

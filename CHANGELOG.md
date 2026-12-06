@@ -16,6 +16,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Sessions follow decision D8 everywhere: `symvault unlock` stores an
+  eight-hour maximum with no idle lock instead of Go's 15-minute
+  `sessionTimeout` window, so an idle session no longer disappears after
+  fifteen minutes while `doctor` reports `idle_lock: none`. `unlock` now prints
+  the same policy line as `doctor` (`session TTL: 8h0m0s, idle lock: none`), and
+  `--ttl`/`sessionTimeout` are accepted for compatibility with one note that
+  they no longer change the session (#1647).
+- `<vault>/.hk-migration.json` is authenticated with the DP `gate-key`: its
+  `vault_kind` and the rest of the record are covered by an HMAC, and a missing
+  or invalid tag counts as no valid record. The CLI seals the record on every
+  write it performs, so a record written before this change is re-sealed by the
+  next authenticated write (bootstrap, `hardening migrate`, rotation, repair);
+  until then a hand-edited file can no longer allow
+  `config set security.value_approval off` on release macOS (#1637).
+- `RotationEngine::with_fault_hook` and `debug_hold_vault_lock` are compiled
+  only with the non-default `rotation-test-hooks` feature; a release build that
+  enables it fails to compile and the release symbol check rejects the seams
+  (#1646).
+
 ## [v0.26.2] - 2026-12-05
 
 First published build of the 0.26 line. It contains everything listed under

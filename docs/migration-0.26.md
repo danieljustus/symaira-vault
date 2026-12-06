@@ -166,7 +166,7 @@ session does not extend the expiry.
 | `keychain_hardening_unavailable` (5) | Wrapper path, DP probe, helper approval or DP group unavailable | Install the cask, approve the helper, rerun `doctor` |
 | `hardening_migration_required` (5) | Vault not fully cut over | Run `symvault hardening status`, then `symvault hardening migrate`; `doctor` shows the same pending cutover as a failed `hardening.state` row |
 | `legacy_items_pending` (1) | Legacy items remain after cutover | Migrate or use `hardening purge-legacy --item … --confirm` |
-| `rotation_in_progress` (5) | Rotation marker set; only `status` and `lock` are served | Wait for the rotator; do not force the vault open |
+| `rotation_in_progress` (5) | Rotation marker set; only `status` and `lock` are served (design §4.2.10b) | Wait for the rotator; do not force the vault open. `hardening verify-presence` stays reachable while a rotator holds the marker — it only reads the active slot and never prompts |
 | `rotation_incomplete` (1) | Journal/state contradiction | Follow `doctor`; use `hardening verify-presence --recover` |
 | `off (unauthenticated)` | Config says `off` without a valid MAC; effective state is `required` | Set `off` again with `config set`, not a hand edit |
 | `init_vault refuses to overwrite an existing vault; migrate it first` | FFI caller asked to create over an existing vault on any platform, including iOS | Migrate or choose a fresh vault path |

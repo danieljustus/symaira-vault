@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 use symvault_core::config::{Config, GitConfig};
 #[cfg(test)]
@@ -265,7 +265,7 @@ fn unlock_vault_with_post_open(
                 ));
             }
             open(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
-            save_unlocked_session(runtime, vault_string, &config, &cached, &identity)?;
+            save_unlocked_session(runtime, vault_string, &cached, &identity)?;
             return Ok(identity);
         }
     }
@@ -288,13 +288,7 @@ fn unlock_vault_with_post_open(
     }
     open(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
     if !input::env_passphrase_selected(&config_bytes) {
-        save_unlocked_session(
-            runtime,
-            vault_string,
-            &config,
-            passphrase.as_bytes(),
-            &identity,
-        )?;
+        save_unlocked_session(runtime, vault_string, passphrase.as_bytes(), &identity)?;
     }
     Ok(identity)
 }
@@ -302,20 +296,12 @@ fn unlock_vault_with_post_open(
 fn save_unlocked_session(
     runtime: &crate::RuntimeSession,
     vault: &str,
-    config: &Config,
     passphrase: &[u8],
     identity: &Identity,
 ) -> Result<(), String> {
-    let ttl = if config.session_timeout.is_zero() {
-        Duration::from_secs(15 * 60)
-    } else {
-        config.session_timeout
-    };
-    let max_lifetime = if config.session_max_lifetime.is_zero() {
-        Duration::from_secs(8 * 60 * 60)
-    } else {
-        config.session_max_lifetime
-    };
+    // Issue #1647 / D8: this path stores the same eight-hour, no-idle-lock
+    // policy as `unlock`; the config durations no longer install an idle window.
+    let (ttl, max_lifetime) = crate::session_commands::session_lifetime();
     runtime
         .manager
         .save_passphrase(vault, passphrase, ttl, max_lifetime)
@@ -1901,6 +1887,7 @@ pub(super) fn list(vault: &Path, format: &str, json: bool, quiet: bool) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use std::{
         fs,
         sync::{
