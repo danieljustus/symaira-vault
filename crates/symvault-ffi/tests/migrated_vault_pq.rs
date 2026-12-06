@@ -5,8 +5,8 @@
 //! `symvault_crypto::reencrypt` for every entry, `encrypt_identity_argon2id` for
 //! the two identity envelopes, `Store::rebuild_manifest` for the manifest — so
 //! the assertions exercise the FFI's real readers against a real migrated tree,
-//! not a stub. `InitVault` keeps its Go-frozen X25519 default, which is the
-//! vault this test starts from.
+//! not a stub. `InitVault` mints a hybrid vault like `init` (ADR 0005); the
+//! migrated-from state is built on top of it by rewinding the identity.
 
 #![allow(unsafe_code)]
 
@@ -17,11 +17,18 @@ use std::path::{Path, PathBuf};
 
 use symvault_crypto::{
     Argon2idParams, KeyFamily, SecretBytes, decrypt_identity, encrypt_identity_argon2id,
-    generate_hybrid_identity, identity_string, parse_recipient, recipient_string, reencrypt,
+    encrypt_identity_scrypt, generate_hybrid_identity, identity_string, parse_recipient,
+    recipient_string, reencrypt,
 };
 
 const PASS: &[u8] = b"a-synthetic-long-passphrase";
 const ENTRY: &str = "{\"username\":\"alice\",\"password\":\"synthetic-value\"}";
+
+/// The identity's secret text as UTF-8, the form the FFI API takes.
+fn identity_text(identity: &symvault_crypto::Identity) -> String {
+    String::from_utf8(identity_string(identity).as_bytes().to_vec())
+        .expect("identity text is UTF-8")
+}
 
 fn entry_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -91,7 +98,15 @@ fn ffi_opens_a_migrated_vault_and_verifies_every_entry() {
     let dir_text = dir.to_str().expect("utf-8 vault path").to_owned();
 
     symvault_ffi::api::init_vault(&dir_text, PASS).expect("init");
-    let x25519_text = common::open_identity(&dir, PASS);
+    // ADR 0005 review finding 3: `init_vault` now mints a hybrid vault. Rewind
+    // it to a pre-migration one — a classic identity in the legacy scrypt
+    // envelope, and classic entries — so the migration path stays what is
+    // exercised here.
+    let classic = symvault_crypto::generate_identity();
+    let x25519_text = identity_text(&classic);
+    let sealed = encrypt_identity_scrypt(&classic, &SecretBytes::new(PASS), 0)
+        .expect("classic identity envelope");
+    fs::write(dir.join("identity.age"), sealed).expect("rewind identity.age");
     assert!(!x25519_text.starts_with("AGE-SECRET-KEY-PQ-1"));
     for path in ["alpha", "nested/beta"] {
         symvault_ffi::api::write_entry_json(&dir_text, path, ENTRY, &x25519_text)
@@ -151,4 +166,36 @@ fn ffi_opens_a_migrated_vault_and_verifies_every_entry() {
             path.display()
         );
     }
+}
+
+/// ADR 0005 review finding 3: the C-ABI vault creation is hybrid too, and it
+/// keeps the frozen file manifest (`config.yaml`, `identity.age`, `entries/`).
+#[test]
+fn ffi_init_vault_mints_a_hybrid_vault() {
+    common::isolate_backups();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().join("vault");
+    let dir_text = dir.to_str().expect("utf-8 vault path").to_owned();
+
+    symvault_ffi::api::init_vault(&dir_text, PASS).expect("init");
+    assert!(dir.join("config.yaml").is_file());
+    assert!(dir.join("entries").is_dir());
+    assert!(
+        !dir.join("recipients.txt").exists(),
+        "the frozen C-ABI file manifest has no recipients.txt"
+    );
+
+    let text = common::open_identity(&dir, PASS);
+    assert!(
+        text.starts_with("AGE-SECRET-KEY-PQ-1"),
+        "InitVault must mint a hybrid identity: {}",
+        &text[..text.len().min(32)]
+    );
+    let public = symvault_ffi::api::identity_public_key(&text).expect("public key");
+    assert!(public.starts_with("age1pq1"), "{public}");
+
+    // The hybrid identity opens its own freshly created vault.
+    symvault_ffi::api::write_entry_json(&dir_text, "alpha", ENTRY, &text).expect("write entry");
+    let listing = symvault_ffi::api::list_entries_json(&dir_text, "", &text).expect("list");
+    assert!(listing.contains("alpha"), "{listing}");
 }

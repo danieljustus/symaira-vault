@@ -342,7 +342,9 @@ pub(crate) fn unlock_with(
             let identity =
                 crate::identity_error::open_identity(vault, &ciphertext, passphrase.as_bytes())
                     .map_err(|error| format!("open vault: {error}"))?;
-            let text = symvault_crypto::identity_string(&identity);
+            // Every key, for the same reason the session cache carries them: a
+            // migration's decrypt-only key must survive the helper hand-over.
+            let text = symvault_crypto::identity_text(&identity);
             session
                 .store_identity(vault, text.as_bytes())
                 .map_err(refusal_for)?;

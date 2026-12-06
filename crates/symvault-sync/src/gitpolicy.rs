@@ -513,6 +513,8 @@ mod tests {
             (".symvault-migrated", DenyClass::SymvaultState),
             ("identity.age.prev", DenyClass::IdentityVariant),
             ("identity.age.new", DenyClass::IdentityVariant),
+            // ADR 0005 (#1661): the decrypt-only key a migrated vault keeps.
+            ("identity-legacy.age", DenyClass::IdentityVariant),
             ("config.conflict-unknown.yaml", DenyClass::ConflictCopy),
             ("entries/login.conflict-laptop.age", DenyClass::ConflictCopy),
             (".quarantine/config.yaml", DenyClass::Quarantine),
@@ -549,6 +551,7 @@ mod tests {
             ".quarantine/config.conflict-unknown.yaml",
             "identity.age.prev",
             "identity.age.new",
+            "identity-legacy.age",
             "entries",
         ] {
             assert!(!is_commit_allowed(denied), "{denied}");

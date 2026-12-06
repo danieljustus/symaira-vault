@@ -95,17 +95,38 @@ The command runs these steps in order, and stops at the first failure:
 A device pairs by writing its public recipient into `recipients.txt`. After the
 main vault migrates, each device must be re-paired with a hybrid key:
 
-1. On the new secondary device, run `symvault init` (it generates a hybrid
-   identity) or update to a release that does, and copy the `age1pq1…` recipient
-   it prints.
+1. On the new secondary device, create the vault with a current release:
+   `symvault init`, the `symvault setup` wizard, `symvault device join` and
+   `symvault device add --pair` all mint a hybrid identity and print an `age1pq1…`
+   recipient. Copy that recipient.
 2. On the primary vault, run `symvault recipients add <age1pq1…> --reencrypt`.
 3. Remove the device's stale `age1…` line with `symvault recipients remove`, if
    one remains. `migrate pq` refuses a mixed `recipients.txt`, so do this before
    migrating if the device was paired earlier.
 
+The family check is anchored on the vault's own identity, not only on the lines
+already in `recipients.txt`. `recipients add` and `device accept` refuse a key of
+the other family before writing anything, even when `recipients.txt` is empty:
+an X25519 device cannot be added to a hybrid vault, and a hybrid device cannot be
+added to an X25519 vault until it is migrated.
+
 `symvault-sync` pairing carries the recipient string verbatim, so a hybrid
 recipient pairs like any other; a peer that only knows X25519 keeps reading its
-own vault until it is re-paired.
+own vault until it is re-paired. A vault created before this release keeps its
+X25519 identity and needs `symvault migrate pq` before it can take a hybrid
+device.
+
+### If the wizard or a paired device kept an X25519 identity
+
+Only `init`, `setup`, `device join`, `device add --pair` and the FFI `InitVault`
+decide at creation time; an identity created before this release is not
+rewritten. The `Key type:` line that `device join`, `device add --pair` and
+`device accept` print names the family the identity actually has, and
+`symvault doctor` reports it: the post-quantum readiness
+row warns while any entry or the manifest is still X25519, and stays silent on a
+fully hybrid vault. Re-run `symvault migrate pq` to finish an interrupted run:
+it decides from the ciphertext on disk, keeps the hybrid identity, and re-encrypts
+whatever is still classic.
 
 ## What re-encryption does not do
 

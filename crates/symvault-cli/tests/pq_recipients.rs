@@ -209,3 +209,104 @@ fn the_hybrid_and_classic_identities_do_not_decrypt_each_other() {
         "the hybrid identity must not open a classic entry without its legacy key"
     );
 }
+
+/// ADR 0005 review finding 3: `device add --pair` creates a vault, so it must
+/// mint the same hybrid identity `init` does — not the X25519 one it used to.
+#[test]
+fn device_add_pair_mints_a_hybrid_vault() {
+    let vault = Vault::new("device-add-pair");
+    let token = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    let peer = symvault_crypto::recipient_string(&symvault_crypto::generate_identity());
+    let pair = format!("{token}:{peer}");
+    let output = vault.run(
+        &["device", "add", "--pair", &pair],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "device add --pair failed: {stderr}"
+    );
+    assert!(
+        stderr.contains("Key type:        age mlkem768x25519 (hybrid)"),
+        "the add should print the real family: {stderr}"
+    );
+    assert_eq!(vault.identity().family(), KeyFamily::MlKem768X25519);
+
+    let recipients = std::fs::read_to_string(vault.path().join("recipients.txt")).unwrap();
+    assert!(recipients.contains(&peer), "{recipients}");
+    assert!(
+        !recipients.contains("age1pq1"),
+        "only the invited key: {recipients}"
+    );
+}
+
+/// The same creation path from the other side: `device join --pairing-file`.
+#[test]
+fn device_join_mints_a_hybrid_vault() {
+    let vault = Vault::new("device-join");
+    let token = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    let peer = symvault_crypto::recipient_string(&symvault_crypto::generate_identity());
+    let pairing = vault.root.join("pairing.json");
+    std::fs::write(
+        &pairing,
+        format!(
+            "{{\"token\":\"{token}\",\"public_key\":\"{peer}\",\"created_at\":\"2026-01-01T00:00:00Z\"}}"
+        ),
+    )
+    .expect("write pairing file");
+    let output = vault.run(
+        &[
+            "device",
+            "join",
+            "--pairing-file",
+            pairing.to_str().unwrap(),
+            token,
+        ],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "device join failed: {stderr}");
+    assert_eq!(vault.identity().family(), KeyFamily::MlKem768X25519);
+    let recipients = std::fs::read_to_string(vault.path().join("recipients.txt")).unwrap();
+    assert!(recipients.contains(&peer), "{recipients}");
+}
+
+/// ADR 0005 review finding 5: the family check is anchored on the vault's own
+/// identity, so an X25519 device is refused before the file is even created.
+#[test]
+fn recipients_add_refuses_a_key_of_the_other_family() {
+    let vault = Vault::new("recipients-family");
+    vault.init(&[]);
+    let classic = symvault_crypto::recipient_string(&symvault_crypto::generate_identity());
+    let output = vault.run(
+        &["recipients", "add", &classic],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "the add must be refused: {stderr}"
+    );
+    assert!(stderr.contains("cannot mix"), "{stderr}");
+    assert!(
+        !vault.path().join("recipients.txt").exists(),
+        "a refused add must not create recipients.txt"
+    );
+
+    // The reverse direction: a classic vault cannot take a hybrid device.
+    let classic_vault = Vault::new("recipients-family-classic");
+    classic_vault.init(&["--recipient-type", "x25519"]);
+    let hybrid = symvault_crypto::recipient_string(&symvault_crypto::generate_hybrid_identity());
+    let output = classic_vault.run(
+        &["recipients", "add", &hybrid],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "the add must be refused: {stderr}"
+    );
+    assert!(stderr.contains("cannot mix"), "{stderr}");
+    assert!(!classic_vault.path().join("recipients.txt").exists());
+}

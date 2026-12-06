@@ -13,8 +13,8 @@ use std::path::{Component, Path, PathBuf};
 
 use symvault_core::config::Config;
 use symvault_crypto::{
-    Argon2idParams, Identity, SecretBytes, decrypt, encrypt_identity_argon2id, generate_identity,
-    identity_string,
+    Argon2idParams, Identity, SecretBytes, decrypt, encrypt_identity_argon2id,
+    generate_hybrid_identity, identity_string,
 };
 use symvault_store::{Store, StoreError};
 use zeroize::Zeroizing;
@@ -244,7 +244,8 @@ pub(crate) fn init_vault(dir: &str, passphrase: &[u8]) -> R<()> {
 /// resolved `root`; only the recorded `vaultDir` text keeps the caller's
 /// spelling (Go's `filepath.Clean` does not rewrite that string).
 fn write_fresh_vault_files(target: &InitTarget, passphrase: &[u8]) -> R<()> {
-    let identity = generate_identity();
+    // ADR 0005 (#1661): a vault this ABI creates is hybrid, like `init`.
+    let identity = generate_hybrid_identity();
     let entries = target.root.join("entries");
     go_mkdir_all(&entries, 0o700).map_err(|reason| format!("create vault dir: {reason}"))?;
     let config = symvault_gojson::yaml::to_string(&symvault_gojson::yaml::Node::Map(vec![

@@ -8,7 +8,7 @@ use std::{
 };
 use symvault_crypto::{
     Identity, SecretBytes, decrypt, decrypt_identity, encrypt, encrypt_identity_scrypt,
-    generate_identity, parse_recipient, recipient_string,
+    parse_recipient, recipient_string,
 };
 use symvault_sync::{Device, DeviceRegistry, GoTime};
 
@@ -31,7 +31,11 @@ impl TestVault {
         fs::create_dir_all(path.join("entries")).unwrap();
         fs::create_dir_all(path.join(".symvault/pairing")).unwrap();
 
-        let identity = generate_identity();
+        // ADR 0005: a vault created by a current release is hybrid, and the
+        // joining device mints a hybrid identity too, so `device accept` has
+        // one family to add to. The scrypt envelope is kept to keep the fixture
+        // cheap; the family check reads the identity, not the envelope.
+        let identity = symvault_crypto::generate_hybrid_identity();
         let passphrase = "correct-test-passphrase-123".to_owned();
 
         // Write config.yaml

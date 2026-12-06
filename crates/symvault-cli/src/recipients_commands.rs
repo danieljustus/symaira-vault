@@ -129,7 +129,12 @@ fn validate_for_list(raw: &str) -> Result<String, String> {
 /// there on `remove` is `not found` (exit 2). Without this precheck a `required`
 /// gate would report `approval_unavailable` for an argument error that needs no
 /// approval at all, and a registry read is metadata, not a value read.
-pub fn precheck(root: &Path, recipient: &str, action: &str) -> Result<(), String> {
+pub fn precheck(
+    root: &Path,
+    recipient: &str,
+    action: &str,
+    vault_family: symvault_crypto::KeyFamily,
+) -> Result<(), String> {
     let parsed = if recipient.is_empty() || !recipient.starts_with("age1") {
         None
     } else {
@@ -138,6 +143,15 @@ pub fn precheck(root: &Path, recipient: &str, action: &str) -> Result<(), String
     let Some(parsed) = parsed else {
         return Err(mutation_error(RecipientsError::Invalid, recipient, action));
     };
+    // ADR 0005: the vault's own identity family decides, not only the lines
+    // already in recipients.txt.
+    if action == "add" && parsed.family() != vault_family {
+        return Err(mutation_error(
+            RecipientsError::MixedFamily,
+            recipient,
+            action,
+        ));
+    }
     let canonical = parsed.to_string();
     let existing = RecipientsFile::new(root)
         .load_strings()
@@ -166,7 +180,7 @@ pub fn add(
     output: &mut dyn Write,
 ) -> Result<(), String> {
     RecipientsFile::new(root)
-        .add(recipient)
+        .add_in_family(recipient, identity.family())
         .map_err(|error| mutation_error(error, recipient, "add"))?;
     if reencrypt {
         let recipients = crate::device::get_all_recipients_for_encryption(root, identity)

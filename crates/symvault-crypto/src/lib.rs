@@ -385,9 +385,55 @@ pub fn generate_hybrid_identity() -> Identity {
     Identity::of(PrivateKey::MlKem768X25519(age::pq::Identity::generate()))
 }
 
-/// Parses an age identity string of either key family.
+/// Parses an age identity file body: one or more keys of either family,
+/// separated by whitespace, primary first.
+///
+/// A single key is what `identity.age` holds. A session cache or the hardened
+/// helper stores [`identity_text`], which also carries a migrated vault's
+/// decrypt-only key so a cache hit can read entries written before the
+/// migration (ADR 0005).
 pub fn parse_identity(value: &str) -> Result<Identity, CryptoError> {
-    PrivateKey::parse(value).map(Identity::of)
+    let mut keys = value.split_whitespace();
+    let primary = PrivateKey::parse(keys.next().unwrap_or_default())?;
+    let mut identity = Identity::of(primary);
+    for key in keys {
+        identity.legacy.push(PrivateKey::parse(key)?);
+    }
+    Ok(identity)
+}
+
+/// The recipient families of an age header, in stanza order, read from the
+/// cleartext header alone.
+///
+/// Doctor and the migration resume path classify a vault without decrypting it.
+/// Grease stanzas and lines past the `---` footer are ignored, and the scan is
+/// bounded so a hostile header cannot make it walk a whole payload.
+#[must_use]
+pub fn header_families(raw: &[u8]) -> Vec<KeyFamily> {
+    /// Enough for the largest header this vault writes, and far below any
+    /// payload.
+    const HEADER_SCAN_LIMIT: usize = 64 * 1024;
+    let mut families = Vec::new();
+    let mut offset = 0;
+    for line in raw.split_inclusive(|byte| *byte == b'\n') {
+        offset += line.len();
+        if offset > HEADER_SCAN_LIMIT || line.starts_with(b"---") {
+            break;
+        }
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Some(rest) = text.strip_prefix("-> ") else {
+            continue;
+        };
+        let tag = rest.split(' ').next().unwrap_or_default();
+        match tag {
+            "X25519" => families.push(KeyFamily::X25519),
+            "mlkem768x25519" => families.push(KeyFamily::MlKem768X25519),
+            _ => {}
+        }
+    }
+    families
 }
 
 /// Parses an age recipient string of either key family.
@@ -417,6 +463,24 @@ pub fn recipient_string(identity: &Identity) -> String {
 #[must_use]
 pub fn identity_string(identity: &Identity) -> SecretBytes {
     identity.primary.as_secret_string()
+}
+
+/// Returns every key of `identity` as one age identity file body, primary
+/// first, one key per line — what a session cache or the hardened helper must
+/// keep so that a cache hit reads both current and pre-migration entries.
+///
+/// [`identity_string`] stays primary-only: it is what a passphrase envelope
+/// wraps, and `identity.age` must not carry the decrypt-only key.
+#[must_use]
+pub fn identity_text(identity: &Identity) -> SecretBytes {
+    let mut joined = zeroize::Zeroizing::new(Vec::new());
+    for (index, secret) in identity.secret_strings().iter().enumerate() {
+        if index > 0 {
+            joined.push(b'\n');
+        }
+        joined.extend_from_slice(secret.as_bytes());
+    }
+    SecretBytes::new(&joined)
 }
 
 /// Encrypts an identity with a passphrase using scrypt and returns the ciphertext.
@@ -2704,6 +2768,68 @@ mod tests {
             decrypt(&old_entry, &migrated).unwrap(),
             b"written before the migration"
         );
+    }
+
+    /// ADR 0005 review: a session cache or helper that stores `identity_text`
+    /// keeps the migration's decrypt-only key, and the cache's own parser must
+    /// accept that multi-line body. `identity_string` stays primary-only so the
+    /// passphrase envelope never carries the legacy key.
+    #[test]
+    fn identity_text_carries_the_legacy_key_and_still_parses() {
+        let classic = generate_identity();
+        let classic_recipient = parse_recipient(&recipient_string(&classic)).unwrap();
+        let old_entry = encrypt(b"pre-migration", &[classic_recipient]).unwrap();
+        let combined = generate_hybrid_identity().with_legacy(classic);
+
+        let text = identity_text(&combined);
+        let text = std::str::from_utf8(text.as_bytes()).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(
+            text.lines()
+                .next()
+                .unwrap()
+                .starts_with("AGE-SECRET-KEY-PQ-1")
+        );
+
+        let reparsed = parse_identity(text).unwrap();
+        assert_eq!(reparsed.family(), KeyFamily::MlKem768X25519);
+        assert_eq!(reparsed.legacy_families(), vec![KeyFamily::X25519]);
+        assert_eq!(decrypt(&old_entry, &reparsed).unwrap(), b"pre-migration");
+
+        // A single key is unchanged, and the envelope helper still emits one.
+        let single = identity_string(&combined);
+        assert_eq!(
+            std::str::from_utf8(single.as_bytes())
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    /// Doctor and the migration resume path classify files from the cleartext
+    /// header: every stanza family, grease ignored, bounded to the header.
+    #[test]
+    fn header_families_reads_every_stanza_family() {
+        let classic = encrypt(
+            b"x",
+            &[parse_recipient(&recipient_string(&generate_identity())).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(header_families(&classic), vec![KeyFamily::X25519]);
+
+        let hybrid = encrypt(
+            b"x",
+            &[parse_recipient(&recipient_string(&generate_hybrid_identity())).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(header_families(&hybrid), vec![KeyFamily::MlKem768X25519]);
+
+        // Grease and the payload are not stanzas.
+        let mut greased = b"age-encryption.org/v1\n-> -grease 1\nAAAA\n".to_vec();
+        greased.extend_from_slice(&hybrid);
+        assert_eq!(header_families(&greased), vec![KeyFamily::MlKem768X25519]);
+        assert!(header_families(b"not an age file").is_empty());
     }
 
     #[test]

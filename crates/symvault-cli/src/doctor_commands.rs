@@ -1762,8 +1762,8 @@ fn check_recipients_recovery(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorR
     // ADR 0005: a file carries one recipient family, so the probe identity
     // has to belong to the family the stored recipients use. A list that mixes
     // families is refused by `symvault_crypto::encrypt`; report it here first.
-    let family = recipients.first().map(symvault_crypto::Recipient::family);
-    if let Some(family) = family
+    let recipients_family = recipients.first().map(symvault_crypto::Recipient::family);
+    if let Some(family) = recipients_family
         && recipients
             .iter()
             .any(|recipient| symvault_crypto::Recipient::family(recipient) != family)
@@ -1779,6 +1779,30 @@ fn check_recipients_recovery(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorR
         )
         .with_hint("run `symvault migrate pq` after every device has a hybrid recipient");
     }
+    // The vault's own identity recipient has to be part of the probe: the
+    // stanza family says which family the entries are encrypted to, and the
+    // probe then covers it as well as the stored recipients. A hybrid vault
+    // with an X25519 recipient listed (or the reverse) is exactly the mixed
+    // state `migrate pq` refuses, and it must not report green.
+    let vault_family = vault_stanza_families(vault_dir).family();
+    if let (Some(vault_family), Some(recipients_family)) = (vault_family, recipients_family)
+        && vault_family != recipients_family
+    {
+        return DoctorResult::new(
+            "recipients.recovery",
+            "Recipient decrypt test",
+            Status::Fail,
+            format!(
+                "the vault is encrypted to {} recipients but recipients.txt lists {} keys; one \
+                 vault cannot be encrypted to both families",
+                vault_family.config_value(),
+                recipients_family.config_value()
+            ),
+            false,
+        )
+        .with_hint("run `symvault migrate pq` after every device has a hybrid recipient");
+    }
+    let family = vault_family.or(recipients_family);
     let test_identity = match family {
         Some(symvault_crypto::KeyFamily::MlKem768X25519) => {
             symvault_crypto::generate_hybrid_identity()
@@ -4051,16 +4075,26 @@ fn check_pq_readiness(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
     const NAME: &str = "Post-quantum readiness";
     let classic_recipients = classic_recipient_count(vault_dir);
     let families = vault_stanza_families(vault_dir);
-    if families.classic || classic_recipients > 0 {
-        let subject = match (families.classic, classic_recipients) {
-            (true, 0) => "the vault manifest is encrypted to X25519 recipients".to_owned(),
-            (true, count) => format!(
+    if families.classic() || classic_recipients > 0 {
+        let subject = match (
+            families.manifest == Some(symvault_crypto::KeyFamily::X25519),
+            families.classic_entries,
+            classic_recipients,
+        ) {
+            (true, _, 0) => "the vault manifest is encrypted to X25519 recipients".to_owned(),
+            (true, _, count) => format!(
                 "the vault manifest is encrypted to X25519 and {count} stored recipient(s) are X25519-only"
             ),
-            (false, 1) => "1 stored recipient is X25519-only".to_owned(),
-            (false, count) => {
-                format!("{count} stored recipients are X25519-only")
+            (false, 1, 0) => "1 entry is still encrypted to X25519 recipients".to_owned(),
+            (false, entries, 0) => {
+                format!("{entries} entries are still encrypted to X25519 recipients")
             }
+            (false, 1, count) => format!(
+                "1 entry is still encrypted to X25519 and {count} stored recipient(s) are X25519-only"
+            ),
+            (false, entries, count) => format!(
+                "{entries} entries are still encrypted to X25519 and {count} stored recipient(s) are X25519-only"
+            ),
         };
         return DoctorResult::new(
             ID,
@@ -4071,14 +4105,17 @@ fn check_pq_readiness(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
         )
         .with_hint("run `symvault migrate pq` to re-encrypt the vault to hybrid recipients");
     }
-    if families.hybrid {
+    if families.hybrid() {
+        // A fully hybrid vault is the target state: say nothing, like the
+        // no-material case below (ADR 0005, docs/migration-pq.md).
         return DoctorResult::new(
             ID,
             NAME,
             Status::Ok,
             "entries are encrypted with hybrid ML-KEM-768 + X25519 recipients",
             false,
-        );
+        )
+        .omit_when_ok();
     }
     DoctorResult::new(
         ID,
@@ -4106,66 +4143,103 @@ fn classic_recipient_count(vault_dir: &Path) -> usize {
         .count()
 }
 
-/// Which recipient families the vault's own ciphertext uses, read from the
-/// manifest header (or the first entry when no manifest exists). Doctor must
-/// not decrypt, and the age header names the family in the clear.
+/// Which key families the vault's own ciphertext uses, read from the cleartext
+/// age headers of the manifest and every entry.
+///
+/// Doctor must not decrypt, and the age header names the family in the clear.
+/// Every entry is read, not only the manifest: a crash inside `migrate pq`
+/// leaves a hybrid manifest over classic entries, and that state must not
+/// report as post-quantum ready (ADR 0005).
+#[derive(Default)]
 struct StanzaFamilies {
-    classic: bool,
-    hybrid: bool,
+    manifest: Option<symvault_crypto::KeyFamily>,
+    classic_entries: usize,
+    hybrid_entries: usize,
 }
 
+impl StanzaFamilies {
+    fn classic(&self) -> bool {
+        self.manifest == Some(symvault_crypto::KeyFamily::X25519) || self.classic_entries > 0
+    }
+    fn hybrid(&self) -> bool {
+        self.manifest == Some(symvault_crypto::KeyFamily::MlKem768X25519) || self.hybrid_entries > 0
+    }
+    /// The family the vault is written to: the manifest first, then the entries.
+    fn family(&self) -> Option<symvault_crypto::KeyFamily> {
+        self.manifest.or({
+            if self.hybrid_entries > 0 && self.classic_entries == 0 {
+                Some(symvault_crypto::KeyFamily::MlKem768X25519)
+            } else if self.classic_entries > 0 && self.hybrid_entries == 0 {
+                Some(symvault_crypto::KeyFamily::X25519)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// The one family a header names, or `None` when it names none or mixes them.
+fn header_family(header: &str) -> Option<symvault_crypto::KeyFamily> {
+    let mut families = symvault_crypto::header_families(header.as_bytes());
+    families.dedup();
+    match families.as_slice() {
+        [family] => Some(*family),
+        _ => None,
+    }
+}
+
+/// A doctor scan is bounded: a large vault is classified from the manifest and
+/// the first `ENTRY_SCAN_LIMIT` entries. A classic entry past the bound is still
+/// caught by the per-entry verifier, and the row is a warning, not a gate.
+const ENTRY_SCAN_LIMIT: usize = 512;
+
 fn vault_stanza_families(vault_dir: &Path) -> StanzaFamilies {
-    let mut families = StanzaFamilies {
-        classic: false,
-        hybrid: false,
-    };
-    for candidate in [
-        Some(vault_dir.join("manifest.age")),
-        first_entry_file(vault_dir),
-    ] {
-        let Some(path) = candidate else { continue };
+    let mut families = StanzaFamilies::default();
+    if let Some(header) = read_age_header(&vault_dir.join("manifest.age")) {
+        families.manifest = header_family(&header);
+    }
+    for path in entry_files_bounded(&vault_dir.join("entries"), ENTRY_SCAN_LIMIT) {
         let Some(header) = read_age_header(&path) else {
             continue;
         };
-        for tag in header_stanza_tags(&header) {
-            match tag.as_str() {
-                "X25519" => families.classic = true,
-                "mlkem768x25519" => families.hybrid = true,
-                _ => {}
-            }
-        }
-        if families.classic || families.hybrid {
-            return families;
+        match header_family(&header) {
+            Some(symvault_crypto::KeyFamily::X25519) => families.classic_entries += 1,
+            Some(symvault_crypto::KeyFamily::MlKem768X25519) => families.hybrid_entries += 1,
+            None => {}
         }
     }
     families
 }
 
-/// The first `*.age` file below `entries/`, in sorted order.
-fn first_entry_file(vault_dir: &Path) -> Option<PathBuf> {
-    fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
-        if depth > 4 {
-            return None;
+/// Every `*.age` file below `dir`, sorted, at most `limit`, without following
+/// symlinks.
+fn entry_files_bounded(dir: &Path, limit: usize) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, limit: usize, out: &mut Vec<PathBuf>) {
+        if depth > 4 || out.len() >= limit {
+            return;
         }
-        let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect();
+        let Ok(read) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = read.filter_map(Result::ok).map(|e| e.path()).collect();
         paths.sort();
         for path in paths {
-            let metadata = fs::symlink_metadata(&path).ok()?;
+            if out.len() >= limit {
+                return;
+            }
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
             if metadata.is_dir() {
-                if let Some(found) = walk(&path, depth + 1) {
-                    return Some(found);
-                }
+                walk(&path, depth + 1, limit, out);
             } else if metadata.is_file() && path.extension().is_some_and(|ext| ext == "age") {
-                return Some(path);
+                out.push(path);
             }
         }
-        None
     }
-    walk(&vault_dir.join("entries"), 0)
+    let mut files = Vec::new();
+    walk(dir, 0, limit, &mut files);
+    files
 }
 
 /// The age header of `path` as text, bounded to the header's own extent.
@@ -4198,16 +4272,6 @@ fn age_header_end(bytes: &[u8]) -> Option<usize> {
         }
     }
     None
-}
-
-/// The recipient stanza tags of an age header, grease excluded.
-fn header_stanza_tags(header: &str) -> Vec<String> {
-    header
-        .lines()
-        .filter_map(|line| line.strip_prefix("-> "))
-        .map(|rest| rest.split(' ').next().unwrap_or_default().to_owned())
-        .filter(|tag| !tag.is_empty() && !tag.ends_with("-grease"))
-        .collect()
 }
 
 fn check_manifest_intact(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorResult {
@@ -5231,7 +5295,8 @@ attributes:\n\
         fs::write(tmp.path().join("manifest.age"), manifest_for(&hybrid)).expect("manifest");
         let result = check_pq_readiness(tmp.path(), &DoctorOptions::default());
         assert_eq!(result.status, Status::Ok);
-        assert!(!result.omit_when_ok);
+        // A fully hybrid vault is the target state: the row is silent.
+        assert!(result.omit_when_ok, "{}", result.message);
         assert!(result.message.contains("mlkem768x25519") || result.message.contains("hybrid"));
     }
 
@@ -5261,6 +5326,95 @@ attributes:\n\
             .map(|row| row.id)
             .collect();
         assert!(!ids.iter().any(|id| id == "crypto.pq.readiness"), "{ids:?}");
+    }
+
+    /// ADR 0005 review: a hybrid manifest over a classic entry is the state a
+    /// crash inside `migrate pq` leaves. It must warn, not report ready.
+    #[test]
+    fn pq_readiness_warns_when_a_hybrid_manifest_covers_a_classic_entry() {
+        let tmp = tempfile::tempdir().expect("vault dir");
+        let entries = tmp.path().join("entries");
+        fs::create_dir_all(entries.join("mail")).expect("entries dir");
+        let hybrid = symvault_crypto::generate_hybrid_identity();
+        let classic = symvault_crypto::generate_identity();
+        fs::write(tmp.path().join("manifest.age"), manifest_for(&hybrid)).expect("manifest");
+        fs::write(entries.join("mail/old.age"), manifest_for(&classic)).expect("classic entry");
+        fs::write(entries.join("mail/new.age"), manifest_for(&hybrid)).expect("hybrid entry");
+
+        let result = check_pq_readiness(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Warn);
+        assert!(!result.omit_when_ok);
+        assert!(
+            result
+                .message
+                .contains("1 entry is still encrypted to X25519"),
+            "{}",
+            result.message
+        );
+        assert!(result.hint.as_deref().unwrap().contains("migrate pq"));
+
+        let ids: Vec<String> = run_checks(tmp.path(), &DoctorOptions::default())
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert!(ids.iter().any(|id| id == "crypto.pq.readiness"), "{ids:?}");
+    }
+
+    /// The recipient probe covers the vault's own family: a hybrid vault that
+    /// lists an X25519 device is the mixed state, and fails.
+    #[test]
+    fn recipient_probe_fails_when_the_vault_and_recipients_differ() {
+        let tmp = tempfile::tempdir().expect("vault dir");
+        let hybrid = symvault_crypto::generate_hybrid_identity();
+        fs::write(tmp.path().join("manifest.age"), manifest_for(&hybrid)).expect("manifest");
+        let classic_recipient =
+            symvault_crypto::recipient_string(&symvault_crypto::generate_identity());
+        fs::write(
+            tmp.path().join("recipients.txt"),
+            format!("{classic_recipient}\n"),
+        )
+        .expect("recipients");
+        let result = check_recipients_recovery(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Fail, "{}", result.message);
+        assert!(
+            result.message.contains("recipients.txt lists x25519"),
+            "{}",
+            result.message
+        );
+
+        // The other direction: a classic vault with a hybrid device key.
+        let classic = symvault_crypto::generate_identity();
+        fs::write(tmp.path().join("manifest.age"), manifest_for(&classic)).expect("manifest");
+        let hybrid_recipient =
+            symvault_crypto::recipient_string(&symvault_crypto::generate_hybrid_identity());
+        fs::write(
+            tmp.path().join("recipients.txt"),
+            format!("{hybrid_recipient}\n"),
+        )
+        .expect("recipients");
+        let result = check_recipients_recovery(tmp.path(), &DoctorOptions::default());
+        assert_eq!(result.status, Status::Fail, "{}", result.message);
+        assert!(
+            result
+                .message
+                .contains("recipients.txt lists mlkem768x25519"),
+            "{}",
+            result.message
+        );
+    }
+
+    /// A matching family stays green: the probe identity is the vault's own
+    /// family and includes the stored recipient.
+    #[test]
+    fn recipient_probe_passes_when_the_vault_and_recipients_agree() {
+        let tmp = tempfile::tempdir().expect("vault dir");
+        let hybrid = symvault_crypto::generate_hybrid_identity();
+        fs::write(tmp.path().join("manifest.age"), manifest_for(&hybrid)).expect("manifest");
+        let device =
+            symvault_crypto::recipient_string(&symvault_crypto::generate_hybrid_identity());
+        fs::write(tmp.path().join("recipients.txt"), format!("{device}\n")).expect("recipients");
+        let result = check_recipients_recovery(tmp.path(), &DoctorOptions::default());
+        assert_ne!(result.status, Status::Fail, "{}", result.message);
     }
 
     #[test]

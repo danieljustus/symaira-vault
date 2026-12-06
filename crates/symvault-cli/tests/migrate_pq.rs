@@ -12,7 +12,10 @@ mod test_temp_root;
 use std::collections::BTreeMap;
 use std::process::{Command, Output, Stdio};
 
-use symvault_crypto::{Identity, KeyFamily, SecretBytes, decrypt_identity, recipient_string};
+use symvault_crypto::{
+    Argon2idParams, Identity, KeyFamily, SecretBytes, decrypt_identity, encrypt_identity_argon2id,
+    generate_hybrid_identity, parse_recipient, recipient_string,
+};
 use symvault_store::{Entry, Store};
 
 const PASSPHRASE: &str = "correct horse battery staple";
@@ -290,12 +293,221 @@ fn migrates_a_realistic_vault_and_the_backup_restores() {
         Some(secrets["servers/entry-02"].as_str())
     );
 
-    // doctor no longer warns about post-quantum readiness.
+    // doctor no longer warns about post-quantum readiness, on either stream.
     let doctor = vault.run(&["doctor", "--no-network"], None);
     let text = String::from_utf8_lossy(&doctor.stdout);
     assert!(
         !text.contains("Post-quantum readiness"),
         "migrated vault still warns:\n{text}"
+    );
+    let stderr = String::from_utf8_lossy(&doctor.stderr);
+    assert!(
+        !stderr.contains("Post-quantum readiness"),
+        "migrated vault still warns on stderr:\n{stderr}"
+    );
+}
+
+/// The state a crash between the identity swap and the re-encryption leaves:
+/// `identity.age` is hybrid, `identity-legacy.age` holds the old key, and every
+/// entry is still classic. Built with the library, not by the command.
+fn leave_the_identity_swap_behind(vault: &Vault) -> String {
+    let secret = SecretBytes::new(PASSPHRASE.as_bytes());
+    let old = vault.identity();
+    assert_eq!(old.family(), KeyFamily::X25519);
+    let hybrid = generate_hybrid_identity();
+    let hybrid_text = String::from_utf8(
+        symvault_crypto::identity_string(&hybrid)
+            .as_bytes()
+            .to_vec(),
+    )
+    .expect("hybrid identity text");
+    std::fs::write(
+        vault.path().join("identity-legacy.age"),
+        encrypt_identity_argon2id(&old, &secret, Argon2idParams::default()).expect("legacy"),
+    )
+    .expect("write legacy identity");
+    std::fs::write(
+        vault.path().join("identity.age"),
+        encrypt_identity_argon2id(&hybrid, &secret, Argon2idParams::default()).expect("hybrid"),
+    )
+    .expect("write identity");
+    hybrid_text
+}
+
+/// ADR 0005 review: a rerun must finish a half-migrated vault instead of
+/// reporting "already migrated" from the identity alone.
+#[test]
+fn resumes_after_a_crash_between_the_identity_swap_and_re_encryption() {
+    let vault = Vault::new("resume-swap");
+    vault.init_x25519();
+    let secrets = vault.write_entries(3);
+    for file in vault.entry_files() {
+        assert!(has_stanza(&vault.header(&file), "X25519"));
+    }
+
+    leave_the_identity_swap_behind(&vault);
+    let swapped_identity = std::fs::read(vault.path().join("identity.age")).expect("identity");
+
+    let output = vault.run(
+        &["migrate", "pq", "--yes"],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    assert!(
+        output.status.success(),
+        "resume failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("No migration is needed"),
+        "the half-migrated vault was reported as migrated: {stdout}"
+    );
+    assert!(stdout.contains("Re-encrypted 3 entries"), "{stdout}");
+
+    // The hybrid key is the one from the interrupted run, not a third identity.
+    assert_eq!(
+        std::fs::read(vault.path().join("identity.age")).expect("identity"),
+        swapped_identity,
+        "a resume must keep the identity the interrupted run installed"
+    );
+    for file in vault.entry_files() {
+        let header = vault.header(&file);
+        assert!(
+            has_stanza(&header, "mlkem768x25519"),
+            "{} was not resumed:\n{header}",
+            file.display()
+        );
+        assert!(!has_stanza(&header, "X25519"), "{}", file.display());
+    }
+
+    // Everything is readable through the hybrid identity alone.
+    let hybrid = vault.identity();
+    assert_eq!(hybrid.family(), KeyFamily::MlKem768X25519);
+    let store = Store::open(vault.path(), &hybrid).expect("open");
+    let session = store.read_session(&hybrid);
+    for (name, expected) in &secrets {
+        assert_eq!(
+            session
+                .get(name)
+                .expect("read")
+                .data
+                .get("password")
+                .expect("password")
+                .expose_secret()
+                .as_str(),
+            Some(expected.as_str())
+        );
+    }
+}
+
+/// A rerun after an error inside the re-encryption step — here an unreadable
+/// entry — must leave a state the next run finishes, and the second run must
+/// actually complete it.
+#[test]
+fn an_error_mid_run_leaves_a_resumable_state() {
+    let vault = Vault::new("resume-error");
+    vault.init_x25519();
+    vault.write_entries(2);
+    // A readable but undecryptable entry makes the re-encryption step fail
+    // after the identity files are already written — the crash shape the
+    // resume path exists for.
+    let broken = vault.path().join("entries/work/entry-01.age");
+    std::fs::write(&broken, b"not an age file\n").expect("broken entry");
+
+    let output = vault.run(
+        &["migrate", "pq", "--yes"],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    assert!(
+        !output.status.success(),
+        "the run must fail on the broken entry"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("re-encrypt entries"), "{stderr}");
+    // The interrupt happened after the identity swap, on disk.
+    assert_eq!(vault.identity().family(), KeyFamily::MlKem768X25519);
+    assert!(vault.path().join("identity-legacy.age").is_file());
+
+    // The operator replaces the bad file with a classic entry, which is what a
+    // restored or pre-migration writer leaves.
+    let secret = SecretBytes::new(PASSPHRASE.as_bytes());
+    let legacy_env = std::fs::read(vault.path().join("identity-legacy.age")).expect("legacy");
+    let x25519 = decrypt_identity(&legacy_env, &secret).expect("legacy identity");
+    let x25519_recipient = parse_recipient(&recipient_string(&x25519)).expect("recipient");
+    let replacement =
+        symvault_crypto::encrypt(b"replacement", &[x25519_recipient]).expect("classic entry");
+    std::fs::write(&broken, replacement).expect("write replacement");
+
+    let retry = vault.run(
+        &["migrate", "pq", "--yes"],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    assert!(
+        retry.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    for file in vault.entry_files() {
+        let header = vault.header(&file);
+        assert!(has_stanza(&header, "mlkem768x25519"), "{}", file.display());
+        assert!(!has_stanza(&header, "X25519"), "{}", file.display());
+    }
+}
+
+/// Adopting an entry written before the migration back to X25519 (the shape a
+/// rolled-back state has) is what the resume path re-encrypts.
+#[test]
+fn resumes_after_one_entry_is_still_classic() {
+    let vault = Vault::new("resume-one");
+    vault.init_x25519();
+    vault.write_entries(3);
+    let output = vault.run(
+        &["migrate", "pq", "--yes"],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    assert!(output.status.success());
+
+    // Roll one entry back to the legacy key, as a pre-migration writer or a
+    // restored file would leave it.
+    let secret = SecretBytes::new(PASSPHRASE.as_bytes());
+    let hybrid = vault.identity();
+    let legacy_env = std::fs::read(vault.path().join("identity-legacy.age")).expect("legacy");
+    let x25519 = decrypt_identity(&legacy_env, &secret).expect("legacy identity");
+    let x25519_recipient = parse_recipient(&recipient_string(&x25519)).expect("recipient");
+    let combined = hybrid.with_legacy(x25519);
+    let target = vault.path().join("entries/personal/entry-00.age");
+    let raw = std::fs::read(&target).expect("entry");
+    let plaintext = symvault_crypto::decrypt(&raw, &combined).expect("decrypt");
+    let classic = symvault_crypto::encrypt(&plaintext, &[x25519_recipient]).expect("encrypt");
+    std::fs::write(&target, &classic).expect("write classic entry");
+    assert!(has_stanza(&vault.header(&target), "X25519"));
+
+    let retry = vault.run(
+        &["migrate", "pq", "--yes"],
+        Some(&format!("{PASSPHRASE}\n")),
+    );
+    assert!(
+        retry.status.success(),
+        "resume failed: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let header = vault.header(&target);
+    assert!(has_stanza(&header, "mlkem768x25519"), "{header}");
+    assert!(!has_stanza(&header, "X25519"), "{header}");
+    // The rolled-back value survived the resume.
+    let store = Store::open(vault.path(), &vault.identity()).expect("open");
+    assert!(
+        store
+            .read_session(&vault.identity())
+            .get("personal/entry-00")
+            .expect("read")
+            .data
+            .get("password")
+            .expect("password")
+            .expose_secret()
+            .as_str()
+            .is_some_and(|value| value.starts_with("s3cret-value-"))
     );
 }
 

@@ -5514,7 +5514,7 @@ fn run_recipients(
                 // Argument and registry facts first: an invalid key (9), an
                 // existing one (1) or a missing one on removal (2) is Go's
                 // answer and needs no approval at all.
-                recipients_commands::precheck(&vault, &recipient, "add")
+                recipients_commands::precheck(&vault, &recipient, "add", identity.family())
                     .map_err(recipient_failure)?;
                 // One `access_grant` before the registry changes (design §5.6).
                 let call = grant_commands::recipient_grant(
@@ -5563,7 +5563,7 @@ fn run_recipients(
                         return Ok::<(), String>(());
                     }
                 }
-                recipients_commands::precheck(&vault, &recipient, "remove")
+                recipients_commands::precheck(&vault, &recipient, "remove", identity.family())
                     .map_err(recipient_failure)?;
                 let call = grant_commands::recipient_grant(
                     &vault,

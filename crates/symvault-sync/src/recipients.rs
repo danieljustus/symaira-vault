@@ -122,12 +122,36 @@ impl RecipientsFile {
     /// Inserts a separator when existing non-empty content does not end in a
     /// newline, matching the Go `RecipientsManager` contract.
     pub fn add(&self, recipient: &str) -> Result<(), RecipientsError> {
+        self.add_checked(recipient, None)
+    }
+
+    /// Appends `recipient`, anchored on the vault's own identity family.
+    ///
+    /// ADR 0005: a vault is written to one key family, so a device of the other
+    /// family cannot be added even when `recipients.txt` is still empty — the
+    /// file alone cannot tell which family the vault's entries use.
+    pub fn add_in_family(
+        &self,
+        recipient: &str,
+        family: symvault_crypto::KeyFamily,
+    ) -> Result<(), RecipientsError> {
+        self.add_checked(recipient, Some(family))
+    }
+
+    fn add_checked(
+        &self,
+        recipient: &str,
+        anchor: Option<symvault_crypto::KeyFamily>,
+    ) -> Result<(), RecipientsError> {
         use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 
         let canonical = canonicalize(recipient)?;
         let family = symvault_crypto::parse_recipient(&canonical)
             .ok()
             .map(|parsed| parsed.family());
+        if anchor.is_some_and(|anchor| Some(anchor) != family) {
+            return Err(RecipientsError::MixedFamily);
+        }
         let existing = self.load_strings()?.unwrap_or_default();
         // ADR 0005: a vault is written to one key family, so a device of the
         // other family cannot be paired into it. Lines that do not parse are
@@ -340,6 +364,20 @@ mod tests {
         ] {
             let dir = scratch(tag);
             let file = RecipientsFile::new(&dir);
+            // The vault's own family is the anchor: an empty file refuses the
+            // other family too, because an empty list says nothing about the
+            // entries (ADR 0005, review finding 5).
+            let anchor = symvault_crypto::parse_recipient(&first)
+                .expect("first recipient")
+                .family();
+            assert!(
+                matches!(
+                    file.add_in_family(&second, anchor),
+                    Err(RecipientsError::MixedFamily)
+                ),
+                "{tag}: an empty recipients.txt must not accept the other family"
+            );
+            assert!(!file.exists(), "{tag}");
             file.add(&first).unwrap();
             let before = fs::read_to_string(file.path()).unwrap();
             assert!(
