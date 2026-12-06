@@ -23,6 +23,9 @@ crates/symvault-cli/src/main.rs	run_migrate_kdf	unlock the on-disk identity for 
 crates/symvault-cli/src/masking.rs	mask_get_result	build the fixed redacted get projection, not plaintext output
 crates/symvault-cli/src/migrate_kdf_commands.rs	migrate_kdf	verify the identity being re-encrypted before and after migration
 crates/symvault-cli/src/migrate_kdf_commands.rs	migrate_resource_policy_locked	KDF migration unwraps the active identity for re-encryption only
+crates/symvault-cli/src/migrate_pq_commands.rs	attach_legacy	a migration's decrypt-only key is unwrapped only to read older entries
+crates/symvault-cli/src/migrate_pq_commands.rs	migrate	the migration unwraps the active identity to re-wrap it under the hybrid key
+crates/symvault-cli/src/migrate_pq_commands.rs	verify_envelope	verify each identity envelope round-trips before it replaces identity.age
 crates/symvault-cli/src/run_commands.rs	format_resolved_value	format the selected value for the approved execution sink
 crates/symvault-cli/src/search_commands.rs	entry_has_host	compare URL only from an authorized value-search entry
 crates/symvault-cli/src/search_commands.rs	find	read entries only for the approved value-search scope

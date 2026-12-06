@@ -91,6 +91,7 @@ cli	mcp-token-rotate	exempt:Compatibility stub only prints deprecation guidance.
 cli	migrate	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
 cli	migrate kdf	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
 cli	migrate paths	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
+cli	migrate pq	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
 cli	migrate pseudonymize	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
 cli	migrate session	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
 cli	migrate v4	exempt:Migration converts on-disk representation and reports progress, not vault field contents.
