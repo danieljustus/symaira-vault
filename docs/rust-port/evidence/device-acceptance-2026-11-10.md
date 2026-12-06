@@ -16,19 +16,19 @@ the repository copy.
 | BIN signature (`codesign -dv`) | Developer ID Application: Daniel Justus (M4744F3TAA), hardened runtime 15.5.0, CDHash `b996484728b87195ce17ad34b0d3b9c3cf2c6eaa`, notarized (`spctl`: Notarized Developer ID) (closes blocker B1) |
 | Mac model, macOS version, terminal app | MacBook Pro Mac16,8 (M4 Pro), macOS 27.2.1 (26B131); responsible process: the automation agent's desktop app |
 | iPhone model, iOS version, Xcode version | iPhone 17 (iPhone18,3), Xcode 27.2 (27B52) |
-| Evidence folder | `/Volumes/1TB_NVMe_SN850X/Dev/evidence/symaira-vault/device-acceptance-20261110` |
+| Evidence folder | `<dev-root>/evidence/symaira-vault/device-acceptance-20261110` |
 
 ## S1, SESSION-003 (also #1243, #1034)
 
 | Check | Observation | Pass/fail | Evidence |
 |---|---|---|---|
 | S1.1 `auth set touchid` | `Auth method set to touchid`, no dialog | PASS | `s1.1-auth-set.txt` |
-| S1.2 item layout and ACL | one `genp` item in the login keychain, svce/acct `symvault-biometric:/private/tmp/symvault-acceptance/vault` / `passphrase`; no `accessibility` attribute shown; `dump-keychain -a` printed no ACL section for the item (not readable this way) | PASS (finding: ACL not observable via dump-keychain) | `s1.2-item.txt`, `s1-item-acl.txt` |
+| S1.2 item layout and ACL | one `genp` item in the login keychain, svce/acct `symvault-biometric:<tmp>/symvault-acceptance/vault` / `passphrase`; no `accessibility` attribute shown; `dump-keychain -a` printed no ACL section for the item (not readable this way) | PASS (finding: ACL not observable via dump-keychain) | `s1.2-item.txt`, `s1-item-acl.txt` |
 | S1.3 accept | Touch ID dialog, app name `osascript` (maintainer), text per S1.4 screenshot; touch: `unlock` exit 0 in 2.4 s, no passphrase prompt, `Session active`, `list` = `scratch/login` without prompt; no keychain dialog (maintainer) | PASS; FINDING against #1243 wording: the biometric dialog names `osascript`, not SymVault | `s1.3-accept.json` |
 | S1.4 cancel | dialog: „„osascript“ möchte Unlock Symaira Vault vault. Verwende Touch ID oder gib dein Passwort ein, um mit „osascript“ fortzufahren.“, buttons „Passwort verwenden …“ / „Abbrechen“; Abbrechen: passphrase prompt after 4.3 s, no session (`unlock --check` exit 4) | PASS | `s1.4-cancel.json`, `s1.4-cancel.png` |
 | S1.5a wrong finger | dialog closed itself after a few failures (maintainer); passphrase prompt after 4.5 s, no session | PASS | `s1.5a-wrong-finger.json` |
 | S1.5b 30 s timeout | passphrase prompt after 30.2 s, dialog disappeared (maintainer), no session | PASS | `s1.5b-timeout.json` |
-| S1.6 `security -w` cross-binary | keychain dialog: „security möchte deine vertraulichen Informationen verwenden, die in „symvault-biometric:/private/tmp/symvault-acceptance/vault“ … gesichert sind“, denied; exit 128 after 3.7 s, no secret printed. Copy-binary branch not run | PASS | `s1.6-security-read.png`, `s1.6-result.txt` |
+| S1.6 `security -w` cross-binary | keychain dialog: „security möchte deine vertraulichen Informationen verwenden, die in „symvault-biometric:<tmp>/symvault-acceptance/vault“ … gesichert sind“, denied; exit 128 after 3.7 s, no secret printed. Copy-binary branch not run | PASS | `s1.6-security-read.png`, `s1.6-result.txt` |
 | #1243 fix, native `LAContext` (local build of branch `local/device-acceptance-20261110`, ad-hoc signed, separate scratch vault) | dialog: „„symvault“ möchte Unlock Symaira Vault vault. Verwende Touch ID oder gib dein Passwort ein, um mit „symvault“ fortzufahren.“; accept: exit 0 in 3.9 s, `Session active`, no keychain dialog noticed (maintainer); cancel: passphrase prompt after 3.3 s, no session; timeout: prompt dismissed by `invalidate`, passphrase prompt after 30.4 s, dialog gone (screenshot) | PASS, FINDING resolved | `native-accept.png`, `native-*.json`, `native-timeout-after.png` |
 | S1.7 Go/Rust item interop | not run: Go removed (#1257, ADR 0036), B2 | not run | |
 | #1034 MCP stdio after repair | one Touch ID unlock, then two `mcp --stdio` starts with the real keychain wrapper: `list_entries` answered in <= 1 s each, no keychain or Touch ID dialog (maintainer) | PASS | `s1034-mcp.txt` |

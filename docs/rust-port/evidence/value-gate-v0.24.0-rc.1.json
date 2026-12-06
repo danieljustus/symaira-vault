@@ -1,14 +1,14 @@
 {
   "binaries": {
     "go": {
-      "path": "/Volumes/1TB_NVMe_SN850X/Dev/Symaira_Dev/builds/symaira-vault/value/symvault-go-stripped",
+      "path": "<dev-root>/Symaira_Dev/builds/symaira-vault/value/symvault-go-stripped",
       "sha256": "a180ab4d8c96c9ff0df1f11d279dea084c70c87478467f6570fb6a5fd0236234",
       "size_bytes": 22266544,
       "stripped": true,
       "stripped_detail": "mach-o: 1 defined symbol(s)"
     },
     "rust": {
-      "path": "/Volumes/1TB_NVMe_SN850X/Dev/evidence/symaira-vault/coding-complete/gcc-20261109T095044Z/rc1-assets/x/symaira-vault_0.24.0-rc.1_darwin_arm64/symvault",
+      "path": "<dev-root>/evidence/symaira-vault/coding-complete/gcc-20261109T095044Z/rc1-assets/x/symaira-vault_0.24.0-rc.1_darwin_arm64/symvault",
       "sha256": "d99d5a76893abcca6d848a2905322a5c2749a80c049d52eaefec757a65262e63",
       "size_bytes": 15588064,
       "stripped": true,

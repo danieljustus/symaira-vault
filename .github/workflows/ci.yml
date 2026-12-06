@@ -201,6 +201,11 @@ jobs:
       - name: Verify frozen Go observations and differential harness (replay)
         run: make port-contract
 
+      # Self-tests of the observation tooling, including the scan that keeps operator
+      # host paths out of committed evidence (#1683).
+      - name: Self-test observation tooling and committed evidence
+        run: make go-observations-selftest
+
   rust:
     permissions:
       contents: read
