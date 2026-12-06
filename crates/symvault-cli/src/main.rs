@@ -337,6 +337,12 @@ enum Command {
         /// automatically; this flag makes any other agent path explicit.
         #[arg(long, hide = true, value_parser = ["main", "agent"])]
         vault_kind: Option<String>,
+        /// ADR 0005: hidden recipient-family selector. New vaults generate the
+        /// hybrid ML-KEM-768 + X25519 identity; `x25519` keeps the classic
+        /// family for frozen Go-oracle replays and tooling that cannot read
+        /// `mlkem768x25519` stanzas yet (documented in docs/migration-pq.md).
+        #[arg(long = "recipient-type", hide = true, value_parser = ["hybrid", "mlkem768x25519", "x25519"])]
+        recipient_type: Option<String>,
     },
     /// Interactive setup wizard for Symaira Vault.
     Setup {
@@ -1807,12 +1813,14 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
             vault_dir,
             auth,
             vault_kind,
+            recipient_type,
         }) => run_init(
             cli.vault.as_deref(),
             cli._profile.as_deref(),
             vault_dir.as_deref(),
             &auth,
             vault_kind.as_deref(),
+            recipient_type.as_deref(),
             cli.quiet,
         ),
         Some(Command::Add {
@@ -4469,12 +4477,28 @@ pub fn init_create_and_bootstrap(
     secret: &SecretBytes,
     bootstrap: impl FnOnce(&Path) -> symvault_hk::HkResult<()>,
 ) -> Result<symvault_crypto::Identity, String> {
+    init_create_and_bootstrap_with(
+        vault,
+        secret,
+        symvault_crypto::KeyFamily::MlKem768X25519,
+        bootstrap,
+    )
+}
+
+/// [`init_create_and_bootstrap`] for an explicit recipient family (ADR 0005).
+pub fn init_create_and_bootstrap_with(
+    vault: &Path,
+    secret: &SecretBytes,
+    family: symvault_crypto::KeyFamily,
+    bootstrap: impl FnOnce(&Path) -> symvault_hk::HkResult<()>,
+) -> Result<symvault_crypto::Identity, String> {
     symvault_hk::create_and_bootstrap(
         vault,
         || {
             let identity = {
                 let lock = vault_commands::lock_for_init(vault)?;
-                let identity = vault_commands::initialize_locked(vault, &lock, secret)?;
+                let identity =
+                    vault_commands::initialize_locked_with(vault, &lock, secret, family)?;
                 // No recipient file is written: Go `init` does not create one,
                 // and the frozen process recordings reject extra files. Fresh
                 // bootstrap uses `NewVaultCanary`, which only verifies that
@@ -4550,9 +4574,17 @@ fn run_init(
     positional_vault: Option<&Path>,
     auth: &str,
     vault_kind: Option<&str>,
+    recipient_type: Option<&str>,
     quiet: bool,
 ) -> ExitCode {
     let result = (|| {
+        // ADR 0005: hybrid ML-KEM-768 + X25519 recipients are the default for
+        // a new vault; `x25519` is the documented compatibility path.
+        let family = match recipient_type {
+            None | Some("hybrid" | "mlkem768x25519") => symvault_crypto::KeyFamily::MlKem768X25519,
+            Some("x25519") => symvault_crypto::KeyFamily::X25519,
+            Some(other) => return Err(format!("unknown recipient type: {other}")),
+        };
         if !matches!(
             auth.trim().to_ascii_lowercase().as_str(),
             "ask" | "passphrase"
@@ -4586,7 +4618,7 @@ fn run_init(
         // §4.4.5: end the creation lock before bootstrapping. `MigrationEngine`
         // takes the same `.lock` with a second open file description, which
         // self-deadlocks for 30 s if the creation guard is still held (N-C1).
-        let identity = init_create_and_bootstrap(&vault, &secret, |path| {
+        let identity = init_create_and_bootstrap_with(&vault, &secret, family, |path| {
             hardening_commands::bootstrap_after_init_kind(
                 path,
                 &Zeroizing::new(passphrase.as_bytes().to_vec()),

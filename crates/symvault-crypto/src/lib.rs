@@ -129,8 +129,178 @@ impl fmt::Display for SecretBytes {
     }
 }
 
-/// A parsed age X25519 identity with non-revealing formatting.
-pub struct Identity(age::x25519::Identity);
+/// The age key family of an identity or recipient.
+///
+/// New vaults use [`KeyFamily::MlKem768X25519`]; the classic X25519 family is
+/// kept for existing vaults only (ADR 0005).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum KeyFamily {
+    /// Classic X25519 (RFC 7748), susceptible to a CRQC via Shor's algorithm.
+    X25519,
+    /// Hybrid ML-KEM-768 + X25519 (`mlkem768x25519` stanzas, `age1pq` recipients).
+    MlKem768X25519,
+}
+
+impl KeyFamily {
+    /// The identity string prefix of the family.
+    #[must_use]
+    pub const fn identity_prefix(self) -> &'static str {
+        match self {
+            Self::X25519 => "AGE-SECRET-KEY-1",
+            Self::MlKem768X25519 => "AGE-SECRET-KEY-PQ-1",
+        }
+    }
+    /// The recipient string prefix of the family. The hybrid prefix contains
+    /// the classic one, so family detection must test this family first.
+    #[must_use]
+    pub const fn recipient_prefix(self) -> &'static str {
+        match self {
+            Self::X25519 => "age1",
+            Self::MlKem768X25519 => "age1pq1",
+        }
+    }
+    /// The age stanza tag a recipient of the family produces.
+    #[must_use]
+    pub const fn stanza_tag(self) -> &'static str {
+        match self {
+            Self::X25519 => "X25519",
+            Self::MlKem768X25519 => "mlkem768x25519",
+        }
+    }
+    /// The configuration value that records this family (`vault.key_type`).
+    #[must_use]
+    pub const fn config_value(self) -> &'static str {
+        match self {
+            Self::X25519 => "x25519",
+            Self::MlKem768X25519 => "mlkem768x25519",
+        }
+    }
+    /// Returns the family whose identity string starts with `value`.
+    #[must_use]
+    pub fn of_identity_string(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.starts_with(Self::MlKem768X25519.identity_prefix()) {
+            Some(Self::MlKem768X25519)
+        } else if value.starts_with(Self::X25519.identity_prefix()) {
+            Some(Self::X25519)
+        } else {
+            None
+        }
+    }
+    /// Returns the family whose recipient string starts with `value`.
+    #[must_use]
+    pub fn of_recipient_string(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.starts_with(Self::MlKem768X25519.recipient_prefix()) {
+            Some(Self::MlKem768X25519)
+        } else if value.starts_with(Self::X25519.recipient_prefix()) {
+            Some(Self::X25519)
+        } else {
+            None
+        }
+    }
+}
+
+/// One private age key of either family.
+enum PrivateKey {
+    X25519(age::x25519::Identity),
+    MlKem768X25519(age::pq::Identity),
+}
+
+impl PrivateKey {
+    fn parse(value: &str) -> Result<Self, CryptoError> {
+        let invalid = || CryptoError::new(FailureClass::InvalidInput, "invalid identity");
+        match KeyFamily::of_identity_string(value) {
+            Some(KeyFamily::MlKem768X25519) => value
+                .parse()
+                .map(Self::MlKem768X25519)
+                .map_err(|_| invalid()),
+            Some(KeyFamily::X25519) => value.parse().map(Self::X25519).map_err(|_| invalid()),
+            None => Err(invalid()),
+        }
+    }
+    fn family(&self) -> KeyFamily {
+        match self {
+            Self::X25519(_) => KeyFamily::X25519,
+            Self::MlKem768X25519(_) => KeyFamily::MlKem768X25519,
+        }
+    }
+    fn as_secret_string(&self) -> SecretBytes {
+        let secret = match self {
+            Self::X25519(key) => key.to_string(),
+            Self::MlKem768X25519(key) => key.to_string(),
+        };
+        SecretBytes::new(secret.expose_secret().as_bytes())
+    }
+    fn public_recipient(&self) -> Recipient {
+        match self {
+            Self::X25519(key) => Recipient::X25519(key.to_public()),
+            Self::MlKem768X25519(key) => Recipient::MlKem768X25519(key.to_public()),
+        }
+    }
+    fn as_age_identity(&self) -> &dyn age::Identity {
+        match self {
+            Self::X25519(key) => key,
+            Self::MlKem768X25519(key) => key,
+        }
+    }
+}
+
+/// A parsed age identity with non-revealing formatting.
+///
+/// An identity carries one primary key — the key entries are encrypted to —
+/// plus zero or more legacy keys that are only tried when decrypting. A vault
+/// migrated to the hybrid family keeps its old X25519 key here so that entries
+/// and backups written before the migration stay readable (ADR 0005 principle 2).
+pub struct Identity {
+    primary: PrivateKey,
+    legacy: Vec<PrivateKey>,
+}
+
+impl Identity {
+    fn of(primary: PrivateKey) -> Self {
+        Self {
+            primary,
+            legacy: Vec::new(),
+        }
+    }
+    /// The family of the primary (encryption) key.
+    #[must_use]
+    pub fn family(&self) -> KeyFamily {
+        self.primary.family()
+    }
+    /// Appends `legacy` as a decryption-only key and returns the identity.
+    ///
+    /// The primary key of `legacy` is appended after this identity's own legacy
+    /// keys; a legacy identity that itself carries legacy keys keeps them.
+    #[must_use]
+    pub fn with_legacy(mut self, legacy: Identity) -> Self {
+        self.legacy.push(legacy.primary);
+        self.legacy.extend(legacy.legacy);
+        self
+    }
+    /// The families of the decryption-only keys, primary first.
+    #[must_use]
+    pub fn legacy_families(&self) -> Vec<KeyFamily> {
+        self.legacy.iter().map(PrivateKey::family).collect()
+    }
+    /// The identity strings of every key, primary first. Used to persist a
+    /// migration's old key beside the new primary identity.
+    #[must_use]
+    pub fn secret_strings(&self) -> Vec<SecretBytes> {
+        std::iter::once(&self.primary)
+            .chain(self.legacy.iter())
+            .map(PrivateKey::as_secret_string)
+            .collect()
+    }
+    fn age_identities(&self) -> Vec<&dyn age::Identity> {
+        std::iter::once(&self.primary)
+            .chain(self.legacy.iter())
+            .map(PrivateKey::as_age_identity)
+            .collect()
+    }
+}
+
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Identity(<redacted>)")
@@ -142,59 +312,111 @@ impl fmt::Display for Identity {
     }
 }
 
-/// A parsed age X25519 recipient.
-#[expect(
-    deprecated,
-    reason = "age 0.13 deprecates classic X25519; symvault keeps it until the post-quantum migration (#1661)"
-)]
-pub struct Recipient(age::x25519::Recipient);
+/// A parsed age recipient of either key family.
+#[derive(Clone)]
+pub enum Recipient {
+    #[expect(
+        deprecated,
+        reason = "age 0.13 deprecates classic X25519; existing vaults still address it"
+    )]
+    X25519(age::x25519::Recipient),
+    MlKem768X25519(age::pq::Recipient),
+}
+
+impl Recipient {
+    /// The key family of the recipient.
+    #[must_use]
+    pub fn family(&self) -> KeyFamily {
+        match self {
+            Self::X25519(_) => KeyFamily::X25519,
+            Self::MlKem768X25519(_) => KeyFamily::MlKem768X25519,
+        }
+    }
+    fn as_age_recipient(&self) -> &dyn age::Recipient {
+        match self {
+            Self::X25519(recipient) => recipient,
+            Self::MlKem768X25519(recipient) => recipient,
+        }
+    }
+}
+
+impl age::Recipient for Recipient {
+    fn wrap_file_key(
+        &self,
+        file_key: &FileKey,
+    ) -> Result<(Vec<Stanza>, HashSet<String>), age::EncryptError> {
+        // Delegate so the hybrid family's `postquantum` label survives: age's
+        // label isolation then still refuses to mix it with classic stanzas.
+        self.as_age_recipient().wrap_file_key(file_key)
+    }
+}
+
 impl fmt::Debug for Recipient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Recipient({})", self.0)
+        write!(f, "Recipient({self})")
     }
 }
 impl fmt::Display for Recipient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        match self {
+            Self::X25519(recipient) => recipient.fmt(f),
+            Self::MlKem768X25519(recipient) => recipient.fmt(f),
+        }
     }
 }
 
 /// Generates a new random age X25519 identity.
+///
+/// Kept for existing vaults, the frozen Go-oracle replays, and tests that need
+/// a classic identity explicitly. `symvault init` generates a hybrid identity
+/// through [`generate_hybrid_identity`].
 #[must_use]
 #[expect(
     deprecated,
     reason = "age 0.13 deprecates classic X25519; symvault keeps it until the post-quantum migration (#1661)"
 )]
 pub fn generate_identity() -> Identity {
-    Identity(age::x25519::Identity::generate())
+    Identity::of(PrivateKey::X25519(age::x25519::Identity::generate()))
 }
 
-/// Parses an age X25519 identity string.
-pub fn parse_identity(value: &str) -> Result<Identity, CryptoError> {
-    value
-        .parse()
-        .map(Identity)
-        .map_err(|_| CryptoError::new(FailureClass::InvalidInput, "invalid identity"))
+/// Generates a new random hybrid ML-KEM-768 + X25519 identity (ADR 0005).
+#[must_use]
+pub fn generate_hybrid_identity() -> Identity {
+    Identity::of(PrivateKey::MlKem768X25519(age::pq::Identity::generate()))
 }
-/// Parses an age X25519 recipient string.
+
+/// Parses an age identity string of either key family.
+pub fn parse_identity(value: &str) -> Result<Identity, CryptoError> {
+    PrivateKey::parse(value).map(Identity::of)
+}
+
+/// Parses an age recipient string of either key family.
 pub fn parse_recipient(value: &str) -> Result<Recipient, CryptoError> {
-    value
-        .parse()
-        .map(Recipient)
-        .map_err(|_| CryptoError::new(FailureClass::InvalidInput, "invalid recipient"))
+    let invalid = || CryptoError::new(FailureClass::InvalidInput, "invalid recipient");
+    match KeyFamily::of_recipient_string(value) {
+        Some(KeyFamily::MlKem768X25519) => value
+            .parse()
+            .map(Recipient::MlKem768X25519)
+            .map_err(|_| invalid()),
+        Some(KeyFamily::X25519) => value.parse().map(Recipient::X25519).map_err(|_| invalid()),
+        None => Err(invalid()),
+    }
 }
 /// Returns the canonical age recipient string for an identity.
 #[must_use]
 pub fn recipient_string(identity: &Identity) -> String {
-    identity.0.to_public().to_string()
+    identity.primary.public_recipient().to_string()
 }
 
 /// Returns the private age identity in a zeroizing buffer for session-cache
 /// persistence. Callers should pass the bytes directly to an encrypted cache
 /// and let this value drop immediately; formatting remains redacted.
+///
+/// Only the primary key is returned: a migrated vault's decryption-only key is
+/// stored in `identity-legacy.age`, not in the session cache.
 #[must_use]
 pub fn identity_string(identity: &Identity) -> SecretBytes {
-    SecretBytes::new(identity.0.to_string().expose_secret().as_bytes())
+    identity.primary.as_secret_string()
 }
 
 /// Encrypts an identity with a passphrase using scrypt and returns the ciphertext.
@@ -203,10 +425,9 @@ pub fn encrypt_identity_scrypt(
     passphrase: &SecretBytes,
     work_factor: u8,
 ) -> Result<Vec<u8>, CryptoError> {
-    let secret = identity.0.to_string();
-    let secret_bytes = secret.expose_secret().as_bytes();
+    let secret = identity_string(identity);
     encrypt_scrypt(
-        secret_bytes,
+        secret.as_bytes(),
         passphrase,
         if work_factor == 0 { 18 } else { work_factor },
     )
@@ -218,8 +439,8 @@ pub fn encrypt_identity_argon2id(
     passphrase: &SecretBytes,
     params: Argon2idParams,
 ) -> Result<Vec<u8>, CryptoError> {
-    let secret = identity.0.to_string();
-    encrypt_argon2id(secret.expose_secret().as_bytes(), passphrase, params)
+    let secret = identity_string(identity);
+    encrypt_argon2id(secret.as_bytes(), passphrase, params)
 }
 
 /// Reads historical Argon2 budgets solely for an explicit local KDF migration.
@@ -266,8 +487,8 @@ pub fn decrypt_identity(
 /// The private identity string never leaves this function.
 #[must_use]
 pub fn pseudonymize_path(identity: &Identity, path: &str) -> String {
-    let identity_string = identity.0.to_string();
-    let identity_digest = Sha256::digest(identity_string.expose_secret().as_bytes());
+    let identity_string = identity_string(identity);
+    let identity_digest = Sha256::digest(identity_string.as_bytes());
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&identity_digest)
         .expect("HMAC-SHA256 accepts every key length");
     mac.update(path.as_bytes());
@@ -344,18 +565,38 @@ pub fn reencrypt(
     result
 }
 
-/// Encrypts a non-empty entry for one or more X25519 recipients.
+/// Encrypts a non-empty entry for one or more recipients of a single key family.
+///
+/// age's recipient-label isolation forbids mixing X25519 and hybrid recipients
+/// in one file (ADR 0005), so a mixed set is refused here with a stable error
+/// instead of the crate's opaque label mismatch.
 pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>, CryptoError> {
+    if let Some(first) = recipients.first() {
+        let family = first.family();
+        if recipients
+            .iter()
+            .any(|recipient| recipient.family() != family)
+        {
+            return Err(CryptoError::new(
+                FailureClass::InvalidInput,
+                "cannot encrypt to both X25519 and mlkem768x25519 recipients",
+            ));
+        }
+    }
     encrypt_to_recipients(
         plaintext,
         recipients
             .iter()
-            .map(|r| Box::new(r.0.clone()) as Box<dyn age::Recipient>)
+            .map(|recipient| Box::new(recipient.clone()) as Box<dyn age::Recipient>)
             .collect(),
     )
 }
 
-/// Decrypts an age entry with an X25519 identity.
+/// Decrypts an age entry with an identity.
+///
+/// The primary key and every attached legacy key are offered to the `age`
+/// crate in one pass, so a migrated vault still reads entries written before
+/// the migration.
 #[allow(
     clippy::disallowed_methods,
     reason = "low-level age primitive implementation"
@@ -363,7 +604,7 @@ pub fn encrypt(plaintext: &[u8], recipients: &[Recipient]) -> Result<Vec<u8>, Cr
 pub fn decrypt(ciphertext: &[u8], identity: &Identity) -> Result<Vec<u8>, CryptoError> {
     let decryptor = entry_decryptor(ciphertext).map_err(|_| entry_header_error())?;
     let mut reader = decryptor
-        .decrypt(iter::once(&identity.0 as &dyn age::Identity))
+        .decrypt(identity.age_identities().into_iter())
         .map_err(|_| CryptoError::new(FailureClass::WrongPassphraseOrKey, "decryption failed"))?;
     let mut plaintext = Vec::new();
     reader
@@ -372,7 +613,7 @@ pub fn decrypt(ciphertext: &[u8], identity: &Identity) -> Result<Vec<u8>, Crypto
     Ok(plaintext)
 }
 
-/// Decrypts an age X25519 entry while limiting plaintext allocation.
+/// Decrypts an age entry while limiting plaintext allocation.
 ///
 /// The reader is allowed to produce one byte beyond `max_plaintext_bytes` so
 /// callers can distinguish an exact-boundary payload from an oversized one.
@@ -387,7 +628,7 @@ pub fn decrypt_bounded(
 ) -> Result<Vec<u8>, CryptoError> {
     let decryptor = entry_decryptor(ciphertext).map_err(|_| entry_header_error())?;
     let mut reader = decryptor
-        .decrypt(iter::once(&identity.0 as &dyn age::Identity))
+        .decrypt(identity.age_identities().into_iter())
         .map_err(|_| CryptoError::new(FailureClass::WrongPassphraseOrKey, "decryption failed"))?;
     let mut plaintext = Vec::with_capacity(max_plaintext_bytes.min(64 * 1024) as usize);
     reader
@@ -829,8 +1070,8 @@ pub fn decrypt_index(
 }
 
 fn derive_index_key(identity: &Identity, salt: &[u8]) -> Vec<u8> {
-    let identity_string = identity.0.to_string();
-    let identity_bytes = identity_string.expose_secret().as_bytes();
+    let identity_secret = identity_string(identity);
+    let identity_bytes = identity_secret.as_bytes();
     if salt.is_empty() {
         return Sha256::digest(identity_bytes).to_vec();
     }
@@ -1139,14 +1380,16 @@ fn linear_decryptor(raw: &[u8]) -> Result<age::Decryptor<HeaderReader<'_>>, age:
 
 /// The longest header line, the most stanzas and the most body lines per stanza
 /// the `age` crate is handed for an entry or manifest. Everything this vault
-/// (and Go's `age.Encrypt`) writes is `X25519`, `scrypt` or `argon2id`: stanza
-/// lines of 55-100 bytes, one body line of 43-59 columns and a 48-byte footer;
-/// Go parses at most 1024 recipient stanzas. Entry ciphertext is untrusted (a git
-/// pull or rsync can drop a file into `entries/`) and the crate's header parser
-/// is superlinear in lines, stanzas and body lines, so a header shaped any other
-/// way is refused without calling it. Rust-written entries also carry one grease
-/// stanza (see [`entry_header_extent`]).
-const ENTRY_LINE_BUDGET: usize = 1024;
+/// (and Go's `age.Encrypt`) writes is `X25519`, `mlkem768x25519`, `scrypt` or
+/// `argon2id`: stanza lines of 55-100 bytes, one body line of 43-59 columns and
+/// a 48-byte footer — except the hybrid `mlkem768x25519` stanza, whose single
+/// encapped-key argument is 1494 base64 characters, so its opening line is
+/// 1512 bytes. Go parses at most 1024 recipient stanzas. Entry ciphertext is
+/// untrusted (a git pull or rsync can drop a file into `entries/`) and the
+/// crate's header parser is superlinear in lines, stanzas and body lines, so a
+/// header shaped any other way is refused without calling it. Rust-written
+/// entries also carry one grease stanza (see [`entry_header_extent`]).
+const ENTRY_LINE_BUDGET: usize = 2048;
 /// The body of a grease stanza is 0-99 random bytes: at most 133 base64
 /// characters, i.e. two full 64-column lines and a short (or empty) one.
 const ENTRY_GREASE_BODY_LINES: usize = 3;
@@ -1154,13 +1397,15 @@ const ENTRY_GREASE_BODY_LINES: usize = 3;
 /// Strict, linear validation of an entry or manifest ciphertext header: the
 /// exact `age-encryption.org/v1` intro, 1..=1024 stanzas of the types the vault
 /// writes (`X25519` with one 43-character argument and a one-line body;
-/// `scrypt` with two arguments; `argon2id` with up to four; rust-age's random
-/// `*-grease` stanza with a body of up to [`ENTRY_GREASE_BODY_LINES`] lines), each
-/// opening line within [`ENTRY_LINE_BUDGET`], bodies as full 64-column lines
-/// then a short one, a `--- ` footer of 43 characters and the 2 MiB cap. Returns
-/// the offset just past the footer line. Deliberately refuses other stanza types
-/// (Go would skip them as unknown) and the pre-1.0 unterminated body, so the
-/// parser is only ever handed what it digests in time.
+/// `mlkem768x25519` with one 1494-character encapped-key argument and a
+/// one-line 43-character body; `scrypt` with two arguments; `argon2id` with up
+/// to four; rust-age's random `*-grease` stanza with a body of up to
+/// [`ENTRY_GREASE_BODY_LINES`] lines), each opening line within
+/// [`ENTRY_LINE_BUDGET`], bodies as full 64-column lines then a short one, a
+/// `--- ` footer of 43 characters and the 2 MiB cap. Returns the offset just
+/// past the footer line. Deliberately refuses other stanza types (Go would skip
+/// them as unknown) and the pre-1.0 unterminated body, so the parser is only
+/// ever handed what it digests in time.
 fn entry_header_extent(raw: &[u8]) -> Option<usize> {
     const INTRO: &[u8] = b"age-encryption.org/v1\n";
     let limit = MAX_AGE_HEADER_BYTES.min(raw.len());
@@ -1194,6 +1439,9 @@ fn entry_header_extent(raw: &[u8]) -> Option<usize> {
         let kind = arguments.next()?;
         let shape: StanzaShape = match kind {
             b"X25519" => StanzaShape::new(1..=1, 43..=43, 1),
+            // C2SP `mlkem768x25519`: one 1120-byte encapped key (1494 base64
+            // characters without padding) and a 32-byte body (43 characters).
+            b"mlkem768x25519" => StanzaShape::new(1..=1, 1494..=1494, 1),
             b"scrypt" => StanzaShape::new(2..=2, 1..=64, 1),
             b"argon2id" => StanzaShape::new(1..=4, 1..=64, 1),
             // rust-age appends one random `<1-8 chars>-grease` stanza with up to
@@ -1617,14 +1865,21 @@ mod tests {
     #[test]
     fn bounded_age_decrypt_accepts_exact_plaintext_limit_and_rejects_one_over() {
         let identity = parse_identity(ID).unwrap();
-        let exact_ciphertext = encrypt(b"12345", &[Recipient(identity.0.to_public())]).unwrap();
+        let exact_ciphertext = encrypt(
+            b"12345",
+            &[parse_recipient(&recipient_string(&identity)).unwrap()],
+        )
+        .unwrap();
         assert_eq!(
             decrypt_bounded(&exact_ciphertext, &identity, 5).unwrap(),
             b"12345"
         );
 
-        let oversized_ciphertext =
-            encrypt(b"123456", &[Recipient(identity.0.to_public())]).unwrap();
+        let oversized_ciphertext = encrypt(
+            b"123456",
+            &[parse_recipient(&recipient_string(&identity)).unwrap()],
+        )
+        .unwrap();
         assert_eq!(
             decrypt_bounded(&oversized_ciphertext, &identity, 5)
                 .unwrap_err()
@@ -1639,7 +1894,11 @@ mod tests {
         const MAX_ENTRY_CIPHERTEXT_BYTES_V1: usize = 24 * 1024 * 1024;
         let identity = parse_identity(ID).unwrap();
         let plaintext = vec![b'x'; MAX_ENTRY_PLAINTEXT_BYTES_V1];
-        let ciphertext = encrypt(&plaintext, &[Recipient(identity.0.to_public())]).unwrap();
+        let ciphertext = encrypt(
+            &plaintext,
+            &[parse_recipient(&recipient_string(&identity)).unwrap()],
+        )
+        .unwrap();
         assert!(ciphertext.len() <= MAX_ENTRY_CIPHERTEXT_BYTES_V1);
         assert_eq!(
             decrypt_bounded(&ciphertext, &identity, MAX_ENTRY_PLAINTEXT_BYTES_V1 as u64).unwrap(),
@@ -2413,17 +2672,72 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_identity_writes_only_mlkem768x25519_stanzas() {
+        let identity = generate_hybrid_identity();
+        assert_eq!(identity.family(), KeyFamily::MlKem768X25519);
+        let recipient = parse_recipient(&recipient_string(&identity)).unwrap();
+        assert_eq!(recipient.family(), KeyFamily::MlKem768X25519);
+        let ciphertext = encrypt(b"hybrid secret", &[recipient]).unwrap();
+        let text = String::from_utf8_lossy(&ciphertext);
+        assert!(
+            text.contains("-> mlkem768x25519 "),
+            "missing hybrid stanza: {text}"
+        );
+        assert!(!text.contains("-> X25519 "), "classic stanza: {text}");
+        assert_eq!(decrypt(&ciphertext, &identity).unwrap(), b"hybrid secret");
+        assert_eq!(
+            decrypt_bounded(&ciphertext, &identity, 1024).unwrap(),
+            b"hybrid secret"
+        );
+    }
+
+    #[test]
+    fn legacy_identity_still_decrypts_classic_entries_after_attaching_a_hybrid_key() {
+        let classic = generate_identity();
+        let classic_recipient = parse_recipient(&recipient_string(&classic)).unwrap();
+        let old_entry = encrypt(b"written before the migration", &[classic_recipient]).unwrap();
+        let hybrid = generate_hybrid_identity();
+        let migrated = hybrid.with_legacy(classic);
+        assert_eq!(migrated.family(), KeyFamily::MlKem768X25519);
+        assert_eq!(migrated.legacy_families(), vec![KeyFamily::X25519]);
+        assert_eq!(
+            decrypt(&old_entry, &migrated).unwrap(),
+            b"written before the migration"
+        );
+    }
+
+    #[test]
+    fn mixed_recipient_families_are_refused() {
+        let classic = parse_recipient(&recipient_string(&generate_identity())).unwrap();
+        let hybrid = parse_recipient(&recipient_string(&generate_hybrid_identity())).unwrap();
+        let error = encrypt(b"x", &[classic, hybrid]).unwrap_err();
+        assert_eq!(error.class(), FailureClass::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("cannot encrypt to both X25519 and mlkem768x25519 recipients")
+        );
+    }
+
+    #[test]
     fn multi_recipient_retention_and_removal() {
         let one = parse_identity(ID).unwrap();
         let two = parse_identity(ID2).unwrap();
         let cipher = encrypt(
             b"retained",
-            &[Recipient(one.0.to_public()), Recipient(two.0.to_public())],
+            &[
+                parse_recipient(&recipient_string(&one)).unwrap(),
+                parse_recipient(&recipient_string(&two)).unwrap(),
+            ],
         )
         .unwrap();
         assert_eq!(decrypt(&cipher, &one).unwrap(), b"retained");
         assert_eq!(decrypt(&cipher, &two).unwrap(), b"retained");
-        let removed = encrypt(b"removed", &[Recipient(one.0.to_public())]).unwrap();
+        let removed = encrypt(
+            b"removed",
+            &[parse_recipient(&recipient_string(&one)).unwrap()],
+        )
+        .unwrap();
         assert_eq!(decrypt(&removed, &one).unwrap(), b"removed");
         assert_eq!(
             decrypt(&removed, &two).unwrap_err().class(),

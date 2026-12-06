@@ -1754,7 +1754,32 @@ fn check_recipients_recovery(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorR
         }
     }
 
-    let test_identity = symvault_crypto::generate_identity();
+    // ADR 0005: a file carries one recipient family, so the probe identity
+    // has to belong to the family the stored recipients use. A list that mixes
+    // families is refused by `symvault_crypto::encrypt`; report it here first.
+    let family = recipients.first().map(symvault_crypto::Recipient::family);
+    if let Some(family) = family
+        && recipients
+            .iter()
+            .any(|recipient| symvault_crypto::Recipient::family(recipient) != family)
+    {
+        return DoctorResult::new(
+            "recipients.recovery",
+            "Recipient decrypt test",
+            Status::Fail,
+            "recipients mix X25519 and mlkem768x25519 keys; one file cannot be encrypted to \
+             both families"
+                .to_owned(),
+            false,
+        )
+        .with_hint("run `symvault migrate pq` after every device has a hybrid recipient");
+    }
+    let test_identity = match family {
+        Some(symvault_crypto::KeyFamily::MlKem768X25519) => {
+            symvault_crypto::generate_hybrid_identity()
+        }
+        _ => symvault_crypto::generate_identity(),
+    };
     let test_identity_pub_str = symvault_crypto::recipient_string(&test_identity);
     let test_identity_rec = match symvault_crypto::parse_recipient(&test_identity_pub_str) {
         Ok(r) => r,
@@ -1824,13 +1849,19 @@ fn check_recipients_recovery(vault_dir: &Path, _opts: &DoctorOptions) -> DoctorR
         .with_hint(RECIPIENTS_LIST_HINT);
     }
 
+    let stanza_prefix = format!(
+        "-> {} ",
+        family
+            .unwrap_or(symvault_crypto::KeyFamily::X25519)
+            .stanza_tag()
+    );
     let ct_str = String::from_utf8_lossy(&ciphertext);
     let mut stanza_count = 0;
     for line in ct_str.lines() {
         if line.starts_with("---") {
             break;
         }
-        if line.starts_with("-> X25519") {
+        if line.starts_with(&stanza_prefix) {
             stanza_count += 1;
         }
     }

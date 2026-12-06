@@ -15,7 +15,8 @@ use std::{
 use serde::Serialize;
 use symvault_core::config::{AgentProfile, Config, GitConfig, VaultConfig};
 use symvault_crypto::{
-    Argon2idParams, Identity, SecretBytes, encrypt_identity_argon2id, generate_identity,
+    Argon2idParams, Identity, KeyFamily, SecretBytes, encrypt_identity_argon2id,
+    generate_hybrid_identity, generate_identity,
 };
 use symvault_gojson::yaml::{self, Node};
 use symvault_store::{Entry, Store};
@@ -87,11 +88,21 @@ pub fn open_vault(root: &Path, identity: &Identity) -> Result<Store, String> {
 /// inject their own policy without touching a real keychain.
 #[cfg(test)] // the CLI keeps this lock through its additional Git initialization
 pub fn initialize(root: &Path, passphrase: &SecretBytes) -> Result<Identity, String> {
+    initialize_with(root, passphrase, KeyFamily::MlKem768X25519)
+}
+
+/// [`initialize`] for an explicit recipient family (ADR 0005).
+#[cfg(test)]
+pub fn initialize_with(
+    root: &Path,
+    passphrase: &SecretBytes,
+    family: KeyFamily,
+) -> Result<Identity, String> {
     if passphrase.as_bytes().is_empty() {
         return Err("passphrase is empty".to_owned());
     }
     let lock = lock_for_init(root)?;
-    initialize_locked(root, &lock, passphrase)
+    initialize_locked_with(root, &lock, passphrase, family)
 }
 
 pub(crate) fn lock_for_init(root: &Path) -> Result<symvault_store::VaultWriteLock, String> {
@@ -105,10 +116,12 @@ pub(crate) fn lock_for_init(root: &Path) -> Result<symvault_store::VaultWriteLoc
     Ok(lock)
 }
 
-pub(crate) fn initialize_locked(
+/// Creates the vault identity of `family` (ADR 0005: hybrid by default).
+pub(crate) fn initialize_locked_with(
     requested_root: &Path,
     lock: &symvault_store::VaultWriteLock,
     passphrase: &SecretBytes,
+    family: KeyFamily,
 ) -> Result<Identity, String> {
     let root = lock.root();
     safeio::create_dir_all(&root.join("entries"))
@@ -147,7 +160,10 @@ pub(crate) fn initialize_locked(
     safeio::write_atomic(&root.join("config.yaml"), &config_bytes)
         .map_err(|error| format!("write config: {error}"))?;
 
-    let identity = generate_identity();
+    let identity = match family {
+        KeyFamily::MlKem768X25519 => generate_hybrid_identity(),
+        KeyFamily::X25519 => generate_identity(),
+    };
     let encrypted = encrypt_identity_argon2id(&identity, passphrase, Argon2idParams::default())
         .map_err(|error| format!("save identity: {error}"))?;
     if let Err(error) = safeio::write_atomic(&root.join("identity.age"), &encrypted) {
