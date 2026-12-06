@@ -30,7 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write it performs, so a record written before this change is re-sealed by the
   next authenticated write (bootstrap, `hardening migrate`, rotation, repair);
   until then a hand-edited file can no longer allow
-  `config set security.value_approval off` on release macOS (#1637).
+  `config set security.value_approval off` on release macOS (#1637). An agent
+  vault that has not completed the 0.26 cutover yet holds no DP `gate-key`, so
+  its record stays unsealed and `off` is refused until `hardening migrate`
+  finishes.
 - `RotationEngine::with_fault_hook` and `debug_hold_vault_lock` are compiled
   only with the non-default `rotation-test-hooks` feature; a release build that
   enables it fails to compile and the release symbol check rejects the seams
