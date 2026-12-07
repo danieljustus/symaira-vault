@@ -1,23 +1,27 @@
 # osv-scanner configuration. Cargo.lock is the only scanned lockfile; add
 # [[IgnoredVulns]] entries here only with a documented reason.
+#
+# The five entries below are unmaintained-crate notices (informational in
+# cargo audit/deny, not vulnerabilities). The same ids and review date are
+# recorded in deny.toml, fuzz/deny.toml and docs/dependency-evaluations/
+# yaml-parser.md; review by 2027-03-07.
 
-# Unmaintained-crate notices (informational in cargo audit/deny, not vulnerabilities).
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0374"
-reason = "basic-toml unmaintained notice; proc-macro dependency of i18n-embed (via age), compile time only, no known vulnerability"
+reason = "basic-toml unmaintained notice; proc-macro dependency of i18n-embed-fl through i18n-config (via age 0.13), compile time only, no known vulnerability; i18n-config 0.4.8 still requires it; review 2027-03-07"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2024-0449"
-reason = "unsafe-libyaml unmaintained notice; reached through the YAML parser stack, no known vulnerability; via serde_yaml_ng"
+reason = "unsafe-libyaml unmaintained notice; reached through serde_yaml_ng, no known vulnerability; no candidate keeps the frozen Go config parity suites; review 2027-03-07"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0370"
-reason = "zvariant unmaintained notice; transitive via the Linux keyring/D-Bus stack, no known vulnerability"
+reason = "zvariant unmaintained notice; transitive via the Linux keyring/D-Bus stack, no known vulnerability; review 2027-03-07"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0371"
-reason = "zbus_names unmaintained notice; transitive via the Linux keyring/D-Bus stack, no known vulnerability"
+reason = "zbus_names unmaintained notice; transitive via the Linux keyring/D-Bus stack, no known vulnerability; review 2027-03-07"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0372"
-reason = "zvariant_derive unmaintained notice; transitive via the Linux keyring/D-Bus stack, no known vulnerability"
+reason = "zvariant_derive unmaintained notice; transitive via the Linux keyring/D-Bus stack, no known vulnerability; review 2027-03-07"

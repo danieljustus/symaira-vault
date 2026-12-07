@@ -17,8 +17,20 @@ targets = [
 ]
 
 [advisories]
-unmaintained = "workspace"
-ignore = []
+# Check the unmaintained-crate notices for the whole graph. With "workspace"
+# only crates this workspace owns were checked, so every transitive notice
+# (unsafe-libyaml, basic-toml, the keyring D-Bus stack) stayed invisible.
+# Each remaining one is listed by id with a reason and a review date instead
+# of being hidden: a new advisory fails `cargo deny check` until it is either
+# fixed or adjudicated here. See docs/dependency-evaluations/yaml-parser.md.
+unmaintained = "all"
+ignore = [
+  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml 0.2.11 is a c2rust translation of libyaml, reached through serde_yaml_ng 0.10.0 (config.yaml parsing in symvault-core and its call sites); the maintained-looking alternatives either fail the frozen Go parity suites (saphyr, yaml-rust2/serde_yaml2) or only rename the same libyaml port (serde_norway); no known vulnerability; review 2027-03-07" },
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml 0.1.10 is a compile-time-only proc-macro dependency of i18n-embed-fl through i18n-config (via age 0.13), never linked into a release binary; i18n-config 0.4.8 still requires basic-toml ^0.1, tracked upstream at str4d/rage#582 and kellpossible/cargo-i18n#131; review 2027-03-07" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant 5.15.0 is part of the Linux secret-service keyring D-Bus stack only; not compiled on the macOS or Windows release targets; no known vulnerability; review 2027-03-07" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names 4.3.4 is part of the Linux secret-service keyring D-Bus stack only; not compiled on the macOS or Windows release targets; no known vulnerability; review 2027-03-07" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5.15.0 is part of the Linux secret-service keyring D-Bus stack only; not compiled on the macOS or Windows release targets; no known vulnerability; review 2027-03-07" },
+]
 
 [licenses]
 confidence-threshold = 0.8
