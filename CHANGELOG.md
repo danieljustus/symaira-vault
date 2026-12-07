@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the project's `1.0` placeholder.
 
 ### Changed
+- Developer tooling: the hash-pinned pre-commit requirements
+  (`scripts/dev-requirements.txt`) now resolve for Python 3.11 and later only.
+  Every filelock release that fixes the open advisories requires Python 3.11,
+  and 3.9 and 3.10 are past their end of life; `scripts/setup-dev.sh` falls
+  back to Homebrew's pre-commit on an older interpreter. The editor workspace
+  overrides minimatch to 11.0.11 instead of the affected 11.0.8. Neither
+  touches the shipped `symvault` binary.
 - `symvault mcp serve` (and `symvault serve`) runs on a hardened main vault
   again, without holding an identity: every tool call that needs one asks the
   signed helper `identity(vault)` once and drops the answer when the call
