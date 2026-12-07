@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a pinned `rustup-init` whose sha256 is checked before it runs.
 
 ### Fixed
+- `symvault run` no longer drops the last lines a child wrote when the machine
+  is too loaded to schedule its output reader in time (#1720). After the child
+  exits, a reader that shows no progress was cut off after the grace period
+  even though its pipe still held output or was already at EOF. The pipe is now
+  checked first; only an empty pipe that a live descendant keeps open is still
+  cut off after the grace period.
 - A value approval no longer fails with a spurious `approval_busy` while
   another thread starts a process (#1708). A child keeps a copy of every open
   descriptor between `fork` and `exec`, and with it the approval limiter's lock
