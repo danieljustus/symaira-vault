@@ -156,7 +156,7 @@
     "@symaira/mcp-client": "file:../mcp-client"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
+    "@types/node": "^26.6.11",
     "@types/vscode": "^1.85.0",
     "typescript": "^5.4.0"
   }
