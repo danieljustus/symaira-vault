@@ -1011,7 +1011,12 @@ AREA_KDF_MIGRATION_TESTS := 10
 # (7985751e). Two value_gate tests exist only on macOS (`#[cfg(target_os =
 # "macos")]`, seal semantics), so macOS measures 581 with 0 ignored (local
 # `cargo test -p symvault-mcp --all-targets --locked`, same commit).
-AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),581,579)
+# 584 on Linux, 586 on macOS from 11af4c34 (+5 symvault-mcp tests from commits
+# pushed to main without a pull request, so no area gate had measured them).
+# Measured on macOS with AREA_ENV (586 passed, 0 failed); Linux is that minus
+# the same two macOS-only value_gate tests, as the pull request on top measured
+# 593 on ubuntu and 595 on macOS.
+AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),586,584)
 
 # `make -s print-<VARIABLE>` prints a variable's value, for the workflows that must
 # not repeat the constants above.
