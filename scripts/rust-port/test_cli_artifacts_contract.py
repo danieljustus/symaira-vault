@@ -11,6 +11,27 @@ import unittest
 import cli_artifacts_contract as contract
 
 
+class RustAppendedHelp(unittest.TestCase):
+    PAGE = 'Vault migration commands\n\nUse "symvault migrate [command] --help" for more information about a command.\n'
+
+    def rust_page(self):
+        return self.PAGE + ''.join(contract.RUST_APPENDED_HELP['symvault migrate'])
+
+    def test_declared_paragraphs_are_cut_back_to_the_go_page(self):
+        self.assertEqual(contract.without_rust_only_help('symvault migrate', self.rust_page()), self.PAGE)
+
+    def test_missing_moved_or_duplicated_paragraph_fails(self):
+        paragraph = contract.RUST_APPENDED_HELP['symvault migrate'][-1]
+        for text in (self.PAGE, paragraph + self.PAGE, self.rust_page() + paragraph,
+                     self.rust_page() + 'extra\n'):
+            with self.assertRaises(AssertionError):
+                contract.without_rust_only_help('symvault migrate', text)
+
+    def test_paragraphs_are_not_accepted_on_other_pages(self):
+        text = contract.without_rust_only_help('symvault get', self.rust_page())
+        self.assertEqual(text, self.rust_page())
+
+
 class CompletionCaptureGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
