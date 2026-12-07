@@ -85,6 +85,37 @@ updates:
           - minor
           - patch
 
+  # The Dockerfiles pin their base images by digest; without this entry the
+  # digests would age silently. The rust build image is an ARG default that
+  # Dependabot does not parse; it moves with rust-toolchain.toml instead.
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /scripts/rust-port/local-gate
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+
+  # Hash-pinned build and validation requirements (scripts/*requirements.txt).
+  - package-ecosystem: pip
+    directories:
+      - /scripts
+      - /scripts/rust-port
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    ignore:
+      # ziglang must move together with ZIG_VERSION in the Dockerfile, whose
+      # build guard refuses a mismatch; bump both by hand (#1695).
+      - dependency-name: "ziglang"
+      # pre-commit 4.4+ needs Python 3.10; setup-dev.sh still accepts 3.9.
+      - dependency-name: "pre-commit"
+        versions: [">=4.4"]
+
   - package-ecosystem: swift
     directory: /client
     schedule:

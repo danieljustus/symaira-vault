@@ -17,7 +17,7 @@ std::thread_local! {
 
 use symvault_core::{
     config::Config,
-    gate::{ApprovedGateState, GateOperation, GateState, SubjectKind, vault_id},
+    gate::{ApprovedGateState, GateMacKey, GateOperation, GateState, SubjectKind, vault_id},
     session::{Keyring, gate_counter_item, gate_key_item, load_or_create_gate_key},
 };
 
@@ -449,11 +449,27 @@ fn canonical_main_vault_with(home: &Path, vault: &Path) -> bool {
     canonicalized_path(vault) == canonicalized_path(&home.join(".symvault"))
 }
 
+/// Reads the vault's `K_gate` for the HK state-record MAC (issue #1637).
+///
+/// Read-only: DP custody after cutover, the runtime keyring item before it. A
+/// missing item is `None`, never a freshly created key, so a process that cannot
+/// prove it holds `K_gate` cannot authenticate a state record either.
+fn state_gate_key(vault: &Path, keyring: Option<&dyn Keyring>) -> Option<GateMacKey> {
+    #[cfg(target_os = "macos")]
+    if crate::value_gate::dp_custody_active(vault) {
+        return symvault_hk::gate_material_from_dp(vault, &symvault_hk::macos::SecurityKeychain).0;
+    }
+    let keyring = keyring?;
+    let item = gate_key_item(&crate::oauth_approval::canonical_vault_string(vault));
+    GateMacKey::new(keyring.get(&item).ok()?)
+}
+
 fn off_gate_decision(
     vault: &Path,
     key: &str,
     value: &str,
     strict_agent_record: bool,
+    keyring: Option<&dyn Keyring>,
 ) -> Result<(), ConfigFailure> {
     if key != "security.value_approval"
         || symvault_core::config::ValueApproval::parse(value)
@@ -462,18 +478,23 @@ fn off_gate_decision(
         return Ok(());
     }
     if strict_agent_record {
-        // `read_state` validates the record's schema. Missing, unreadable or
-        // unsupported-schema records are all treated as "not an agent vault".
-        let agent = symvault_hk::read_state(vault)
-            .ok()
-            .flatten()
+        // Issue #1637: the record must authenticate with `K_gate`. Missing,
+        // unreadable, unsupported-schema, legacy (no MAC) and tampered records
+        // are all "no valid record", so they cannot allow `off`. A process
+        // without the key (no DP item, no keyring item) cannot verify either.
+        let agent = state_gate_key(vault, keyring)
+            .and_then(|key| symvault_hk::read_state_sealed(vault, &key).ok().flatten())
             .is_some_and(|record| record.vault_kind == symvault_hk::VaultKind::Agent);
         if !agent {
             return Err(ConfigFailure::AgentVaultRequired(format!(
-                "{OFF_VAULT_MESSAGE} (no readable agent HK state record)"
+                "{OFF_VAULT_MESSAGE} (no authenticated agent HK state record)"
             )));
         }
     } else {
+        // Pre-release builds keep the shipping fail-closed main check. It reads
+        // the unverified record on purpose: a hand-flipped `vault_kind: main`
+        // must still refuse here, while the strict branch above is the one
+        // that authenticates.
         let recorded_main = symvault_hk::read_state(vault)
             .ok()
             .flatten()
@@ -533,7 +554,7 @@ fn set_inner_with_strict(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    off_gate_decision(vault, key, value, strict_agent_record)?;
+    off_gate_decision(vault, key, value, strict_agent_record, keyring)?;
     // M2: the counter read-modify-write, the approval's re-read compare and
     // both persisted writes share the vault's cross-process write lock.
     let _gate_lock = if matches!(
@@ -2600,8 +2621,23 @@ mod hk4_tests {
         }
     }
 
+    /// A sealed state record plus the keyring holding its `K_gate` (issue
+    /// #1637): the strict `off` decision trusts only an authenticated record.
+    fn sealed_state(dir: &std::path::Path, kind: symvault_hk::VaultKind) -> MemoryKeyring {
+        let keyring = MemoryKeyring::new();
+        let item = gate_key_item(&crate::oauth_approval::canonical_vault_string(dir));
+        let key = load_or_create_gate_key(&keyring, &item).expect("K_gate");
+        let mut record = symvault_hk::StateRecord {
+            vault_kind: kind,
+            state: symvault_hk::MigrationState::Complete,
+            ..symvault_hk::StateRecord::default()
+        };
+        symvault_hk::write_state_sealed(dir, &mut record, &key).expect("sealed state record");
+        keyring
+    }
+
     #[test]
-    fn strict_mode_requires_a_readable_agent_record_before_any_prompt() {
+    fn strict_mode_requires_an_authenticated_agent_record_before_any_prompt() {
         let (dir, config) = vault_with_config();
         let before = fs::read(&config).expect("config before");
         // No record: fail closed even on a non-main path.
@@ -2635,41 +2671,127 @@ mod hk4_tests {
         .expect_err("an unreadable agent record must refuse");
         assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
 
-        // A main-kind record is not an agent record either.
-        symvault_hk::write_state(
-            dir.path(),
-            &symvault_hk::StateRecord {
-                state: symvault_hk::MigrationState::Complete,
-                ..symvault_hk::StateRecord::default()
-            },
-        )
-        .expect("main state record");
+        // A sealed main-kind record is not an agent record either.
+        let main_keyring = sealed_state(dir.path(), symvault_hk::VaultKind::Main);
         let error = set_inner_with_strict(
             &config,
             "security.value_approval",
             "OFF",
             true,
             &NoPromptApproval,
-            None,
+            Some(&main_keyring),
             true,
         )
         .expect_err("a main record must refuse in strict mode");
         assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
         assert_eq!(fs::read(&config).expect("config after"), before);
 
-        // With an agent record, strict mode allows the downgrade.
-        symvault_hk::write_state(
-            dir.path(),
-            &symvault_hk::StateRecord {
-                vault_kind: symvault_hk::VaultKind::Agent,
-                state: symvault_hk::MigrationState::Complete,
-                ..symvault_hk::StateRecord::default()
-            },
+        // With a sealed agent record and its `K_gate`, strict mode allows the
+        // downgrade.
+        let agent_keyring = sealed_state(dir.path(), symvault_hk::VaultKind::Agent);
+        assert!(
+            off_gate_decision(
+                dir.path(),
+                "security.value_approval",
+                " off ",
+                true,
+                Some(&agent_keyring)
+            )
+            .is_ok()
+        );
+        assert!(
+            off_gate_decision(dir.path(), "other.key", "off", true, Some(&agent_keyring)).is_ok()
+        );
+        assert!(
+            off_gate_decision(
+                dir.path(),
+                "security.value_approval",
+                "required",
+                true,
+                Some(&agent_keyring)
+            )
+            .is_ok()
+        );
+    }
+
+    /// Issue #1637: the MAC, not the file contents, decides. A record whose
+    /// `vault_kind` was flipped by hand (tag unchanged) or that predates the MAC
+    /// is "no valid record", so release macOS refuses `off` on it.
+    #[test]
+    fn a_flipped_or_unsealed_vault_kind_cannot_allow_the_off_gate() {
+        let (dir, config) = vault_with_config();
+        let before = fs::read(&config).expect("config before");
+        let keyring = sealed_state(dir.path(), symvault_hk::VaultKind::Agent);
+        assert!(
+            off_gate_decision(
+                dir.path(),
+                "security.value_approval",
+                "off",
+                true,
+                Some(&keyring)
+            )
+            .is_ok(),
+            "the untouched sealed agent record allows off"
+        );
+
+        // Flip vault_kind to main, keeping the agent record's MAC.
+        let path = dir.path().join(".hk-migration.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("record")).expect("json");
+        assert_eq!(value["vault_kind"], "agent");
+        value["vault_kind"] = serde_json::json!("main");
+        fs::write(&path, serde_json::to_vec(&value).expect("json")).expect("tamper");
+
+        let error = set_inner_with_strict(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &NoPromptApproval,
+            Some(&keyring),
+            true,
         )
-        .expect("agent state record");
-        assert!(off_gate_decision(dir.path(), "security.value_approval", " off ", true).is_ok());
-        assert!(off_gate_decision(dir.path(), "other.key", "off", true).is_ok());
-        assert!(off_gate_decision(dir.path(), "security.value_approval", "required", true).is_ok());
+        .expect_err("a flipped vault_kind must not allow off");
+        assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
+        assert!(
+            format!("{error:?}").contains("no authenticated agent HK state record"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&config).expect("config after"), before);
+
+        // A legacy agent record written without a MAC is equally no record.
+        let mut legacy = symvault_hk::StateRecord {
+            vault_kind: symvault_hk::VaultKind::Agent,
+            state: symvault_hk::MigrationState::Complete,
+            ..symvault_hk::StateRecord::default()
+        };
+        legacy.mac = None;
+        symvault_hk::write_state(dir.path(), &legacy).expect("legacy record");
+        let error = set_inner_with_strict(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &NoPromptApproval,
+            Some(&keyring),
+            true,
+        )
+        .expect_err("an unsealed legacy record must refuse");
+        assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
+        assert_eq!(fs::read(&config).expect("config after"), before);
+
+        // A process without `K_gate` cannot authenticate the record either.
+        let error = set_inner_with_strict(
+            &config,
+            "security.value_approval",
+            "off",
+            true,
+            &NoPromptApproval,
+            None,
+            true,
+        )
+        .expect_err("a process without K_gate must refuse");
+        assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
     }
 
     #[test]
@@ -2698,7 +2820,7 @@ mod hk4_tests {
 
         // Strict mode refuses a symlinked main vault even when the caller
         // spells the path differently.
-        let error = off_gate_decision(&link, "security.value_approval", "off", true)
+        let error = off_gate_decision(&link, "security.value_approval", "off", true, None)
             .expect_err("symlinked main must be refused");
         assert!(matches!(error, ConfigFailure::AgentVaultRequired(_)));
     }

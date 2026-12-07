@@ -343,7 +343,9 @@ pub(crate) fn unlock_with(
             let identity =
                 crate::identity_error::open_identity(vault, &ciphertext, passphrase.as_bytes())
                     .map_err(|error| format!("open vault: {error}"))?;
-            let text = symvault_crypto::identity_string(&identity);
+            // Every key, for the same reason the session cache carries them: a
+            // migration's decrypt-only key must survive the helper hand-over.
+            let text = symvault_crypto::identity_text(&identity);
             session
                 .store_identity(vault, text.as_bytes())
                 .map_err(refusal_for)?;
@@ -361,6 +363,63 @@ pub(crate) fn require_session() -> Result<Box<dyn HelperSession>, String> {
         // build always has one, so this is only reachable off the release path.
         refusal(5, symvault_hk::KEYCHAIN_HARDENING_MESSAGE)
     })
+}
+
+/// Issue #1649: the identity source of an MCP server on a hardened main vault.
+///
+/// The server holds no identity between tool calls. Every call that needs one
+/// asks the helper `identity(vault)`, exactly once, and the answer is parsed
+/// here; the wire bytes are zeroized as soon as the parser has copied the key,
+/// so nothing outlives the call. `locked` is a typed tool error, never a
+/// prompt.
+pub(crate) struct HelperIdentitySource {
+    vault: std::path::PathBuf,
+}
+
+impl HelperIdentitySource {
+    pub(crate) fn for_vault(vault: &Path) -> Self {
+        Self {
+            vault: vault.to_path_buf(),
+        }
+    }
+}
+
+/// The tool-visible text of a refusal: the message without its exit-class
+/// marker, because a tool result carries no exit code.
+fn visible_text(refusal: String) -> String {
+    match split_refusal(&refusal) {
+        Some((_, message)) => message.to_owned(),
+        None => refusal,
+    }
+}
+
+/// The tool-visible text of a helper failure.
+fn helper_failure_text(error: HkError) -> String {
+    visible_text(refusal_for(error))
+}
+
+impl symvault_mcp::IdentitySource for HelperIdentitySource {
+    fn identity(&self) -> Result<Identity, symvault_mcp::IdentityError> {
+        let session = require_session().map_err(symvault_mcp::IdentityError::Unavailable)?;
+        match session.identity(&self.vault) {
+            Ok(bytes) => parse_identity(bytes.as_slice())
+                .map_err(|error| symvault_mcp::IdentityError::Unavailable(visible_text(error))),
+            // No active session: the tool call answers `locked` and nothing
+            // prompts. The next `symvault unlock` makes the same server work.
+            Err(error) if error.code() == Code::Locked => Err(symvault_mcp::IdentityError::Locked),
+            Err(error) => Err(symvault_mcp::IdentityError::Unavailable(
+                helper_failure_text(error),
+            )),
+        }
+    }
+}
+
+/// Issue #1649: the identity of an MCP server on a hardened main vault. The
+/// server holds none between calls; the runtime asks the helper per tool call.
+pub(crate) fn mcp_identity(vault: &Path) -> symvault_mcp::VaultIdentity {
+    symvault_mcp::VaultIdentity::PerCall(std::sync::Arc::new(HelperIdentitySource::for_vault(
+        vault,
+    )))
 }
 
 #[cfg(test)]

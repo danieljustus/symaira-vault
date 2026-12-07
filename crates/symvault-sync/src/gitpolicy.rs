@@ -58,7 +58,8 @@ pub enum DenyClass {
     /// and the migration marker `.symvault-migrated`.
     SymvaultState,
     /// A previous or pending identity (`identity.age.prev`, `identity.age.new`,
-    /// any `*.new`).
+    /// any `*.new`), and the decrypt-only key a post-quantum migration keeps
+    /// (`identity-legacy.age`).
     IdentityVariant,
     /// A conflict copy (`config.conflict-<device>.yaml`, `item.conflict-x.age`).
     ConflictCopy,
@@ -156,7 +157,9 @@ pub fn deny_class(relative: &str) -> Option<DenyClass> {
         ".symvault-migrated" | ".migrated" => return Some(DenyClass::SymvaultState),
         ".lock" => return Some(DenyClass::Lock),
         ".runtime-port" | ".quotas.json" => return Some(DenyClass::RuntimeAccess),
-        "identity.age.prev" | "identity.age.new" => return Some(DenyClass::IdentityVariant),
+        "identity.age.prev" | "identity.age.new" | "identity-legacy.age" => {
+            return Some(DenyClass::IdentityVariant);
+        }
         _ => {}
     }
     // Any copy of the config-secret migration journal, including a rollback or
@@ -510,6 +513,8 @@ mod tests {
             (".symvault-migrated", DenyClass::SymvaultState),
             ("identity.age.prev", DenyClass::IdentityVariant),
             ("identity.age.new", DenyClass::IdentityVariant),
+            // ADR 0005 (#1661): the decrypt-only key a migrated vault keeps.
+            ("identity-legacy.age", DenyClass::IdentityVariant),
             ("config.conflict-unknown.yaml", DenyClass::ConflictCopy),
             ("entries/login.conflict-laptop.age", DenyClass::ConflictCopy),
             (".quarantine/config.yaml", DenyClass::Quarantine),
@@ -546,6 +551,7 @@ mod tests {
             ".quarantine/config.conflict-unknown.yaml",
             "identity.age.prev",
             "identity.age.new",
+            "identity-legacy.age",
             "entries",
         ] {
             assert!(!is_commit_allowed(denied), "{denied}");

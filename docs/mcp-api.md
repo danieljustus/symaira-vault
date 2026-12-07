@@ -428,6 +428,37 @@ is answered with `-32603` and `vault locked: run 'symvault unlock' first`. No
 runtime is constructed, so nothing prompts, nothing decrypts and no plaintext
 is produced. Without the flag a locked vault exits 4 before the first frame.
 
+A hardened main vault does not need this mode: its server keeps no identity at
+all (see below), so it starts and lists tools while the vault is locked.
+
+### Hardened main vault (macOS)
+
+On a macOS release build whose main vault is hardened (`state: complete`), the
+MCP server keeps **no** vault identity in memory. Every `tools/call` that needs
+one asks the signed helper `identity(vault)` once, uses the answer for that call
+only, and drops it when the call returns; nothing is cached between calls, so a
+session that ended can never be outlived by the server.
+
+While no helper session is active — `symvault lock`, the fixed eight-hour
+maximum, or the helper ending its session on sleep, screen lock or logout —
+every call that needs the identity is answered as a **tool result**
+(`isError: true`) with
+
+```
+vault locked: no active helper session; run 'symvault unlock' to approve the unlock with Touch ID, then retry
+```
+
+and nothing prompts. The same running server answers again after the next
+`symvault unlock`, without a restart. Value tools keep their per-call approval
+(see the table above): the approval is asked for that call only once the call's
+identity is available, so a locked session answers `locked` before an approval
+prompt and before any plaintext is produced. That answer is decided by the
+failure the call recorded — never by the text it carries — so a tool argument or
+a stored message cannot be mistaken for it.
+
+`--stdio --allow-locked` is accepted on such a vault and no longer changes the
+server: it is never reduced to the identity-free read-only mode.
+
 ---
 
 ## Tool Reference

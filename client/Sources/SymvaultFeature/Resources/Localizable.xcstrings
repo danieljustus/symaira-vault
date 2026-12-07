@@ -12,6 +12,16 @@
         }
       }
     },
+    "%@ does not match the release checksum. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ stimmt nicht mit der Prüfsumme des Releases überein. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
     "%d characters": {
       "localizations": {
         "de": {
@@ -292,12 +302,42 @@
         }
       }
     },
+    "Check Failed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prüfung fehlgeschlagen"
+          }
+        }
+      }
+    },
     "Check Runtime": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Runtime prüfen"
+          }
+        }
+      }
+    },
+    "Check for Updates": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nach Updates suchen"
+          }
+        }
+      }
+    },
+    "Check for Updates Automatically": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatisch nach Updates suchen"
           }
         }
       }
@@ -522,6 +562,16 @@
         }
       }
     },
+    "Details": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Details"
+          }
+        }
+      }
+    },
     "Discard Batch": {
       "localizations": {
         "de": {
@@ -538,6 +588,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Verschiedene Typen"
+          }
+        }
+      }
+    },
+    "Download": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Herunterladen"
           }
         }
       }
@@ -772,6 +832,16 @@
         }
       }
     },
+    "Go Install": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go-Installation"
+          }
+        }
+      }
+    },
     "Group and name, for example hosting/cloud86.": {
       "localizations": {
         "de": {
@@ -828,6 +898,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Wert verbergen"
+          }
+        }
+      }
+    },
+    "Homebrew": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Homebrew"
+          }
+        }
+      }
+    },
+    "Homebrew manages this copy. Run %@ in Terminal.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Homebrew verwaltet diese Kopie. Führe %@ im Terminal aus."
           }
         }
       }
@@ -912,6 +1002,16 @@
         }
       }
     },
+    "Install Update": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update installieren"
+          }
+        }
+      }
+    },
     "Install command": {
       "localizations": {
         "de": {
@@ -928,6 +1028,56 @@
           "stringUnit": {
             "state": "translated",
             "value": "symvault installieren"
+          }
+        }
+      }
+    },
+    "Installation method: %@. The app does not replace this copy. Download the release.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installationsart: %@. Die App ersetzt diese Kopie nicht. Lade das Release herunter."
+          }
+        }
+      }
+    },
+    "Installed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installiert"
+          }
+        }
+      }
+    },
+    "Installed Version": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Installierte Version"
+          }
+        }
+      }
+    },
+    "Installed in %@. Relaunch to use it.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In %@ installiert. Starte die App neu, um sie zu verwenden."
+          }
+        }
+      }
+    },
+    "Installing…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wird installiert…"
           }
         }
       }
@@ -968,6 +1118,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "GRÖSSTE GRUPPEN"
+          }
+        }
+      }
+    },
+    "Last Attempt": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Letzter Versuch"
           }
         }
       }
@@ -1142,6 +1302,16 @@
         }
       }
     },
+    "Not Checked Yet": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Noch nicht geprüft"
+          }
+        }
+      }
+    },
     "Not Found": {
       "localizations": {
         "de": {
@@ -1262,6 +1432,16 @@
         }
       }
     },
+    "Package Manager": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paketmanager"
+          }
+        }
+      }
+    },
     "Passphrase": {
       "localizations": {
         "de": {
@@ -1332,6 +1512,16 @@
         }
       }
     },
+    "Progress": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fortschritt"
+          }
+        }
+      }
+    },
     "RUNTIME": {
       "localizations": {
         "de": {
@@ -1348,6 +1538,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Bereit"
+          }
+        }
+      }
+    },
+    "Ready To Relaunch": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bereit zum Neustart"
+          }
+        }
+      }
+    },
+    "Reason": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Grund"
           }
         }
       }
@@ -1388,6 +1598,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Abgelehnt"
+          }
+        }
+      }
+    },
+    "Relaunch": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neu starten"
+          }
+        }
+      }
+    },
+    "Release Download": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Release-Download"
           }
         }
       }
@@ -1582,6 +1812,16 @@
         }
       }
     },
+    "Skip This Version": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Version überspringen"
+          }
+        }
+      }
+    },
     "Skipped": {
       "localizations": {
         "de": {
@@ -1598,6 +1838,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Quelle"
+          }
+        }
+      }
+    },
+    "Source Build": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quellcode-Build"
           }
         }
       }
@@ -1702,6 +1952,26 @@
         }
       }
     },
+    "The Applications folder is not writable for this account.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Der Ordner Programme ist für dieses Konto nicht beschreibbar."
+          }
+        }
+      }
+    },
+    "The app checks this project's GitHub releases. A release whose checksum and signature verify installs in place; a Homebrew install is updated with brew instead.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die App prüft die GitHub-Releases dieses Projekts. Ein Release mit gültiger Prüfsumme und Signatur wird direkt ersetzt; eine Homebrew-Installation wird stattdessen mit brew aktualisiert."
+          }
+        }
+      }
+    },
     "The app found no symvault in its bundle, on PATH or in Homebrew. Install it, then check again.": {
       "localizations": {
         "de": {
@@ -1738,6 +2008,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Der Stapel wurde in den Vault übernommen."
+          }
+        }
+      }
+    },
+    "The downloaded app could not be installed. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die geladene App konnte nicht installiert werden. Es wurde nichts geändert."
           }
         }
       }
@@ -1802,6 +2082,36 @@
         }
       }
     },
+    "The release checksums are not signed by this project. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Prüfsummen des Releases sind nicht von diesem Projekt signiert. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
+    "The release checksums file holds no entry for this app. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Prüfsummendatei des Releases enthält keinen Eintrag für diese App. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
+    "The release has no checksums file, so the download cannot be checked. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Release enthält keine Prüfsummendatei, daher kann der Download nicht geprüft werden. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
     "The selection contains no text.": {
       "localizations": {
         "de": {
@@ -1832,6 +2142,26 @@
         }
       }
     },
+    "The update could not be downloaded. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Update konnte nicht geladen werden. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
+    "The update failed. Nothing was changed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Update ist fehlgeschlagen. Es wurde nichts geändert."
+          }
+        }
+      }
+    },
     "The vault is empty. Create an entry, or import credential files from Import.": {
       "localizations": {
         "de": {
@@ -1848,6 +2178,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Der Vault ist leer. Nutze Neuer Eintrag oder importiere Zugangsdateien unter Import."
+          }
+        }
+      }
+    },
+    "This release has no macOS app asset. Download it from the release page.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieses Release enthält kein macOS-App-Asset. Lade es von der Release-Seite herunter."
           }
         }
       }
@@ -1912,6 +2252,16 @@
         }
       }
     },
+    "Unknown Method": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unbekannte Methode"
+          }
+        }
+      }
+    },
     "Unlock Vault": {
       "localizations": {
         "de": {
@@ -1958,6 +2308,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Wird entsperrt …"
+          }
+        }
+      }
+    },
+    "Up To Date": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aktuell"
+          }
+        }
+      }
+    },
+    "Updates": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updates"
           }
         }
       }
@@ -2048,6 +2418,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Version"
+          }
+        }
+      }
+    },
+    "Version %@ Is Available": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %@ ist verfügbar"
+          }
+        }
+      }
+    },
+    "Version %@ Is Skipped": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %@ ist übersprungen"
           }
         }
       }

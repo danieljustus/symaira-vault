@@ -14,8 +14,9 @@ use symvault_core::config::{Config, GitConfig};
 #[cfg(test)]
 use symvault_crypto::encrypt;
 use symvault_crypto::{
-    Identity, Recipient, SecretBytes, encrypt_identity_scrypt, fingerprint, generate_identity,
-    identity_string, parse_identity, parse_recipient, recipient_string, reencrypt,
+    Argon2idParams, Identity, KeyFamily, Recipient, SecretBytes, encrypt_identity_argon2id,
+    fingerprint, generate_hybrid_identity, parse_identity, parse_recipient, recipient_string,
+    reencrypt,
 };
 use symvault_sync::git::pairing::{ArtifactKind, PairingRemote, ReceivedArtifact};
 use symvault_sync::{
@@ -69,6 +70,19 @@ fn truncate_pubkey(pubkey: &str) -> String {
 
 fn is_initialized(vault: &Path) -> bool {
     vault.join("identity.age").is_file() && vault.join("config.yaml").is_file()
+}
+
+/// The label the pairing flows print for a key family.
+fn key_type_label(family: KeyFamily) -> &'static str {
+    match family {
+        KeyFamily::X25519 => "age X25519",
+        KeyFamily::MlKem768X25519 => "age mlkem768x25519 (hybrid)",
+    }
+}
+
+/// The family of a recipient string the vault already validated.
+fn family_of(recipient: &str) -> KeyFamily {
+    parse_recipient(recipient).map_or(KeyFamily::X25519, |parsed| parsed.family())
 }
 
 fn joined_config(vault: &Path) -> Result<Vec<u8>, String> {
@@ -227,6 +241,7 @@ fn unlock_vault_with_post_open(
         && let Ok(text) = std::str::from_utf8(&cached)
         && let Ok(identity) = parse_identity(text.trim())
     {
+        let identity = attach_cached_legacy(vault, runtime, vault_string, identity);
         open(vault, &identity).map_err(|error| format!("open vault: {error}"))?;
         return Ok(identity);
     }
@@ -293,6 +308,32 @@ fn unlock_vault_with_post_open(
     Ok(identity)
 }
 
+/// Attaches `identity-legacy.age` to a cached identity that predates the
+/// post-quantum migration.
+///
+/// A cache written by this build already carries the key (the cache stores
+/// [`symvault_crypto::identity_text`]), so this only closes the gap for a cache
+/// written before the fix, using the passphrase the same session still holds.
+fn attach_cached_legacy(
+    vault: &Path,
+    runtime: &crate::RuntimeSession,
+    vault_string: &str,
+    identity: Identity,
+) -> Identity {
+    if identity.family() != symvault_crypto::KeyFamily::MlKem768X25519
+        || !vault
+            .join(crate::migrate_pq_commands::LEGACY_IDENTITY_FILE)
+            .is_file()
+    {
+        return identity;
+    }
+    let Ok(passphrase) = runtime.manager.load_passphrase(vault_string) else {
+        return identity;
+    };
+    let secret = SecretBytes::new(&passphrase);
+    crate::migrate_pq_commands::attach_legacy(vault, identity, &secret)
+}
+
 fn save_unlocked_session(
     runtime: &crate::RuntimeSession,
     vault: &str,
@@ -306,7 +347,10 @@ fn save_unlocked_session(
         .manager
         .save_passphrase(vault, passphrase, ttl, max_lifetime)
         .map_err(|error| format!("save session: {error}"))?;
-    let cached_identity = identity_string(identity);
+    // The cache carries every key, not just the primary: a vault migrated to
+    // the hybrid family keeps its decrypt-only key in identity-legacy.age, and
+    // a cache hit must still read entries written before the migration.
+    let cached_identity = symvault_crypto::identity_text(identity);
     runtime
         .manager
         .save_identity(vault, cached_identity.as_bytes(), ttl, max_lifetime)
@@ -1294,7 +1338,10 @@ pub(super) fn join(
         return Err("passphrase must be at least 12 characters".to_owned());
     }
 
-    let identity = generate_identity();
+    // ADR 0005 (#1661): a joining device — `device join` or `device add
+    // --pair` — mints the same hybrid identity `init` does, wrapped with the
+    // same Argon2id envelope instead of the legacy scrypt one.
+    let identity = generate_hybrid_identity();
     let my_pubkey = recipient_string(&identity);
 
     safeio::create_dir_all(&vault.join("entries"))
@@ -1307,7 +1354,7 @@ pub(super) fn join(
         .map_err(|e| format!("write config: {e}"))?;
 
     let sec_pass = SecretBytes::new(passphrase.as_bytes());
-    let enc_id = encrypt_identity_scrypt(&identity, &sec_pass, 18)
+    let enc_id = encrypt_identity_argon2id(&identity, &sec_pass, Argon2idParams::default())
         .map_err(|e| format!("save identity: {e}"))?;
     safeio::write_atomic(&vault.join("identity.age"), &enc_id)
         .map_err(|e| format!("save identity: {e}"))?;
@@ -1363,7 +1410,7 @@ pub(super) fn join(
     if !quiet {
         let fp = fingerprint(&my_pubkey);
         println!("\nDevice name:     {device_name}");
-        println!("Key type:        age X25519");
+        println!("Key type:        {}", key_type_label(identity.family()));
         println!("Your public key: {my_pubkey}");
         println!("Key fingerprint: {fp} (SHA-256)\n");
         println!("IMPORTANT: Entries cannot be decrypted yet.");
@@ -1542,7 +1589,10 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
     if !quiet {
         print!("\n=== Joining Device Request ===\n");
         println!("Device name:     {}", jf.name);
-        println!("Key type:        age X25519");
+        println!(
+            "Key type:        {}",
+            key_type_label(family_of(&jf.public_key))
+        );
         println!("Public key:      {}", jf.public_key);
         println!("Key fingerprint: {fp} (SHA-256)\n");
     }
@@ -1563,7 +1613,10 @@ pub(super) fn accept(vault: &Path, token: &str, quiet: bool) -> Result<(), Strin
     }
 
     let rm = RecipientsFile::new(vault);
-    rm.add(&jf.public_key)
+    // Anchored on the vault's own identity family (ADR 0005): an X25519
+    // joining key cannot enter a hybrid vault even when recipients.txt is still
+    // empty, and a hybrid key cannot enter an X25519 vault before `migrate pq`.
+    rm.add_in_family(&jf.public_key, identity.family())
         .map_err(|e| format!("add recipient: {e}"))?;
 
     let all_recipients = get_all_recipients_for_encryption(vault, &identity)?;
@@ -1647,7 +1700,10 @@ pub(super) fn add(
         return Err("passphrase must be at least 12 characters".to_owned());
     }
 
-    let identity = generate_identity();
+    // ADR 0005 (#1661): a joining device — `device join` or `device add
+    // --pair` — mints the same hybrid identity `init` does, wrapped with the
+    // same Argon2id envelope instead of the legacy scrypt one.
+    let identity = generate_hybrid_identity();
     let my_pubkey = recipient_string(&identity);
 
     safeio::create_dir_all(&vault.join("entries"))
@@ -1660,7 +1716,7 @@ pub(super) fn add(
         .map_err(|e| format!("write config: {e}"))?;
 
     let sec_pass = SecretBytes::new(passphrase.as_bytes());
-    let enc_id = encrypt_identity_scrypt(&identity, &sec_pass, 18)
+    let enc_id = encrypt_identity_argon2id(&identity, &sec_pass, Argon2idParams::default())
         .map_err(|e| format!("save identity: {e}"))?;
     safeio::write_atomic(&vault.join("identity.age"), &enc_id)
         .map_err(|e| format!("save identity: {e}"))?;
@@ -1698,7 +1754,7 @@ pub(super) fn add(
     let fp = fingerprint(&my_pubkey);
     eprintln!("=== Pairing Setup Complete ===");
     eprintln!("Device name:     {device_name}");
-    eprintln!("Key type:        age X25519");
+    eprintln!("Key type:        {}", key_type_label(identity.family()));
     eprintln!("Your public key: {my_pubkey}");
     eprintln!("Key fingerprint: {fp} (SHA-256)\n");
     eprintln!("IMPORTANT: Entries cannot be decrypted yet.");
@@ -1898,6 +1954,7 @@ mod tests {
         thread,
     };
     use symvault_core::session::{MemoryKeyring, SessionManager};
+    use symvault_crypto::{encrypt_identity_scrypt, generate_identity};
     use symvault_platform::FallbackKeyring;
 
     fn fixture_runtime() -> crate::RuntimeSession {
@@ -1955,7 +2012,7 @@ mod tests {
         let vault = root.to_str().unwrap().to_owned();
 
         let identity_runtime = fixture_runtime();
-        let identity_bytes = identity_string(&expected);
+        let identity_bytes = symvault_crypto::identity_string(&expected);
         identity_runtime
             .manager
             .save_identity(
@@ -1984,6 +2041,104 @@ mod tests {
             recipient_string(&expected)
         );
         assert!(!passphrase_runtime.manager.is_identity_expired(&vault));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// ADR 0005 review: a session-cache hit must read an entry written before
+    /// the post-quantum migration. The cache carries every key, and a stale
+    /// single-key cache falls back to `identity-legacy.age` through the
+    /// passphrase the same session holds.
+    #[test]
+    fn a_cached_identity_reads_pre_migration_entries() {
+        let (root, classic, passphrase) = encrypted_fixture();
+        let vault = root.to_str().unwrap().to_owned();
+        let store = symvault_store::Store::open(
+            symvault_store::data_safety::test_support_pre_marked(&root),
+            &classic,
+        )
+        .unwrap();
+        let mut entry = symvault_store::Entry {
+            path: "legacy/one".to_owned(),
+            ..Default::default()
+        };
+        entry
+            .data
+            .insert("password".to_string(), "pre-migration".into());
+        store.write_entry("legacy/one", &entry, &classic).unwrap();
+
+        // The migration's on-disk state: hybrid primary, classic key beside it,
+        // and an entry that is still classic.
+        let secret = SecretBytes::new(passphrase.as_bytes());
+        let legacy_envelope =
+            symvault_crypto::encrypt_identity_argon2id(&classic, &secret, Default::default())
+                .unwrap();
+        let hybrid = symvault_crypto::generate_hybrid_identity();
+        let hybrid_envelope =
+            symvault_crypto::encrypt_identity_argon2id(&hybrid, &secret, Default::default())
+                .unwrap();
+        fs::write(root.join("identity-legacy.age"), legacy_envelope).unwrap();
+        fs::write(root.join("identity.age"), hybrid_envelope).unwrap();
+        let combined = hybrid.with_legacy(classic);
+
+        let read_legacy_entry = |identity: &Identity| {
+            assert_eq!(
+                identity.legacy_families(),
+                vec![symvault_crypto::KeyFamily::X25519],
+                "the cached identity lost the migration key"
+            );
+            let store = symvault_store::Store::open(
+                symvault_store::data_safety::test_support_pre_marked(&root),
+                identity,
+            )
+            .expect("open through the cached identity");
+            let entry = store
+                .read_session(identity)
+                .get("legacy/one")
+                .expect("read the pre-migration entry");
+            assert_eq!(
+                entry.data.get("password").unwrap().expose_secret().as_str(),
+                Some("pre-migration")
+            );
+        };
+
+        // A cache written by this build stores every key.
+        let whole_cache = fixture_runtime();
+        whole_cache
+            .manager
+            .save_identity(
+                &vault,
+                symvault_crypto::identity_text(&combined).as_bytes(),
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            )
+            .unwrap();
+        let cached = unlock_vault_with_runtime(&root, &whole_cache).unwrap();
+        read_legacy_entry(&cached);
+
+        // A stale cache stores only the primary key; the session passphrase
+        // attaches the legacy key.
+        let stale_cache = fixture_runtime();
+        stale_cache
+            .manager
+            .save_identity(
+                &vault,
+                symvault_crypto::identity_string(&combined).as_bytes(),
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            )
+            .unwrap();
+        stale_cache
+            .manager
+            .save_passphrase(
+                &vault,
+                passphrase.as_bytes(),
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            )
+            .unwrap();
+        let cached = unlock_vault_with_runtime(&root, &stale_cache).unwrap();
+        read_legacy_entry(&cached);
+
         let _ = fs::remove_dir_all(root);
     }
 

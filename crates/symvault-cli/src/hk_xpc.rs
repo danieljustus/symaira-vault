@@ -84,6 +84,14 @@ pub(crate) enum DebugSessionSeam {
     Unreachable,
 }
 
+/// Debug-only way to end a seam session without restarting the process
+/// (issue #1649): `lock` creates the file this variable names and `identity`
+/// answers `locked` while it exists. A real helper ends its session the same
+/// way — the copied identity is gone and nothing prompts until the next
+/// `begin_unlock`.
+#[cfg(all(target_os = "macos", debug_assertions))]
+const SESSION_LOCK_VAR: &str = "SYMVAULT_HK2B_SESSION_LOCK";
+
 /// The debug-only session seam (decision D). `None` keeps the shipping path.
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[must_use]
@@ -126,6 +134,13 @@ impl SeamSession {
     fn unreachable(&self) -> bool {
         self.mode == DebugSessionSeam::Unreachable
     }
+
+    /// The seam session was ended by a `lock` in this or another process.
+    fn session_ended(&self) -> bool {
+        std::env::var(SESSION_LOCK_VAR)
+            .ok()
+            .is_some_and(|path| Path::new(&path).exists())
+    }
 }
 
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -140,11 +155,18 @@ impl HelperSession for SeamSession {
         }
         match self.mode {
             DebugSessionSeam::Locked => Err(symvault_hk::HkError::new(symvault_hk::Code::Locked)),
-            _ => Ok(crate::hardened_session::UnlockOutcome {
-                already_unlocked: false,
-                expires_in_s: crate::hardened_session::SESSION_TTL.as_secs(),
-                idle_lock: crate::hardened_session::IDLE_LOCK.to_owned(),
-            }),
+            _ => {
+                // A granted presence sheet starts a fresh session: the marker a
+                // previous `lock` left is no longer the session's state.
+                if let Ok(path) = std::env::var(SESSION_LOCK_VAR) {
+                    let _ = std::fs::remove_file(path);
+                }
+                Ok(crate::hardened_session::UnlockOutcome {
+                    already_unlocked: false,
+                    expires_in_s: crate::hardened_session::SESSION_TTL.as_secs(),
+                    idle_lock: crate::hardened_session::IDLE_LOCK.to_owned(),
+                })
+            }
         }
     }
 
@@ -153,7 +175,7 @@ impl HelperSession for SeamSession {
         if self.unreachable() {
             return Err(symvault_hk::HkError::new(symvault_hk::Code::Io));
         }
-        if self.mode == DebugSessionSeam::Locked {
+        if self.mode == DebugSessionSeam::Locked || self.session_ended() {
             return Err(symvault_hk::HkError::new(symvault_hk::Code::Locked));
         }
         use symvault_hk::IdentityCrypto;
@@ -184,6 +206,11 @@ impl HelperSession for SeamSession {
         self.record("lock", vault);
         if self.unreachable() {
             return Err(symvault_hk::HkError::new(symvault_hk::Code::Io));
+        }
+        // A real helper drops the copied identity here; the seam records the
+        // end of the session so a served process sees it without a restart.
+        if let Ok(path) = std::env::var(SESSION_LOCK_VAR) {
+            let _ = std::fs::write(path, b"locked\n");
         }
         Ok(())
     }

@@ -145,12 +145,24 @@ pub(crate) fn validate_identity(text: &str) -> Result<Identity, String> {
     validate_identity_trimmed(trim_space(text))
 }
 
+/// ADR 0005 (#1661): a hybrid identity is `AGE-SECRET-KEY-PQ-1…` and a hybrid
+/// recipient is `age1pq1…`. The Go recording predates both, so no recorded
+/// error text exists; these are the only new texts and they name the family
+/// instead of claiming a broken X25519 key.
+const PQ_IDENTITY_ERROR: &str =
+    "invalid key format: malformed secret key: invalid mlkem768x25519 secret key";
+
 fn validate_identity_trimmed(text: &str) -> Result<Identity, String> {
     if text.is_empty() {
         return Err("identity string is empty".to_owned());
     }
     if !text.starts_with("AGE-SECRET-KEY-") {
         return Err("invalid key format: identity must start with 'AGE-SECRET-KEY-'".to_owned());
+    }
+    if symvault_crypto::KeyFamily::of_identity_string(text)
+        == Some(symvault_crypto::KeyFamily::MlKem768X25519)
+    {
+        return parse_identity(text).map_err(|_| PQ_IDENTITY_ERROR.to_owned());
     }
     let (hrp, key) = decode(text)
         .map_err(|reason| format!("invalid key format: malformed secret key: {reason}"))?;
@@ -178,6 +190,16 @@ pub(crate) fn validate_recipient(text: &str) -> Result<Recipient, String> {
     }
     if !text.starts_with("age1") {
         return Err("invalid key format: recipient must start with 'age1'".to_owned());
+    }
+    if symvault_crypto::KeyFamily::of_recipient_string(text)
+        == Some(symvault_crypto::KeyFamily::MlKem768X25519)
+    {
+        return parse_recipient(text).map_err(|_| {
+            format!(
+                "invalid key format: malformed recipient {}: invalid mlkem768x25519 public key",
+                quote(text)
+            )
+        });
     }
     let (hrp, key) = decode(text).map_err(|reason| {
         format!(

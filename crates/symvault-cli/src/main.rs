@@ -124,6 +124,7 @@ mod manpage_commands;
 mod masking;
 mod mcp_commands;
 mod migrate_kdf_commands;
+mod migrate_pq_commands;
 mod oauth_approval;
 mod path_migration_commands;
 mod policy_commands;
@@ -337,6 +338,12 @@ enum Command {
         /// automatically; this flag makes any other agent path explicit.
         #[arg(long, hide = true, value_parser = ["main", "agent"])]
         vault_kind: Option<String>,
+        /// ADR 0005: hidden recipient-family selector. New vaults generate the
+        /// hybrid ML-KEM-768 + X25519 identity; `x25519` keeps the classic
+        /// family for frozen Go-oracle replays and tooling that cannot read
+        /// `mlkem768x25519` stanzas yet (documented in docs/migration-pq.md).
+        #[arg(long = "recipient-type", hide = true, value_parser = ["hybrid", "mlkem768x25519", "x25519"])]
+        recipient_type: Option<String>,
     },
     /// Interactive setup wizard for Symaira Vault.
     Setup {
@@ -1459,6 +1466,19 @@ enum MigrateCommand {
         #[command(flatten)]
         _ignored: IgnoredPositionals,
     },
+    /// Re-encrypt the vault to post-quantum hybrid (mlkem768x25519) recipients.
+    ///
+    /// Writes a verified backup, keeps the previous X25519 identity in
+    /// identity-legacy.age for reading older entries, and re-encrypts every
+    /// entry plus the manifest. See docs/migration-pq.md.
+    Pq {
+        #[arg(short = 'y', long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "yes")]
+        yes: bool,
+        #[arg(long = "dry-run", action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "dry_run")]
+        dry_run: bool,
+        #[command(flatten)]
+        _ignored: IgnoredPositionals,
+    },
     /// Re-encrypt a legacy scrypt identity using Argon2id.
     Kdf {
         #[arg(short = 'y', long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "yes")]
@@ -1807,12 +1827,14 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
             vault_dir,
             auth,
             vault_kind,
+            recipient_type,
         }) => run_init(
             cli.vault.as_deref(),
             cli._profile.as_deref(),
             vault_dir.as_deref(),
             &auth,
             vault_kind.as_deref(),
+            recipient_type.as_deref(),
             cli.quiet,
         ),
         Some(Command::Add {
@@ -3206,6 +3228,9 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
             allow_legacy_kdf,
         ),
         Some(Command::Migrate {
+            command: MigrateCommand::Pq { yes, dry_run, .. },
+        }) => run_migrate_pq(cli.vault.as_deref(), cli._profile.as_deref(), yes, dry_run),
+        Some(Command::Migrate {
             command: MigrateCommand::V4 { yes, dry_run, .. },
         }) => run_migrate_v4(
             cli.vault.as_deref(),
@@ -4469,12 +4494,28 @@ pub fn init_create_and_bootstrap(
     secret: &SecretBytes,
     bootstrap: impl FnOnce(&Path) -> symvault_hk::HkResult<()>,
 ) -> Result<symvault_crypto::Identity, String> {
+    init_create_and_bootstrap_with(
+        vault,
+        secret,
+        symvault_crypto::KeyFamily::MlKem768X25519,
+        bootstrap,
+    )
+}
+
+/// [`init_create_and_bootstrap`] for an explicit recipient family (ADR 0005).
+pub fn init_create_and_bootstrap_with(
+    vault: &Path,
+    secret: &SecretBytes,
+    family: symvault_crypto::KeyFamily,
+    bootstrap: impl FnOnce(&Path) -> symvault_hk::HkResult<()>,
+) -> Result<symvault_crypto::Identity, String> {
     symvault_hk::create_and_bootstrap(
         vault,
         || {
             let identity = {
                 let lock = vault_commands::lock_for_init(vault)?;
-                let identity = vault_commands::initialize_locked(vault, &lock, secret)?;
+                let identity =
+                    vault_commands::initialize_locked_with(vault, &lock, secret, family)?;
                 // No recipient file is written: Go `init` does not create one,
                 // and the frozen process recordings reject extra files. Fresh
                 // bootstrap uses `NewVaultCanary`, which only verifies that
@@ -4550,9 +4591,17 @@ fn run_init(
     positional_vault: Option<&Path>,
     auth: &str,
     vault_kind: Option<&str>,
+    recipient_type: Option<&str>,
     quiet: bool,
 ) -> ExitCode {
     let result = (|| {
+        // ADR 0005: hybrid ML-KEM-768 + X25519 recipients are the default for
+        // a new vault; `x25519` is the documented compatibility path.
+        let family = match recipient_type {
+            None | Some("hybrid" | "mlkem768x25519") => symvault_crypto::KeyFamily::MlKem768X25519,
+            Some("x25519") => symvault_crypto::KeyFamily::X25519,
+            Some(other) => return Err(format!("unknown recipient type: {other}")),
+        };
         if !matches!(
             auth.trim().to_ascii_lowercase().as_str(),
             "ask" | "passphrase"
@@ -4586,7 +4635,7 @@ fn run_init(
         // §4.4.5: end the creation lock before bootstrapping. `MigrationEngine`
         // takes the same `.lock` with a second open file description, which
         // self-deadlocks for 30 s if the creation guard is still held (N-C1).
-        let identity = init_create_and_bootstrap(&vault, &secret, |path| {
+        let identity = init_create_and_bootstrap_with(&vault, &secret, family, |path| {
             hardening_commands::bootstrap_after_init_kind(
                 path,
                 &Zeroizing::new(passphrase.as_bytes().to_vec()),
@@ -5465,7 +5514,7 @@ fn run_recipients(
                 // Argument and registry facts first: an invalid key (9), an
                 // existing one (1) or a missing one on removal (2) is Go's
                 // answer and needs no approval at all.
-                recipients_commands::precheck(&vault, &recipient, "add")
+                recipients_commands::precheck(&vault, &recipient, "add", identity.family())
                     .map_err(recipient_failure)?;
                 // One `access_grant` before the registry changes (design §5.6).
                 let call = grant_commands::recipient_grant(
@@ -5514,7 +5563,7 @@ fn run_recipients(
                         return Ok::<(), String>(());
                     }
                 }
-                recipients_commands::precheck(&vault, &recipient, "remove")
+                recipients_commands::precheck(&vault, &recipient, "remove", identity.family())
                     .map_err(recipient_failure)?;
                 let call = grant_commands::recipient_grant(
                     &vault,
@@ -6176,6 +6225,90 @@ fn run_migrate_kdf(
     finish_vault_result_doubled(result)
 }
 
+/// `symvault migrate pq` — ADR 0005's opt-in post-quantum transition (#1661).
+fn run_migrate_pq(
+    explicit_vault: Option<&Path>,
+    profile: Option<&str>,
+    yes: bool,
+    dry_run: bool,
+) -> ExitCode {
+    let result = (|| {
+        use migrate_pq_commands::PqOutcome;
+        let vault = resolve_vault(explicit_vault, profile)?;
+        require_initialized(&vault)?;
+        let passphrase = session_input::read_passphrase("Passphrase: ")?;
+        let secret = SecretBytes::new(passphrase.as_bytes());
+        if !yes && !dry_run {
+            eprint!(
+                "Re-encrypt this vault from X25519 to hybrid mlkem768x25519 recipients \
+                 (a verified backup is written first; the old key is kept in \
+                 identity-legacy.age for reading older entries) (y/N): "
+            );
+            io::stderr().flush().map_err(|error| error.to_string())?;
+            let mut answer = String::new();
+            if io::stdin()
+                .read_line(&mut answer)
+                .map_err(|error| format!("read confirmation: {error}"))?
+                == 0
+            {
+                return Err("read confirmation: EOF".to_owned());
+            }
+            if !answer.trim().eq_ignore_ascii_case("y") {
+                eprintln!("Canceled");
+                return Ok(());
+            }
+        }
+        match migrate_pq_commands::migrate(&vault, &secret, dry_run)? {
+            PqOutcome::AlreadyHybrid => {
+                println!(
+                    "✓ The vault already encrypts to hybrid mlkem768x25519 recipients.\nNo migration is needed."
+                );
+            }
+            PqOutcome::DryRun(plan) => {
+                print_pq_plan(&plan, "Would re-encrypt");
+                println!("  Backup would be written to {}", plan.backup.display());
+            }
+            PqOutcome::Migrated { plan, members } => {
+                print_pq_plan(&plan, "Re-encrypted");
+                println!(
+                    "  Verified backup: {} ({members} member(s))",
+                    plan.backup.display()
+                );
+                println!(
+                    "  Previous X25519 identity: identity-legacy.age (decrypt-only, same passphrase)"
+                );
+                println!(
+                    "Old ciphertexts remain in git history and earlier backups — see docs/migration-pq.md."
+                );
+                // A cached session holds the pre-migration identity and cannot
+                // read the new entries; end it so the next open uses the hybrid
+                // key (and the helper re-learns it on the next unlock).
+                let runtime = runtime_session_manager();
+                if let Some(vault_string) = vault.to_str() {
+                    let _ = runtime.manager.revoke(vault_string);
+                }
+                if crate::hardened_session::required(&vault).unwrap_or(false) {
+                    crate::hk_xpc::lock_sessions(&vault);
+                }
+            }
+        }
+        Ok(())
+    })();
+    finish_vault_result(result)
+}
+
+fn print_pq_plan(plan: &migrate_pq_commands::PqPlan, verb: &str) {
+    println!(
+        "{verb} {entries} entr{plural} to {count} recipient(s):",
+        entries = plan.entries,
+        plural = if plan.entries == 1 { "y" } else { "ies" },
+        count = plan.recipients.len()
+    );
+    for recipient in &plan.recipients {
+        println!("  {recipient}");
+    }
+}
+
 /// Which `mcp` service action to run.
 #[derive(Clone, Copy)]
 enum McpService {
@@ -6361,34 +6494,34 @@ fn run_mcp(
         }
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
-        // Issue #1648 (0.26.0 behaviour, follow-up #1649): a long-lived MCP
-        // server cannot hold a hardened vault identity. The session ends after
-        // 8 h or with the helper, and every CLI invocation is supposed to ask
-        // the helper; this process would keep serving from one copied identity
-        // forever. Fail closed and keep the identity-free read-only stdio mode.
-        if !(stdio && allow_locked) && crate::hardened_session::required(&vault)? {
-            return Err(crate::hardened_session::refusal(
-                5,
-                "an MCP server cannot hold a hardened vault session (0.26.0 behaviour; per-request identity is tracked in issue #1649): the session ends after 8 h and with the helper. Use per-command CLI verbs, or 'mcp serve --stdio --allow-locked' for the read-only mode",
-            ));
-        }
-        let identity = match device::unlock_vault_for_transport(&vault, !stdio) {
-            Ok(identity) => identity,
-            // The read-only mode covers every typed `locked` answer: the legacy
-            // text and the hardened refusal that carries exit class 4.
-            Err(error)
-                if stdio
-                    && allow_locked
-                    && (error.starts_with("vault locked:")
-                        || crate::hardened_session::split_refusal(&error)
-                            .is_some_and(|(code, _)| code == 4)) =>
-            {
-                eprintln!(
-                    "Vault is locked; starting MCP server in read-only mode. Run 'symvault unlock' to enable vault tools."
-                );
-                return mcp_commands::run_locked_stdio(&vault);
+        // Issue #1649: a hardened main vault keeps no identity in this
+        // process. Every tool call that needs one asks the helper session,
+        // drops the answer when the call returns, and answers `locked` while
+        // no session is active — so the server starts and keeps serving where
+        // 0.26.0 refused with exit 5. The open-time configuration check is the
+        // same one the unlock path performs before it reads an identity.
+        let identity = if crate::hardened_session::required(&vault)? {
+            device::resolve_configuration(&vault, !stdio)?;
+            crate::hardened_session::mcp_identity(&vault)
+        } else {
+            match device::unlock_vault_for_transport(&vault, !stdio) {
+                Ok(identity) => symvault_mcp::VaultIdentity::Held(identity),
+                // The read-only mode covers every typed `locked` answer: the
+                // legacy text and the hardened refusal that carries exit class 4.
+                Err(error)
+                    if stdio
+                        && allow_locked
+                        && (error.starts_with("vault locked:")
+                            || crate::hardened_session::split_refusal(&error)
+                                .is_some_and(|(code, _)| code == 4)) =>
+                {
+                    eprintln!(
+                        "Vault is locked; starting MCP server in read-only mode. Run 'symvault unlock' to enable vault tools."
+                    );
+                    return mcp_commands::run_locked_stdio(&vault);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
         let runtime = runtime_session_manager();
         let keyring = runtime

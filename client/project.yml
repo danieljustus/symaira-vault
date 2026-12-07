@@ -39,6 +39,10 @@ targets:
     dependencies:
       - package: SymvaultClient
         product: SymvaultFeature
+      # In-app update check (#1669): the app links AppUpdateChecker and
+      # UpdateApplier from the already pinned corekit package.
+      - package: symaira-corekit
+        product: SymairaUpdateCheck
     sources:
       - path: Sources/SymvaultApp
       - path: AppIcon.icon

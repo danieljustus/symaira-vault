@@ -500,6 +500,9 @@ fn assert_recipients_outcome(
         Err(RecipientsError::AlreadyExists) => "already_exists",
         Err(RecipientsError::NotFound) => "not_found",
         Err(RecipientsError::Invalid) => "invalid",
+        // ADR 0005 (#1661) adds a family check the Go recording cannot reach:
+        // Go had one key family, so no recorded case pairs a hybrid recipient.
+        Err(RecipientsError::MixedFamily) => "mixed_family",
         Err(RecipientsError::Io(_)) => "other",
     };
     assert_eq!(

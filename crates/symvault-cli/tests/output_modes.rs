@@ -1942,6 +1942,10 @@ fn doctor_layout_projection(
     let projected = if is_json {
         const ANCHOR: &str = "    {\n      \"id\": \"vault.manifest.intact\"";
         const ROW: &str = "    {\n      \"id\": \"vault.layout.metadata\",\n      \"name\": \"Entry layout metadata\",\n      \"status\": \"ok\",\n      \"message\": \"no pseudonymized layout marker\",\n      \"fixable\": false\n    },\n";
+        // ADR 0005 (#1661): a vault whose manifest is still encrypted to
+        // X25519 recipients gains the `crypto.pq.readiness` warning row. The
+        // frozen Go recording predates it; project that one documented row.
+        const PQ_ROW: &str = "    {\n      \"id\": \"crypto.pq.readiness\",\n      \"name\": \"Post-quantum readiness\",\n      \"status\": \"warn\",\n      \"message\": \"the vault manifest is encrypted to X25519 recipients; entries stay readable but are not post-quantum safe\",\n      \"hint\": \"run `symvault migrate pq` to re-encrypt the vault to hybrid recipients\",\n      \"fixable\": false\n    },\n";
         assert_eq!(
             text.matches(ANCHOR).count(),
             1,
@@ -1955,12 +1959,15 @@ fn doctor_layout_projection(
             case.id
         );
         text.replace(ANCHOR, &format!("{ROW}{ANCHOR}"))
+            .replace(ANCHOR, &format!("{PQ_ROW}{ANCHOR}"))
             .replace("\"ok\": 30,", "\"ok\": 31,")
-            .replace("\"total\": 39", "\"total\": 40")
+            .replace("\"warn\": 8,", "\"warn\": 9,")
+            .replace("\"total\": 39", "\"total\": 41")
     } else {
         const ANCHOR: &str = " ⚠  Entry manifest integrity";
         const ROW: &str =
             " ✓  Entry layout metadata                    no pseudonymized layout marker\n";
+        const PQ_ROW: &str = " ⚠  Post-quantum readiness                   the vault manifest is encrypted to X25519 recipients; entries stay readable but are not post-quantum safe\n    → run `symvault migrate pq` to re-encrypt the vault to hybrid recipients\n";
         assert_eq!(
             text.matches(ANCHOR).count(),
             1,
@@ -1974,7 +1981,11 @@ fn doctor_layout_projection(
             case.id
         );
         text.replace(ANCHOR, &format!("{ROW}{ANCHOR}"))
-            .replace("Score: 30/39 OK", "Score: 31/40 OK")
+            .replace(ANCHOR, &format!("{PQ_ROW}{ANCHOR}"))
+            .replace(
+                "Score: 30/39 OK \u{00b7} 8 warning(s)",
+                "Score: 31/41 OK \u{00b7} 9 warning(s)",
+            )
     };
     if is_json {
         compare("stdout", projected.as_bytes(), stdout, &mut problems);

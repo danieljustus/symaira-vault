@@ -674,7 +674,7 @@ fn unix_platform_approval_stdio_worker() {
     let result = mcp_commands::run(
         Path::new(&vault),
         Some("pty-test"),
-        identity,
+        symvault_mcp::VaultIdentity::Held(identity),
         &keyring,
         true,
         "127.0.0.1",

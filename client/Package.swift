@@ -58,6 +58,9 @@ let package = Package(
             dependencies: [
                 .product(name: "SymairaCLIRunner", package: "symaira-corekit"),
                 .product(name: "SymairaToolKit", package: "symaira-corekit"),
+                // Install-method and asset rules of the macOS update check
+                // (#1669); the app itself wires AppUpdateChecker.
+                .product(name: "SymairaUpdateCheck", package: "symaira-corekit"),
                 .target(name: "SymvaultFFI", condition: .when(platforms: [.iOS])),
             ]
         ),
@@ -66,6 +69,7 @@ let package = Package(
             dependencies: [
                 "SymvaultKit",
                 .product(name: "SymairaTheme", package: "symaira-corekit"),
+                .product(name: "SymairaUpdateCheck", package: "symaira-corekit"),
             ],
             // English source, German translations (Localizable.xcstrings).
             resources: [.process("Resources")]

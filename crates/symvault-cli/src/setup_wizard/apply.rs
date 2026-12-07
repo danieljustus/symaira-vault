@@ -12,7 +12,10 @@ use std::{
 };
 
 use symvault_core::config::{AuthMethod, Config, Profile};
-use symvault_crypto::{SecretBytes, encrypt_identity_scrypt, generate_identity, recipient_string};
+use symvault_crypto::{
+    Argon2idParams, SecretBytes, encrypt_identity_argon2id, generate_hybrid_identity,
+    recipient_string,
+};
 use symvault_store::token_registry::{self, NewToken};
 use symvault_sync::{GitRepository, recipients::RecipientsFile, safeio};
 use time::OffsetDateTime;
@@ -132,14 +135,19 @@ fn write_vault(
     auth_method: &str,
 ) -> Result<String, String> {
     let root = lock.root();
-    let identity = generate_identity();
+    // ADR 0005 (#1661): the wizard creates the same hybrid vault `init` does.
+    let identity = generate_hybrid_identity();
     safeio::create_dir_all(&root.join("entries"))
         .map_err(|error| format!("create vault dir: {error}"))?;
     let config = vault_config_bytes(vault_dir, auth_method)?;
     safeio::write_atomic(&root.join("config.yaml"), &config)
         .map_err(|error| format!("write config: {error}"))?;
-    let encrypted = encrypt_identity_scrypt(&identity, &SecretBytes::new(passphrase), 0)
-        .map_err(|error| format!("save identity: {error}"))?;
+    let encrypted = encrypt_identity_argon2id(
+        &identity,
+        &SecretBytes::new(passphrase),
+        Argon2idParams::default(),
+    )
+    .map_err(|error| format!("save identity: {error}"))?;
     safeio::write_atomic(&root.join("identity.age"), &encrypted)
         .map_err(|error| format!("save identity: {error}"))?;
     // A vault Rust creates needs no pre-migration backup (D1); without the
@@ -454,6 +462,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recipient_string(&opened), recipient);
+        // ADR 0005 review finding 3: the wizard creates a hybrid vault, like
+        // `init`, and wraps it with the Argon2id envelope.
+        assert_eq!(opened.family(), symvault_crypto::KeyFamily::MlKem768X25519);
+        assert!(
+            recipient.starts_with("age1pq1"),
+            "the wizard must mint a hybrid recipient, got {recipient}"
+        );
         assert!(
             symvault_crypto::decrypt_identity(&identity, &SecretBytes::new(b"wrong wrong wrong"))
                 .is_err()

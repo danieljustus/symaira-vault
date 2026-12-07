@@ -418,7 +418,9 @@ fn recipients_add_refuses_and_leaves_the_registry_alone() {
     let before = fs::read_to_string(&registry).unwrap_or_default();
     // A real recipient: an unparsable key is refused before any approval (exit
     // 9, Go's answer), so the grant case needs a key the registry would accept.
-    let other = symvault_crypto::recipient_string(&symvault_crypto::generate_identity());
+    // `init` creates a hybrid vault (ADR 0005), and a same-family key is what
+    // reaches the gate: the family precheck runs before the approval.
+    let other = symvault_crypto::recipient_string(&symvault_crypto::generate_hybrid_identity());
     let refused = fixture.run(&["recipients", "add", &other]);
     assert_refused("recipients add", &refused);
     let after = fs::read_to_string(&registry).unwrap_or_default();

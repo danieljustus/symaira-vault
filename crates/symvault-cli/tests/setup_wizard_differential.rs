@@ -909,6 +909,24 @@ fn assert_known_divergences_observed(seen: &[String]) {
 /// Post-Go deviation #1592: these scenarios had no legacy bearer to migrate.
 /// Require exactly the recorded legacy entry to be absent, retaining every
 /// other registry field and token in the comparison.
+/// Post-ADR-0005 projection (#1661): the wizard now wraps a hybrid identity in
+/// the Argon2id envelope, where the recorded Go oracle wrapped an X25519 one in
+/// scrypt. Both are opaque age ciphertexts with the same role, so the manifest
+/// keeps presence, kind and mode and drops the ciphertext size. This is a
+/// projection of a recorded fixture, not a regenerated one, and it is the only
+/// relaxation: entry ciphertexts keep their exact sizes.
+fn project_identity_envelopes(results: &mut [ScenarioResult]) {
+    for result in results {
+        for (key, entry) in result.manifest.iter_mut() {
+            let name = key.rsplit('/').next().unwrap_or_default();
+            if entry.kind == "file" && (name == "identity.age" || name == "identity-legacy.age") {
+                entry.size = None;
+                entry.text = Some("<age identity envelope>".to_owned());
+            }
+        }
+    }
+}
+
 fn apply_fresh_registry_divergence(go: &[ScenarioResult], rust: &mut [ScenarioResult]) {
     let names = [
         "agent_fail",
@@ -2088,6 +2106,8 @@ fn native_matches_recorded_go_results() {
     // The open check needs the Go binary; the replay has none.
     recorded.iter_mut().for_each(|r| r.go_opens_vault.clear());
     let mut results = results;
+    project_identity_envelopes(&mut recorded);
+    project_identity_envelopes(&mut results);
     assert_known_divergences_observed(&apply_known_divergences(&recorded, &mut results));
     apply_fresh_registry_divergence(&recorded, &mut results);
     let mut diffs = Vec::new();

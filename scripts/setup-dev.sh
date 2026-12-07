@@ -69,6 +69,30 @@ command_exists() {
 
 # ── rustup / Rust toolchain ─────────────────────────────────────────────────
 
+# Pinned rustup-init release. The sha256 values come from
+# https://static.rust-lang.org/rustup/archive/<RUSTUP_VERSION>/<triple>/rustup-init.sha256
+# and are checked before the binary runs, so a moved or tampered download stops
+# setup instead of being executed. Bump the version and every digest together.
+RUSTUP_VERSION="1.29.3"
+
+rustup_target() {
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64) echo "aarch64-apple-darwin" ;;
+        Linux-x86_64) echo "x86_64-unknown-linux-gnu" ;;
+        Linux-aarch64 | Linux-arm64) echo "aarch64-unknown-linux-gnu" ;;
+        *) return 1 ;;
+    esac
+}
+
+rustup_init_sha256() {
+    case "$1" in
+        aarch64-apple-darwin) echo "63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f" ;;
+        x86_64-unknown-linux-gnu) echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55" ;;
+        aarch64-unknown-linux-gnu) echo "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282" ;;
+        *) return 1 ;;
+    esac
+}
+
 check_rustup() {
     if command_exists rustup; then
         log_success "rustup is installed ($(rustup --version 2>/dev/null | head -1))"
@@ -79,13 +103,40 @@ check_rustup() {
 }
 
 install_rustup() {
-    log_info "Installing rustup (minimal profile, no default toolchain)..."
+    local target sha256 tmp
     if ! command_exists curl; then
         log_error "curl is required to install rustup. Install it and re-run."
         exit 1
     fi
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-        sh -s -- -y --profile minimal --default-toolchain none
+    if ! target="$(rustup_target)"; then
+        log_error "Unsupported platform for the pinned rustup-init: $(uname -s)/$(uname -m)."
+        log_error "Prebuilt binaries are pinned for macOS arm64 and Linux x86_64/aarch64 only."
+        log_error "Install rustup manually (https://rustup.rs) and re-run './scripts/setup-dev.sh --check'."
+        exit 1
+    fi
+    sha256="$(rustup_init_sha256 "$target")"
+
+    log_info "Installing rustup ${RUSTUP_VERSION} for ${target} (sha256 verified)..."
+    tmp="$(mktemp "${TMPDIR:-/tmp}/rustup-init.XXXXXX")"
+    curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp" \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${target}/rustup-init"
+    printf '%s  %s\n' "$sha256" "$tmp" >"${tmp}.sha256"
+    if command_exists shasum; then
+        if ! shasum -a 256 -c "${tmp}.sha256"; then
+            log_error "rustup-init checksum mismatch; not executing the download."
+            rm -f "$tmp" "${tmp}.sha256"
+            exit 1
+        fi
+    else
+        if ! sha256sum -c "${tmp}.sha256"; then
+            log_error "rustup-init checksum mismatch; not executing the download."
+            rm -f "$tmp" "${tmp}.sha256"
+            exit 1
+        fi
+    fi
+    chmod +x "$tmp"
+    "$tmp" -y --profile minimal --default-toolchain none
+    rm -f "$tmp" "${tmp}.sha256"
     # shellcheck disable=SC1091
     [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
     log_warn "Add \$HOME/.cargo/bin to your PATH (rustup normally edits your shell profile)."
@@ -199,16 +250,20 @@ check_precommit() {
 }
 
 install_precommit() {
-    log_info "Installing pre-commit..."
-    if command_exists pip3; then
-        pip3 install --user pre-commit
-    elif command_exists brew; then
-        brew install pre-commit
-    else
-        log_warn "Could not install pre-commit automatically."
-        log_info "Please install manually: https://pre-commit.com/#install"
-        return 1
+    log_info "Installing pre-commit from scripts/dev-requirements.txt (hash-pinned)..."
+    if command_exists pip3 &&
+        pip3 install --user --require-hashes -r "${REPO_ROOT}/scripts/dev-requirements.txt"; then
+        log_success "pre-commit installed"
+        return 0
     fi
+    if command_exists brew; then
+        log_warn "Hash-pinned pip install failed; falling back to Homebrew."
+        brew install pre-commit
+        return 0
+    fi
+    log_warn "Could not install pre-commit automatically."
+    log_info "Please install manually: https://pre-commit.com/#install"
+    return 1
 }
 
 install_precommit_hooks() {

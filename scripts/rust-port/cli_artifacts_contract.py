@@ -279,9 +279,14 @@ RUST_ONLY_MAN = {
 
 # Declared Rust-only closing paragraphs, in page order (`help_commands::migrate_help`).
 # The frozen Go page keeps every byte; Rust appends paragraphs that name commands
-# the Go oracle cannot: the hardening cutover group (#1675).
+# the Go oracle cannot: `migrate pq` (#1661) and the hardening cutover group (#1675).
 RUST_APPENDED_HELP = {
     'symvault migrate': (
+        "\nPost-quantum transition:\n"
+        "'symvault migrate pq' re-encrypts every entry of a vault from X25519 to\n"
+        "hybrid mlkem768x25519 recipients. It writes a verified backup first,\n"
+        "keeps the old key in identity-legacy.age for reading older entries, and\n"
+        "supports '--dry-run' to preview. See docs/migration-pq.md.\n",
         "\nHardening cutover:\n"
         "A vault that has not finished the keychain hardening cutover refuses\n"
         "product commands with 'hardening_migration_required' (exit 5). Inspect it\n"

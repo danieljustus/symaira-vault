@@ -36,6 +36,7 @@ pub mod enroll;
 mod envelope;
 mod go_params;
 pub mod http;
+pub mod identity;
 mod oauth;
 pub mod oauth_pending;
 pub mod payment;
@@ -55,6 +56,7 @@ pub use call::{
     ReadOnlyStore, ReadOnlyUnavailableTool, ToolCallResult, ToolCallRuntime, ValueRelease,
     sole_entry_field, sole_entry_field_error,
 };
+pub use identity::{IdentityError, IdentitySource, LOCKED_TOOL_TEXT, VaultIdentity};
 pub use store_adapter::{
     SharedAuditLogger, StoreReadOnlyAdapter, StoreReadOnlyRuntime, read_only_tool_names,
     unavailable_tool,

@@ -16,7 +16,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The macOS app has an in-app update check (#1669): Settings ▸ Updates shows
+  the installed version and the release status, can skip a version for this
+  app, and installs a release in place after verifying its SHA-256 against the
+  release's cosign-signed `symaira-vault_<version>_checksums.txt` and that
+  manifest's keyless signature. Homebrew-managed copies are never replaced;
+  they show `brew upgrade --cask danieljustus/tap/symvault`. The check is
+  opt-in and Sparkle is not used. `release.yml` publishes the DMG the app
+  expects as `symaira-vault_<version>_darwin_arm64.dmg` (same bytes as
+  `Symaira-Vault-v<version>-macos.dmg`, whose name stays valid), appends the
+  app asset to the existing checksums manifest and re-signs it with the
+  release-workflow identity. The draft is published only after the GUI job's
+  assets are in it: the wrapper job now waits for `gui-release` and refuses to
+  flip the draft while the app asset, manifest, signature or certificate is
+  missing. The macOS app build is stamped with the release version instead of
+  the project's `1.0` placeholder.
+
+### Changed
+- `symvault mcp serve` (and `symvault serve`) runs on a hardened main vault
+  again, without holding an identity: every tool call that needs one asks the
+  signed helper `identity(vault)` once and drops the answer when the call
+  returns, so nothing is cached between calls and a session that ended is never
+  outlived (design r9 §4.2.2, D8). While no helper session is active the
+  affected calls answer a `locked` tool result and never prompt, and the same
+  process serves again after the next `symvault unlock` — no restart. Value
+  tools keep their per-call approval (§5.1). The 0.26.0 exit-5 refusal is gone,
+  and `--stdio --allow-locked` no longer changes a hardened main vault's server;
+  every other vault keeps both behaviours unchanged (#1649).
+- Build inputs no longer resolve from moving tags or unverified downloads:
+  the container base images (`rust:*`, `alpine:*`, the local-gate `ubuntu:*`)
+  are pinned by digest next to their tag, `ziglang` and the terminal
+  validation tools install from hash-pinned requirements files, the editor
+  plugins build with `npm ci` against the committed workspace lockfile and use
+  the workspace-pinned `vsce`, and `setup-dev.sh` / the local-gate image fetch
+  a pinned `rustup-init` whose sha256 is checked before it runs.
+
 ### Fixed
+- A hardened main vault's `mcp serve` cannot reach an approval prompt while no
+  helper session is active (#1649). The gated tools the server plans itself — a
+  command over a vault reference, an `execute_api_request`, a payment, a
+  Perplexity send and `approve_share` — answered a `locked` tool result but
+  first asked for a value approval built from the entries they could not read;
+  planning now stops on this call's recorded identity failure, before the gate,
+  so the approver is never invoked. The `locked` answer is decided by that
+  recorded failure instead of by searching the error text, so a path or a
+  message can no longer impersonate it. Concurrent HTTP sessions of one agent
+  keep their own per-call identity, so one call's end no longer drops another's.
 - Sessions follow decision D8 everywhere: `symvault unlock` stores an
   eight-hour maximum with no idle lock instead of Go's 15-minute
   `sessionTimeout` window, so an idle session no longer disappears after
@@ -30,7 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write it performs, so a record written before this change is re-sealed by the
   next authenticated write (bootstrap, `hardening migrate`, rotation, repair);
   until then a hand-edited file can no longer allow
-  `config set security.value_approval off` on release macOS (#1637).
+  `config set security.value_approval off` on release macOS (#1637). An agent
+  vault that has not completed the 0.26 cutover yet holds no DP `gate-key`, so
+  its record stays unsealed and `off` is refused until `hardening migrate`
+  finishes.
 - `RotationEngine::with_fault_hook` and `debug_hold_vault_lock` are compiled
   only with the non-default `rotation-test-hooks` feature; a release build that
   enables it fails to compile and the release symbol check rejects the seams

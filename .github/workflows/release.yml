@@ -201,11 +201,12 @@ jobs:
       - name: Install Zig and cargo-zigbuild
         run: |
           set -euo pipefail
-          # Pinned (keep in sync with the Dockerfile). Zig comes from the
-          # `ziglang` PyPI wheel instead of `brew install zig`, which cannot be
-          # pinned; the shim lets cargo-zigbuild and GoReleaser find `zig`.
+          # Hash-pinned through scripts/zig-requirements.txt, the same file the
+          # Dockerfile installs. Zig comes from the `ziglang` PyPI wheel instead
+          # of `brew install zig`, which cannot be pinned; the shim lets
+          # cargo-zigbuild and GoReleaser find `zig`.
           python3 -m venv "$RUNNER_TEMP/zig-venv"
-          "$RUNNER_TEMP/zig-venv/bin/pip" install --no-cache-dir ziglang==0.17.0
+          "$RUNNER_TEMP/zig-venv/bin/pip" install --no-cache-dir --require-hashes -r scripts/zig-requirements.txt
           printf '#!/bin/sh\nexec "%s" -m ziglang "$@"\n' "$RUNNER_TEMP/zig-venv/bin/python" > "$RUNNER_TEMP/zig-venv/bin/zig"
           chmod +x "$RUNNER_TEMP/zig-venv/bin/zig"
           echo "$RUNNER_TEMP/zig-venv/bin" >> "$GITHUB_PATH"
@@ -213,7 +214,7 @@ jobs:
           cargo install --locked cargo-zigbuild@0.23.4 cargo-auditable@0.7.5
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: 'v2.4.3'
 
@@ -360,11 +361,16 @@ jobs:
       - name: Build macOS app (unsigned)
         run: |
           cd client
+          # Stamp the release version into the bundle: the in-app update check
+          # compares CFBundleShortVersionString against the release tag, and
+          # the project's placeholder "1.0" would read as newer than every
+          # v0.x release (#1669).
           xcodebuild -project Symvault.xcodeproj \
             -scheme Symvault \
             -configuration Release \
             -archivePath Symvault.xcarchive \
             archive \
+            MARKETING_VERSION="${GITHUB_REF_NAME#v}" \
             CODE_SIGN_IDENTITY="-" CODE_SIGN_STYLE=Manual \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
@@ -498,6 +504,107 @@ jobs:
           gh release upload "$TAG" "${{ env.DMG_PATH }}" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v2.4.3'
+
+      - name: Publish the in-app update assets
+        # #1669: the app's Settings ▸ Updates check (client/Sources/
+        # SymvaultFeature/VaultUpdateModel.swift) fetches
+        # `symaira-vault_<version>_darwin_arm64.dmg` and verifies its SHA-256
+        # against the release's `symaira-vault_<version>_checksums.txt`, whose
+        # cosign signature it verifies first. CoreKit's UpdateApplier selects an
+        # asset by the OS and architecture in its name, which the historical
+        # `Symaira-Vault-v<version>-macos.dmg` name does not carry: the same DMG
+        # bytes are published a second time under the updater's name, so the
+        # old name stays valid for docs and links.
+        #
+        # The single checksums manifest is extended by one line, never
+        # rewritten: install.sh, the docs and the Homebrew cask grep their own
+        # file name in it, and their assets keep their exact bytes. The
+        # goreleaser signature covered the pre-extension file, so it is
+        # re-signed keylessly with the same release-workflow identity and read
+        # back the way the app fetches it.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          DMG="${DMG_PATH:?DMG_PATH is unset}"
+          APP_ASSET="symaira-vault_${VERSION}_darwin_arm64.dmg"
+          MANIFEST="symaira-vault_${VERSION}_checksums.txt"
+          IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}"
+
+          cp "$DMG" "$APP_ASSET"
+          APP_SHA="$(shasum -a 256 "$APP_ASSET" | awk '{print $1}')"
+          gh release upload "$TAG" "$APP_ASSET" --clobber
+
+          mkdir -p app-checksums
+          gh release download "$TAG" --pattern "$MANIFEST" --dir app-checksums
+          chmod u+w "app-checksums/$MANIFEST"
+          grep -qx "$APP_SHA  $APP_ASSET" "app-checksums/$MANIFEST" ||
+            printf '%s  %s\n' "$APP_SHA" "$APP_ASSET" >> "app-checksums/$MANIFEST"
+          grep -qx "$APP_SHA  $APP_ASSET" "app-checksums/$MANIFEST"
+
+          cosign sign-blob --yes \
+            --output-signature "app-checksums/$MANIFEST.sig" \
+            --output-certificate "app-checksums/$MANIFEST.pem" \
+            "app-checksums/$MANIFEST"
+          cosign verify-blob \
+            --certificate "app-checksums/$MANIFEST.pem" \
+            --signature "app-checksums/$MANIFEST.sig" \
+            --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "app-checksums/$MANIFEST"
+          gh release upload "$TAG" --clobber \
+            "app-checksums/$MANIFEST" \
+            "app-checksums/$MANIFEST.sig" \
+            "app-checksums/$MANIFEST.pem"
+
+          # Transient window, by design of the release API: the manifest, its
+          # .sig and its .pem are three separate uploads, so for a moment a
+          # reader can fetch the new manifest with the previous signature (or
+          # no certificate yet). An app that checks in that window reports a
+          # signature failure and the user retries; nothing is installed
+          # unverified. A changing manifest can never be swapped atomically
+          # over release assets, so the readback below retries instead of
+          # failing on that state.
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            rm -rf app-checksums-readback
+            mkdir -p app-checksums-readback
+            gh release download "$TAG" --pattern "$MANIFEST*" --dir app-checksums-readback
+            if cmp -s "app-checksums/$MANIFEST" "app-checksums-readback/$MANIFEST" \
+              && grep -qx "$APP_SHA  $APP_ASSET" "app-checksums-readback/$MANIFEST" \
+              && cosign verify-blob \
+                --certificate "app-checksums-readback/$MANIFEST.pem" \
+                --signature "app-checksums-readback/$MANIFEST.sig" \
+                --certificate-identity "$IDENTITY" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                "app-checksums-readback/$MANIFEST"; then
+              ok=1
+              break
+            fi
+            echo "readback attempt $attempt did not verify yet, retrying"
+            sleep 5
+          done
+          [ "$ok" -eq 1 ] || {
+            echo "::error::the published in-app update assets never verified"
+            exit 1
+          }
+          echo "in-app update assets verified: $APP_ASSET $APP_SHA"
+
+      - name: Attest the in-app update assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          # The goreleaser attestation covers `dist/**` with the pre-extension
+          # checksums file; these are the bytes the release actually serves.
+          subject-path: |
+            symaira-vault_*_darwin_arm64.dmg
+            app-checksums/symaira-vault_*_checksums.txt
 
       - name: Clean up signing material
         if: always()
@@ -706,7 +813,13 @@ jobs:
       attestations: write  # Required for build provenance attestation
     name: macOS Wrapper (Developer ID, notarised)
     runs-on: macos-15
-    needs: [rust-gates, release]
+    # gui-release publishes the in-app update assets of the macOS app
+    # (symaira-vault_<version>_darwin_arm64.dmg and the extended, re-signed
+    # checksums manifest) into this draft. Waiting for it here means the
+    # publish step below can only flip the draft after those assets exist, and
+    # a failed GUI job leaves the release a draft instead of making
+    # /releases/latest point at a release the app cannot install (#1669).
+    needs: [rust-gates, release, gui-release]
     environment: release
     steps:
       - name: Checkout code
@@ -843,10 +956,28 @@ jobs:
         # V-m4: the draft is published only after the signed/notarised zip is
         # attached. GoReleaser's assets and checksums remain on the same
         # release; `gh release edit --draft=false` flips only the draft flag.
+        #
+        # The in-app update assets come from gui-release, which this job needs,
+        # so a failed GUI job never publishes. The asset check makes that a
+        # hard gate rather than an ordering assumption: a release that made
+        # /releases/latest without the app asset or its signed checksums would
+        # offer every app an update it cannot verify or install (#1669).
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          ASSETS="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')"
+          for required in \
+            "symaira-vault_${VERSION}_darwin_arm64.dmg" \
+            "symaira-vault_${VERSION}_checksums.txt" \
+            "symaira-vault_${VERSION}_checksums.txt.sig" \
+            "symaira-vault_${VERSION}_checksums.txt.pem"; do
+            grep -qxF "$required" <<< "$ASSETS" || {
+              echo "::error::refusing to publish: the release is missing $required"
+              exit 1
+            }
+          done
           gh release edit "$GITHUB_REF_NAME" --draft=false
 
       - name: Open Homebrew cask pull request

@@ -1,347 +1,267 @@
 # ADR 0005: Post-Quantum Transition Plan for Vault Crypto Envelope
 
-**Date:** 2026-06-18
-**Status:** Proposed
+**Date:** 2026-06-18 (accepted 2026-12-06)
+**Status:** Accepted
 **Author:** Symaira Vault Team
+**Supersedes:** the Go-`age`-based draft of this ADR (2026-06-18)
 
 ## Context
 
-Symaira Vault uses [age](https://age-encryption.org/) (v1.3.1) for all
-encryption operations. The current cryptographic baseline is:
+Symaira Vault uses [age](https://age-encryption.org/) for all encryption
+operations. Since the Rust cutover (ADR 0036) the implementation is the Rust
+crate `age = 0.13.0` (feature `legacy`, which enables the classic X25519 key
+type), not `filippo.io/age` for Go. The cryptographic baseline is:
 
-- **Key exchange**: X25519 (Curve25519 ECDH)
+- **Key exchange**: X25519 (Curve25519 ECDH) for vaults created before this ADR
 - **Symmetric encryption**: ChaCha20-Poly1305 (AEAD)
-- **Key derivation**: scrypt (N=262144, r=8, p=1) with a planned migration to
-  argon2id (see SECURITY.md KDF Migration Path)
+- **Key derivation**: Argon2id for the identity envelope (ADR 0047), scrypt only
+  for historical files (see SECURITY.md KDF Migration Path)
 
-This combination provides strong classical security. However, a
-cryptographically-relevant quantum computer (CRQC) could break X25519 via
-Shor's algorithm. NIST has standardized Module-Lattice Key Encapsulation
-Mechanism (ML-KEM, FIPS 203) as the primary post-quantum key-establishment
-standard, and the BSI (German Federal Office for Information Security) also
-recommends ML-KEM-768 as the transition target for government and regulated
-procurement.
+X25519 is strong classically, but a cryptographically-relevant quantum computer
+(CRQC) would break it via Shor's algorithm. NIST standardised Module-Lattice Key
+Encapsulation Mechanism (ML-KEM, FIPS 203); BSI TR-02102 recommends ML-KEM-768
+for government and regulated procurement. age ships a hybrid
+ML-KEM-768 + X25519 recipient that keeps the classical guarantee while adding
+the post-quantum one, so no bespoke crypto is needed.
 
-The EU commercialisation research (see
-`docs/research-handoff-eu-commercialization.md`) flagged that German and EU
-regulated buyers will ask for a documented post-quantum transition plan before
-long-term procurement decisions. No public Symaira Vault documentation currently
-mentions PQC, ML-KEM, hybrid recipients, or a migration strategy.
+The 2026-12-02 NSA advisory and the age author's guidance both recommend moving
+new keys to the hybrid type now and migrating existing data at the operator's
+pace. This ADR records that decision for Symaira Vault and the shape of the
+migration that implements it.
 
-**This document does not implement any crypto migration. It establishes the
-strategy and monitoring commitments so that operators, auditors, and
-procurement reviewers can assess the project's readiness posture.**
-
-## Current Cryptographic Baseline in Detail
+## Cryptographic Baseline in Detail
 
 | Layer | Mechanism | Standard / Source |
 |-------|-----------|-------------------|
-| Public-key encryption | X25519 (Curve25519 ECDH) | RFC 7748 |
+| Public-key encryption (pre-hybrid vaults) | X25519 (Curve25519 ECDH) | RFC 7748 |
+| Public-key encryption (new and migrated vaults) | ML-KEM-768 + X25519 hybrid | FIPS 203 + RFC 7748, C2SP age `mlkem768x25519` |
 | Authenticated symmetric encryption | ChaCha20-Poly1305 | RFC 8439 |
-| Passphrase key derivation (identity) | scrypt (N=262144, r=8, p=1) | RFC 7914 |
-| Passphrase KDF (planned) | argon2id | RFC 9106 |
-| Key encoding | Bech32 (`age1...`, `AGE-SECRET-KEY-1...`) | age specification |
+| Identity passphrase KDF | Argon2id | RFC 9106 |
+| Historical identity KDF | scrypt (N=262144, r=8, p=1) | RFC 7914 |
+| Search index encryption | HKDF-SHA256 + ChaCha20-Poly1305 | RFC 5869, RFC 8439 |
+| Key encoding | Bech32 (`age1…`, `age1pq1…`, `AGE-SECRET-KEY-1…`, `AGE-SECRET-KEY-PQ-1…`) | age specification |
 
 All vault entries are individually encrypted `.age` files. The vault identity is
-an `*age.X25519Identity` serialised with Bech32 and stored in an encrypted file
-(`identity.age`).
+an age identity string wrapped by the Argon2id passphrase envelope and stored in
+`identity.age`.
 
-## Upstream Availability: age v1.3.1 Already Supports Post-Quantum Hybrid Keys
+The hybrid type in the Rust `age` crate is `age::pq::Identity` /
+`age::pq::Recipient`; it is not feature-gated, exactly like the Go oracle's
+`age.HybridIdentity` / `age.HybridRecipient`. `age::x25519` remains available
+behind the `legacy` feature and is what keeps existing vaults readable.
 
-The dependency `filippo.io/age` version v1.3.1 already ships post-quantum hybrid
-key types:
+## Upstream Availability: the Rust age Crate Already Supports Hybrid Keys
 
-| Type | Public Key Prefix | Secret Key Prefix | Stanza |
+| Type | Public key prefix | Secret key prefix | Stanza |
 |------|-------------------|-------------------|--------|
-| X25519 (current) | `age1...` | `AGE-SECRET-KEY-1...` | `X25519` |
-| Hybrid ML-KEM-768 + X25519 | `age1pq...` | `AGE-SECRET-KEY-PQ-1...` | `mlkem768x25519` |
+| X25519 (pre-hybrid) | `age1…` | `AGE-SECRET-KEY-1…` | `X25519` |
+| Hybrid ML-KEM-768 + X25519 | `age1pq1…` | `AGE-SECRET-KEY-PQ-1…` | `mlkem768x25519` |
 
-The hybrid type (`age.HybridRecipient` / `age.HybridIdentity`) uses HPKE
-(ML-KEM-768 + X25519) via `filippo.io/hpke`. This means age v1.3.1 provides a
-concrete, supported upstream option for post-quantum encryption right now.
+The hybrid stanza carries one argument: the 1120-byte HPKE encapsulated key
+(1494 base64 characters, unpadded) and a 32-byte encrypted file key (43
+characters). Its opening header line is 1512 bytes, so the vault's linear entry
+header validator admits lines up to 2048 bytes instead of 1024; every other
+shape limit (1024 stanzas, 2 MiB header, 64-column body lines) is unchanged.
 
 ### Critical Constraint: Recipient Label Isolation
 
-age v1.3.1 enforces a label-based isolation rule: `HybridRecipient` returns a
-`"postquantum"` label via `WrapWithLabels`. The age library prevents mixing
-recipients with different labels in the same `age.Encrypt()` call. This means:
+age enforces a label-based isolation rule: the hybrid recipient returns the
+`postquantum` label, the classic recipient an empty set, and `Encryptor`
+refuses recipients whose label sets differ. Therefore:
 
-- A single `.age` file cannot be encrypted to both a `*age.X25519Recipient` and
-  an `*age.HybridRecipient` simultaneously.
-- Migrating a vault entry from X25519 to hybrid encryption requires
-  **re-encrypting** the entry file with the hybrid recipient and removing the
-  X25519 recipient.
-- This makes a grace-period "dual recipient" mode impossible at the single-file
-  level without workarounds (e.g., wrapping one recipient type to drop labels).
+- A single `.age` file cannot be encrypted to both an X25519 and a hybrid
+  recipient.
+- Moving an entry from X25519 to hybrid means **re-encrypting** it.
+- A per-file "dual recipient" grace period is impossible; migration is
+  whole-vault (principle 3 below).
 
-### Workaround for Dual-Key Support
+`symvault_crypto::encrypt` checks the family itself and returns
+`cannot encrypt to both X25519 and mlkem768x25519 recipients` instead of the
+crate's opaque label mismatch; the crate's own check stays as the second line of
+defence.
 
-If the project needs to keep both keys usable during a transition window (for
-example, a user rotates their identity but older backups still use X25519), the
-label restriction can be bypassed by wrapping `HybridRecipient` in a custom type
-that does not implement `WrapWithLabels`. This is fragile, increases
-maintenance surface, and should only be considered for a documented transition
-period, not as a permanent design.
+### Decryption-Only Legacy Key
+
+The hybrid identity becomes the primary (encryption) key. The old X25519
+identity is kept for decryption only:
+
+- `symvault_crypto::Identity` holds one primary key plus zero or more legacy
+  keys; `age::Decryptor` is handed all of them in one pass, so an entry written
+  before the migration still opens.
+- After `symvault migrate pq` the old key is stored in `identity-legacy.age`,
+  wrapped with the same Argon2id passphrase envelope as `identity.age`. It is
+  loaded on unlock and never used for encryption.
+- Rotating or deleting `identity-legacy.age` is the operator's final step once
+  no backup written before the migration is needed any more.
 
 ## Migration Risks and Constraints for Existing Vaults
 
-### 1. Identity Format Break
+### 1. Identity Format Change
 
-The vault identity pipeline currently works with concrete `*age.X25519Identity`
-types:
+`identity.age` decrypts to `AGE-SECRET-KEY-PQ-1…` after migration. Anything that
+pinned the classic prefix must read the identity through
+`symvault_crypto::parse_identity`, which accepts both families. The CLI, the C
+ABI and the sync layer already do; a tool that greps for the literal prefix
+does not.
 
-- `GenerateIdentity()` calls `age.GenerateX25519Identity()`
-- `SaveIdentity()` expects `*age.X25519Identity`
-- `LoadIdentity()` parses with `age.ParseX25519Identity()`
-- `GetRecipientFromIdentity()` returns `*age.X25519Recipient`
+### 2. Recipient Management Format Change
 
-A hybrid identity would require parallel or alternative functions accepting
-`*age.HybridIdentity`. The API surface in `internal/crypto/` uses strong typing
-rather than the `age.Identity` interface, so adding hybrid support touches
-every caller.
-
-### 2. Recipient Management Format Break
-
-Recipient parsing (`ValidateRecipient`) expects `age1...` prefix and calls
-`age.ParseX25519Recipient()`. Hybrid recipients use `age1pq...` prefix and
-require `age.ParseHybridRecipient()`. The existing recipient storage, listing,
-and multi-user sharing code would need to handle both formats.
+`recipients.txt`, `device pair`/`join`/`accept`, and the FFI recipient plumbing
+now accept `age1pq1…` recipients. Validation is family-aware: a recipient is
+parsed by its prefix, and a vault's recipient set must be single-family.
 
 ### 3. File Format Migration (All Entries)
 
-Every vault entry (each `.age` file in `entries/`) is encrypted to X25519
-recipients. Migrating to hybrid encryption requires re-encrypting every entry.
-The number of entries could be thousands, and each re-encryption requires the
-vault to be unlocked.
+Every entry, and the manifest, must be re-encrypted. This is what
+`symvault migrate pq` does, with the established re-encryption journal.
 
-### 4. Multi-User Vault Break
+### 4. Multi-User Vaults
 
-The multi-recipient sharing system (`internal/vault/recipients.go`) stores
-X25519 recipient strings and encrypts entries to all of them. With the label
-isolation constraint, you cannot encrypt a single entry to a mix of X25519 and
-hybrid recipients. A vault shared between users would require all participants
-to migrate simultaneously, or a coordination mechanism that re-encrypts
-per-recipient on read.
+Every participant must publish a hybrid recipient before the vault operator runs
+the migration. The command refuses to proceed while `recipients.txt` still holds
+an X25519 recipient, because the resulting set could not be encrypted to.
 
 ### 5. Backup and Recovery Compatibility
 
-Backup archives (`.tar.gz` created by `symvault backup`) contain encrypted
-vault files, identity material, and config. A hybrid identity would not match
-existing X25519 backups. Restore from a pre-migration backup after migration
-would fail unless both key formats are kept.
+A backup taken before the migration contains X25519 entries and the X25519
+identity. Restoring it restores the old identity as well, so the restored vault
+opens with the old key. Backups taken after the migration are hybrid. Mixing
+them is safe as long as the pre-migration backup's `identity.age` is restored
+with its entries.
 
-### 6. Third-Party Tool Interoperability
+### 6. Pseudonymized Storage Layout
 
-Symaira Vault's age-encrypted files are standard `.age` files. Any tool that
-consumes age-encrypted vault entries (monitoring, export scripts, custom
-tooling written by users) would need to support the `mlkem768x25519` stanza
-type. At the time of writing, many age-based tools and libraries are still
-catching up to the hybrid format.
+With `vault.pseudonymize_paths`, entry file names are HMACs keyed by the
+identity, so replacing the identity would rename every entry. `symvault migrate
+pq` therefore refuses on a vault with the pseudonymized layout; run `symvault
+migrate paths`-style re-encryption only after deciding to keep or drop the
+layout. This is a documented limitation, not a silent behaviour change.
 
-## What Would Require a File Format or Identity Format Migration
+### 7. Third-Party Tool Interoperability
 
-A file format or identity format migration would be triggered by any of the
-following:
-
-1. **A user generates a new hybrid identity** (`age1pq...` key). The vault
-   identity file format changes because the decrypted identity string now
-   starts with `AGE-SECRET-KEY-PQ-1...` instead of `AGE-SECRET-KEY-1...`.
-
-2. **A vault switches its primary encryption recipient from X25519 to hybrid**.
-   Every vault entry must be re-encrypted because a single `.age` file cannot
-   mix X25519 and hybrid recipients.
-
-3. **A multi-user vault adds a hybrid-recipient user**. Every existing shared
-   entry must be re-encrypted, unless all participants switch simultaneously.
-
-4. **The passphrase-based encryption path changes**. Passphrase-encrypted
-   entries (used by the identity file encryption) do not have the same label
-   constraint because scrypt/argon2id recipients don't implement
-   `WrapWithLabels`. However, the identity stored inside is the key format that
-   changes.
-
-A migration is NOT required for:
-- Users who stay with X25519 indefinitely. The classical security of X25519 +
-  ChaCha20-Poly1305 is not weakened by the existence of hybrid keys.
-- Tools that only decrypt entries using the vault identity (they verify the
-  stanza type at runtime).
+Vault entries are standard `.age` files. A tool that consumes them needs
+support for the `mlkem768x25519` stanza; age v1.3 and later, `rage` with a
+current age crate, and the Symaira Vault C ABI do. The migration command prints
+this warning before it writes.
 
 ## Migration Principles
 
-### Principle 1: User-Initiated, Not Silent Migration
+1. **User-initiated, not silent.** No automatic re-encryption. The operator runs
+   `symvault migrate pq`.
+2. **Backward compatibility window.** The old X25519 identity stays available
+   for decryption until the operator removes `identity-legacy.age`.
+3. **Whole-vault migration.** Entries, manifest and search index move together;
+   a partially migrated vault is a crash state the journal recovers, never a
+   supported steady state.
+4. **Single recipient family per entry.** Every `.age` file is encrypted to
+   either all-X25519 or all-hybrid recipients.
+5. **Multi-user coordination.** All stored recipients must be hybrid before the
+   migration starts.
+6. **Documented toolchain compatibility.** The command warns about third-party
+   readers before it proceeds.
 
-No automatic or silent re-encryption of vault entries. The user must explicitly
-opt in via a dedicated command (similar to the KDF migration approach in
-SECURITY.md). This avoids surprising failures on backup restore, multi-user
-setups, or third-party tooling.
+## `symvault init`: Hybrid by Default
 
-### Principle 2: Backward Compatibility Window
+A new vault generates a hybrid identity (`age::pq::Identity`) and stores it in
+`identity.age` exactly as before; every entry written by that vault carries only
+`mlkem768x25519` stanzas plus age's grease stanza. Reading an existing X25519
+vault is unchanged: `parse_identity` accepts both families, and decryption is
+family-agnostic.
 
-A migration tool must preserve the ability to decrypt the old format entries.
-The simplest model: keep the X25519 identity for legacy decryption while the
-hybrid identity becomes the primary encryption target. The old X25519 identity
-is only discarded after the user confirms all entries and backups have been
-migrated.
+`init --recipient-type x25519` is a hidden, documented compatibility switch for
+frozen Go-oracle replays and for tooling that cannot read hybrid stanzas yet. It
+is not part of the normal product surface and does not appear in the frozen
+`--help` page.
 
-### Principle 3: Whole-Vault Migration
+## `symvault migrate pq`
 
-Because of the label isolation constraint, migration must process all vault
-entries as a single operation. A partial migration (some entries hybrid, some
-X25519) forces the user to manage two identities simultaneously, which
-increases key-management complexity and the risk of data loss.
-
-### Principle 4: Single Recipient Label Per Entry
-
-Every `.age` file in the vault will be encrypted to exactly one recipient type
-label (either all X25519 or all hybrid). The migration rewrites each entry file
-by decrypting with the old identity and re-encrypting with the new one.
-
-### Principle 5: Multi-User Coordination
-
-For shared vaults, migration requires all participants to generate hybrid keys
-before the vault operator initiates the migration. The command must check that
-all stored recipients are of the same family (hybrid vs. X25519) before
-proceeding.
-
-### Principle 6: Documented Toolchain Compatibility
-
-The migration command must warn about third-party tool compatibility before
-proceeding. Users who rely on external age-based workflows should verify their
-toolchain supports `mlkem768x25519` stanzas first.
-
-## Migration Command Design (Future)
-
-When implemented, the migration flow should follow the KDF migration precedent:
+Opt-in, whole-vault migration:
 
 ```
-symvault migrate pq
+symvault migrate pq [--dry-run] [--yes]
 ```
 
-Steps:
-1. Generate a new `*age.HybridIdentity` (or use one the user provides).
-2. Backup the existing vault (automatic or user-confirmed).
-3. Decrypt each entry with the current X25519 identity.
-4. Re-encrypt each entry with the new hybrid recipient.
-5. Replace the stored identity with the hybrid identity.
-6. Re-encrypt the identity file with the vault passphrase.
-7. Update the recipient list if multi-user.
-8. Log all migrated entries and any failures.
-9. Keep the old X25519 identity in a backup location (not used for encryption,
-   retained for legacy decryption only).
+Steps, in the order the implementation performs them:
 
-The vault config should track the active key type (e.g.
-`crypto.keyType: hybrid-mlkem768x25519` or `crypto.keyType: x25519`) for
-doctor checks and future automation.
+1. Unlock the vault with the passphrase (no session cache is trusted for the
+   identity that is about to change).
+2. Refuse if the vault is already hybrid, if the storage layout is
+   pseudonymized, or if `recipients.txt` mixes recipient families.
+3. **Verified backup first**: write a private `.tar.gz` archive next to the
+   vault (`<vault>-pq-migration-<UTC>.tar.gz`), then re-read it with the archive
+   scanner and confirm every created member and its digest before touching the
+   vault.
+4. Generate the hybrid identity and encrypt the old X25519 identity into
+   `identity-legacy.age` first, then replace `identity.age` with the hybrid
+   envelope. Both are verified by decrypting them again before use. In this
+   state the vault still reads: the new primary decrypts new files, the legacy
+   key decrypts old ones.
+5. Re-encrypt every entry and the manifest to the hybrid recipient set with the
+   existing `.reencrypt.journal` crash-recovery protocol, rebuild the manifest,
+   then rebuild the encrypted search index (its key derives from the identity).
+6. Print the migrated entry count, the backup path and the legacy-key warning.
 
-## Near-Term Monitoring Inputs
+`--dry-run` performs steps 1 and 2 plus every fallible preflight (backup path,
+recipient families, identity envelope shape) and prints what would change
+without writing anything.
 
-### 1. age Upstream Development
+The command does not remove `identity-legacy.age`; that is a deliberate operator
+step once pre-migration backups are retired.
 
-- **Tracked**: filippo.io/age v1.3.1 and later releases.
-- **Watch**: The `filippo.io/age` `pq.go` file for changes to hybrid recipient
-  handling, label rules, or the introduction of standalone ML-KEM (without
-  X25519 fallback) as the ecosystem matures.
-- **Watch**: Any changes to the label isolation design that would allow
-  grace-period dual-key encryption.
+## `symvault doctor`
 
-### 2. Go Standard Library Crypto
+`doctor` never decrypts entries, so it classifies the vault from the manifest's
+stanza family and from `recipients.txt`:
 
-- **Tracked**: `crypto/mlkem` package (proposed for Go standard library).
-- **Status**: Not yet in any Go release as of Go 1.26.4.
-- **Trigger**: Once `crypto/mlkem` is available in the Go standard library, age
-  and other Go crypto libraries may migrate their ML-KEM dependency to the
-  stdlib implementation, potentially changing the import path or API.
+- `crypto.pq.readiness` warns (never fails) when the manifest or any stored
+  recipient is X25519-only, with the next step `symvault migrate pq`.
+- The row is silent when the vault is already hybrid or has no encrypted
+  material yet, so a healthy post-migration vault reports nothing extra.
 
-### 3. BSI (Germany) Guidance
+## Documentation and Residual Risk
 
-- **Tracked**: BSI TR-02102 (Cryptographic Mechanisms: Recommendations and Key
-  Lengths).
-- **Current**: BSI recommends ML-KEM-768 (FIPS 203) as the post-quantum KEM for
-  government procurement, with a migration horizon of 2026-2030.
-- **Trigger**: If BSI accelerates its timeline or mandates hybrid-only encryption
-  for certain procurement categories, it directly affects the priority of this
-  migration for EU regulated buyers.
+`docs/migration-pq.md` documents the operator flow, the compatibility switch and
+the following residual risks:
 
-### 4. NIST FIPS Standards
-
-- **Tracked**: FIPS 203 (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA).
-- **Current**: ML-KEM-768 is finalised and used by age v1.3.1.
-- **Watch**: Any revision to FIPS 203 parameters that would change the age
-  hybrid stanza format.
-
-### 5. Interoperability Expectations
-
-- **Tracked**: Adoption of `mlkem768x25519` stanza in the age ecosystem.
-- **Watch**: Whether age CLI (`age -p`) and `age-keygen -pq` are adopted by
-  downstream tools, package maintainers, and CI/CD systems that interact with
-  vault entries.
-- **Trigger**: When the age-encrypted file format with hybrid stanzas is
-  supported by major age-consuming tools (e.g., `rage`, `age-plugin-*`,
-  language-specific age bindings), the interop risk during migration decreases
-  and the migration priority can be raised.
-
-### 6. User Demand Signals
-
-- **Tracked**: GitHub issues, procurement inquiries, security reviews.
-- **Trigger**: Multiple inquiries from EU regulated buyers, or a procurement
-  requirement listing PQC readiness as a gating criterion.
-
-### 7. Key Size and Performance Impact
-
-Hybrid identities are larger than X25519 identities:
-
-| Measure | X25519 | Hybrid (ML-KEM-768 + X25519) |
-|---------|--------|------|
-| Public key (recipient) string | ~62 chars (age1...) | ~76 chars (age1pq...) |
-| Private key (identity) string | ~70 chars (AGE-SECRET-KEY-1...) | ~90 chars (AGE-SECRET-KEY-PQ-1...) |
-| Encryption overhead per entry | ~200 bytes | ~1200 bytes (shared secret + ciphertext) |
-| Key generation time | <1ms | ~1-2ms |
-| Encryption/decryption cost | ~microseconds | ~100-200 microseconds |
-
-The per-entry size increase (~1KB) is negligible for vault storage. The
-performance cost is acceptable for a CLI password manager. No blockers here.
+- Re-encryption **does not** remove old X25519 ciphertexts from Git history,
+  rsync snapshots or backups. Only compaction of the sync remote (rewrite
+  history and force-push, or re-create the remote from a fresh clone) removes
+  them, and that is an operator decision outside this command.
+- If a practical X25519 break is ever published, rotate high-value secrets
+  rather than relying on the migration alone: the old key and old ciphertext may
+  still be recoverable from history.
+- Hybrid entries are ~1.4 KB larger; encryption costs roughly 100-200 µs more
+  per entry. Neither matters for a CLI password manager.
 
 ## Timeline and Triggers
 
 | Phase | Trigger | Action |
 |-------|---------|--------|
-| **Monitor** (now) | None | This ADR; document the plan; no code changes |
-| **Evaluate** | age upstream stabilises dual-key support or removes label restriction | Prototype hybrid identity generation in a feature branch |
-| **Implement** | >=2 of: (a) BSI guidance deadline approaches, (b) Go stdlib ML-KEM lands, (c) user demand reaches procurement threshold | Ship `symvault migrate pq` as opt-in |
-| **Default** | age ecosystem drops X25519-only default | Switch `symvault init` to hybrid by default |
-| **Mandate** | Regulatory requirement for PQC-only encryption | Provide migration tooling and deprecation warning for X25519 |
-
-The project commits to publicly documenting progress on this timeline in the
-ADR and on related GitHub issues.
+| **Monitor** | None | Done: this ADR, no code change |
+| **Implement** | Rust `age` ships `mlkem768x25519`; NSA/age guidance (2026-12-02) | Done: `symvault migrate pq`, doctor row, docs |
+| **Default** | Hybrid interoperable with Go age v1.3 and the C ABI | Done: `symvault init` generates hybrid |
+| **Mandate** | Regulatory requirement for PQC-only encryption | Deprecate `init --recipient-type x25519` and warn on unmigrated vaults more loudly |
 
 ## Consequences
 
-- **No immediate code change.** This ADR is documentation only. The vault
-  continues to use X25519 + ChaCha20-Poly1305 as the default.
-- **Procurement readiness.** EU regulated buyers can reference this document as
-  evidence of a planned post-quantum migration path.
-- **Upstream dependency.** The migration plan depends on upstream age and Go
-  crypto developments. The project will not implement a custom crypto primitive.
-- ~~**Pro consumption.** The private `symaira-vault-pro` repository can reference
-  this public-core ADR when answering procurement questions about the hosted
-  service's PQC readiness.~~ *(Obsolete as of 2026-08-20: there is no Pro
-  edition and no hosted service; this ADR covers the whole product.)*
+- New vaults are post-quantum hybrid from the first entry.
+- Existing vaults keep working unchanged until the operator migrates; doctor
+  points at the migration.
+- The decryption-only legacy key widens the key material an attacker needs
+  (both keys, same passphrase envelope) but does not weaken the hybrid
+  guarantee: entry encryption is hybrid-only.
+- The C ABI, sync/device pairing and `recipients.txt` accept both families, so
+  a migrated vault stays usable from iOS and from paired devices that run a
+  current build.
+- ~~**Pro consumption.**~~ *(Obsolete as of 2026-08-20: there is no Pro edition
+  and no hosted service.)*
 
 ## References
 
-- [age v1.3.1 pq.go](https://pkg.go.dev/filippo.io/age@v1.3.1#HybridIdentity) —
-  ML-KEM-768 + X25519 hybrid key implementation
-- [filippo.io/hpke](https://pkg.go.dev/filippo.io/hpke) — HPKE library used by
-  age for hybrid encryption
-- [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) — ML-KEM (Module-Lattice
-  Key Encapsulation Mechanism)
-- [NIST Post-Quantum Cryptography Standardization](https://csrc.nist.gov/Projects/post-quantum-cryptography/post-quantum-cryptography-standardization)
-- [BSI TR-02102](https://www.bsi.bund.de/EN/Themen/Unternehmen-und-Organisationen/Standards-und-Zertifizierung/Technische-Richtlinien/TR-nach-Thema-sortiert/tr02102/tr02102.html) —
-  Cryptographic Mechanisms: Recommendations and Key Lengths
-- [RFC 9106](https://datatracker.ietf.org/doc/rfc9106/) — Argon2id (planned KDF
-  migration target, see SECURITY.md)
-- `docs/research-handoff-eu-commercialization.md` — EU compliance research
-  findings that triggered this plan
-- `docs/adr/0003-memory-wipe-for-sensitive-data.md` — Existing ADR on crypto
-  memory safety
-- `SECURITY.md` — Current crypto documentation and KDF migration plan
+- `age` crate 0.13.0: `age::pq::{Identity, Recipient}`, `mlkem768x25519` stanza
+- [C2SP age specification](https://c2sp.org/age) — `mlkem768x25519` recipient
+- [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) — ML-KEM
+- [BSI TR-02102](https://www.bsi.bund.de/EN/Themen/Unternehmen-und-Organisationen/Standards-und-Zertifizierung/Technische-Richtlinien/TR-nach-Thema-sortiert/tr02102/tr02102.html)
+- `docs/migration-pq.md` — operator flow, compatibility switch, residual risk
+- `docs/adr/0003-memory-wipe-for-sensitive-data.md` — crypto memory safety
+- `SECURITY.md` — crypto documentation and KDF migration plan

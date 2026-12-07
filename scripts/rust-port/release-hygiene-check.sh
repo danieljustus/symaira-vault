@@ -17,7 +17,14 @@ set -euo pipefail
 # default prompt of `MigrationEngine::new` and is present in the shipped
 # release CLI. `nm -j` (all symbols, not just external ones) is required because
 # Rust test-only types usually compile as local symbols in an executable.
-symbol_pattern='FakeKeychain|RecordingTransport|FixedHelperRegistration|FixedHelperStatus|MemoryLegacyBackend|dp_authoritative_for_fixture|debug_hold_vault_lock|try_state_under_lock|fixture_backed_gate'
+#
+# Issue #1646: `debug_hold_vault_lock` and `with_fault_hook` (plus the
+# `try_state_under_lock` re-export) are compiled only under the non-default
+# `rotation-test-hooks` feature, and `symvault-hk`'s `lib.rs` refuses a release
+# build that enables it via `compile_error!`. This capture is the release-side
+# probe: the shipped CLI links `symvault-hk` without that feature, so any of the
+# three names here means a release artefact grew a crash-injection seam.
+symbol_pattern='FakeKeychain|RecordingTransport|FixedHelperRegistration|FixedHelperStatus|MemoryLegacyBackend|dp_authoritative_for_fixture|debug_hold_vault_lock|with_fault_hook|try_state_under_lock|fixture_backed_gate'
 positive_symbol='MacOsPresencePrompt'
 env_pattern='SYMVAULT_HK2B_|dp_authoritative_for_fixture'
 frameworks_required=(ServiceManagement Security Foundation LocalAuthentication)
@@ -72,7 +79,7 @@ SYMVAULT_TEST_KEYRING'
     exit 1
   fi
   planted=0
-  for bad in FakeKeychain MemoryLegacyBackend fixture_backed_gate; do
+  for bad in FakeKeychain MemoryLegacyBackend fixture_backed_gate with_fault_hook; do
     if check_captures "$clean_symbols
 $bad" "$clean_strings" "$clean_linked" 2>/dev/null; then
       printf 'FAIL: planted symbol marker was accepted: %s\n' "$bad" >&2
