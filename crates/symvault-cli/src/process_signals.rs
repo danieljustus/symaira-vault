@@ -196,7 +196,11 @@ mod unix {
                     // Go's child shares the caller's group and gets the same
                     // signal; a bounded run's child has its own group, and an
                     // unbounded `run` child (#1623) is signalled by pid so the
-                    // secrets die with this process.
+                    // secrets die with this process. Mark the termination
+                    // first: the main thread then waits for this thread to end
+                    // the process by the signal instead of exiting 1 for the
+                    // child that just died.
+                    crate::run_commands::child_group::begin_termination();
                     crate::run_commands::child_group::forward(signal);
                     crate::run_commands::child_group::forward_registered(signal);
                     if let Some(directory) = &cleanup_dir {

@@ -524,7 +524,7 @@ fn parse_env_file_contents(
 /// command; the MCP server never reads it.
 #[cfg(unix)]
 pub(crate) mod child_group {
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::time::{Duration, Instant};
 
     const NONE: i32 = 0;
@@ -649,6 +649,25 @@ pub(crate) mod child_group {
     /// Delivers `signal` to the registered unbounded child's pid, if any.
     pub(crate) fn forward_registered(signal: i32) {
         CHILD.forward_registered(signal);
+    }
+
+    /// Set by the signal thread just before it forwards a signal that ends
+    /// this process (`process_signals`).
+    static TERMINATING: AtomicBool = AtomicBool::new(false);
+
+    /// Marks the process as ending by a signal. Call before forwarding it.
+    pub(crate) fn begin_termination() {
+        TERMINATING.store(true, Ordering::SeqCst);
+    }
+
+    /// Called once the child is gone. When it died because the CLI is ending
+    /// by a forwarded signal, this thread must not race the signal thread to
+    /// an ordinary exit (status 1 for the killed child): park until that
+    /// thread ends the process by the signal, as Go dies by it.
+    pub(crate) fn wait_if_terminating() {
+        while TERMINATING.load(Ordering::SeqCst) {
+            std::thread::park();
+        }
     }
 
     #[cfg(test)]
@@ -928,6 +947,8 @@ fn run_process_with_output(
             }
         }
     };
+    #[cfg(unix)]
+    child_group::wait_if_terminating();
     let duration = started.elapsed();
 
     if timed_out {
