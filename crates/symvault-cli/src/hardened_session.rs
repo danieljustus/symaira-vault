@@ -18,7 +18,7 @@
 //! [`crate::hardened_rotation::rotation_branch`].
 
 use std::path::Path;
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, all(target_os = "macos", debug_assertions)))]
 use std::time::Duration;
 
 use symvault_crypto::Identity;
@@ -31,13 +31,14 @@ use zeroize::Zeroizing;
 /// Fixed session maximum of a hardened vault (D8): start + 8 h. The helper's
 /// own session table uses the same constant, so the two can never drift.
 ///
-/// Only the injected debug seam and the tests need the local copy; the release
-/// path reads the helper's reply and the shared CLI policy lives in
-/// `session_commands`, so a release build would otherwise carry a dead constant.
-#[cfg(any(test, debug_assertions))]
+/// Only the injected macOS debug seam (`hk_xpc`) and the tests need the local
+/// copy; the release path reads the helper's reply and the shared CLI policy
+/// lives in `session_commands`, so a release or non-macOS build would
+/// otherwise carry a dead constant.
+#[cfg(any(test, all(target_os = "macos", debug_assertions)))]
 pub(crate) const SESSION_TTL: Duration = symvault_hk::SESSION_TTL;
 /// D8: there is no idle timeout, so nothing here expires on inactivity.
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, all(target_os = "macos", debug_assertions)))]
 pub(crate) const IDLE_LOCK: &str = symvault_hk::IDLE_LOCK;
 
 /// Marker of a hardened refusal carrying its own exit class. The control byte
