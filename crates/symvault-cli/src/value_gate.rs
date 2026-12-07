@@ -140,9 +140,10 @@ impl GateAudit for AuditSink {
 /// `.runtime-access.json` (0600) replaced atomically under an exclusive lock on
 /// `.runtime-access.lock` (design §5.5, review S7-fix M2).
 ///
-/// The lock is taken with `try_lock` and released when this value is dropped, so
-/// the gate can hold it across the prompt: a concurrent operation gets
-/// [`GateError::ApprovalBusy`] without blocking and without a second sheet.
+/// The lock is taken with [`symvault_core::gate::try_lock_with_grace`] and
+/// released when this value is dropped, so the gate can hold it across the
+/// prompt: a concurrent operation gets [`GateError::ApprovalBusy`] after at most
+/// [`symvault_core::gate::LOCK_GRACE`] and without a second sheet.
 ///
 /// The state is written to a same-directory temporary file (0600), fsynced,
 /// renamed over the live file, and the parent directory is fsynced, so a crash
@@ -191,7 +192,7 @@ impl LimiterFile {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
                 .map_err(|_| GateError::ApprovalBusy)?;
         }
-        file.try_lock().map_err(|_| GateError::ApprovalBusy)?;
+        symvault_core::gate::try_lock_with_grace(&file).map_err(|_| GateError::ApprovalBusy)?;
         Ok(file)
     }
 

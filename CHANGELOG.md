@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a pinned `rustup-init` whose sha256 is checked before it runs.
 
 ### Fixed
+- A value approval no longer fails with a spurious `approval_busy` while
+  another thread starts a process (#1708). A child keeps a copy of every open
+  descriptor between `fork` and `exec`, and with it the approval limiter's lock
+  after this thread had already released it. The CLI and MCP limiters and the
+  OAuth flow lock now retry a busy lock for up to 200 ms; a real holder, which
+  keeps the lock across its prompt, is still `approval_busy`.
 - A hardened main vault's `mcp serve` cannot reach an approval prompt while no
   helper session is active (#1649). The gated tools the server plans itself — a
   command over a vault reference, an `execute_api_request`, a payment, a

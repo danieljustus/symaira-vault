@@ -3937,6 +3937,7 @@ dependencies = [
  "subtle",
  "symaira-core-version",
  "symvault-gojson",
+ "tempfile",
  "thiserror 2.0.21",
  "trybuild",
  "unicode-normalization",
