@@ -277,7 +277,25 @@ RUST_ONLY_MAN = {
 }
 
 
+# Declared Rust-only closing paragraphs, in page order (`help_commands::migrate_help`).
+# The frozen Go page keeps every byte; Rust appends paragraphs that name commands
+# the Go oracle cannot: the hardening cutover group (#1675).
+RUST_APPENDED_HELP = {
+    'symvault migrate': (
+        "\nHardening cutover:\n"
+        "A vault that has not finished the keychain hardening cutover refuses\n"
+        "product commands with 'hardening_migration_required' (exit 5). Inspect it\n"
+        "with 'symvault hardening status' and complete it with\n"
+        "'symvault hardening migrate' (see docs/migration-0.26.md).\n",
+    ),
+}
+
+
 def without_rust_only_help(path, text):
+    for paragraph in reversed(RUST_APPENDED_HELP.get(path, ())):
+        assert text.endswith(paragraph) and text.count(paragraph) == 1, \
+            ('declared Rust-only help paragraph missing', path)
+        text = text[:-len(paragraph)]
     line = RUST_ONLY_HELP.get(path)
     if line is None:
         return text
