@@ -16,7 +16,7 @@ hex = "=0.4.3"
 serde_yaml_ng = "=0.10.0"
 sha2 = "=0.11.3"
 hmac = "=0.13.0"
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 rustix = { version = "=1.1.6", features = ["fs"] }
 symvault-crypto = { path = "../symvault-crypto", version = "=0.0.0" }
 thiserror = "=2.0.21"
