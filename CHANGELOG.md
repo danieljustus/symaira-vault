@@ -103,6 +103,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of claiming the vault is locked, and `migrate-pq` warns when a cached
   CLI session could not be revoked (#1690). Successful runs keep their output
   byte for byte.
+- Dropping a parsed `symvault_crypto::Identity` wipes the key material: age
+  0.13 zeroizes its X25519 and post-quantum identity types on drop, the crate
+  asserts that destructor still exists so an age or hpke upgrade cannot remove
+  it silently, and `docs/threat-model.md` states the guarantee and its limits
+  (#1692).
 
 ## [v0.26.2] - 2026-12-05
 
