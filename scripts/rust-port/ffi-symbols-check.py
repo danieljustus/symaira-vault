@@ -13,7 +13,9 @@ The ABI v2 list is
 
 and the check fails on a missing symbol, an extra symbol, or a symbol the design
 removed. It also fails when the test-double marker string is in the archive
-(design §8.2 item 4): the release artefact must not carry the scripted hosts.
+(design §8.2 item 4) or when any `hk-test-hooks` test seam (issue #1689) is:
+the release artefact must not carry the scripted hosts or an injected legacy
+store / fault hook.
 
 Usage (from the repository root, with the workspace configured):
 
@@ -45,6 +47,22 @@ REMOVED = [
     "symvault_read_entry_json",
     "symvault_ffi_selftest_panic",
 ]
+
+# Issue #1689: the migration and rotation test seams are compiled only with
+# `symvault-hk`'s non-default `hk-test-hooks` feature, so the release archive
+# must not carry them either. Rust symbols are mangled with their identifier
+# text, so the archive bytes are searched directly, exactly like MARKER below.
+#
+# `FakeKeychain` is deliberately not listed: it is a public type of the release
+# library and only the linker removes it from a binary, so a static archive
+# always contains it. `release-hygiene-check.sh` checks the same name in the
+# shipped, linked binary, where dead-code elimination applies.
+SEAMS = (
+    "FakeLegacyKeychain",
+    "with_fault",
+    "with_legacy_keychain",
+    "debug_hold_vault_lock",
+)
 
 
 def contract() -> list[str]:
@@ -152,7 +170,9 @@ def main() -> int:
     missing = sorted(expected - found)
     extra = sorted(found - expected)
     returned = sorted(symbol for symbol in REMOVED if symbol in found)
-    marker = MARKER.encode() in library.read_bytes()
+    archive = library.read_bytes()
+    marker = MARKER.encode() in archive
+    leaked = [seam for seam in SEAMS if seam.encode() in archive]
 
     print(f"staticlib: {library}")
     print(f"nm:        {symbol_tool()}")
@@ -166,9 +186,12 @@ def main() -> int:
         print(f"  EXTRA     {symbol}")
     for symbol in returned:
         print(f"  RETURNED  {symbol} (must not be exported)")
+    for seam in leaked:
+        print(f"  SEAM      {seam} (must not be in a release archive)")
     print(f"  marker    {MARKER}: {'PRESENT' if marker else 'absent'}")
+    print(f"  seams     {len(SEAMS) - len(leaked)}/{len(SEAMS)} absent")
 
-    if missing or extra or returned or marker:
+    if missing or extra or returned or marker or leaked:
         print("FAIL: the exported symbol set differs from the release contract")
         return 1
     print("PASS: exported symbol set equals the release contract")

@@ -46,25 +46,35 @@ zeroize = { version = "=1.9.2", features = ["alloc"] }
 default = []
 # Debug/test inspection seams; never enabled by a release build.
 test-support = []
-# Crash-injection seams of the rotation engine (`RotationEngine::with_fault_hook`,
-# `debug_hold_vault_lock`). Issue #1646: not part of the release API. The
+# Crash-injection and test-double seams of the migration and rotation engines
+# (`RotationEngine::with_fault_hook`, `debug_hold_vault_lock`,
+# `MigrationEngine::with_fault`, `MigrationEngine::with_legacy_keychain`,
+# `FakeLegacyKeychain`). Issues #1646/#1689: not part of the release API. The
 # compile-time guard in `lib.rs` refuses a release build that enables it, and
 # `scripts/rust-port/release-hygiene-check.sh` asserts the symbols are absent
-# from the shipped binary. Enabled only by the tests that drive crash prefixes.
-rotation-test-hooks = []
+# from the shipped binary. Enabled only by the tests that drive crash prefixes,
+# fault injection or the in-memory legacy store; named `hk-test-hooks` since it
+# covers both engines.
+hk-test-hooks = []
 
-# Issue #1646: the two suites that drive the crash/lock-ordering seams need the
-# non-default test feature. A default build (and any release build) skips them
-# instead of compiling a reference to a seam that no longer exists.
+# Issues #1646/#1689: the suites that drive the crash/lock-ordering seams, the
+# migration fault injection or the in-memory legacy store need the non-default
+# test feature. A default build (and any release build) skips them instead of
+# compiling a reference to a seam that no longer exists.
 [[test]]
 name = "rotation_recovery"
 path = "tests/rotation_recovery.rs"
-required-features = ["rotation-test-hooks"]
+required-features = ["hk-test-hooks"]
 
 [[test]]
 name = "hk2b_r3_lock_race"
 path = "tests/hk2b_r3_lock_race.rs"
-required-features = ["rotation-test-hooks"]
+required-features = ["hk-test-hooks"]
+
+[[test]]
+name = "migration"
+path = "tests/migration.rs"
+required-features = ["hk-test-hooks"]
 
 [lints]
 workspace = true

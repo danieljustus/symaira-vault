@@ -6,15 +6,18 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::disallowed_methods))]
 
-// Issue #1646: `rotation-test-hooks` compiles the crash-injection seams
-// (`RotationEngine::with_fault_hook`, `debug_hold_vault_lock`). It is a test
-// feature only; a release build that enables it must fail instead of shipping
-// the seams in the CLI or the FFI staticlib. The release probes in
+// Issue #1646/#1689: `hk-test-hooks` compiles the crash-injection and
+// test-double seams of the migration and rotation engines
+// (`RotationEngine::with_fault_hook`, `debug_hold_vault_lock`,
+// `MigrationEngine::with_fault`, `MigrationEngine::with_legacy_keychain`,
+// `FakeLegacyKeychain`). It is a test feature only; a release build that
+// enables it must fail instead of shipping the seams in the CLI or the FFI
+// staticlib, and a release build compiles none of them. The release probes in
 // `scripts/rust-port/release-hygiene-check.sh` independently assert the
 // symbols are absent from the shipped artefact.
-#[cfg(all(feature = "rotation-test-hooks", not(debug_assertions)))]
+#[cfg(all(feature = "hk-test-hooks", not(debug_assertions)))]
 compile_error!(
-    "feature `rotation-test-hooks` compiles test-only crash seams and must never be enabled in a release build (issue #1646)"
+    "feature `hk-test-hooks` compiles test-only crash and test-double seams and must never be enabled in a release build (issues #1646, #1689)"
 );
 
 pub mod bootstrap;
@@ -60,14 +63,18 @@ pub use legacy_adapter::login_keychain_path_from_home;
 pub use legacy_adapter::{FileLoginKeychainBackend, login_keychain_path};
 pub use legacy_adapter::{LegacyBackend, SecurityLegacyKeychain};
 pub use migration::{
-    ApprovalValues, CommandDecision, DefaultInventory, DestructiveApproval, FakeLegacyKeychain,
-    GateCutoverSeal, Hk2GateSeal, IdentityCanary, LegacyId, LegacyInventory, LegacyItem,
-    LegacyKeychain, LegacyReader, MigrationEngine, MigrationInput, MigrationReport, NewVaultCanary,
-    NoApproval, NoFault, NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS,
-    RecipientsCanary, SealedCutover, SessionTerminator, StatePolicy, StepFault, StoreCanary,
-    UnavailableGateSeal, ValueGateApproval, agent_targets, command_decision, cutover_state,
-    doctor_failure, doctor_failure_with_items, main_targets, set_auth_change_values,
+    ApprovalValues, CommandDecision, DefaultInventory, DestructiveApproval, GateCutoverSeal,
+    Hk2GateSeal, IdentityCanary, LegacyId, LegacyInventory, LegacyItem, LegacyKeychain,
+    LegacyReader, MigrationEngine, MigrationInput, MigrationReport, NewVaultCanary, NoApproval,
+    NoFault, NoPassphrase, NoSessions, PassphraseSource, REPAIR_OPERATIONS, RecipientsCanary,
+    SealedCutover, SessionTerminator, StatePolicy, StepFault, StoreCanary, UnavailableGateSeal,
+    ValueGateApproval, agent_targets, command_decision, cutover_state, doctor_failure,
+    doctor_failure_with_items, main_targets, set_auth_change_values,
 };
+// Issue #1689: the in-memory legacy store is a test double, compiled only with
+// the non-default `hk-test-hooks` feature in a debug build.
+#[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
+pub use migration::FakeLegacyKeychain;
 pub use protocol::{
     GateMacVerifier, HelperService, NOT_OFFERED, NoPrompt, PROMPT_REASON, PROTOCOL_VERSION,
     PresenceGrant, PresencePrompt, Request, RequestEnvelope, Response, ResponseEnvelope,
@@ -79,7 +86,7 @@ pub use release_gate::{
     BundlePathCheck, FixedBundleCheck, SystemBundlePath, assert_ready_with, doctor_findings,
     doctor_findings_with, real_bundle_for,
 };
-#[cfg(all(debug_assertions, feature = "rotation-test-hooks"))]
+#[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
 pub use rotation::debug_hold_vault_lock;
 pub use rotation::{
     AgeCrypto, FaultHook, IdentityCrypto, Journal, Phase, RecoveryOutcome, RotationEngine,

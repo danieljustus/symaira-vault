@@ -86,10 +86,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vault that has not completed the 0.26 cutover yet holds no DP `gate-key`, so
   its record stays unsealed and `off` is refused until `hardening migrate`
   finishes.
-- `RotationEngine::with_fault_hook` and `debug_hold_vault_lock` are compiled
-  only with the non-default `rotation-test-hooks` feature; a release build that
-  enables it fails to compile and the release symbol check rejects the seams
-  (#1646).
+- `RotationEngine::with_fault_hook`, `MigrationEngine::with_fault`,
+  `MigrationEngine::with_legacy_keychain` and `FakeLegacyKeychain` are compiled
+  only with the non-default `hk-test-hooks` feature (renamed from
+  `rotation-test-hooks`, which now covers the migration engine too); a release
+  build that enables it fails to compile and the release symbol check rejects
+  the seams. A release build installs the login-keychain adapter only through
+  the typed `MigrationEngine::with_login_keychain`, so no shipped engine can be
+  wired to an arbitrary legacy store (#1646, #1689). The migration fault- and
+  legacy-store tests now declare `required-features`, and the HK gate HMAC
+  rejects a supplied tag of any length other than 64 hex characters before
+  decoding it.
 
 ## [v0.26.2] - 2026-12-05
 

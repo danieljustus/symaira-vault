@@ -48,6 +48,9 @@ symvault-store = { path = "../symvault-store", version = "=0.0.0", features = ["
 # The observer-installation counters of the production host path (T-I12's
 # registration evidence).
 symvault-platform = { path = "../symvault-platform", version = "=0.0.0" }
+# Issue #1689: the C-ABI tests inject the in-memory legacy store and the
+# migration fault seam, which a release build does not compile.
+symvault-hk = { path = "../symvault-hk", version = "=0.0.0", features = ["hk-test-hooks"] }
 base64 = "=0.23.1"
 sha2 = "=0.11.3"
 tempfile = "=3.27.0"

@@ -385,9 +385,9 @@ impl Drop for FileLock {
 /// lets the parent observe that the child owns the lock before racing.
 ///
 /// Issue #1646: a crash/lock-ordering seam, not product API. Compiled only for
-/// a debug build with `rotation-test-hooks`, so neither the release CLI nor the
+/// a debug build with `hk-test-hooks`, so neither the release CLI nor the
 /// FFI staticlib can carry it.
-#[cfg(all(debug_assertions, feature = "rotation-test-hooks"))]
+#[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
 pub fn debug_hold_vault_lock(vault: &Path, marker: &Path, hold: Duration) -> HkResult<()> {
     let _lock = FileLock::acquire(&vault.join(VAULT_LOCK))?;
     std::fs::write(marker, b"held").map_err(|_| HkError::new(Code::Io))?;
@@ -851,9 +851,9 @@ impl<B: KeychainBackend, C: IdentityCrypto> RotationEngine<B, C> {
     /// Installs a step-boundary fault hook for deterministic crash tests.
     ///
     /// Issue #1646: a crash-injection seam, not product API. Compiled only with
-    /// `rotation-test-hooks` in a debug build, which a release build refuses to
+    /// `hk-test-hooks` in a debug build, which a release build refuses to
     /// enable and a debug-assertions-off profile never compiles.
-    #[cfg(all(debug_assertions, feature = "rotation-test-hooks"))]
+    #[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
     #[must_use]
     pub fn with_fault_hook(mut self, hook: Arc<FaultHook>) -> Self {
         self.fault = Some(hook);

@@ -18,13 +18,16 @@ set -euo pipefail
 # release CLI. `nm -j` (all symbols, not just external ones) is required because
 # Rust test-only types usually compile as local symbols in an executable.
 #
-# Issue #1646: `debug_hold_vault_lock` and `with_fault_hook` (plus the
-# `try_state_under_lock` re-export) are compiled only under the non-default
-# `rotation-test-hooks` feature, and `symvault-hk`'s `lib.rs` refuses a release
-# build that enables it via `compile_error!`. This capture is the release-side
-# probe: the shipped CLI links `symvault-hk` without that feature, so any of the
-# three names here means a release artefact grew a crash-injection seam.
-symbol_pattern='FakeKeychain|RecordingTransport|FixedHelperRegistration|FixedHelperStatus|MemoryLegacyBackend|dp_authoritative_for_fixture|debug_hold_vault_lock|with_fault_hook|try_state_under_lock|fixture_backed_gate'
+# Issue #1646/#1689: `debug_hold_vault_lock`, `with_fault_hook`,
+# `MigrationEngine::with_fault`, `MigrationEngine::with_legacy_keychain` and
+# `FakeLegacyKeychain` (plus the `try_state_under_lock` re-export) are compiled
+# only under the non-default `hk-test-hooks` feature, and `symvault-hk`'s
+# `lib.rs` refuses a release build that enables it via `compile_error!`. This
+# capture is the release-side probe: the shipped CLI links `symvault-hk` without
+# that feature, so any of these names here means a release artefact grew a
+# crash-injection or test-double seam. `with_fault` also matches the older
+# `with_fault_hook` spelling; both stay listed so the intent is readable.
+symbol_pattern='FakeKeychain|FakeLegacyKeychain|RecordingTransport|FixedHelperRegistration|FixedHelperStatus|MemoryLegacyBackend|dp_authoritative_for_fixture|debug_hold_vault_lock|with_fault_hook|with_fault|with_legacy_keychain|try_state_under_lock|fixture_backed_gate'
 positive_symbol='MacOsPresencePrompt'
 env_pattern='SYMVAULT_HK2B_|dp_authoritative_for_fixture'
 frameworks_required=(ServiceManagement Security Foundation LocalAuthentication)
@@ -79,7 +82,7 @@ SYMVAULT_TEST_KEYRING'
     exit 1
   fi
   planted=0
-  for bad in FakeKeychain MemoryLegacyBackend fixture_backed_gate with_fault_hook; do
+  for bad in FakeKeychain FakeLegacyKeychain MemoryLegacyBackend fixture_backed_gate with_fault_hook with_fault with_legacy_keychain; do
     if check_captures "$clean_symbols
 $bad" "$clean_strings" "$clean_linked" 2>/dev/null; then
       printf 'FAIL: planted symbol marker was accepted: %s\n' "$bad" >&2

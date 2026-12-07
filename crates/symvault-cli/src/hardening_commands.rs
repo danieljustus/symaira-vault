@@ -466,8 +466,9 @@ fn login_keychain_path_for(_home_override: Option<&str>) -> HkResult<PathBuf> {
 fn engine() -> HkResult<MigrationEngine<SecurityKeychain>> {
     use symvault_hk::{FileLoginKeychainBackend, SecurityLegacyKeychain};
     let keychain = login_keychain_path()?;
+    // Issue #1689: the release builder takes only the concrete shipped adapter.
     Ok(
-        MigrationEngine::new(SecurityKeychain).with_legacy_keychain(Arc::new(
+        MigrationEngine::new(SecurityKeychain).with_login_keychain(Arc::new(
             SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(keychain)),
         )),
     )
