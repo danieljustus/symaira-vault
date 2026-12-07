@@ -5,8 +5,8 @@
   "version": "1.0.0",
   "publisher": "danieljustus",
   "engines": {
-    "vscode": "^>=1.85.0",
-    "cursor": "^>=0.40.0"
+    "vscode": "^1.85.0",
+    "cursor": ">=0.40.0"
   },
   "categories": ["Other"],
   "keywords": ["symvault", "password", "secret", "mcp"],

@@ -764,6 +764,18 @@ jobs:
         working-directory: editors
         run: npm test
 
+      # Packaging regressed silently once: vsce rejected the npm workspace
+      # layout and nobody noticed. Build both .vsix files on every editors
+      # change, with the same pinned toolchain as install/build/test.
+      - name: Package editor extensions
+        if: steps.path-check.outputs.run == 'true'
+        env:
+          OUT_DIR: ${{ runner.temp }}/editor-vsix
+        run: |
+          set -euo pipefail
+          scripts/package-editors.sh
+          ls -l "${OUT_DIR}"
+
   # ── Main / schedule only jobs ────────────────────────────────────────────
   build:
     permissions:
