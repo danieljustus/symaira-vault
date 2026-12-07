@@ -48,8 +48,8 @@
 //! An unbounded `run` child stays in this process's group, but a signal sent to
 //! `symvault run` alone (for example `kill <pid>`) reaches only this process in
 //! Go, which leaves the child running and its output unread. Rust forwards
-//! SIGINT/SIGTERM to that child's pid as well (`child_group::forward_registered`,
-//! #1623). This is a declared Rust-safer deviation in
+//! every signal that ends the CLI (SIGINT, SIGTERM, SIGHUP, SIGQUIT) to that
+//! child's pid as well (`child_group::forward_registered`, #1623). This is a declared Rust-safer deviation in
 //! `docs/rust-port/cli-gap-inventory.md`: the child cannot outlive the process
 //! that holds its secrets. Output is unaffected because `run` already wrote
 //! every line it received before the signal arrived.

@@ -63,6 +63,7 @@ open(sys.argv[1], "w").write(str(os.getpid()))
 print("ready", flush=True)
 time.sleep(60)
 '''
+CHILD_READY = "ready\n"
 
 # What the actual Go oracle must do. They guard against a vacuous differential
 # (for example everything timing out); the Rust side is compared to the
@@ -370,6 +371,13 @@ def run_case(binary, base, template, command, sig, group, extra=(), label="", ig
         child = int(pidfile.read_text())
         assert pid_alive(child), "control: child must run before the signal"
         assert proc.popen.poll() is None, "control: parent must wait for the child"
+        # The child writes its pid file before its line. Rust forwards each line
+        # as it arrives (#1623), so wait until the line is on the parent's stdout:
+        # "output written before the signal" is then the same in every run. Go
+        # buffers the child's output until it exits, so with Go this wait expires.
+        ready_by = time.monotonic() + 5
+        while CHILD_READY.encode() not in bytes(proc.out) and time.monotonic() < ready_by:
+            time.sleep(0.01)
         send = lambda number: proc.popen.send_signal(getattr(signal, number))  # noqa: E731
         if group:
             os.killpg(proc.popen.pid, getattr(signal, sig))
@@ -381,11 +389,10 @@ def run_case(binary, base, template, command, sig, group, extra=(), label="", ig
         else:
             send(sig)
         returncode = proc.finish()
-        if group:
-            orphan_alive = not wait_gone(child)
-        else:
-            time.sleep(0.2)  # a child that dies with its parent needs a moment
-            orphan_alive = pid_alive(child)
+        # A child that dies with its parent needs a moment (a SIGQUIT core dump
+        # longer than a fixed sleep), so wait for it; one that survives is still
+        # alive when the bounded wait ends.
+        orphan_alive = not wait_gone(child)
         details = dict(ignored=True, survived=survived) if ignored else {}
         record = case_record(name, command + ("-group" if group else ""), sig, proc, home,
                              orphaned_child_alive=orphan_alive, **details)
@@ -607,15 +614,37 @@ def check_oracle_expectations(go):
             assert record["state"].count(f"vault/{CA_NAME}") == 1, ("Go keeps its persistent CA file", record["case"])
         if record["command"] in ("run", "run-broker"):
             assert record["orphaned_child_alive"] is True, ("Go leaves the child running", record["case"])
+        if record["command"].startswith("run"):
+            assert record["stdout"] == "", ("oracle drifted: Go loses run output on a signal", record["case"])
         if record["command"].endswith("-group"):
             assert record["ending"] == ["signal", getattr(signal, record["signal"])]
             assert record["orphaned_child_alive"] is False
 
 
+def expected_rust(go_record):
+    """The Rust record for one Go record, with the declared `run` differences applied.
+
+    `run` and `run --broker` (#1623, docs/rust-port/cli-gap-inventory.md "`run` child
+    output and signals"): Go buffers the child's output until the child exits, so a
+    signal loses it; Rust forwards each masked line as it arrives, so the line the
+    child wrote before the signal is on stdout. Go leaves the child running when the
+    signal reaches only the CLI; Rust forwards every fatal signal to the child, so the
+    secret-bearing child never outlives it. Group deliveries already kill the child
+    in both. Every other field still has to match the Go record.
+    """
+    expected = dict(go_record)
+    if go_record["command"].startswith("run"):
+        expected["stdout"] = CHILD_READY
+        if not go_record["command"].endswith("-group"):
+            expected["orphaned_child_alive"] = False
+    return expected
+
+
 def compare(go, rust):
     """Raise AssertionError on the first observable difference."""
     assert [r["case"] for r in go] == [r["case"] for r in rust], "different case lists"
-    for left, right in zip(go, rust):
+    for recorded, right in zip(go, rust):
+        left = expected_rust(recorded)
         name = left["case"]
         keys = ["ending", "stdout", "stderr", "listener_closed", "orphaned_child_alive",
                 "ignored", "survived", "listener_open_after_ignored_signal",

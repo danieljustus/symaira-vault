@@ -274,8 +274,11 @@ entries at profile load.
   SIGINT/SIGTERM to the child before exiting.
 - **Rust:** `run` writes each masked line through `run_commands::StdioSink` as it arrives (with #634's
   100 KiB bound applied per line) and `child_group::forward_registered` signals the unbounded child's
-  pid. Declared deviation in `cli-gap-inventory.md`.
-- **Evidence:** `run_streaming.rs`; `run_commands::tests`.
+  pid with every fatal signal the CLI receives (SIGINT, SIGTERM, SIGHUP, SIGQUIT). Declared deviation
+  in `cli-gap-inventory.md`.
+- **Evidence:** `run_streaming.rs`; `run_commands::tests`; the native signal contract
+  (`signal_process_contract.py`, `expected_rust`: the line written before the signal is on stdout and
+  the child does not survive).
 
 ## 18. `unlock` installs a 15-minute idle TTL while the product promises no idle lock
 

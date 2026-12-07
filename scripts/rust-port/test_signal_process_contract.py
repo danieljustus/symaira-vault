@@ -13,7 +13,9 @@ import signal_process_contract as contract  # noqa: E402
 
 
 def record(case, command, sig, ending, **extra):
-    row = dict(case=case, command=command, signal=sig, ending=ending, stdout="out\n", stderr="",
+    # Go buffers a `run` child's output until it exits, so a signal leaves stdout empty.
+    stdout = "" if command.startswith("run") else "out\n"
+    row = dict(case=case, command=command, signal=sig, ending=ending, stdout=stdout, stderr="",
                state=["inbox", "tmp", "vault"])
     row.update(extra)
     return row
@@ -64,6 +66,12 @@ def rust_records():
     rows = copy.deepcopy(go_records())
     for row in rows:
         row["state"] = [n for n in row["state"] if n != "vault/broker-ca.pem"]
+        # Declared `run` differences (#1623): the line written before the signal is
+        # forwarded, and a signal reaching only the CLI also ends the child.
+        if row["command"].startswith("run"):
+            row["stdout"] = "ready\n"
+            if not row["command"].endswith("-group"):
+                row["orphaned_child_alive"] = False
     return rows
 
 
@@ -98,8 +106,22 @@ class SignalContractControls(unittest.TestCase):
         self.rejects(lambda r: r[0].update(listener_closed=False), "listener_closed")
 
     def test_orphan_state_flips(self):
-        self.rejects(lambda r: r[3].update(orphaned_child_alive=False), "orphaned_child_alive")
+        # A Rust `run` child surviving a signal sent to the CLI alone keeps the
+        # injected secrets alive (#1623); group deliveries must kill it as in Go.
+        self.rejects(lambda r: r[3].update(orphaned_child_alive=True), "orphaned_child_alive")
+        self.rejects(lambda r: r[4].update(orphaned_child_alive=True), "orphaned_child_alive")
         self.rejects(lambda r: r[5].update(orphaned_child_alive=True), "orphaned_child_alive")
+        self.rejects(lambda r: r[10].update(orphaned_child_alive=True), "orphaned_child_alive")
+
+    def test_run_output_before_the_signal_must_be_forwarded(self):
+        # #1623: a line the child wrote before the signal must reach stdout, once.
+        for index in (3, 4, 5, 6, 10):
+            self.rejects(lambda r, i=index: r[i].update(stdout=""), "stdout")
+            self.rejects(lambda r, i=index: r[i].update(stdout="ready\nready\n"), "stdout")
+
+    def test_run_differences_do_not_cover_other_commands(self):
+        self.rejects(lambda r: r[0].update(stdout="ready\n"), "stdout")
+        self.rejects(lambda r: r[2].update(stdout="ready\n"), "stdout")
 
     def test_temporary_ca_directory_left_behind(self):
         self.rejects(lambda r: r[1]["state"].extend([".broker-ca-abc"]), "on-disk state")
@@ -136,6 +158,10 @@ class SignalContractControls(unittest.TestCase):
         go = go_records()[:6]
         go[0]["state"] = ["inbox", "tmp", "vault"]
         with self.assertRaisesRegex(AssertionError, "persistent CA"):
+            contract.check_oracle_expectations(go)
+        go = go_records()[:6]
+        go[3]["stdout"] = "ready\n"
+        with self.assertRaisesRegex(AssertionError, "loses run output"):
             contract.check_oracle_expectations(go)
 
     # --- inherited SIG_IGN (M1) ---
