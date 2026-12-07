@@ -745,7 +745,9 @@ jobs:
         if: steps.path-check.outputs.run == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          # Node 26 is the current Active LTS line (entered LTS 2026-10-28);
+          # the editors toolchain requires at least 22.20 (nock 15, ESLint 10).
+          node-version: '26.14.0'
           cache: 'npm'
           cache-dependency-path: editors/package-lock.json
 

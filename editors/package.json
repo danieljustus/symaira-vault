@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "description": "Symaira Vault editor plugin ecosystem",
+  "engines": {
+    "node": ">=22.20.0"
+  },
   "workspaces": [
     "mcp-client",
     "vscode",
