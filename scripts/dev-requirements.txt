@@ -31,9 +31,9 @@ filelock==3.19.1 ; python_full_version < '3.10' \
     # via
     #   python-discovery
     #   virtualenv
-filelock==4.1.0 ; python_full_version == '3.10.*' \
-    --hash=sha256:2ce9818e3e2d8f284c1a964414447ef148d42a5fd5e2a477a7118e574b293ec1 \
-    --hash=sha256:ad7f724afef953e731b1cc39bcd3a09166d72ed7fcdf29e6e88b1c3235c6715d
+filelock==4.3.3 ; python_full_version == '3.10.*' \
+    --hash=sha256:91d2427a74e2a5e78a1c94fc348dc8803b5f3f64dc5d6e6bab10bad29278650f \
+    --hash=sha256:a03c1dac54ffe24bd0e8478b37aa19d8f89186a9ccc90e2acac88ad809deb3b3
     # via
     #   python-discovery
     #   virtualenv
