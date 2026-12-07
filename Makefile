@@ -1016,7 +1016,10 @@ AREA_KDF_MIGRATION_TESTS := 10
 # Measured on macOS with AREA_ENV (586 passed, 0 failed); Linux is that minus
 # the same two macOS-only value_gate tests, as the pull request on top measured
 # 593 on ubuntu and 595 on macOS.
-AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),586,584)
+# 593 on Linux, 595 on macOS with the hardened-vault MCP identity (#1649) and
+# the locked-session plan tests: ubuntu measured 593 in this change's HTTP
+# framing gate, macOS 595 with AREA_ENV (0 failed).
+AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),595,593)
 
 # `make -s print-<VARIABLE>` prints a variable's value, for the workflows that must
 # not repeat the constants above.
