@@ -97,6 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   legacy-store tests now declare `required-features`, and the HK gate HMAC
   rejects a supplied tag of any length other than 64 hex characters before
   decoding it.
+- A rotation or `symvault lock` that cannot end a session no longer reports
+  success: the helper `lock` failure is printed as a warning and recorded in the
+  rotation output, `symvault lock` fails with `cannot end the helper session`
+  instead of claiming the vault is locked, and `migrate-pq` warns when a cached
+  CLI session could not be revoked (#1690). Successful runs keep their output
+  byte for byte.
 
 ## [v0.26.2] - 2026-12-05
 

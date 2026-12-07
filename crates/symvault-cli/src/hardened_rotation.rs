@@ -106,6 +106,43 @@ pub(crate) fn rotation_input(
     })
 }
 
+/// R1's "end every session" step (§4.2.10b) with both ends injected.
+///
+/// Issue #1690: the helper `lock` and the cached-session revoke used to discard
+/// their results, so a cached identity could outlive a rotation with no signal.
+/// Every failure comes back as one ready-to-print warning; the caller prints
+/// them after the run, which keeps a successful rotation's output unchanged.
+fn end_sessions_with(
+    vault: &Path,
+    vault_string: &str,
+    lock_helper: impl Fn(&Path) -> HkResult<()>,
+    revoke: impl Fn(&str) -> Result<(), String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Err(error) = lock_helper(vault) {
+        warnings.push(crate::hk_xpc::session_end_warning(
+            "the helper session",
+            error.reason(),
+        ));
+    }
+    if let Err(error) = revoke(vault_string) {
+        warnings.push(crate::hk_xpc::session_end_warning(
+            "the cached CLI session",
+            &error,
+        ));
+    }
+    warnings
+}
+
+/// Prints one warning per session that could not be ended. An empty slice
+/// prints nothing, so a clean rotation keeps its current output.
+fn report_session_end_failures(warnings: &[String]) {
+    use std::io::Write;
+    for warning in warnings {
+        let _ = writeln!(std::io::stderr(), "{warning}");
+    }
+}
+
 /// R1–R9 with injectable backend and callbacks. The R1 session-end hook is the
 /// XPC `lock` seam (decision D); R8's postcheck is supplied by the caller so a
 /// test can prove it runs exactly once after a completed rotation.
@@ -332,13 +369,28 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
             .ok_or_else(|| "vault path is not valid UTF-8".to_owned())?
             .to_owned();
         let end_vault = vault.to_path_buf();
+        // Issue #1690: R1's failures are collected here and printed after the
+        // run instead of being discarded with `let _ =`.
+        let session_failures: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collect_failures = Arc::clone(&session_failures);
         let end_sessions: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             // R1 ends every CLI and helper session for this vault (§4.2.10b).
             // In a release build this is the typed XPC `lock` request; debug
             // fixtures use the inert seam and never contact launchd.
-            crate::hk_xpc::lock_sessions(&end_vault);
             let runtime = crate::runtime_session_manager();
-            let _ = runtime.manager.revoke(&vault_string);
+            let warnings = end_sessions_with(
+                &end_vault,
+                &vault_string,
+                crate::hk_xpc::lock_sessions,
+                |vault| {
+                    runtime
+                        .manager
+                        .revoke(vault)
+                        .map_err(|error| error.to_string())
+                },
+            );
+            *collect_failures.lock().expect("session failures") = warnings;
         });
         let postcheck_vault = vault.to_path_buf();
         // T-HK16a R8 asks for presence only on the hardened branch. Every other
@@ -380,6 +432,9 @@ pub(crate) fn run_cli(vault: &Path, state: StateRecord, yes: bool, quiet: bool) 
             postcheck,
         )
         .map_err(|error| error.reason().to_owned())?;
+        // Issue #1690: R1's failures reach stderr even when the rotation
+        // itself succeeded, and silence keeps the success output unchanged.
+        report_session_end_failures(&session_failures.lock().expect("session failures"));
         if !quiet {
             match report {
                 RotationReport::Complete { generation, .. } => {
@@ -706,5 +761,38 @@ mod tests {
             2,
             "T-HK16a: exactly two presence prompts"
         );
+    }
+
+    /// Issue #1690: R1 must report a session that could not be ended instead of
+    /// continuing as if every session were gone. Both ends are injected, so a
+    /// failing helper and a failing session cache are covered in one case.
+    #[test]
+    fn a_failed_session_end_becomes_a_warning() {
+        let warnings = end_sessions_with(
+            Path::new("/vault"),
+            "/vault",
+            |_| Err(HkError::new(Code::Io)),
+            |_| Err("cannot clear session: keychain busy".to_owned()),
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Warning: could not end the helper session: "),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains("the cached CLI session: cannot clear session: keychain busy"),
+            "{}",
+            warnings[1]
+        );
+    }
+
+    /// A rotation whose sessions end cleanly prints nothing, so its output
+    /// stays byte for byte what it was before #1690.
+    #[test]
+    fn ended_sessions_produce_no_warning() {
+        let warnings = end_sessions_with(Path::new("/vault"), "/vault", |_| Ok(()), |_| Ok(()));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        report_session_end_failures(&warnings);
     }
 }

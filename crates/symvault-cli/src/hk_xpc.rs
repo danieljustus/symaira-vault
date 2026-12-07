@@ -43,10 +43,43 @@ pub(crate) fn session_available() -> bool {
 
 /// Ends every helper session of `vault` (§4.2.2: `symvault lock`, rotation R1).
 /// No build without a reachable helper contacts anything.
-pub(crate) fn lock_sessions(vault: &Path) {
-    if let Some(session) = session() {
-        let _ = session.lock(vault);
+///
+/// Issue #1690: the helper's answer is returned instead of discarded, so a
+/// cached identity cannot outlive `lock` or a rotation without a signal. The
+/// caller decides whether that is a warning (rotation) or a failed command
+/// (`symvault lock`).
+pub(crate) fn lock_sessions(vault: &Path) -> symvault_hk::HkResult<()> {
+    lock_sessions_with(session().as_deref(), vault)
+}
+
+/// Pure form of [`lock_sessions`], so a test can inject a helper that fails
+/// without an environment seam or a live launchd.
+fn lock_sessions_with(
+    session: Option<&dyn HelperSession>,
+    vault: &Path,
+) -> symvault_hk::HkResult<()> {
+    match session {
+        Some(session) => session.lock(vault),
+        None => Ok(()),
     }
+}
+
+/// The one wording of a failed session end (issue #1690), shared by every
+/// caller that cannot fail its own command. `what` names the session holder,
+/// for example "the helper session" or "the cached CLI session".
+#[must_use]
+pub(crate) fn session_end_warning(what: &str, reason: &str) -> String {
+    format!(
+        "Warning: could not end {what}: {reason}; an identity cached before this point may still be live"
+    )
+}
+
+/// Prints [`session_end_warning`] to stderr. Used where the caller's interface
+/// reports no status (`SessionTerminator`), so silence would be the only
+/// alternative signal.
+pub(crate) fn warn_session_end_failure(what: &str, reason: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{}", session_end_warning(what, reason));
 }
 
 /// N-I1: bootstrap/repair use the typed probe. A missing class or service maps
@@ -349,6 +382,41 @@ mod tests {
         assert!(!session_available());
         assert!(session().is_none());
         // `lock` stays a no-op instead of contacting launchd.
-        lock_sessions(Path::new("/nonexistent-vault"));
+        lock_sessions(Path::new("/nonexistent-vault")).expect("no helper, nothing to end");
+    }
+
+    /// Issue #1690: a helper whose `lock` fails must answer with the failure.
+    /// A discarded error would let the CLI report a locked vault whose helper
+    /// still holds the copied identity.
+    #[test]
+    fn a_failing_helper_lock_is_returned() {
+        struct FailingLock;
+        impl HelperSession for FailingLock {
+            fn begin_unlock(
+                &self,
+                _: &Path,
+            ) -> symvault_hk::HkResult<crate::hardened_session::UnlockOutcome> {
+                Err(HkError::new(Code::Io))
+            }
+            fn identity(&self, _: &Path) -> symvault_hk::HkResult<zeroize::Zeroizing<Vec<u8>>> {
+                Err(HkError::new(Code::Io))
+            }
+            fn store_identity(&self, _: &Path, _: &[u8]) -> symvault_hk::HkResult<()> {
+                Err(HkError::new(Code::Io))
+            }
+            fn lock(&self, _: &Path) -> symvault_hk::HkResult<()> {
+                Err(HkError::new(Code::Io))
+            }
+            fn status(&self, _: &Path) -> symvault_hk::HkResult<()> {
+                Err(HkError::new(Code::Io))
+            }
+        }
+
+        let session = FailingLock;
+        let error = lock_sessions_with(Some(&session), Path::new("/vault"))
+            .expect_err("a failed helper lock must not read as success");
+        assert_eq!(error.code(), Code::Io);
+        // A build without a helper keeps the no-op answer.
+        assert!(lock_sessions_with(None, Path::new("/vault")).is_ok());
     }
 }
