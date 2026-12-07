@@ -428,7 +428,8 @@ jobs:
           ZIP_PATH="$RUNNER_TEMP/Symaira-Vault-app-notarization.zip"
           cleanup() { rm -f "$KEY_PATH" "$ZIP_PATH"; }
           trap cleanup EXIT
-          if echo "$NOTARY_API_KEY" | base64 --decode 2>/dev/null | head -1 | grep -q -- "-----BEGIN"; then
+          key_head="$(echo "$NOTARY_API_KEY" | base64 --decode 2>/dev/null | head -1)" || true
+          if grep -q -- "-----BEGIN" <<<"$key_head"; then
             echo "$NOTARY_API_KEY" | base64 --decode > "$KEY_PATH"
           else
             echo "$NOTARY_API_KEY" > "$KEY_PATH"
@@ -476,7 +477,8 @@ jobs:
             echo "::error::NOTARY_API_KEY secret is required for GUI release notarization."
             exit 1
           fi
-          if echo "$NOTARY_API_KEY" | base64 --decode 2>/dev/null | head -1 | grep -q -- "-----BEGIN"; then
+          key_head="$(echo "$NOTARY_API_KEY" | base64 --decode 2>/dev/null | head -1)" || true
+          if grep -q -- "-----BEGIN" <<<"$key_head"; then
             echo "$NOTARY_API_KEY" | base64 --decode > "$RUNNER_TEMP/notary-key.p8"
           else
             echo "$NOTARY_API_KEY" > "$RUNNER_TEMP/notary-key.p8"
@@ -660,7 +662,8 @@ jobs:
         run: |
           TAG="${{ steps.tag.outputs.tag }}"
           VERSION="${TAG#v}"
-          ./mcpb-test/server/symvault version | grep -q "$VERSION"
+          version_out="$(./mcpb-test/server/symvault version)"
+          grep -q "$VERSION" <<<"$version_out"
 
   smoke-test-linux:
     permissions:
@@ -869,9 +872,9 @@ jobs:
             [ -f "$profile" ] || { echo "::error::missing provisioning profile $profile"; exit 1; }
             decoded="$(security cms -D -i "$profile")" || {
               echo "::error::unreadable provisioning profile $profile"; exit 1; }
-            echo "$decoded" | grep -q 'M4744F3TAA' || {
+            grep -q 'M4744F3TAA' <<<"$decoded" || {
               echo "::error::profile $profile has no team M4744F3TAA"; exit 1; }
-            if echo "$decoded" | grep -q 'PRIVATE KEY'; then
+            if grep -q 'PRIVATE KEY' <<<"$decoded"; then
               echo "::error::profile $profile contains a private key"; exit 1
             fi
             expiry="$(echo "$decoded" | plutil -extract ExpirationDate raw -o - -)"
