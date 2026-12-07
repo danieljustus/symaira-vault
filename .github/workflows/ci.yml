@@ -721,7 +721,11 @@ jobs:
           editors_changed=false
           client_changed=false
           while IFS= read -r -d '' path; do
-            if [[ "$path" == editors/* ]]; then
+            if [[ "$path" == editors/* ||
+                  "$path" == scripts/package-vscode.sh ||
+                  "$path" == scripts/package-cursor.sh ||
+                  "$path" == scripts/package-editor-extension.sh ||
+                  "$path" == scripts/package-editors.sh ]]; then
               editors_changed=true
             fi
             if [[ "$path" == client/* ||
