@@ -99,10 +99,10 @@ updates:
       prefix: "chore(deps)"
 
   # Hash-pinned build and validation requirements (scripts/*requirements.txt).
+  # `/scripts` already covers scripts/rust-port/*requirements.txt; listing that
+  # directory as well opened every bump twice.
   - package-ecosystem: pip
-    directories:
-      - /scripts
-      - /scripts/rust-port
+    directory: /scripts
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
