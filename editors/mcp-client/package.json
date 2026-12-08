@@ -11,15 +11,15 @@
     "clean": "rm -rf out/"
   },
   "dependencies": {
-    "yaml": "^2.4.0"
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "typescript": "^5.4.0",
-    "@types/node": "^20.0.0",
+    "@types/node": "^26.6.11",
     "jest": "^30.5.2",
     "@types/jest": "^30.0.0",
-    "ts-jest": "^29.4.14",
-    "nock": "^13.5.0",
+    "ts-jest": "^29.4.15",
+    "nock": "^15.0.7",
     "@types/nock": "^11.1.0"
   }
 }

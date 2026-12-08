@@ -2,7 +2,7 @@
   "extends": "../tsconfig.json",
   "compilerOptions": {
     "outDir": "./out",
-    "rootDir": "."
+    "rootDir": "./src"
   },
   "include": ["src/**/*"]
 }

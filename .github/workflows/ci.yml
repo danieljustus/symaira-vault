@@ -721,7 +721,11 @@ jobs:
           editors_changed=false
           client_changed=false
           while IFS= read -r -d '' path; do
-            if [[ "$path" == editors/* ]]; then
+            if [[ "$path" == editors/* ||
+                  "$path" == scripts/package-vscode.sh ||
+                  "$path" == scripts/package-cursor.sh ||
+                  "$path" == scripts/package-editor-extension.sh ||
+                  "$path" == scripts/package-editors.sh ]]; then
               editors_changed=true
             fi
             if [[ "$path" == client/* ||
@@ -745,7 +749,9 @@ jobs:
         if: steps.path-check.outputs.run == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          # Node 26 is the current Active LTS line (entered LTS 2026-10-28);
+          # the editors toolchain requires at least 22.20 (nock 15, ESLint 10).
+          node-version: '26.14.0'
           cache: 'npm'
           cache-dependency-path: editors/package-lock.json
 
@@ -763,6 +769,18 @@ jobs:
         if: steps.path-check.outputs.run == 'true'
         working-directory: editors
         run: npm test
+
+      # Packaging regressed silently once: vsce rejected the npm workspace
+      # layout and nobody noticed. Build both .vsix files on every editors
+      # change, with the same pinned toolchain as install/build/test.
+      - name: Package editor extensions
+        if: steps.path-check.outputs.run == 'true'
+        env:
+          OUT_DIR: ${{ runner.temp }}/editor-vsix
+        run: |
+          set -euo pipefail
+          scripts/package-editors.sh
+          ls -l "${OUT_DIR}"
 
   # ── Main / schedule only jobs ────────────────────────────────────────────
   build:

@@ -34,6 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the project's `1.0` placeholder.
 
 ### Changed
+- Developer tooling: the hash-pinned pre-commit requirements
+  (`scripts/dev-requirements.txt`) now resolve for Python 3.11 and later only.
+  Every filelock release that fixes the open advisories requires Python 3.11,
+  and 3.9 and 3.10 are past their end of life; `scripts/setup-dev.sh` falls
+  back to Homebrew's pre-commit on an older interpreter. The editor workspace
+  overrides minimatch to 11.0.11 instead of the affected 11.0.8. Neither
+  touches the shipped `symvault` binary.
 - `symvault mcp serve` (and `symvault serve`) runs on a hardened main vault
   again, without holding an identity: every tool call that needs one asks the
   signed helper `identity(vault)` once and drops the answer when the call
@@ -53,6 +60,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a pinned `rustup-init` whose sha256 is checked before it runs.
 
 ### Fixed
+- `symvault run` no longer drops the last lines a child wrote when the machine
+  is too loaded to schedule its output reader in time (#1720). After the child
+  exits, a reader that shows no progress was cut off after the grace period
+  even though its pipe still held output or was already at EOF. The pipe is now
+  checked first; only an empty pipe that a live descendant keeps open is still
+  cut off after the grace period.
+- A value approval no longer fails with a spurious `approval_busy` while
+  another thread starts a process (#1708). A child keeps a copy of every open
+  descriptor between `fork` and `exec`, and with it the approval limiter's lock
+  after this thread had already released it. The CLI and MCP limiters and the
+  OAuth flow lock now retry a busy lock for up to 200 ms; a real holder, which
+  keeps the lock across its prompt, is still `approval_busy`.
 - A hardened main vault's `mcp serve` cannot reach an approval prompt while no
   helper session is active (#1649). The gated tools the server plans itself — a
   command over a vault reference, an `execute_api_request`, a payment, a
@@ -80,10 +99,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vault that has not completed the 0.26 cutover yet holds no DP `gate-key`, so
   its record stays unsealed and `off` is refused until `hardening migrate`
   finishes.
-- `RotationEngine::with_fault_hook` and `debug_hold_vault_lock` are compiled
-  only with the non-default `rotation-test-hooks` feature; a release build that
-  enables it fails to compile and the release symbol check rejects the seams
-  (#1646).
+- `RotationEngine::with_fault_hook`, `MigrationEngine::with_fault`,
+  `MigrationEngine::with_legacy_keychain` and `FakeLegacyKeychain` are compiled
+  only with the non-default `hk-test-hooks` feature (renamed from
+  `rotation-test-hooks`, which now covers the migration engine too); a release
+  build that enables it fails to compile and the release symbol check rejects
+  the seams. A release build installs the login-keychain adapter only through
+  the typed `MigrationEngine::with_login_keychain`, so no shipped engine can be
+  wired to an arbitrary legacy store (#1646, #1689). The migration fault- and
+  legacy-store tests now declare `required-features`, and the HK gate HMAC
+  rejects a supplied tag of any length other than 64 hex characters before
+  decoding it.
+- A rotation or `symvault lock` that cannot end a session no longer reports
+  success: the helper `lock` failure is printed as a warning and recorded in the
+  rotation output, `symvault lock` fails with `cannot end the helper session`
+  instead of claiming the vault is locked, and `migrate-pq` warns when a cached
+  CLI session could not be revoked (#1690). Successful runs keep their output
+  byte for byte.
+- Dropping a parsed `symvault_crypto::Identity` wipes the key material: age
+  0.13 zeroizes its X25519 and post-quantum identity types on drop, the crate
+  asserts that destructor still exists so an age or hpke upgrade cannot remove
+  it silently, and `docs/threat-model.md` states the guarantee and its limits
+  (#1692).
 
 ## [v0.26.2] - 2026-12-05
 

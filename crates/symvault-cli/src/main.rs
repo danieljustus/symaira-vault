@@ -3570,11 +3570,17 @@ fn run_lock(explicit_vault: Option<&Path>, profile: Option<&str>, quiet: bool) -
         let vault = resolve_vault(explicit_vault, profile)?;
         require_initialized(&vault)?;
         let runtime = runtime_session_manager();
+        // Issue #1690: a failed session end is reported instead of the command
+        // claiming a locked vault. It is collected, not returned early, so the
+        // other two session holders are still ended.
+        let mut failed_ends: Vec<String> = Vec::new();
         // Issue #1648: a hardened vault's session lives in the helper, so `lock`
         // ends it there (design §4.2.2). A stale legacy cache is still revoked
         // below; an unreadable state record must not make `lock` unreachable.
-        if crate::hardened_session::required(&vault).unwrap_or(false) {
-            crate::hk_xpc::lock_sessions(&vault);
+        if crate::hardened_session::required(&vault).unwrap_or(false)
+            && let Err(error) = crate::hk_xpc::lock_sessions(&vault)
+        {
+            failed_ends.push(format!("cannot end the helper session: {}", error.reason()));
         }
         // The agent vault ends its own presence-free window (§4.5, C-2). A
         // missing item is success, so `lock` stays idempotent.
@@ -3582,10 +3588,20 @@ fn run_lock(explicit_vault: Option<&Path>, profile: Option<&str>, quiet: bool) -
             crate::hardened_agent::lock(&vault)?;
         }
         let output = session_commands::lock(&runtime.manager, &vault, quiet)?;
-        if !output.is_empty() {
-            eprint!("{output}");
+        if failed_ends.is_empty() {
+            if !output.is_empty() {
+                eprint!("{output}");
+            }
+            Ok(())
+        } else {
+            // A cached identity can outlive `lock` only with this signal: the
+            // command fails so a script cannot read success as "sessions gone",
+            // and the "Vault locked" line stays off.
+            Err(format!(
+                "{} (run 'symvault lock' again once the helper is reachable)",
+                failed_ends.join("; ")
+            ))
         }
-        Ok::<(), String>(())
     })();
     finish_session_result(result, false, 3)
 }
@@ -6285,10 +6301,22 @@ fn run_migrate_pq(
                 // key (and the helper re-learns it on the next unlock).
                 let runtime = runtime_session_manager();
                 if let Some(vault_string) = vault.to_str() {
-                    let _ = runtime.manager.revoke(vault_string);
+                    // Issue #1690: a failed end is reported, never swallowed.
+                    if let Err(error) = runtime.manager.revoke(vault_string) {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "{}",
+                            crate::hk_xpc::session_end_warning(
+                                "the cached CLI session",
+                                &error.to_string()
+                            )
+                        );
+                    }
                 }
-                if crate::hardened_session::required(&vault).unwrap_or(false) {
-                    crate::hk_xpc::lock_sessions(&vault);
+                if crate::hardened_session::required(&vault).unwrap_or(false)
+                    && let Err(error) = crate::hk_xpc::lock_sessions(&vault)
+                {
+                    crate::hk_xpc::warn_session_end_failure("the helper session", error.reason());
                 }
             }
         }

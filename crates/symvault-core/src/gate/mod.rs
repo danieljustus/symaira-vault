@@ -26,6 +26,7 @@ pub mod field;
 pub mod fixture;
 mod json;
 mod limiter;
+mod lock;
 mod manifest;
 pub mod manifests;
 mod oauth_flow;
@@ -50,6 +51,7 @@ pub use limiter::{
     Admission, COOLDOWN, LIMITER_LOCK_FILE, LimiterState, MAX_TRACKED_PROMPTS, NON_APPROVAL_STREAK,
     PROMPTS_PER_WINDOW, StateHealth, WINDOW,
 };
+pub use lock::{LOCK_GRACE, try_lock_with_grace};
 pub use manifest::{
     Manifest, ManifestDigest, ManifestSource, ManifestSubject, ManifestTarget, SubjectKind,
     TargetExpectation,

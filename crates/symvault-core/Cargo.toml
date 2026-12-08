@@ -26,7 +26,7 @@ cutover = []
 base64 = "=0.23.1"
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 thiserror = "=2.0.21"
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 hmac = "=0.13.0"
 serde.workspace = true
 serde_json.workspace = true
@@ -50,6 +50,7 @@ zeroize = { version = "=1.9.2", features = ["alloc"] }
 # with the `arbitrary_precision` feature CoreKit enables, the synthesized
 # manifest is invalid TOML. See the Dependabot ignore in .github/dependabot.yml.
 trybuild = "=1.0.116"
+tempfile = "=3.27.0"
 
 [lints]
 workspace = true

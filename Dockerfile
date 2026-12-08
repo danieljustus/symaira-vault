@@ -17,7 +17,7 @@
 # really contains that toolchain.
 ARG RUST_VERSION=1.100.1
 ARG RUST_IMAGE=rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
-ARG ZIG_VERSION=0.17.0
+ARG ZIG_VERSION=0.17.1
 ARG CARGO_ZIGBUILD_VERSION=0.23.4
 ARG CARGO_AUDITABLE_VERSION=0.7.5
 
@@ -74,7 +74,7 @@ RUN set -eu; \
 # (docs/adr/0033-git-binary-runtime-dependency.md). Pinned by tag and index
 # digest; refresh the digest (docker buildx imagetools inspect alpine:<v>) and
 # the tag together when moving to a new Alpine minor.
-FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 RUN apk add --no-cache ca-certificates git tzdata
 

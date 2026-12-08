@@ -122,6 +122,13 @@ impl GateState {
         if current_counter != self.counter {
             return false;
         }
+        // Issue #1689 (optional hardening from the #1646 review): the supplied
+        // tag must have exactly the MAC's hex length. A shorter or longer value
+        // could only fail the comparison below, but the explicit bound says so
+        // before any decoding work happens.
+        if supplied.len() != GATE_MAC_HEX_LEN {
+            return false;
+        }
         let Some(bytes) = from_hex(supplied) else {
             return false;
         };
@@ -503,6 +510,18 @@ mod tests {
         let golden = state();
         let mac = golden.seal(&key());
         assert!(!golden.verify(&key(), &mac, 8));
+    }
+
+    /// Issue #1689: a supplied tag of any other length is refused before it is
+    /// decoded, not only by the constant-time comparison that follows.
+    #[test]
+    fn a_mac_of_the_wrong_length_is_rejected() {
+        let golden = state();
+        let mac = golden.seal(&key());
+        assert_eq!(mac.len(), GATE_MAC_HEX_LEN);
+        assert!(!golden.verify(&key(), &mac[..GATE_MAC_HEX_LEN - 2], 7));
+        assert!(!golden.verify(&key(), &format!("{mac}00"), 7));
+        assert!(!golden.verify(&key(), "", 7));
     }
 
     #[test]

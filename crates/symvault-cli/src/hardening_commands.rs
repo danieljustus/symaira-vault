@@ -345,7 +345,12 @@ fn wired_engine<B: symvault_hk::KeychainBackend + Clone + 'static>(
     struct XpcSessions;
     impl SessionTerminator for XpcSessions {
         fn end_open_sessions(&self, vault: &Path) {
-            crate::hk_xpc::lock_sessions(vault);
+            // Issue #1690: a failed helper `lock` is reported, never swallowed.
+            // The trait reports no status, so the warning is the signal that a
+            // pre-migration identity may still be live in the helper.
+            if let Err(error) = crate::hk_xpc::lock_sessions(vault) {
+                crate::hk_xpc::warn_session_end_failure("the helper session", error.reason());
+            }
         }
     }
 
@@ -466,8 +471,9 @@ fn login_keychain_path_for(_home_override: Option<&str>) -> HkResult<PathBuf> {
 fn engine() -> HkResult<MigrationEngine<SecurityKeychain>> {
     use symvault_hk::{FileLoginKeychainBackend, SecurityLegacyKeychain};
     let keychain = login_keychain_path()?;
+    // Issue #1689: the release builder takes only the concrete shipped adapter.
     Ok(
-        MigrationEngine::new(SecurityKeychain).with_legacy_keychain(Arc::new(
+        MigrationEngine::new(SecurityKeychain).with_login_keychain(Arc::new(
             SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(keychain)),
         )),
     )

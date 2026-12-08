@@ -25,7 +25,7 @@ packages:
   # Same exact pin as Package.swift; the iOS app imports SymairaTheme itself.
   symaira-corekit:
     url: https://github.com/danieljustus/symaira-corekit.git
-    exactVersion: 0.29.0
+    exactVersion: 0.31.0
   Yams:
     url: https://github.com/jpsim/Yams.git
     exactVersion: 5.4.0

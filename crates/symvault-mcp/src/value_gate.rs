@@ -351,7 +351,7 @@ impl LimiterFile {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
                 .map_err(|_| GateError::ApprovalBusy)?;
         }
-        file.try_lock().map_err(|_| GateError::ApprovalBusy)?;
+        symvault_core::gate::try_lock_with_grace(&file).map_err(|_| GateError::ApprovalBusy)?;
         Ok(file)
     }
 

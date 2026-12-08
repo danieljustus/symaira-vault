@@ -13,7 +13,7 @@ publish = false
 age = { version = "=0.13.0", default-features = false, features = ["legacy"] }
 age-core = { version = "=0.13.0", default-features = false }
 argon2 = { path = "../../third_party/argon2", version = "=0.5.3", default-features = false, features = ["alloc", "std", "zeroize"] }
-getrandom = "=0.4.3"
+getrandom = "=0.4.4"
 base64 = "=0.23.1"
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = "=0.13.0"

@@ -374,9 +374,11 @@ fn init_vault_with_seams(target: &InitTarget, passphrase: &[u8]) -> R<()> {
 
     // The single legacy enumeration happens in the orchestrator, before any
     // file is written; the builder only borrows the same backend (R5-M4).
-    let legacy: Arc<dyn symvault_hk::LegacyKeychain> = Arc::new(SecurityLegacyKeychain::new(
-        FileLoginKeychainBackend::new(login_keychain_path().map_err(|e| e.reason().to_owned())?),
-    ));
+    // Issue #1689: the concrete adapter type, so the release builder cannot be
+    // handed an arbitrary legacy store.
+    let legacy = Arc::new(SecurityLegacyKeychain::new(FileLoginKeychainBackend::new(
+        login_keychain_path().map_err(|e| e.reason().to_owned())?,
+    )));
     init_vault_orchestrate(
         target,
         passphrase,
@@ -384,10 +386,12 @@ fn init_vault_with_seams(target: &InitTarget, passphrase: &[u8]) -> R<()> {
         |backend| {
             shipping_engine(
                 backend,
-                legacy.clone(),
                 Arc::new(XpcSessions),
                 Arc::new(MacOsPresencePrompt::default()),
             )
+            // Issue #1689: the release builder installs only the shipped
+            // adapter.
+            .with_login_keychain(legacy.clone())
         },
         &SystemHelperRegistration,
         legacy.as_ref(),
@@ -408,11 +412,15 @@ use symvault_hk::{
 
 /// The shipped builder is shared by the release flow and the injected-backend
 /// test, so a test cannot pass while the production builder has drifted (R5-M4).
+///
+/// Issue #1689: the legacy store is not part of this builder. A release build
+/// installs only the concrete shipped adapter (`with_login_keychain`) at the
+/// release call site, so no arbitrary `LegacyKeychain` can be wired into a
+/// shipped engine; the debug test installs its in-memory double there instead.
 #[cfg(target_os = "macos")]
 #[allow(dead_code)] // debug lib does not call it; tests do
 fn shipping_engine<B: KeychainBackend + Clone + 'static>(
     backend: B,
-    legacy: Arc<dyn LegacyKeychain>,
     sessions: Arc<dyn SessionTerminator>,
     prompt: Arc<dyn PresencePrompt>,
 ) -> MigrationEngine<B> {
@@ -423,7 +431,6 @@ fn shipping_engine<B: KeychainBackend + Clone + 'static>(
         .with_approval(shipping_approval())
         .with_sessions(sessions)
         .with_canary(shipping_canary())
-        .with_legacy_keychain(legacy)
 }
 
 /// FFI has no interactive approval surface: destructive repair stays CLI-only.
@@ -974,12 +981,8 @@ mod ffi_init_seams_tests {
             PASSPHRASE,
             backend,
             |backend| {
-                shipping_engine(
-                    backend,
-                    legacy.clone(),
-                    Arc::new(NoSessions),
-                    Arc::new(Grant),
-                )
+                shipping_engine(backend, Arc::new(NoSessions), Arc::new(Grant))
+                    .with_legacy_keychain(legacy.clone())
             },
             &FixedHelperRegistration::ENABLED,
             legacy.as_ref(),

@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "description": "Symaira Vault editor plugin ecosystem",
+  "engines": {
+    "node": ">=22.20.0"
+  },
   "workspaces": [
     "mcp-client",
     "vscode",
@@ -15,17 +18,17 @@
     "clean": "npm run clean --workspaces"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
+    "@types/node": "^26.6.11",
     "@typescript-eslint/eslint-plugin": "^8.74.0",
     "@typescript-eslint/parser": "^8.74.0",
     "@vscode/vsce": "4.1.1",
-    "eslint": "^9.39.5",
+    "eslint": "^10.16.0",
     "typescript": "^5.4.0"
   },
   "overrides": {
     "js-yaml": "4.3.2",
-    "minimatch@^9": "11.0.8",
-    "minimatch@^10": "11.0.8",
+    "minimatch@^9": "11.0.11",
+    "minimatch@^10": "11.0.11",
     "glob@>=9": "14.0.6",
     "test-exclude": {
       "minimatch": "11.0.10"

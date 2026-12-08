@@ -216,6 +216,15 @@ MCP server could in principle alter them. See backlog item O-10.
 ### In-memory passphrase security and Go runtime constraints
 
 - **Passphrase Wiping:** The unlock passphrase is treated as a `[]byte` slice and zeroed out using `crypto.Wipe` immediately after use (such as deriving the `age` key or identity).
+- **Parsed identity wiping (issue #1692):** the Rust port keeps a parsed
+  `symvault_crypto::Identity` for as long as one command or one MCP tool call
+  needs it, and dropping it wipes the key material. age 0.13.0 stores the
+  secrets in types whose `Drop` impls zeroize the scalar (x25519-dalek
+  `StaticSecret` and the X-Wing decapsulation key), and the crate's test suite
+  asserts that destructor still exists so an age or hpke upgrade cannot remove
+  it silently. The identity text and wire bytes stay in `SecretBytes` /
+  `Zeroizing` buffers. Copies made by the OS (swap, core dumps, a debugger) are
+  outside this guarantee.
 - **Copies and retention:** `crypto.Wipe` overwrites only the supplied byte slice. String conversions, library calls and OS interfaces can retain other copies; wiping one buffer does not erase those copies.
 - **Practical Impact:** Plaintext may remain in process memory until overwritten or process exit. Memory dumps, debugger access and compromised code in the process are outside this protection.
 - **Mitigations:**

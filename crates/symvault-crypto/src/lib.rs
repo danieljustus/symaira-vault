@@ -252,6 +252,18 @@ impl PrivateKey {
 /// plus zero or more legacy keys that are only tried when decrypting. A vault
 /// migrated to the hybrid family keeps its old X25519 key here so that entries
 /// and backups written before the migration stay readable (ADR 0005 principle 2).
+///
+/// Issue #1692: dropping this type wipes the parsed key material. Both upstream
+/// families run destructor code that zeroizes the secret scalar: age 0.13.0
+/// stores `x25519::Identity(StaticSecret)` and
+/// `pq::Identity(<XWingRejectNonContrib as Kem>::PrivateKey)`, whose `Drop`
+/// impls zeroize through the x25519-dalek `static_secrets`/`zeroize` and x-wing
+/// `zeroize` features that age and hpke enable. Neither upstream type implements
+/// `ZeroizeOnDrop`, so the guard is
+/// `parsed_identity_types_zeroize_on_drop` below, which asserts the drop glue
+/// still exists; `age` stays pinned to `=0.13.0` in Cargo.toml. Callers still
+/// hold the identity *text* in a `SecretBytes` and the wire bytes in a
+/// `Zeroizing` buffer, and no key is cloned outside this type.
 pub struct Identity {
     primary: PrivateKey,
     legacy: Vec<PrivateKey>,
@@ -1920,6 +1932,31 @@ mod tests {
     fn chacha_cipher_preserves_key_zeroization() {
         fn require_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         require_zeroize_on_drop::<ChaCha20Poly1305>();
+    }
+
+    /// Issue #1692: a dropped `Identity` must leave no key bytes behind.
+    ///
+    /// age 0.13.0 keeps the parsed keys in `x25519::Identity(StaticSecret)` and
+    /// `pq::Identity(<XWingRejectNonContrib as Kem>::PrivateKey)`. Both inner
+    /// types implement `Drop` and zeroize the secret scalar, but neither exposes
+    /// `ZeroizeOnDrop`, so the strongest statement this crate can make without a
+    /// new dependency is that the destructor still runs. If an age or hpke
+    /// upgrade replaces the field with a plain array, this fails and the
+    /// guarantee in the `Identity` docs has to be re-established.
+    #[test]
+    fn parsed_identity_types_zeroize_on_drop() {
+        assert!(
+            std::mem::needs_drop::<age::x25519::Identity>(),
+            "age's X25519 identity no longer runs a zeroizing destructor"
+        );
+        assert!(
+            std::mem::needs_drop::<age::pq::Identity>(),
+            "age's PQ identity no longer runs a zeroizing destructor"
+        );
+        assert!(
+            std::mem::needs_drop::<Identity>(),
+            "the wrapper must drop its parsed keys"
+        );
     }
 
     const ID: &str = "AGE-SECRET-KEY-1HS3YTK69EJH0ZYM8ANNNDWQMPT7ZMLPYGTMC47F5T4EDJ5N7EYMQ4L5CDL";

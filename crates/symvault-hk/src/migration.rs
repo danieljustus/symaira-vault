@@ -35,10 +35,16 @@ use crate::{
         read_state, write_state,
     },
     store::{
-        Accessibility, FakeKeychain, ItemClass, ItemRef, KeychainBackend, KeychainContext,
-        PresenceStore, SERVICE, vault_id,
+        Accessibility, ItemClass, ItemRef, KeychainBackend, KeychainContext, PresenceStore,
+        SERVICE, vault_id,
     },
 };
+
+// Issue #1689: the `hk-test-hooks` in-memory legacy store mirrors a fake DP
+// backend, so the import is as narrow as its users (the seam and the unit
+// tests, which run without the feature).
+#[cfg(any(test, all(debug_assertions, feature = "hk-test-hooks")))]
+use crate::store::FakeKeychain;
 
 /// Main-vault DP targets in write order (§4.1, §4.4.5).
 #[must_use]
@@ -236,12 +242,19 @@ impl LegacyKeychain for UnavailableLegacyKeychain {
 
 /// A distinct in-memory legacy store for tests. It deliberately shares no
 /// item table with the DP backend, so a domain confusion is observable.
+///
+/// Issue #1689: a test double, not product API. Compiled only with the
+/// `hk-test-hooks` feature in a debug build; a release build refuses to enable
+/// that feature, so no shipped artefact can be wired to an in-memory legacy
+/// store.
+#[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
 pub struct FakeLegacyKeychain {
     store: LegacyStore,
     reads: AtomicUsize,
     deletes: AtomicUsize,
 }
 
+#[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
 impl Default for FakeLegacyKeychain {
     fn default() -> Self {
         Self {
@@ -252,11 +265,13 @@ impl Default for FakeLegacyKeychain {
     }
 }
 
+#[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
 enum LegacyStore {
     Owned(std::sync::Mutex<BTreeMap<(String, String), Vec<u8>>>),
     Mirrored(FakeKeychain),
 }
 
+#[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
 impl FakeLegacyKeychain {
     /// Creates an empty legacy store distinct from any DP backend.
     #[must_use]
@@ -298,6 +313,7 @@ impl FakeLegacyKeychain {
     }
 }
 
+#[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
 impl LegacyKeychain for FakeLegacyKeychain {
     fn enumerate(&self, vault: &Path) -> HkResult<Vec<LegacyItem>> {
         let candidates = DefaultInventory.candidates(vault);
@@ -1035,13 +1051,42 @@ impl<B: KeychainBackend + 'static> MigrationEngine<B> {
 
     /// Injects the legacy (login-keychain) store. It is separate from the DP
     /// backend; production must install the Security attribute adapter here.
+    ///
+    /// Issue #1689: a test seam, not product API. A debug build compiles it only
+    /// with `hk-test-hooks`; a release build has only the typed
+    /// [`Self::with_login_keychain`] below.
+    #[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
     #[must_use]
     pub fn with_legacy_keychain(mut self, legacy: Arc<dyn LegacyKeychain>) -> Self {
         self.legacy = legacy;
         self
     }
 
+    /// Installs the shipped login-keychain adapter at cutover.
+    ///
+    /// Issue #1689: release builds accept only this concrete adapter, so a
+    /// shipped engine cannot be wired to an arbitrary `LegacyKeychain` (a test
+    /// double included); the trait-object setter above exists only for the
+    /// `hk-test-hooks` tests.
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    #[must_use]
+    pub fn with_login_keychain(
+        mut self,
+        legacy: Arc<
+            crate::legacy_adapter::SecurityLegacyKeychain<
+                crate::legacy_adapter::FileLoginKeychainBackend,
+            >,
+        >,
+    ) -> Self {
+        self.legacy = legacy;
+        self
+    }
+
     /// Injects a step-boundary fault.
+    ///
+    /// Issue #1689: `StepFault` injection is a crash-injection seam, not product
+    /// API. Compiled only with `hk-test-hooks` in a debug build.
+    #[cfg(all(debug_assertions, feature = "hk-test-hooks"))]
     #[must_use]
     pub fn with_fault(mut self, fault: Arc<dyn StepFault>) -> Self {
         self.fault = fault;

@@ -883,6 +883,8 @@ fn run_process_with_output(
         .then(|| Arc::new(options.redactions.to_vec()));
     let generic_redaction = options.generic_redaction;
     let progress = Arc::new(AtomicU64::new(0));
+    let stdout_watch = pipe_watch(&stdout);
+    let stderr_watch = pipe_watch(&stderr);
     let stdout_reader = {
         let sink = output.clone();
         let redactions = stream_redactions.clone();
@@ -979,8 +981,13 @@ fn run_process_with_output(
     } else {
         READER_GRACE
     };
-    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) =
-        join_process_readers(stdout_reader, stderr_reader, &progress, reader_grace);
+    let ((stdout, stdout_truncated), (stderr, stderr_truncated)) = join_process_readers(
+        stdout_reader,
+        stderr_reader,
+        [&stdout_watch, &stderr_watch],
+        &progress,
+        reader_grace,
+    );
     let stdout = redact_process_output(&stdout, options.redactions, options.generic_redaction);
     let stderr = redact_process_output(&stderr, options.redactions, options.generic_redaction);
     if let Err(error) = materialized_files.cleanup() {
@@ -1230,12 +1237,61 @@ fn is_sensitive_env_name(name: &str) -> bool {
     .any(|token| joined.contains(token) || normalized.split('_').any(|part| part == *token))
 }
 
+/// A duplicate of one reader's pipe end, polled while that reader looks stalled
+/// (#1720). It is a read end, so holding it never delays the stream's EOF.
+#[cfg(unix)]
+type PipeWatch = Option<std::os::fd::OwnedFd>;
+#[cfg(not(unix))]
+type PipeWatch = Option<std::convert::Infallible>;
+
+#[cfg(unix)]
+fn pipe_watch(stream: &impl std::os::fd::AsFd) -> PipeWatch {
+    stream.as_fd().try_clone_to_owned().ok()
+}
+
+// ponytail: Windows keeps the progress-only grace; PeekNamedPipe could add the
+// same check there.
+#[cfg(not(unix))]
+fn pipe_watch<T>(_: &T) -> PipeWatch {
+    None
+}
+
+/// Whether the reader of this pipe will make progress once it is scheduled:
+/// unread bytes wait in the pipe, or every writer has closed it so the next read
+/// ends the stream. Only an empty pipe that a live writer (a descendant that
+/// inherited it) keeps open reports neither.
+#[cfg(unix)]
+fn pipe_has_pending_input(watch: &PipeWatch) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let Some(fd) = watch else {
+        return false;
+    };
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    poll(&mut fds, Some(&now)).is_ok_and(|ready| ready > 0)
+}
+
+#[cfg(not(unix))]
+fn pipe_has_pending_input(_: &PipeWatch) -> bool {
+    false
+}
+
 /// Join both readers, giving a reader that is still making progress as long as
 /// it needs; a reader blocked on a pipe a descendant inherited is dropped after
-/// [`READER_GRACE`] without progress, exactly as before.
+/// `grace` without progress, exactly as before.
+///
+/// #1720: a reader that is only starved (a loaded machine did not schedule it)
+/// shows no progress either, yet its pipe still holds the child's last lines or
+/// is already at EOF. While a watched pipe reports pending input the deadline
+/// keeps moving, so those lines are forwarded instead of dropped.
 fn join_process_readers(
     stdout_reader: thread::JoinHandle<(Vec<u8>, bool)>,
     stderr_reader: thread::JoinHandle<(Vec<u8>, bool)>,
+    watches: [&PipeWatch; 2],
     progress: &AtomicU64,
     grace: Duration,
 ) -> ((Vec<u8>, bool), (Vec<u8>, bool)) {
@@ -1244,7 +1300,9 @@ fn join_process_readers(
     while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
         let now = Instant::now();
         let current = progress.load(Ordering::Relaxed);
-        if current != seen {
+        let pending = (!stdout_reader.is_finished() && pipe_has_pending_input(watches[0]))
+            || (!stderr_reader.is_finished() && pipe_has_pending_input(watches[1]));
+        if current != seen || pending {
             seen = current;
             deadline = now + grace;
         }
@@ -1983,6 +2041,87 @@ mod tests {
         .expect("child command should succeed");
         let child = result.stdout.trim().parse().expect("numeric process group");
         (rustix::process::getpgrp().as_raw_nonzero().get(), child)
+    }
+
+    /// #1720: a reader thread that is scheduled only after the grace expired.
+    #[cfg(unix)]
+    fn starved_reader(
+        pipe: std::io::PipeReader,
+        start: std::sync::mpsc::Receiver<()>,
+    ) -> thread::JoinHandle<(Vec<u8>, bool)> {
+        thread::spawn(move || {
+            let _ = start.recv();
+            let mut output = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut &pipe, &mut output);
+            (output, false)
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_starved_reader_still_forwards_the_last_lines_after_the_child_exits() {
+        let (pipe, mut writer) = std::io::pipe().expect("pipe");
+        std::io::Write::write_all(&mut writer, b"-la\n--\n").expect("write");
+        drop(writer);
+        let (empty, empty_writer) = std::io::pipe().expect("pipe");
+        drop(empty_writer);
+        let watches = [pipe_watch(&pipe), pipe_watch(&empty)];
+        let (release, start) = std::sync::mpsc::channel();
+        let (release_empty, start_empty) = std::sync::mpsc::channel();
+        let stdout = starved_reader(pipe, start);
+        let stderr = starved_reader(empty, start_empty);
+        // Both readers stay unscheduled for four grace periods, then run.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            let _ = release.send(());
+            let _ = release_empty.send(());
+        });
+        let progress = AtomicU64::new(0);
+        let ((stdout, _), (stderr, _)) = join_process_readers(
+            stdout,
+            stderr,
+            [&watches[0], &watches[1]],
+            &progress,
+            Duration::from_millis(50),
+        );
+        releaser.join().expect("releaser");
+        assert_eq!(stdout, b"-la\n--\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_a_live_descendant_holds_open_is_still_dropped_after_the_grace() {
+        let (held, held_writer) = std::io::pipe().expect("pipe");
+        let (done, done_writer) = std::io::pipe().expect("pipe");
+        drop(done_writer);
+        let watches = [pipe_watch(&held), pipe_watch(&done)];
+        let progress = AtomicU64::new(0);
+        let stdout = thread::spawn(move || {
+            let mut output = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut &held, &mut output);
+            (output, false)
+        });
+        let stderr = thread::spawn(move || {
+            let mut output = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut &done, &mut output);
+            (output, false)
+        });
+        let began = Instant::now();
+        let ((stdout, _), _) = join_process_readers(
+            stdout,
+            stderr,
+            [&watches[0], &watches[1]],
+            &progress,
+            Duration::from_millis(50),
+        );
+        assert!(stdout.is_empty());
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+        drop(held_writer);
     }
 
     #[cfg(unix)]

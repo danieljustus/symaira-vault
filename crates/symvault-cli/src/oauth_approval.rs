@@ -310,7 +310,7 @@ fn lock_flow(root: &Path, flow: &FlowId) -> Result<File, ApprovalError> {
             ApprovalError::Storage(format!("read the pending flow: {error}"))
         }
     })?;
-    file.try_lock()
+    symvault_core::gate::try_lock_with_grace(&file)
         .map_err(|_| ApprovalError::Gate(GateError::ApprovalBusy))?;
     Ok(file)
 }
