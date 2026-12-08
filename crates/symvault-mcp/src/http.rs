@@ -4700,6 +4700,100 @@ mod tests {
         );
     }
 
+    /// Drives a complete in-memory TLS handshake and returns the key exchange
+    /// group both sides agreed on.
+    fn negotiated_group(
+        server_config: Arc<ServerConfig>,
+        client_provider: rustls::crypto::CryptoProvider,
+    ) -> (rustls::NamedGroup, rustls::NamedGroup) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut roots = RootCertStore::empty();
+        for certificate in CertificateDer::pem_file_iter(fixtures.join("tls-ca.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        {
+            roots.add(certificate).unwrap();
+        }
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = "vault.example.test".to_owned().try_into().unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client_config), name).unwrap();
+        let mut server = ServerConnection::new(server_config).unwrap();
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+            let mut records = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut records).unwrap();
+            }
+            let mut pending = records.as_slice();
+            while !pending.is_empty() {
+                server.read_tls(&mut pending).unwrap();
+                server
+                    .process_new_packets()
+                    .expect("server accepts client flight");
+            }
+            records.clear();
+            while server.wants_write() {
+                server.write_tls(&mut records).unwrap();
+            }
+            let mut pending = records.as_slice();
+            while !pending.is_empty() {
+                client.read_tls(&mut pending).unwrap();
+                client
+                    .process_new_packets()
+                    .expect("client accepts server flight");
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        assert_eq!(
+            server.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        (
+            server.negotiated_key_exchange_group().unwrap().name(),
+            client.negotiated_key_exchange_group().unwrap().name(),
+        )
+    }
+
+    #[test]
+    fn tls_listener_negotiates_hybrid_post_quantum_key_exchange() {
+        // Harvest-now-decrypt-later protection for remote listeners: a current
+        // client must end up on the ML-KEM-768 + X25519 hybrid group, and a
+        // classical-only client must still connect.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let server_config = load_tls_server_config(
+            fixtures.join("tls-server.pem"),
+            fixtures.join("tls-server.key"),
+            None,
+        )
+        .expect("load test TLS server identity");
+
+        let hybrid = negotiated_group(
+            Arc::clone(&server_config),
+            rustls::crypto::aws_lc_rs::default_provider(),
+        );
+        assert_eq!(
+            hybrid,
+            (
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519MLKEM768
+            )
+        );
+
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        assert_eq!(
+            negotiated_group(server_config, classical),
+            (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519)
+        );
+    }
+
     #[test]
     fn mtls_listener_requires_valid_client_certificate() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
