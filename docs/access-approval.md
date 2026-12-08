@@ -2,11 +2,11 @@
 
 **Audience:** people who use `symvault` interactively, script it, run agents
 against it, or ship the macOS/iOS clients. This page describes the behaviour of
-the approved `v1/hk2b-wiring` source candidate targeted at Symaira Vault 0.26.0
-(final candidate `0141e2f3`). Controls that are wired in this source but can
+Symaira Vault from 0.26 on (first published build: 0.26.2; the approval model
+came from the `v1/hk2b-wiring` source candidate `0141e2f3`). Controls that can
 only be proven with signed binaries, real Keychain hardware or a device are
 marked **Pending (HK5/HK7 signed-device evidence)**; those notes are not release
-claims. No 0.26.0 tag or GitHub release exists yet. The design lives outside
+claims. The design lives outside
 this repository; the ratified decisions are in [ADR 0053](adr/0053-adr-a-final-v1-approvals.md),
 [ADR 0057](adr/0057-hk1-macos-wrapper-identifier.md) and the slice ADRs
 ([ADR 0038](adr/0038-slice-s1-output-hardening-divergences.md) through
