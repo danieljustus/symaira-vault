@@ -307,6 +307,13 @@ and the `Cargo.lock` SHA-256. `make release-contract-selftest` tests it without
 building. The host binary is verification evidence only; release archives come
 from `release.yml`.
 
+On macOS the hardened release build refuses `version` outside the signed app
+(exit 5), so record the evidence on Linux, for example in the container image of
+`scripts/rust-port/local-gate.sh` with a target directory the container user
+owns. The script replaces the checkout and target paths in the stored build log
+with `<repo>` and `<target>`; `--verify` rejects a report whose build log still
+contains an absolute host path.
+
 ## Issue Reporting Guidelines
 
 ### Before Filing an Issue

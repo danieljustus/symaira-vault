@@ -58,6 +58,9 @@ FORBIDDEN_BUILD_ENV = (
 REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 TAG_RE = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+# Absolute host locations that must not reach a committed report (same family as
+# OPERATOR_PATH in scripts/rust-port/go_observations_common.py, plus Linux homes).
+OPERATOR_PATH = re.compile(r"/Volumes/|/Users/|/home/[^/\s]+/|/var/folders/|/private/var/|/private/tmp/|/tmp/[A-Za-z0-9_.-]{4,}")
 
 
 @dataclass(frozen=True)
@@ -184,6 +187,15 @@ def _rustc_host(result: CommandResult) -> str:
     raise ValueError("rustc -vV did not report a host target")
 
 
+def _redact_paths(text: str, repo: Path, target_dir: Path) -> str:
+    """Replace the checkout and target locations cargo prints with stable labels."""
+    labels = {str(repo): "<repo>", str(repo.resolve()): "<repo>",
+              str(target_dir): "<target>", str(target_dir.resolve()): "<target>"}
+    for path in sorted(labels, key=len, reverse=True):
+        text = text.replace(path, labels[path])
+    return text
+
+
 def record(
     repo: Path, tag: str, source_commit: str, corekit_tag: str, corekit_commit: str,
     target_dir: Path, *, runner: Runner = run_command, base_env: Mapping[str, str] | None = None,
@@ -222,6 +234,8 @@ def record(
     if observed.exit_code != 0:
         raise ValueError(f"standalone `version` exited {observed.exit_code}: {observed.stderr.strip()}")
 
+    build_stdout = _redact_paths(build.stdout, repo, target_dir)
+    build_stderr = _redact_paths(build.stderr, repo, target_dir)
     report: dict[str, object] = {
         "tag": corekit_tag,
         "commit": corekit_commit,
@@ -243,8 +257,8 @@ def record(
             "observed": {
                 "command": list(BUILD_COMMAND),
                 "exit_code": build.exit_code,
-                "stdout": build.stdout,
-                "stderr": build.stderr,
+                "stdout": build_stdout,
+                "stderr": build_stderr,
             },
         },
     }
@@ -331,6 +345,8 @@ def verify_committed(
         or not isinstance(build_observed.get("stdout"), str) or not isinstance(build_observed.get("stderr"), str)
     ):
         problems.append("rust_build needs an observed locked release build with cargo/rustc versions and target")
+    elif any(OPERATOR_PATH.search(build_observed[key]) for key in ("stdout", "stderr")):
+        problems.append("rust_build build log contains an absolute host path; re-record the evidence")
     lock = build.get("cargo_lock_sha256")
     lock_changed = _git(runner, repo, "diff", "--quiet", source_commit, head, "--", "Cargo.lock").exit_code != 0
     if lock_changed or not isinstance(lock, str) or lock != sha256_file(repo / "Cargo.lock"):

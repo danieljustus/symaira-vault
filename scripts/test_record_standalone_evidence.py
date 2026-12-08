@@ -62,7 +62,9 @@ class FakeToolchain:
                 out = Path(env["CARGO_TARGET_DIR"]) / "release" / BIN_NAME
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_bytes(FAKE_BINARY)
-            return CommandResult(argv, self.build_exit, "", "   Compiling x\n    Finished `release` profile\n")
+            stderr = (f"   Compiling symvault-core v0.0.0 ({Path(cwd).resolve()}/crates/symvault-core)\n"
+                      f"    Finished `release` profile -> {env['CARGO_TARGET_DIR']}/release\n")
+            return CommandResult(argv, self.build_exit, "", stderr)
         if argv[:2] == ("env", "-i"):
             home = Path(argv[3].removeprefix("HOME="))
             assert home.is_dir() and not any(home.iterdir()), "HOME must be an empty directory"
@@ -159,6 +161,21 @@ class RecordStandaloneEvidenceTests(unittest.TestCase):
         self._record()
         self._commit_evidence()
         self.assertEqual(self._verify(), [])
+
+    def test_build_log_carries_no_host_path_and_verify_rejects_one(self) -> None:
+        self._record()
+        text = (self.repo / REPORT).read_text()
+        self.assertNotIn(str(self.repo.resolve()), text)
+        self.assertNotIn(str(self.target), text)
+        stderr = json.loads(text)["rust_build"]["observed"]["stderr"]
+        self.assertIn("(<repo>/crates/symvault-core)", stderr)
+        self.assertIn("-> <target>/release", stderr)
+
+        report = json.loads(text)
+        report["rust_build"]["observed"]["stderr"] = "   Compiling x (/Volumes/disk/dev/repo/crates/x)\n"
+        (self.repo / REPORT).write_text(json.dumps(report))
+        self._commit_evidence()
+        self.assertTrue(any("absolute host path" in problem for problem in self._verify()))
 
     def test_verification_rejects_other_files_changed_after_source(self) -> None:
         self._record()
