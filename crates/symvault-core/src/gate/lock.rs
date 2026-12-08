@@ -79,6 +79,7 @@ mod tests {
     /// just-closed descriptor until its `exec`, and with it the lock.
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(miri, ignore = "spawns processes, which Miri does not support")]
     fn a_spawn_on_another_thread_does_not_make_a_released_lock_busy() {
         use std::process::Command;
         use std::sync::Arc;
