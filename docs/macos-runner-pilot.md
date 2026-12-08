@@ -8,8 +8,9 @@ passed explicitly to the reusable Ubuntu decision job, never to native jobs.
 Its `GH_TOKEN` environment variable is used only for runner-inventory reads;
 all other GitHub operations retain the normal `GITHUB_TOKEN`.
 
-This pilot deliberately changes **CI only**. Job names, test commands, acceptance
-conditions and Intel matrix entries stay unchanged. Release/signing jobs stay on
+This pilot deliberately changes **CI only**. Existing job names, test commands,
+acceptance conditions and Intel matrix entries stay unchanged; the hosted
+fallback jobs below are additions. Release/signing jobs stay on
 their existing selectors. Other native workflows are inventoried below and are
 not yet migrated; expand only after the CI pilot has run on the actual MacBook.
 The routing smoke workflow proves that `fromJSON(needs.decide.outputs.runs_on)`
@@ -38,6 +39,27 @@ expiry, replace the repository secret in both repositories, and verify an
 inventory HTTP 200 in a fresh routing run. During rotation gaps or on HTTP 403,
 the router stays hosted. Fork PRs never query inventory, even with a token.
 Do not print the credential or increase workflow token permissions.
+
+### Runner refusal fallback
+
+The router cannot see the runner's free space. When the job-started hook
+(`preflight.sh`) refuses a job because the volume is below its reserve, the job
+fails in "Set up runner" before any step runs. A self-hosted leg therefore
+records `started` in its first step and `passed` in its last, and runs with
+`continue-on-error` only when it was routed to the self-hosted runner. A
+fallback job (`ci.yml / rust-native-fallback`, `macos-routing-check.yml /
+native-fallback`) then decides:
+
+| Self-hosted leg | Fallback |
+| --- | --- |
+| passed | skipped |
+| refused before its first step (no `started`) | runs the same suite on a hosted image (`.github/actions/rust-native-suite`) |
+| started and failed | fails on Ubuntu, so the run stays red without a macOS minute |
+
+`CI Success` derives the native verdict from these outputs, not from the
+continue-on-error result, and its self-test pins every row. Dispatch
+`macOS routing check` with `simulate_refusal: true` while the MacBook runner is
+idle to exercise the fallback wiring end to end.
 
 Each runner has its own workspace, Go/Cargo/tool caches, temporary directories,
 regular Xcode DEVELOPER_DIR and 60 GiB external-volume job-start reserve. Checkout

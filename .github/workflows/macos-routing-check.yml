@@ -7,6 +7,11 @@ on:
       - '.github/workflows/macos-routing-check.yml'
       - '.github/workflows/ci.yml'
   workflow_dispatch:
+    inputs:
+      simulate_refusal:
+        description: Fail the first step before it records `started`, as a refused self-hosted job does, to exercise the hosted fallback
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,8 +26,26 @@ jobs:
     name: macOS routing smoke
     needs: decide
     runs-on: ${{ fromJSON(needs.decide.outputs.runs_on) }}
+    # Same refusal contract as ci.yml rust-native: a self-hosted job refused
+    # by the runner's job-started hook must not fail the run; native-fallback
+    # decides from `started` and `passed`.
+    continue-on-error: ${{ contains(needs.decide.outputs.runs_on, 'self-hosted') }}
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+      passed: ${{ steps.passed.outputs.passed }}
     timeout-minutes: 5
     steps:
+      - name: Record that the runner accepted the job
+        id: started
+        shell: bash
+        env:
+          SIMULATE_REFUSAL: ${{ inputs.simulate_refusal || false }}
+        run: |
+          if [ "$SIMULATE_REFUSAL" = true ]; then
+            echo "::warning::Simulated runner refusal before \`started\` is recorded"
+            exit 1
+          fi
+          echo started=true >> "$GITHUB_OUTPUT"
       - name: Verify native execution and selected environment
         shell: bash
         env:
@@ -38,3 +61,30 @@ jobs:
           else
             test "$RUNNER_ENVIRONMENT" = github-hosted
           fi
+      - name: Record success
+        id: passed
+        run: echo passed=true >> "$GITHUB_OUTPUT"
+  native-fallback:
+    name: macOS routing smoke (hosted fallback)
+    needs: [decide, native]
+    if: >-
+      !cancelled() && contains(needs.decide.outputs.runs_on, 'self-hosted') &&
+      needs.native.result != 'skipped' && needs.native.result != 'cancelled' &&
+      needs.native.outputs.passed != 'true'
+    runs-on: ${{ needs.native.outputs.started == 'true' && 'ubuntu-latest' || 'macos-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Keep a real self-hosted failure red
+        if: needs.native.outputs.started == 'true'
+        run: |
+          echo "::error::macOS routing smoke started on the self-hosted runner and failed; see that job." >&2
+          exit 1
+      - name: Verify hosted fallback execution
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          echo "Self-hosted job was refused before its first step; hosted fallback ran on $RUNNER_NAME"
