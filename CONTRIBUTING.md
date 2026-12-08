@@ -266,6 +266,47 @@ Include in your PR description:
 - Maintainer review; `main` currently requires zero GitHub approving reviews for the solo-maintained repository (GitHub does not count the author's own review)
 - No unresolved discussions
 
+## Release Standalone Evidence
+
+CoreKit's `port/consumer/verify.py` accepts symaira-vault as a Go-retired
+consumer only if the tagged release commit itself contains Rust standalone
+evidence. `scripts/record_standalone_evidence.py` produces it reproducibly; do
+not hand-edit `evidence/standalone.json` or commit a binary built any other
+way. A commit cannot contain its own hash, so a release uses two commits:
+
+1. **P, the version-prep commit** (version bump, `Cargo.lock`, changelog) on
+   `main`. The binary is built from it.
+2. **E, the evidence commit** directly on top of P. It changes only
+   `evidence/standalone.json` and `evidence/artifact/symvault`; any other change
+   after P (including `Cargo.lock`) makes the verifier reject the evidence. Tag
+   E as `vX.Y.Z`.
+
+```bash
+# From a clean checkout of P (HEAD == P, no untracked files), with the pinned
+# toolchain and no RUSTFLAGS/RUSTC_WRAPPER in the environment:
+python3 scripts/record_standalone_evidence.py \
+  --tag vX.Y.Z --source-commit "$(git rev-parse HEAD)" \
+  --corekit-tag <rust.release.tag> --corekit-root /path/to/symaira-corekit \
+  --target-dir /path/outside/the/checkout
+git add evidence/standalone.json evidence/artifact/symvault
+git commit -m "chore(release): record vX.Y.Z standalone evidence"
+# With E checked out, re-check without building, then tag E:
+python3 scripts/record_standalone_evidence.py --verify \
+  --tag vX.Y.Z --source-commit <P> \
+  --corekit-tag <rust.release.tag> --corekit-root /path/to/symaira-corekit
+```
+
+`--corekit-tag` must equal `rust.release` of this repository's record in
+CoreKit's `docs/consumers.json` (the CoreKit tag pinned in `Cargo.toml`); the
+report's `tag`/`commit` name that CoreKit release, not this repository's tag.
+The script builds `SYMVAULT_VERSION=X.Y.Z cargo build --locked --release -p
+symvault-cli --bin symvault` like `.github/workflows/release.yml`, runs
+`env -i PATH=/usr/bin:/bin HOME=<empty dir> ./evidence/artifact/symvault
+version` and records both outputs with the cargo/rustc versions, host target
+and the `Cargo.lock` SHA-256. `make release-contract-selftest` tests it without
+building. The host binary is verification evidence only; release archives come
+from `release.yml`.
+
 ## Issue Reporting Guidelines
 
 ### Before Filing an Issue

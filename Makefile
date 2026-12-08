@@ -180,6 +180,7 @@ release-contract:
 release-contract-selftest:
 	python3 scripts/rust-port/test_release_contract.py
 	python3 scripts/test_supported_platforms.py
+	python3 -B scripts/test_record_standalone_evidence.py
 
 # VALUE-001 value gate (Go-free, stdlib Python; measured and reported, decision
 # D5). Measures stripped release binaries, never builds them: pass the Go
