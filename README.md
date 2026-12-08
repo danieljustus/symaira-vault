@@ -70,7 +70,7 @@ brew install --cask danieljustus/tap/symvault
 curl -sSfL https://raw.githubusercontent.com/danieljustus/symaira-vault/main/scripts/install.sh | sh
 ```
 
-No bare `symvault` Homebrew formula is published for macOS or Linux in 0.26.0;
+No bare `symvault` Homebrew formula is published for macOS or Linux since 0.26.0;
 Linux users install the tarball or a deb/rpm/apk package.
 
 **Nix (Flake):**
