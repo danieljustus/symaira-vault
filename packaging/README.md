@@ -96,7 +96,7 @@ run from the repository root; `$BUILD` is a disposable directory outside
 into a script.
 
 ```bash
-VERSION="0.26.0"                       # release version, without the leading v
+VERSION="0.27.0"                       # release version, without the leading v
 BUILD="/path/to/disposable/build/dir"
 IDENTITY="Developer ID Application: Daniel Justus (M4744F3TAA)"
 PROFILE_MAIN="/path/to/com.symaira.symvault.provisionprofile"

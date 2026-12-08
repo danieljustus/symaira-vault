@@ -16,7 +16,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.27.0] - 2026-12-08
+
 ### Added
+- Post-quantum vaults (ADR 0005, #1661): `symvault init`, `device join`,
+  `device add --pair`, the setup wizard and the FFI `InitVault` create vaults
+  with hybrid ML-KEM-768 + X25519 age recipients (`mlkem768x25519`,
+  `age1pq1…`). `symvault migrate pq` re-encrypts an existing vault to the
+  hybrid recipient set after a verified backup, keeps the previous key as
+  `identity-legacy.age` for older ciphertexts and resumes after a crash from
+  the stanza families on disk. `symvault doctor` reports a
+  `Post-quantum readiness` warning while the vault or `recipients.txt` is
+  X25519-only; sync and FFI accept hybrid keys and refuse mixed key families.
+  Re-encryption does not remove old ciphertexts from Git history or backups;
+  see `docs/migration-pq.md`.
+- Approval devices work beyond the LAN (#1681): `docs/approval-devices.md`
+  describes approving over an overlay network (`--bind`/`--host` with the
+  overlay IP), LAN auto-detection skips the CGNAT range, and a launchd example
+  keeps the approval server running. The macOS app pairs an iPhone from
+  Vault ▸ Pair iPhone with the new `symvault device approval-pair --json`
+  payload; the iOS app posts a generic local notification for pending requests
+  and names the endpoint when the Mac is unreachable.
 - The macOS app has an in-app update check (#1669): Settings ▸ Updates shows
   the installed version and the release status, can skip a version for this
   app, and installs a release in place after verifying its SHA-256 against the
@@ -58,6 +78,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plugins build with `npm ci` against the committed workspace lockfile and use
   the workspace-pinned `vsce`, and `setup-dev.sh` / the local-gate image fetch
   a pinned `rustup-init` whose sha256 is checked before it runs.
+- CI: a macOS job that the self-hosted runner refuses before its first step
+  (volume below its reserve) now reruns on a hosted image instead of failing
+  `CI Success`; a job that started and failed still fails the run (#1722).
+- Release tooling: `scripts/record_standalone_evidence.py` records the Rust
+  standalone evidence CoreKit's consumer verifier reads for each release, and
+  the Go rollback evidence is removed (#1676).
+- The TLS listeners' hybrid `X25519MLKEM768` key exchange is pinned by a
+  handshake test; a classical-only client still connects (#1661).
 
 ### Fixed
 - `symvault run` no longer drops the last lines a child wrote when the machine
@@ -1993,7 +2021,8 @@ Interactive TUI, vault management, and observability release.
 [v2.8.1]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.1
 [v2.8.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.0
 [v0.9.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v0.9.0
-[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.26.2...HEAD
+[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.27.0...HEAD
+[v0.27.0]: https://github.com/danieljustus/symaira-vault/compare/v0.26.2...v0.27.0
 [v0.26.2]: https://github.com/danieljustus/symaira-vault/compare/v0.26.1...v0.26.2
 [v0.26.1]: https://github.com/danieljustus/symaira-vault/compare/v0.26.0...v0.26.1
 [v0.26.0]: https://github.com/danieljustus/symaira-vault/compare/v0.25.0...v0.26.0

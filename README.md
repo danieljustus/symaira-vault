@@ -22,7 +22,7 @@ A modern, secure command-line password manager (`symvault`) written in Rust. Use
 
 ## Features
 
-- **Modern Encryption**: [age](https://age-encryption.org/) (X25519 + ChaCha20-Poly1305)
+- **Modern Encryption**: [age](https://age-encryption.org/) with hybrid post-quantum recipients (ML-KEM-768 + X25519, ChaCha20-Poly1305); older X25519 vaults migrate with `symvault migrate pq` ([guide](docs/migration-pq.md))
 - **TOTP Support**: Store and generate TOTP codes
 - **Clipboard Auto-Clear**: Automatic clearing after timeout
 - **Autotype**: Automatic password entry (macOS arm64, Linux)
@@ -345,7 +345,7 @@ vault clears the in-memory index; the persisted index remains encrypted.
 
 ## Security
 
-- age encryption: X25519 + ChaCha20-Poly1305
+- age encryption: hybrid ML-KEM-768 + X25519 recipients (`mlkem768x25519`) for new vaults, ChaCha20-Poly1305 payloads
 - Passphrase never stored in plain text
 - Linux CLI session caching via OS keyring (`sessionTimeout`, 15-minute
   default); on macOS the helper session lasts at most eight hours in memory
@@ -382,7 +382,7 @@ vault clears the in-memory index; the persisted index remains encrypted.
 
 | Feature | Symaira Vault | 1Password | Bitwarden | pass (zx2c4) | Sharing with AI Agents in Chat |
 |---------|----------|-----------|-----------|--------------|-------------------------------|
-| **Encryption** | age (X25519 + ChaCha20-Poly1305) | AES-256 | AES-256 | GPG | None (plaintext) |
+| **Encryption** | age (ML-KEM-768 + X25519 hybrid, ChaCha20-Poly1305) | AES-256 | AES-256 | GPG | None (plaintext) |
 | **Primary Interface** | Terminal-first | GUI-first (CLI available) | GUI-first (CLI available) | Terminal-only | Chat interface |
 | **AI Integration** | MCP server (stdio + HTTP) with scoped tokens | Agentic Autofill, SDKs for AI agents | MCP server, Agent Access SDK | No AI integration | Paste secrets into prompts |
 | **Pricing** | Free (Apache-2.0) | Subscription ($47.88/yr Individual) | Freemium / Subscription ($19.80/yr Premium) | Free (GPL) | Free (but risky) |
