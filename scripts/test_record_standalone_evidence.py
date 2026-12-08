@@ -76,7 +76,8 @@ class FakeToolchain:
 def make_repo(root: Path) -> tuple[Path, str]:
     repo = root / "repo"
     (repo / "evidence" / "artifact").mkdir(parents=True)
-    (repo / "Cargo.toml").write_text('[workspace]\n[workspace.package]\nversion = "9.9.9"\n')
+    (repo / "Cargo.toml").write_text('[workspace]\n[workspace.package]\nedition = "2024"\n')
+    (repo / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n## [v9.9.9] - 2026-12-08\n")
     (repo / "Cargo.lock").write_text("# lock\nversion = 4\n")
     (repo / ".gitignore").write_text("build/\n")
     (repo / REPORT).write_text('{"old": true}\n')
@@ -209,8 +210,8 @@ class RecordStandaloneEvidenceTests(unittest.TestCase):
             self._record(source_commit="1" * 40)
         self.assertEqual((self.repo / ARTIFACT).read_bytes(), b"old binary")
 
-    def test_refuses_tag_that_does_not_match_workspace_version(self) -> None:
-        with self.assertRaisesRegex(ValueError, "workspace version"):
+    def test_refuses_tag_without_a_changelog_release_section(self) -> None:
+        with self.assertRaisesRegex(ValueError, "no ## \\[v9.9.8\\] release section"):
             self._record(tag="v9.9.8")
         with self.assertRaisesRegex(ValueError, "vMAJOR.MINOR.PATCH"):
             self._record(tag="9.9.9")

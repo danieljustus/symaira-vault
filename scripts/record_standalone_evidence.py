@@ -31,7 +31,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -107,12 +106,19 @@ def _regular_file(path: Path) -> bool:
         return False
 
 
-def workspace_version(repo: Path) -> str:
-    document = tomllib.loads((repo / "Cargo.toml").read_text(encoding="utf-8"))
-    version = document.get("workspace", {}).get("package", {}).get("version")
-    if not isinstance(version, str):
-        raise ValueError("Cargo.toml has no [workspace.package] version")
-    return version
+def changelog_has_release(repo: Path, tag: str) -> bool:
+    """True when CHANGELOG.md has the release section ``## [vX.Y.Z]`` (or ``[X.Y.Z]``).
+
+    The crates carry no release version (`symvault version` comes from
+    SYMVAULT_VERSION), so the version-prep commit is identified by its
+    changelog section.
+    """
+    try:
+        text = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    version = re.escape(tag.removeprefix("v"))
+    return re.search(rf"^## \[v?{version}\]", text, re.MULTILINE) is not None
 
 
 def _validate_inputs(repo: Path, tag: str, source_commit: str) -> None:
@@ -120,9 +126,8 @@ def _validate_inputs(repo: Path, tag: str, source_commit: str) -> None:
         raise ValueError(f"release tag must look like vMAJOR.MINOR.PATCH: {tag!r}")
     if not REVISION_RE.fullmatch(source_commit):
         raise ValueError("source commit must be a full 40-hex lowercase commit id")
-    expected = f"v{workspace_version(repo)}"
-    if tag != expected:
-        raise ValueError(f"release tag {tag} does not match the workspace version ({expected})")
+    if not changelog_has_release(repo, tag):
+        raise ValueError(f"CHANGELOG.md has no ## [{tag}] release section; commit the version prep first")
 
 
 def resolve_corekit_release(
@@ -335,7 +340,7 @@ def verify_committed(
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--tag", required=True, help="release tag of this repository, e.g. v0.27.0 (must equal the workspace version)")
+    parser.add_argument("--tag", required=True, help="release tag of this repository, e.g. v0.27.0 (CHANGELOG.md needs its ## [vX.Y.Z] section)")
     parser.add_argument("--source-commit", required=True, help="40-hex version-prep commit P the binary is built from")
     parser.add_argument("--corekit-tag", required=True, help="CoreKit release tag in the consumer record's rust.release")
     parser.add_argument("--corekit-commit", help="CoreKit release commit in rust.release (resolved from --corekit-root when omitted)")
