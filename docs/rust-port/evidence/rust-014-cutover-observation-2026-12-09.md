@@ -29,11 +29,14 @@ release asset).
 
 ## Regression search
 
-Query: every issue in this repository created on or after 2026-11-11 (the
-`v0.24.0` release day), 67 issues on 2026-12-09, read through the GitHub
-search API. Titles were checked for parity, compatibility, regression,
-corruption, data loss, migration, backup, restore, decrypt and vault open; the
-31 issues labelled `bug` are listed below in full.
+Query: every issue in this repository created from 2026-11-11 (the `v0.24.0`
+release day) up to #1732 (created 2026-12-09T13:37Z), 67 issues, read through
+the GitHub search API. Titles were checked for parity, compatibility,
+regression, corruption, data loss, migration, backup, restore, decrypt and
+vault open; the 31 issues labelled `bug` are listed below in full. #1733,
+filed later that day for a CI trigger gap (contract workflows skipped direct
+pushes to main), is after the cutoff and is no data-compatibility or parity
+issue either.
 
 Result: no issue reports a vault written by the Go implementation that a Rust
 release fails to open or changes, a data loss, or a parity regression against
