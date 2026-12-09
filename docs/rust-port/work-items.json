@@ -118,20 +118,22 @@
     {
       "id": "RUST-013",
       "title": "Run value gate and ship Rust-only prerelease",
-      "status": "blocked",
-      "depends_on": ["RUST-009", "RUST-011", "RUST-012"],
+      "status": "passed",
+      "depends_on": ["RUST-009", "RUST-011"],
       "contract_rows": ["DIST-001", "DIST-002", "DIST-003", "DIST-004", "DIST-005", "VALUE-001"],
       "acceptance": ["make rust-full-gate", "make release-contract", "make value-gate GO_BIN=<go release binary> RUST_BIN=<rust release binary> (python3 scripts/rust-port/valuegate.py measure + check; docs/rust-port/value-gate.md; VALUE-001 is measured and reported, not blocking)"],
-      "decision": "Value gate reported, not blocking, per maintainer decision D5 (2026-11-02): VALUE-001 is measured and its result is recorded with the prerelease; a miss does not stop the Rust-only prerelease. Reconciled 2026-11-11 (#1598): the item's own rows DIST-001..005 and VALUE-001 are PASS and its acceptance has evidence (release-contract-79d939d8.json, value-gate-v0.24.0-rc.1.json, release-readback-v0.24.0-rc.1.json; v0.24.0-rc.1 was published). It stays blocked only through depends_on: RUST-012 (FFI-002 TODO); RUST-009 passed on 2026-11-16 (CLI-006 promoted)."
+      "decision": "Value gate reported, not blocking, per maintainer decision D5 (2026-11-02): VALUE-001 is measured and its result is recorded with the prerelease; a miss does not stop the Rust-only prerelease. Reconciled 2026-11-11 (#1598): the item's own rows DIST-001..005 and VALUE-001 are PASS and its acceptance has evidence (release-contract-79d939d8.json, value-gate-v0.24.0-rc.1.json, release-readback-v0.24.0-rc.1.json; v0.24.0-rc.1 was published). It stays blocked only through depends_on: RUST-012 (FFI-002 TODO); RUST-009 passed on 2026-11-16 (CLI-006 promoted). Closed out 2026-12-09 (#1256, maintainer rescope): the stable Rust-only cutover shipped from v0.24.0 onwards, so RUST-013 is passed on its own rows and evidence above. The dependency on RUST-012 is waived by that decision: FFI-002, the only open row of RUST-012, measures the iOS host app on a physical iPhone and never gated the CLI releases; RUST-012 stays in_progress and tracks it (#1251).",
+      "evidence": "v0.24.0-rc.1 published 2026-11-10 and read back (docs/rust-port/evidence/release-readback-v0.24.0-rc.1.json); release contract docs/rust-port/evidence/release-contract-79d939d8.json; value gate docs/rust-port/evidence/value-gate-v0.24.0-rc.1.json."
     },
     {
       "id": "RUST-014",
       "title": "Stable Rust-only cutover",
-      "status": "blocked",
+      "status": "passed",
       "depends_on": ["RUST-013"],
       "contract_rows": ["DIST-001", "DIST-002", "DIST-003", "DIST-004", "DIST-005"],
       "acceptance": ["all contract matrix rows PASS", "native release smoke green", "public artifact readback green", "Rust opens existing Go-created vault state unchanged", "automatic pre-migration backup created and restore exercise green"],
-      "decision": "Rust-only cutover per maintainer decision 2026-10-30: no Go fallback binary, no Go rollback, no observation window. Data-safety gate per maintainer decision D1 (2026-11-02): on the first vault-mutating command when no Rust marker exists in the vault, Rust creates a backup through the existing backup path, restores it into a temp dir and verifies it before the write proceeds. FreeBSD artifacts are dropped at the cutover (D3, 2026-11-02). Reconciled 2026-11-11 (#1598): v0.24.0 (Rust-only) was published by Release run 42954737317 on c3b2803f, and DIST-001..005 are PASS. The acceptance entry 'all contract matrix rows PASS' is not met: FFI-002 is TODO in contract-matrix.md and is the only blocker (via RUST-012 and RUST-013); CLI-006 was promoted to PASS (local) on 2026-11-16."
+      "decision": "Rust-only cutover per maintainer decision 2026-10-30: no Go fallback binary, no Go rollback, no observation window. Data-safety gate per maintainer decision D1 (2026-11-02): on the first vault-mutating command when no Rust marker exists in the vault, Rust creates a backup through the existing backup path, restores it into a temp dir and verifies it before the write proceeds. FreeBSD artifacts are dropped at the cutover (D3, 2026-11-02). Reconciled 2026-11-11 (#1598): v0.24.0 (Rust-only) was published by Release run 42954737317 on c3b2803f, and DIST-001..005 are PASS. The acceptance entry 'all contract matrix rows PASS' is not met: FFI-002 is TODO in contract-matrix.md and is the only blocker (via RUST-012 and RUST-013); CLI-006 was promoted to PASS (local) on 2026-11-16. Closed out 2026-12-09 (#1256, maintainer rescope): the acceptance entry 'all contract matrix rows PASS' is met except FFI-002, which that decision moves out of this item (tracked under RUST-012, #1251). Observation: five stable Rust-only releases (v0.24.0, v0.24.1, v0.25.0, v0.26.2, v0.27.0) shipped with no data-compatibility or parity regression reported.",
+      "evidence": "Stable Rust-only releases v0.24.0 (Release run 42954737317) through v0.27.0 (Release run 48148147460); observation record docs/rust-port/evidence/rust-014-cutover-observation-2026-12-09.md; Homebrew installs the Rust cask (danieljustus/homebrew-tap#90)."
     },
     {
       "id": "RUST-015",
