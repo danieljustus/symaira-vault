@@ -1020,7 +1020,14 @@ AREA_KDF_MIGRATION_TESTS := 10
 # 593 on Linux, 595 on macOS with the hardened-vault MCP identity (#1649) and
 # the locked-session plan tests: ubuntu measured 593 in this change's HTTP
 # framing gate, macOS 595 with AREA_ENV (0 failed).
-AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),595,593)
+# 594 on Linux, 596 on macOS from 3a051acb (+1: the TLS listener's hybrid
+# post-quantum key exchange test), again pushed to main without a pull request;
+# #1731's area gates measured 594 on ubuntu and 596 on macOS, and the local
+# macOS `make mcp-named-tests` with CI=1 SYMVAULT_TEST_KEYRING=memory measured
+# 596 (0 failed). Without CI=1 the api_review tests reach the native macOS
+# approver and fail with approval_denied, so run it like CI. Since #1733 the
+# Linux area workflows also run on pushes to main.
+AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),596,594)
 
 # `make -s print-<VARIABLE>` prints a variable's value, for the workflows that must
 # not repeat the constants above.
