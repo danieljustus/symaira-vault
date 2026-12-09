@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Dependencies: `serde`, `serde_core` and `serde_derive` move to 1.0.230 and the
+  Rust `symaira-core-version` pin to CoreKit `v0.31.2`. crates.io yanked 1.0.229
+  on 2026-12-08 for an MSRV-metadata bug (no advisory, not a vulnerability), and
+  CoreKit v0.31.2 is the release that pins the successor; the root and
+  `fuzz/Cargo.lock` lockfiles carry the change.
+
 ## [v0.27.0] - 2026-12-08
 
 ### Added
