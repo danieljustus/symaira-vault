@@ -48,7 +48,7 @@
     "@symaira/mcp-client": "^1.0.0"
   },
   "devDependencies": {
-    "typescript": "^5.4.0",
+    "typescript": "^7.0.2",
     "@types/node": "^26.6.11",
     "@types/vscode": "^1.146.0"
   }
