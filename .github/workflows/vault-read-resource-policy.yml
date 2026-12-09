@@ -1,7 +1,7 @@
 name: Vault read resource policy
 
 on:
-  pull_request:
+  pull_request: &contract_trigger
     branches: [main]
     paths:
       - '.github/workflows/vault-read-resource-policy.yml'
@@ -12,6 +12,9 @@ on:
       - 'crates/symvault-store/**'
       - 'crates/symvault-cli/src/**'
       - 'crates/symvault-mcp/src/**'
+  # Direct pushes to main never open a pull request; run the same contract
+  # there, with the same path filter (#1733).
+  push: *contract_trigger
   workflow_dispatch:
 
 permissions:
@@ -29,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     defaults:
       run:
         shell: bash

@@ -1,7 +1,7 @@
 name: Rust HTTP Host and Origin contracts
 
 on:
-  pull_request:
+  pull_request: &contract_trigger
     branches: [main]
     paths:
       - '.github/workflows/rust-http-origin.yml'
@@ -17,6 +17,9 @@ on:
       - 'scripts/rust-port/http_process*'
       - 'scripts/rust-port/mcp_process_contract.py'
       - 'docs/adr/0022-http-origin-authority-validation.md'
+  # Direct pushes to main never open a pull request; run the same contract
+  # there, with the same path filter (#1733).
+  push: *contract_trigger
   workflow_dispatch:
 
 permissions:

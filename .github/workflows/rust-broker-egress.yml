@@ -1,7 +1,7 @@
 name: Rust egress broker
 
 on:
-  pull_request:
+  pull_request: &contract_trigger
     branches: [main]
     paths:
       - '.github/workflows/rust-broker-egress.yml'
@@ -14,6 +14,9 @@ on:
       - 'scripts/rust-port/egress_contract*'
       - 'scripts/rust-port/http_tls_identity.go.txt'
       - 'docs/adr/0015-egress-broker-runtime-boundaries.md'
+  # Direct pushes to main never open a pull request; run the same contract
+  # there, with the same path filter (#1733).
+  push: *contract_trigger
   workflow_dispatch:
 
 permissions:
@@ -31,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     defaults:
       run:
         shell: bash

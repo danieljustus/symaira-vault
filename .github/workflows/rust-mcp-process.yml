@@ -1,7 +1,7 @@
 name: Rust MCP native process contracts
 
 on:
-  pull_request:
+  pull_request: &contract_trigger
     branches: [main]
     paths:
       - '.github/workflows/rust-mcp-process.yml'
@@ -18,6 +18,9 @@ on:
       - 'scripts/rust-port/test_mcp_oracle.py'
       - 'scripts/rust-port/fixtures/mcp-anomaly/**'
       - 'docs/adr/0016-mcp-discovery-and-call-authorization.md'
+  # Direct pushes to main never open a pull request; run the same contract
+  # there, with the same path filter (#1733).
+  push: *contract_trigger
   workflow_dispatch:
 
 permissions:
@@ -35,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     defaults:
       run:
         shell: bash

@@ -4,7 +4,7 @@ name: Rust signal process contract
 # actual Go oracle and the Rust CLI. Native macOS evidence is separate and not claimed by
 # this workflow.
 on:
-  pull_request:
+  pull_request: &contract_trigger
     branches: [main]
     paths:
       - '.github/workflows/rust-signal-process.yml'
@@ -19,6 +19,9 @@ on:
       - 'scripts/rust-port/signal_process_contract.py'
       - 'scripts/rust-port/test_signal_process_contract.py'
       - 'scripts/rust-port/http_process_seed.go.txt'
+  # Direct pushes to main never open a pull request; run the same contract
+  # there, with the same path filter (#1733).
+  push: *contract_trigger
   workflow_dispatch:
 
 permissions:

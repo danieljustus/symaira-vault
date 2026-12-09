@@ -1,7 +1,7 @@
 name: Rust intake CLI
 
 on:
-  pull_request:
+  pull_request: &contract_trigger
     branches: [main]
     paths:
       - '.github/workflows/rust-intake-cli.yml'
@@ -12,6 +12,9 @@ on:
       - 'Cargo.lock'
       - 'scripts/rust-port/intake_watch_contract.py'
       - 'docs/adr/0010-intake-polling-and-quarantine.md'
+  # Direct pushes to main never open a pull request; run the same contract
+  # there, with the same path filter (#1733).
+  push: *contract_trigger
   workflow_dispatch:
 
 permissions:
@@ -29,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     defaults:
       run:
         shell: bash

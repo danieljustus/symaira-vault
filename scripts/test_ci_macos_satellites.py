@@ -16,7 +16,9 @@ What is proven here:
   shell, artifact definitions and gating;
 - the original workflows changed only their os matrix line (sha256 of the
   reverted file equals the pinned original), so their ubuntu/windows legs and
-  their macOS legs for push, schedule and workflow_dispatch are untouched;
+  their macOS legs for push, schedule and workflow_dispatch are untouched,
+  apart from the #1733 push trigger (Linux legs only), which is normalised
+  back before hashing;
 - mutations of the consolidated workflows (dropped command, changed env, dropped
   gate, dropped reset or artifact, extra keys) make the checks fail.
 """
@@ -86,6 +88,40 @@ def restore_recorded_python_text(text):
         lambda m: f"{m.group(1)}'{RECORDED_PYTHON_VERSION}'", text)
 
 
+# #1733 gave the Linux contract workflows a push trigger on main that shares the
+# pull_request filter through one YAML anchor, and moved the macOS leg of the
+# matrix satellites from "every non-PR event" to workflow_dispatch only, so a
+# push to main never takes hosted macOS capacity. The receipts stay the
+# untouched originals: live files are normalised back byte for byte before
+# hashing; any other difference still fails.
+PUSH_TRIGGER_ANCHOR = "  pull_request: &contract_trigger\n"
+PUSH_TRIGGER_LINES = (
+    "  # Direct pushes to main never open a pull request; run the same contract\n"
+    "  # there, with the same path filter (#1733).\n"
+    "  push: *contract_trigger\n")
+MATRIX_EXPR_PUSH = ("${{ github.event_name == 'workflow_dispatch' && "
+                    "fromJSON('[\"ubuntu-latest\",\"macos-latest\"]') || "
+                    "fromJSON('[\"ubuntu-latest\"]') }}")
+MATRIX_LINE_PUSH = "        os: " + MATRIX_EXPR_PUSH
+# NEW_FILES entries that carry the #1733 trigger; rust-audit and the KDF policy
+# already ran on push before and are unchanged.
+PUSH_TRIGGER_KEYS = {"mcp_process", "mcp_http_process", "broker_connect", "broker_egress",
+                     "api_transport", "cli_artifacts", "intake_cli", "serve_cli",
+                     "vault_read_policy"}
+# Every workflow that got the #1733 trigger (the keys above plus the eight
+# HTTP-family files and the signal-process contract).
+PUSH_TRIGGER_WORKFLOWS = sorted(
+    [NEW_FILES[k] for k in PUSH_TRIGGER_KEYS] + list(FILES.values())
+    + ["rust-signal-process.yml"])
+
+
+def restore_recorded_trigger_text(text, consolidated_line):
+    """Undo the #1733 push trigger and matrix line in a workflow's text."""
+    text = text.replace(PUSH_TRIGGER_ANCHOR, "  pull_request:\n", 1)
+    text = text.replace(PUSH_TRIGGER_LINES, "", 1)
+    return text.replace(MATRIX_LINE_PUSH, consolidated_line, 1)
+
+
 def restore_recorded_python_with(with_):
     """Undo the python-version bump in a step's parsed `with` mapping."""
     if not isinstance(with_, dict):
@@ -127,7 +163,7 @@ def live_pull_request_paths(text):
     lines = text.splitlines()
     paths, in_pr, in_paths = [], False, False
     for line in lines:
-        if re.match(r"^  pull_request:\s*$", line):
+        if re.match(r"^  pull_request:(\s*&[\w-]+)?\s*$", line):
             in_pr = True
             continue
         if in_pr and re.match(r"^  \S", line):
@@ -539,6 +575,10 @@ class LiveWorkflowTests(unittest.TestCase):
         for key, file in NEW_FILES.items():
             with self.subTest(file=file):
                 text = read(f".github/workflows/{file}")
+                if key in PUSH_TRIGGER_KEYS:
+                    self.assertEqual(text.count(MATRIX_LINE_PUSH), 1)
+                    self.assertEqual(text.count(PUSH_TRIGGER_LINES), 1)
+                    text = restore_recorded_trigger_text(text, new)
                 self.assertEqual(text.count(new), 1)
                 reverted = text.replace(new, old, 1)
                 reverted = restore_recorded_python_text(reverted)
@@ -555,9 +595,23 @@ class LiveWorkflowTests(unittest.TestCase):
                                  bl["satellites"][key]["steps"])
                 self.assertEqual(job["runs-on"], "${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}")
                 expr = doc["jobs"][list(doc["jobs"].keys())[0]]["strategy"]["matrix"]["os"]
+                if key in PUSH_TRIGGER_KEYS:
+                    # macOS only on workflow_dispatch: off pull_request and push.
+                    self.assertEqual(expr, MATRIX_EXPR_PUSH)
+                    continue
                 self.assertIn("github.event_name == 'pull_request'", expr)
                 self.assertIn('fromJSON(\'["ubuntu-latest","macos-latest"]\')', expr)
                 self.assertIn('fromJSON(\'["ubuntu-latest"]\')', expr)
+
+    def test_contract_workflows_also_run_on_push_to_main(self):
+        # #1733: direct pushes to main skipped these contracts entirely.
+        for file in PUSH_TRIGGER_WORKFLOWS:
+            with self.subTest(file=file):
+                doc = yaml.safe_load(read(f".github/workflows/{file}"))
+                on = doc.get("on", doc.get(True))
+                self.assertEqual(on["pull_request"]["branches"], ["main"])
+                self.assertEqual(on["push"], on["pull_request"])
+                self.assertIn("workflow_dispatch", on)
 
     def test_original_macos_only_steps_are_classified_as_expected(self):
         bl = load_baseline()

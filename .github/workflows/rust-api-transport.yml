@@ -1,7 +1,7 @@
 name: Rust API DNS and cancellation
 
 on:
-  pull_request:
+  pull_request: &contract_trigger
     branches: [main]
     paths:
       - '.github/workflows/rust-api-transport.yml'
@@ -16,6 +16,9 @@ on:
       - 'testdata/api-darwin-trust/**'
       - 'docs/adr/0018-api-dns-pinning-and-request-cancellation.md'
       - 'docs/adr/0028-owned-broker-dns-and-dial.md'
+  # Direct pushes to main never open a pull request; run the same contract
+  # there, with the same path filter (#1733).
+  push: *contract_trigger
   workflow_dispatch:
 
 permissions:
@@ -33,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
+        os: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     defaults:
       run:
         shell: bash
