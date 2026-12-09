@@ -1,5 +1,7 @@
-# cargo-audit reads this file for both `cargo audit --file Cargo.lock` and
-# `cargo audit --file fuzz/Cargo.lock` (Makefile rust-security).
+# cargo-audit reads this file for `cargo audit --file Cargo.lock`,
+# `--file fuzz/Cargo.lock` and `--file third_party/argon2/Cargo.lock`
+# (Makefile rust-security). All three run with `--deny yanked`, so a locked
+# yanked crate fails the gate (#1732).
 [advisories]
 # Empty on purpose. `cargo audit` reports the five unmaintained-crate notices
 # (RUSTSEC-2024-0449, -2026-0374, -2026-0370/-0371/-0372) as INFO warnings and

@@ -727,11 +727,17 @@ rust-features:
 rust-coverage:
 	$(RUST_TEST_ENV) LLVM_PROFILE_FILE_NAME='$(COVERAGE_PROFILE_FILE_NAME)' $(CARGO) llvm-cov nextest --workspace --all-features --locked --summary-only
 
+# CI (rust-gates-core) and release.yml both run this target. A yanked crate is
+# only a warning for plain `cargo audit`, so main stayed green while it locked
+# the yanked serde 1.0.229 (#1732); `--deny yanked` fails on it for every
+# lockfile, including the vendored argon2 workspace. The adjudicated
+# unmaintained notices stay warnings (deny.toml, .cargo/audit.toml).
 rust-security:
-	$(CARGO) audit --file Cargo.lock
+	$(CARGO) audit --deny yanked --file Cargo.lock
 	$(CARGO) deny --locked check
-	$(CARGO) audit --file $(RUST_FUZZ_LOCK)
+	$(CARGO) audit --deny yanked --file $(RUST_FUZZ_LOCK)
 	$(CARGO) deny --manifest-path $(RUST_FUZZ_MANIFEST) --config $(RUST_FUZZ_DENY) --locked check
+	$(CARGO) audit --deny yanked --file third_party/argon2/Cargo.lock
 
 store-differential:
 	$(MAKE) --no-print-directory fixtures-verify FIXTURE="testdata/port/store/reopen.json testdata/port/store/store.json"
