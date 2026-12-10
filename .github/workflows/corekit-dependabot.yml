@@ -21,6 +21,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # The App token makes GitHub perform the auto-merge as the App, which starts
+      # the push CI on main; a merge made for GITHUB_TOKEN starts no workflow.
+      # Setup: symaira-corekit docs/consumer-dependabot.md, "Push CI after the merge".
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.COREKIT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.COREKIT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-actions: write
+          permission-workflows: write
       - uses: danieljustus/symaira-corekit/.github/actions/dependabot-corekit@ff416ea89c1f6f5e3e9d59f3f72f0e3a6ab5923b # v0.31.0
         with:
+          github-token: ${{ steps.app-token.outputs.token }}
           ssh-key: ${{ secrets.COREKIT_SYNC_DEPLOY_KEY }}
