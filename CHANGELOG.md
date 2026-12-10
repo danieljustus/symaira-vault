@@ -16,12 +16,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.27.1] - 2026-12-10
+
 ### Changed
 - Dependencies: `serde`, `serde_core` and `serde_derive` move to 1.0.230 and the
   Rust `symaira-core-version` pin to CoreKit `v0.31.2`. crates.io yanked 1.0.229
   on 2026-12-08 for an MSRV-metadata bug (no advisory, not a vulnerability), and
   CoreKit v0.31.2 is the release that pins the successor; the root and
   `fuzz/Cargo.lock` lockfiles carry the change.
+- Dependencies: the vault store uses `walkdir` 3.1.0 (from 2.5.1); the root and
+  `fuzz/Cargo.lock` lockfiles follow. The workspace test suite passes unchanged.
+- The macOS and iOS apps build against CoreKit 0.31.2 (`client/Package.swift`
+  and `client/project.yml`), the same release the Rust crates pin.
+- The security gate (`make rust-security`, run by CI and the release workflow)
+  now fails on yanked crates in `Cargo.lock` and `fuzz/Cargo.lock` instead of
+  only warning, and also audits `third_party/argon2/Cargo.lock` (#1732).
+
+### Fixed
+- The standalone release evidence stores its build log with `<repo>` and
+  `<target>` in place of absolute host paths, and `--verify` rejects a report
+  that still contains one (#1726).
 
 ## [v0.27.0] - 2026-12-08
 
@@ -2028,7 +2042,8 @@ Interactive TUI, vault management, and observability release.
 [v2.8.1]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.1
 [v2.8.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.0
 [v0.9.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v0.9.0
-[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.27.1...HEAD
+[v0.27.1]: https://github.com/danieljustus/symaira-vault/compare/v0.27.0...v0.27.1
 [v0.27.0]: https://github.com/danieljustus/symaira-vault/compare/v0.26.2...v0.27.0
 [v0.26.2]: https://github.com/danieljustus/symaira-vault/compare/v0.26.1...v0.26.2
 [v0.26.1]: https://github.com/danieljustus/symaira-vault/compare/v0.26.0...v0.26.1
