@@ -17,7 +17,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    # Only runs Dependabot started: the sync commit, pushed with the deploy key, starts a
+    # second run as the repository owner, which gets no Dependabot secrets and has nothing to do.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
