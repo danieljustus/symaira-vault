@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Dependencies: `p521` moves to 0.14.1 for RUSTSEC-2026-0662 (ECDSA nonce reuse
+  on long prehashes); crates.io yanked 0.14.0. Symaira Vault reaches `p521` only
+  through `hpke` (via `age`) for key agreement and has no `ecdsa` crate in its
+  lockfiles, so no vault key was exposed. The root and `fuzz/Cargo.lock`
+  lockfiles carry the change.
+
 ## [v0.27.1] - 2026-12-10
 
 ### Changed
