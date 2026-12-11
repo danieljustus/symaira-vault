@@ -562,6 +562,7 @@ fn run_pair_in(
     let result = pair_with(
         vault,
         Some(PAIR_HOST),
+        false,
         quiet,
         json,
         |vault| ManifestApproval::with_approver(vault, approver),

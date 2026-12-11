@@ -1042,16 +1042,6 @@
         }
       }
     },
-    "On your Mac, choose Vault > Pair iPhone — the Mac starts a server on your network if it is not already running — then scan or paste the code it shows. iPhone and Mac must be on the same network.": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wähle auf deinem Mac „Vault“ > „iPhone koppeln“ – der Mac startet bei Bedarf einen Server in deinem Netzwerk – und scanne oder füge den angezeigten Code ein. iPhone und Mac müssen im selben Netzwerk sein."
-          }
-        }
-      }
-    },
     "Nearby Macs": {
       "localizations": {
         "de": {
@@ -1168,6 +1158,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "%d Agent-Anfragen warten. Öffne Symaira Vault, um sie zu prüfen."
+          }
+        }
+      }
+    },
+    "Pair from Your Mac": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auf deinem Mac koppeln"
+          }
+        }
+      }
+    },
+    "Run this in Terminal on your Mac. It starts the vault server if none is running and prints the code to scan below.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Führe dies im Terminal auf deinem Mac aus. Es startet den Vault-Server, falls keiner läuft, und gibt den Code zum Scannen aus."
+          }
+        }
+      }
+    },
+    "Point the camera at the QR code the command prints. iPhone and Mac must be on the same network.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Richte die Kamera auf den QR-Code, den der Befehl ausgibt. iPhone und Mac müssen im selben Netzwerk sein."
+          }
+        }
+      }
+    },
+    "Mac pairing command": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopplungsbefehl für den Mac"
+          }
+        }
+      }
+    },
+    "Copy Command": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Befehl kopieren"
+          }
+        }
+      }
+    },
+    "Copied": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kopiert"
+          }
+        }
+      }
+    },
+    "Using a Tailscale or other overlay address? Append %@ to the command.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Du nutzt eine Tailscale- oder andere Overlay-Adresse? Hänge %@ an den Befehl an."
+          }
+        }
+      }
+    },
+    "Or in the Symaira Vault app on your Mac: Vault > Pair iPhone (⇧⌘P).": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oder in der Symaira-Vault-App auf deinem Mac: Vault > Pair iPhone (⇧⌘P)."
           }
         }
       }

@@ -110,6 +110,16 @@ pub const RUST_ONLY_FLAGS: &[RustOnlyFlag] = &[
         usage: "Search scope: paths (paths and field names, ungated) or values (gated: matches stored values)",
         documented_in_man: false,
     },
+    RustOnlyFlag {
+        path: "symvault device approval-pair",
+        name: "start-server",
+        // A bool flag shows no type name in pflag help or the manual page.
+        help_type: "",
+        kind: "bool",
+        man_default: "[=false]",
+        usage: "Start 'symvault serve' in the background when none is running for this vault, then pair against it",
+        documented_in_man: true,
+    },
 ];
 
 static RUST_ONLY_INVENTORY: LazyLock<Vec<(&'static str, Flag)>> = LazyLock::new(|| {
@@ -149,9 +159,17 @@ pub fn help_page(path: &str) -> Option<std::borrow::Cow<'static, str>> {
         .find_map(|line| line.find("help for "))?;
     // pflag puts that column three spaces after the widest flag label, so a
     // wider Rust-only flag moves every usage of the block, as cobra would.
+    // A bool flag carries no type name, so its label is exactly `--name`.
+    let label_of = |extra: &RustOnlyFlag| {
+        if extra.help_type.is_empty() {
+            format!("--{}", extra.name)
+        } else {
+            format!("--{} {}", extra.name, extra.help_type)
+        }
+    };
     let widest = extras
         .iter()
-        .map(|extra| 6 + format!("--{} {}", extra.name, extra.help_type).len() + 3)
+        .map(|extra| 6 + label_of(extra).len() + 3)
         .max()
         .unwrap_or(0);
     if widest > column {
@@ -164,7 +182,7 @@ pub fn help_page(path: &str) -> Option<std::borrow::Cow<'static, str>> {
         column = widest;
     }
     for extra in extras {
-        let label = format!("--{} {}", extra.name, extra.help_type);
+        let label = label_of(extra);
         let line = format!("      {label:<width$}{}\n", extra.usage, width = column - 6);
         let end = start + lines[start..].iter().position(|l| l == "\n")?;
         let at = lines[start..end]
@@ -190,10 +208,7 @@ fn help_flag_name(line: &str) -> Option<&str> {
 /// The manual page `name` (`symvault-run.1`): the frozen Go page plus the
 /// Rust-only flags in its `OPTIONS` section, in cobra's alphabetical order.
 pub fn manpage(name: &str, page: &str) -> String {
-    let path = name
-        .strip_suffix(".1")
-        .map(|stem| stem.replace('-', " "))
-        .unwrap_or_default();
+    let path = man_page_path(name);
     let mut page = page.to_owned();
     for extra in RUST_ONLY_FLAGS
         .iter()
@@ -220,6 +235,18 @@ pub fn manpage(name: &str, page: &str) -> String {
         page.replace_range(body_start..body_end, &entries.join("\n\n.PP\n"));
     }
     page
+}
+
+/// The command path of a manual page (`symvault-device-approval-pair.1` →
+/// `symvault device approval-pair`). The artifact's own command list is
+/// authoritative: a command name may itself contain a dash, so splitting on
+/// dashes would name the wrong command.
+fn man_page_path(name: &str) -> String {
+    let stem = name.strip_suffix(".1").unwrap_or_default();
+    DATA.commands
+        .iter()
+        .find(|command| command.path.replace(' ', "-") == stem)
+        .map_or_else(|| stem.replace('-', " "), |command| command.path.clone())
 }
 
 /// Long name of one manual `OPTIONS` entry (`\fB-e\fP, \fB--env\fP=[]`).

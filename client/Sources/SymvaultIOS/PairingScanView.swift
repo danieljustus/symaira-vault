@@ -16,6 +16,7 @@ struct PairingScanView: View {
     @State private var manualPayload: String = ""
     @State private var deviceName: String = UIDevice.current.name
     @State private var showScanner = false
+    @State private var copiedCommand = false
 
     var body: some View {
         SymairaSheetScaffold(
@@ -35,7 +36,9 @@ struct PairingScanView: View {
                 }
             }
 
-            SymairaFormSection(L("Scan"), footer: L("On your Mac, choose Vault > Pair iPhone — the Mac starts a server on your network if it is not already running — then scan or paste the code it shows. iPhone and Mac must be on the same network.")) {
+            macCommandSection
+
+            SymairaFormSection(L("Scan"), footer: L("Point the camera at the QR code the command prints. iPhone and Mac must be on the same network.")) {
                 if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
                     Button {
                         showScanner = true
@@ -77,6 +80,46 @@ struct PairingScanView: View {
         }
         .task { discovery.start() }
         .onDisappear { discovery.stop() }
+    }
+
+    /// #1739: the iPhone names where the code comes from instead of asking for a
+    /// code "from your Mac". One command, copyable, so Universal Clipboard can
+    /// carry it to the Mac in one paste; the macOS app stays the alternative.
+    private var macCommandSection: some View {
+        SymairaFormSection(
+            L("Pair from Your Mac"),
+            footer: L("Run this in Terminal on your Mac. It starts the vault server if none is running and prints the code to scan below.")
+        ) {
+            VStack(alignment: .leading, spacing: SymairaSpacing.small) {
+                Text(verbatim: PairingSetupCommand.cli)
+                    .symairaText(.monoSmall)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(SymairaSpacing.small)
+                    .background(SymairaTokens.canvas)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .accessibilityLabel(L("Mac pairing command"))
+                HStack {
+                    Spacer()
+                    Button(copiedCommand ? L("Copied") : L("Copy Command")) { copyCommand() }
+                        .symairaButtonStyle(.secondary)
+                }
+                Text(L("Using a Tailscale or other overlay address? Append %@ to the command.", PairingSetupCommand.overlayHint))
+                    .symairaText(.secondary)
+                Text(L("Or in the Symaira Vault app on your Mac: Vault > Pair iPhone (⇧⌘P)."))
+                    .symairaText(.secondary)
+            }
+            .padding(.vertical, SymairaSpacing.small)
+        }
+    }
+
+    private func copyCommand() {
+        UIPasteboard.general.string = PairingSetupCommand.cli
+        copiedCommand = true
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            copiedCommand = false
+        }
     }
 
     /// #1614: Macs that advertise `_symvault._tcp` while their "Pair iPhone"

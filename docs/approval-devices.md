@@ -36,6 +36,33 @@ vault entries and never touches vault content.
 
 ## Pairing a phone
 
+On the iPhone, **Pair Approval Device** shows the one command to run on the Mac
+with a **Copy** button (Universal Clipboard carries it over in one paste). Run it
+in Terminal:
+
+```bash
+symvault device approval-pair --start-server
+```
+
+`--start-server` makes that one command enough on a Mac that is not serving
+anything yet. It:
+
+- reuses the server that is already running for this vault, if one is
+  reachable — it never restarts or stops a server you started yourself;
+- otherwise starts `symvault serve --bind <lan-ip>` (the address it would put in
+  the QR code, auto-detected or from `--host`) in the background, with its log
+  in `<vault>/logs/serve.log`, waits until it publishes its port, and pairs
+  against it. The command prints the started server's address, its pid and the
+  log path:
+  `Started 'symvault serve --bind 192.168.1.42' in the background (pid 4242); log: …/logs/serve.log. Stop it with 'kill 4242'; to keep it running after logout, set 'mcp.bind: 192.168.1.42' in the vault's config.yaml and run 'symvault mcp install'.`
+- then mints the code and renders the QR code exactly as before.
+
+A server bound to `127.0.0.1` (the `symvault mcp` default) is refused, unchanged:
+`--start-server` never replaces a running server. Restart it with `--bind
+<lan-ip>` or let the pairing command start its own.
+
+Without `--start-server` the command still expects a running server, as before:
+
 ```bash
 # Server must already be running with TLS. Bind a concrete LAN IP -- wildcard
 # binds (0.0.0.0, ::) are refused. Find the Mac's Wi-Fi/Ethernet address first
@@ -47,6 +74,9 @@ symvault mcp --bind "$LAN" --port 8443
 symvault device approval-pair
 ```
 
+The alternative on a Mac that has the app installed is **Vault > Pair iPhone**
+(⇧⌘P), which runs the same command for you (see below).
+
 - `approval-pair` auto-detects a LAN IPv4 address to embed in the QR payload.
   If more than one is found, or the wrong one is picked, pass `--host
   <ip>` explicitly.
@@ -57,9 +87,8 @@ symvault device approval-pair
   together); `--tls-ca <file>` additionally enables client-certificate (mTLS)
   verification when `MCP.mtls_enabled` is set.
 - The server must be reachable from the phone's network. If it is bound to
-  `127.0.0.1` (the default — see `--bind` on `symvault mcp`), `approval-pair`
-  refuses with an actionable error instead of producing a QR code the phone
-  can never reach:
+  `127.0.0.1`, `approval-pair` refuses with an actionable error instead of
+  producing a QR code the phone can never reach:
 
   ```text
   Error: 'symvault serve' is bound to 127.0.0.1 (loopback-only) — a phone on
@@ -193,10 +222,11 @@ changes.
    ```
 
 3. Pair with the same address, because auto-detection deliberately ignores
-   overlay ranges:
+   overlay ranges. The iPhone's pairing screen says the same in one line:
+   append `--host <address>` to the command it shows.
 
    ```bash
-   symvault device approval-pair --host 100.100.100.100
+   symvault device approval-pair --start-server --host 100.100.100.100
    ```
 
 Both flags accept any concrete address, overlay ranges included. Auto-detection

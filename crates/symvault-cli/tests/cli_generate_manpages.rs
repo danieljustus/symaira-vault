@@ -436,7 +436,18 @@ fn page_set_comparison_rejects_missing_and_extra_pages() {
 
 /// Pages on which the port is ahead of the pinned Go oracle, with the exact lines
 /// the port adds (see the comment at the use site).
-const DECLARED_ADDITIONS: [(&str, &[&str]); 4] = [
+const DECLARED_ADDITIONS: [(&str, &[&str]); 5] = [
+    // `device approval-pair --start-server` (#1739) is a Rust-only local flag:
+    // the frozen Go page predates the one-command pairing the iPhone shows.
+    (
+        "symvault-device-approval-pair.1",
+        &[
+            ".PP",
+            "\\fB--start-server\\fP[=false]",
+            "\tStart 'symvault serve' in the background when none is running for this vault, then pair against it",
+            "",
+        ],
+    ),
     // `intake --stdin-as` (#1605) is a Rust-only local flag as well.
     (
         "symvault-intake.1",

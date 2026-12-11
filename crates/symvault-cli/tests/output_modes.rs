@@ -1205,7 +1205,12 @@ fn sha_hex(bytes: &[u8]) -> String {
 /// the page still has to equal Go byte for byte; a missing or doubled block
 /// leaves the page unchanged and its hash differs. `cli_generate_manpages`
 /// pins the same lines (`DECLARED_ADDITIONS`).
-const RUST_ONLY_MAN_BLOCKS: [(&str, &str); 3] = [
+const RUST_ONLY_MAN_BLOCKS: [(&str, &str); 4] = [
+    // #1739
+    (
+        "/symvault-device-approval-pair.1",
+        ".PP\n\\fB--start-server\\fP[=false]\n\tStart 'symvault serve' in the background when none is running for this vault, then pair against it\n\n",
+    ),
     // #1605
     (
         "/symvault-intake.1",

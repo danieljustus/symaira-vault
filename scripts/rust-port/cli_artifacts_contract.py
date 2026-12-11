@@ -206,12 +206,17 @@ INTAKE_STDIN_USAGE = ('Read one text source from stdin instead of files and stag
                       '(refused if the entry exists)')  # #1605
 FIND_SCOPE_USAGE = ('Search scope: paths (paths and field names, ungated) or values (gated: matches '
                     'stored values)')  # v1 S6, help and completion only (documented_in_man: false)
+APPROVAL_PAIR_START_SERVER_USAGE = ("Start 'symvault serve' in the background when none is running for this "
+                                    "vault, then pair against it")  # #1739, a bool flag: no type name
 RUST_ONLY_HELP = {
     'symvault intake': f'      --stdin-as string   {INTAKE_STDIN_USAGE}\n',
     'symvault run': f'      --broker-templates strings     {RUN_TEMPLATES_USAGE}\n',
     'symvault broker': f'      --templates strings     {BROKER_TEMPLATES_USAGE}\n',
     # Wider than the frozen column: Rust re-aligns the block like pflag does.
     'symvault find': f'      --scope string   {FIND_SCOPE_USAGE}\n',
+    # A bool flag shows no type name; wider than the frozen column as well.
+    'symvault device approval-pair':
+        f'      --start-server   {APPROVAL_PAIR_START_SERVER_USAGE}\n',
 }
 # ADR 0056: the captured Go pairing pages predate verified encrypted Git
 # delivery. Rust replaces the prose before `Flags:` and one flag usage; flags
@@ -269,11 +274,15 @@ RUST_ONLY_COMPLETION = {  # case name -> the candidate line added to its flag li
     'symvault run/-': f'--broker-templates\t{RUN_TEMPLATES_USAGE}\n',
     'symvault broker/-': f'--templates\t{BROKER_TEMPLATES_USAGE}\n',
     'symvault find/-': f'--scope\t{FIND_SCOPE_USAGE}\n',
+    'symvault device approval-pair/-': f'--start-server\t{APPROVAL_PAIR_START_SERVER_USAGE}\n',
 }
 RUST_ONLY_MAN = {
     'symvault-intake.1': (f'\\fB--stdin-as\\fP=""\n\t{INTAKE_STDIN_USAGE}', 'last'),
     'symvault-run.1': (f'\\fB--broker-templates\\fP=[]\n\t{RUN_TEMPLATES_USAGE}', 'inner'),
     'symvault-broker.1': (f'\\fB--templates\\fP=[]\n\t{BROKER_TEMPLATES_USAGE}', 'last'),
+    # #1739: `--start-server` sorts after `--host`, so it closes OPTIONS.
+    'symvault-device-approval-pair.1': (
+        f'\\fB--start-server\\fP[=false]\n\t{APPROVAL_PAIR_START_SERVER_USAGE}', 'last'),
 }
 
 

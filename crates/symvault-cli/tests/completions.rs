@@ -135,7 +135,12 @@ fn bare_completion_and_no_descriptions_follow_go_command_behavior() {
 /// candidate line the Rust CLI adds to the flag listing of the named case. It is
 /// removed (and must be present) before the byte comparison, so any other
 /// difference still fails. The same flags are pinned in `broker_templates.rs`.
-const DECLARED_ADDITIONS: [(&str, &str); 4] = [
+const DECLARED_ADDITIONS: [(&str, &str); 5] = [
+    // #1739: a bool flag, so the candidate carries no type name.
+    (
+        "symvault device approval-pair/-",
+        "--start-server\tStart 'symvault serve' in the background when none is running for this vault, then pair against it\n",
+    ),
     // #1605
     (
         "symvault intake/-",

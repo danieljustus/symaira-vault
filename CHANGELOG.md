@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Pairing a phone needs one command: `symvault device approval-pair
+  --start-server` starts `symvault serve` in the background on the selected
+  address when no server runs (log in `<vault>/logs/serve.log`), waits for it
+  and prints the code to scan; a running server is reused, never restarted. The
+  iPhone pairing screen shows that command with a Copy button, the `--host`
+  hint for overlay addresses such as Tailscale, and the macOS app's Pair iPhone
+  item as the alternative (#1739).
+
 ### Fixed
 - `symvault device approval-pair` now mints a pairing code when the server is
   bound to a LAN or overlay address: the server also listens on

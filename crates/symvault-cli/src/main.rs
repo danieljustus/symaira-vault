@@ -1441,6 +1441,10 @@ enum DeviceCommand {
         /// LAN address the phone should connect to (auto-detected when omitted).
         #[arg(long)]
         host: Option<String>,
+        /// Start 'symvault serve' in the background when none is running for
+        /// this vault, then pair against it.
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value = "false", value_parser = intake_commands::parse_bool, overrides_with = "start_server")]
+        start_server: bool,
         #[command(flatten)]
         _ignored: IgnoredPositionals,
     },
@@ -3356,9 +3360,17 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
                     }
                 }
                 DeviceCommand::ApprovalList { .. } => device_approval::list(vault, cli.quiet),
-                DeviceCommand::ApprovalPair { host, .. } => (|| {
+                DeviceCommand::ApprovalPair {
+                    host, start_server, ..
+                } => (|| {
                     require_initialized(vault)?;
-                    approval_commands::pair(vault, host.as_deref(), cli.quiet, cli.json)
+                    approval_commands::pair(
+                        vault,
+                        host.as_deref(),
+                        start_server,
+                        cli.quiet,
+                        cli.json,
+                    )
                 })(),
                 DeviceCommand::ApprovalRevoke { yes, args } => {
                     if args.len() != 1 {

@@ -79,12 +79,14 @@ struct PairingReport<'a> {
 pub(crate) fn pair(
     vault: &Path,
     host: Option<&str>,
+    start_server: bool,
     quiet: bool,
     json: bool,
 ) -> Result<(), String> {
     pair_with(
         vault,
         host,
+        start_server,
         quiet,
         json,
         crate::value_gate::ManifestApproval::for_files,
@@ -95,18 +97,41 @@ pub(crate) fn pair(
 fn pair_with(
     vault: &Path,
     host: Option<&str>,
+    start_server: bool,
     quiet: bool,
     json: bool,
     make_approval: impl FnOnce(&Path) -> crate::value_gate::ManifestApproval,
     write_output: impl FnOnce(&str),
 ) -> Result<(), String> {
-    let (port, bind) = runtime_server(vault)?;
+    // #1739: the one command the iPhone shows has to work on a Mac that never
+    // started a server. `--start-server` reuses a reachable server, starts one
+    // when the runtime record is missing or stale, and never restarts a server
+    // the user already runs.
+    let running = serve_start::read_runtime_server(vault)?;
+    let (port, bind, started_host) =
+        match serve_start::choose_server(running, start_server, serve_start::server_reachable) {
+            serve_start::ServerChoice::Running(record) => (record.port, record.bind, None),
+            serve_start::ServerChoice::Start => {
+                let host = select_host(host, detect_lan_ipv4)?;
+                let started = serve_start::start_background_server(vault, &host, quiet)?;
+                (started.port, started.bind, Some(host))
+            }
+            serve_start::ServerChoice::Missing => {
+                return Err(
+                    "could not find the running server's port — is 'symvault serve' running?"
+                        .to_owned(),
+                );
+            }
+        };
     if !bind.is_empty() && is_loopback_bind(&bind) {
         return Err(format!(
             "'symvault serve' is bound to {bind} (loopback-only) — a phone on the LAN cannot reach it. Restart the server with --bind <lan-ip> (wildcard binds such as 0.0.0.0 are refused), then run 'approval-pair' again"
         ));
     }
-    let host = select_host(host, detect_lan_ipv4)?;
+    let host = match started_host {
+        Some(host) => host,
+        None => select_host(host, detect_lan_ipv4)?,
+    };
     // Review S19-I3: the enrollment code enrols a device session, so minting it
     // is a grant. One `access_grant` approval comes first — binding the host,
     // the port and the pinned server certificate — and only then does this
@@ -145,6 +170,10 @@ fn pair_with(
 
 #[cfg(test)]
 mod wire_tests;
+
+// `--start-server` (issue #1739): reuse, or start, the server a code is minted
+// from.
+mod serve_start;
 
 fn is_loopback_bind(bind: &str) -> bool {
     let bind = bind.trim();
@@ -285,28 +314,6 @@ fn mint_enroll_code(vault: &Path, port: u16) -> Result<EnrollCode, String> {
         return Err(format!("approval server returned HTTP {}", status.as_u16()));
     }
     serde_json::from_slice(&body).map_err(|error| format!("decode approval response: {error}"))
-}
-
-fn runtime_server(vault: &Path) -> Result<(u16, String), String> {
-    let path = vault.join(RUNTIME_PORT);
-    let data = symvault_sync::safeio::read_bounded(&path, 4096)
-        .map_err(|error| format!("read running server metadata: {error}"))?
-        .ok_or_else(|| {
-            "could not find the running server's port — is 'symvault serve' running?".to_owned()
-        })?;
-    if let Ok(record) = serde_json::from_slice::<RuntimePort>(&data)
-        && record.port > 0
-    {
-        return Ok((record.port, record.bind));
-    }
-    std::str::from_utf8(&data)
-        .ok()
-        .and_then(|value| value.trim().parse::<u16>().ok())
-        .filter(|port| *port > 0)
-        .map(|port| (port, String::new()))
-        .ok_or_else(|| {
-            "could not find the running server's port — is 'symvault serve' running?".to_owned()
-        })
 }
 
 fn runtime_tls_certificate(vault: &Path) -> Result<PathBuf, String> {
@@ -631,7 +638,7 @@ mod tests {
         )
         .expect("runtime tls");
 
-        let error = pair(vault, Some("192.0.2.10"), true, false)
+        let error = pair(vault, Some("192.0.2.10"), false, true, false)
             .expect_err("the approval is unavailable in a test process");
         // §6.6 exit class 5 (`approval_unavailable`): the grant ran and refused.
         // Before the fix this command had no approval at all and fell through to
@@ -664,5 +671,46 @@ mod tests {
         assert!(fallback.contains("  Code:        ABCD1234\n"));
         let qr = render_qr_for_width(r#"{"host":"192.168.1.42"}"#, 80).unwrap();
         assert!(qr.chars().any(|glyph| matches!(glyph, '█' | '▀' | '▄')));
+    }
+
+    /// #1739: without --start-server a Mac that never started a server keeps
+    /// today's refusal, byte for byte (the Go oracle recording pins this text).
+    #[test]
+    fn without_the_start_flag_a_missing_server_keeps_todays_refusal() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let error = super::pair(directory.path(), Some("192.168.1.42"), false, true, false)
+            .expect_err("no server running");
+        assert_eq!(
+            error,
+            "could not find the running server's port — is 'symvault serve' running?"
+        );
+        assert!(
+            !directory.path().join("logs").exists(),
+            "nothing was started without the flag"
+        );
+    }
+
+    /// #1739: --start-server never restarts a server the user bound to loopback;
+    /// the existing refusal still explains what to bind instead.
+    #[test]
+    fn a_loopback_only_server_keeps_its_refusal_with_the_start_flag() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let vault = directory.path();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        std::fs::write(
+            vault.join(RUNTIME_PORT),
+            format!(r#"{{"port":{port},"bind":"127.0.0.1"}}"#),
+        )
+        .expect("runtime port");
+
+        let error = super::pair(vault, Some("192.168.1.42"), true, true, false)
+            .expect_err("a loopback-only server cannot be paired with");
+        assert!(error.contains("loopback-only"), "{error}");
+        assert!(error.contains("--bind <lan-ip>"), "{error}");
+        assert!(
+            !vault.join("logs").exists(),
+            "a running loopback-only server was not replaced"
+        );
     }
 }
