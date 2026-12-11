@@ -274,17 +274,22 @@ backup-export	backup_writer::requests_opt_in	exempt:Archive planning, filesystem
 backup-export	backup_writer::wants_manifest	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
 backup-export	backup_writer::with_agent_tokens	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
 backup-export	backup_writer::with_config	exempt:Archive planning, filesystem metadata or manifest paths, not plaintext reads.
+backup-export	cxf_export::write	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export::csv	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::csv_profile	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export::csv_with_mapping	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export::finish	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::headers	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export::json	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export::json_with_mapping	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export::name	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export::new	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export::write_entry	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export_commands::audit_export	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export_commands::go_timestamp_seconds	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export_commands::parse	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export_commands::render	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
+backup-export	export_commands::render_with_notices	exempt:Serializes supplied data or writes audit metadata; vaulted input is gated in run_export.
 backup-export	export_commands::run_export	test:cli/s5_cli_gate::a_required_vault_refuses_export_without_creating_the_output_file
 config	config::canonical_config_text	exempt:Configuration parsing, key names, status or writes; only get can display credential values.
 config	config::canonicalized_path	exempt:Path-only helper for the release off-gate and vault-kind checks; never reads a value.
