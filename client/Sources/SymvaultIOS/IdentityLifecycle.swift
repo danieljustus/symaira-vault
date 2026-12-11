@@ -35,6 +35,8 @@ struct IdentityInventory: Sendable {
 protocol IdentityPreferences {
     var pointer: IdentityAccount? { get }
     var hasPointer: Bool { get }
+    /// The protection mode recorded together with the pointer.
+    var mode: IdentityMode? { get }
     func write(_ account: IdentityAccount?, mode: IdentityMode?) throws
     func recordMigration(to account: IdentityAccount)
 }
@@ -49,6 +51,7 @@ struct DefaultsIdentityPreferences: IdentityPreferences {
         switch defaults.integer(forKey: slotKey) { case 1: .first; case 2: .second; default: nil }
     }
     var hasPointer: Bool { defaults.object(forKey: slotKey) != nil }
+    var mode: IdentityMode? { defaults.string(forKey: modeKey).flatMap(IdentityMode.init(rawValue:)) }
 
     func write(_ account: IdentityAccount?, mode: IdentityMode?) throws {
         defaults.set(mode?.rawValue, forKey: modeKey)
@@ -144,12 +147,19 @@ final class IdentityLifecycle {
     }
 
     private func inventory() async throws -> IdentityInventory {
-        let items = try await reader.run { keychain in
-            try IdentityAccount.allCases.reduce(into: [IdentityAccount: IdentityMode]()) { items, account in
+        let probed = try await reader.run { keychain in
+            try IdentityAccount.allCases.reduce(into: [IdentityAccount: ProbedIdentity]()) { items, account in
                 items[account] = try keychain.probe(account)
             }
         }
-        return IdentityInventory(items: items, pointer: preferences.pointer, hasPointer: preferences.hasPointer)
+        let pointer = preferences.pointer
+        // A protected item hides its label until the user authenticates; the
+        // active slot's mode was recorded with the pointer, any other item
+        // keeps the default an unlabelled item always had.
+        let items = probed.reduce(into: [IdentityAccount: IdentityMode]()) { items, entry in
+            items[entry.key] = entry.value.mode ?? (entry.key == pointer ? preferences.mode : nil) ?? .biometry
+        }
+        return IdentityInventory(items: items, pointer: pointer, hasPointer: preferences.hasPointer)
     }
 
     private func resolve(_ state: IdentityInventory) async throws -> Resolved {

@@ -15,6 +15,8 @@ final class KeychainSpy: IdentityKeychain, @unchecked Sendable {
         var allowBiometry = true
         var refuseDelete = false
         var blocked = false
+        /// Probe like an access-controlled item on a device: present, label hidden.
+        var protectedProbe = false
     }
     private let lock = NSLock()
     private var state: State
@@ -23,7 +25,10 @@ final class KeychainSpy: IdentityKeychain, @unchecked Sendable {
     var snapshot: State { lock.withLock { state } }
     func edit(_ body: (inout State) -> Void) { lock.withLock { body(&state) } }
 
-    func probe(_ account: IdentityAccount) throws -> IdentityMode? { snapshot.items[account]?.mode }
+    func probe(_ account: IdentityAccount) throws -> ProbedIdentity? {
+        let state = snapshot
+        return state.items[account].map { ProbedIdentity(mode: state.protectedProbe ? nil : $0.mode) }
+    }
 
     func read(_ account: IdentityAccount, context: LAContext) throws -> Data {
         let initial = lock.withLock {
@@ -122,6 +127,36 @@ func waitForS6c(_ condition: () async -> Bool) async throws {
         #expect(IdentityMode.biometry.flags == [.biometryCurrentSet])
         #expect(IdentityMode.userPresence.label == L("Device passcode (weaker)"))
         #expect(IdentityFailure.needsBiometry.localizedDescription.contains("Face ID"))
+    }
+
+    @Test func tI26ProtectedProbeKeepsTheRecordedModeAndUnlocks() async throws {
+        // On a device an access-controlled item hides its label until Face ID
+        // or the passcode succeeds; the probe must not fail on it (#1737).
+        let chain = KeychainSpy([.first: .init(data: bytes, mode: .userPresence)])
+        chain.edit { $0.protectedProbe = true }
+        let (identity, pointer) = lifecycle(chain, pointer: .first)
+        pointer.mode = .userPresence
+        let state = try await identity.classify()
+        #expect(state.classification == .slotted)
+        #expect(state.items[.first] == .userPresence)
+        let resolved = try await identity.unlock()
+        #expect(resolved.data == bytes)
+        #expect(resolved.mode == .userPresence)
+        #expect(resolved.warning == nil)
+        #expect(pointer.mode == .userPresence)
+    }
+
+    @Test func tI26ProtectedLegacyProbeStillUpgrades() async throws {
+        let chain = KeychainSpy([.legacy: strong])
+        chain.edit { $0.protectedProbe = true }
+        let (identity, pointer) = lifecycle(chain)
+        #expect(try await identity.classify().classification == .legacySingle)
+        let resolved = try await identity.unlock()
+        #expect(resolved.data == bytes)
+        #expect(resolved.warning == nil)
+        #expect(pointer.pointer == .first)
+        #expect(chain.snapshot.items[.legacy] == nil)
+        #expect(chain.snapshot.items[.first]?.mode == .biometry)
     }
 
     @Test func tI14DowngradeVerifiesBeforePointerAndRollsBackOnFailedRead() async throws {

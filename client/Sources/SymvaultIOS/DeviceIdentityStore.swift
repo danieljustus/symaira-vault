@@ -72,8 +72,14 @@ enum IdentityFailure: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
+/// A keychain item that exists. `mode` is nil when the item's access control
+/// hides its attributes until the user authenticates.
+struct ProbedIdentity: Equatable, Sendable {
+    let mode: IdentityMode?
+}
+
 protocol IdentityKeychain: Sendable {
-    func probe(_ account: IdentityAccount) throws -> IdentityMode?
+    func probe(_ account: IdentityAccount) throws -> ProbedIdentity?
     func read(_ account: IdentityAccount, context: LAContext) throws -> Data
     func add(_ account: IdentityAccount, data: Data, mode: IdentityMode, checkAvailability: Bool) throws
     func delete(_ account: IdentityAccount) throws
@@ -91,7 +97,7 @@ struct SystemIdentityKeychain: IdentityKeychain {
          kSecAttrSynchronizable as String: false]
     }
 
-    func probe(_ account: IdentityAccount) throws -> IdentityMode? {
+    func probe(_ account: IdentityAccount) throws -> ProbedIdentity? {
         var query = query(account)
         let context = LAContext()
         context.interactionNotAllowed = true
@@ -102,11 +108,15 @@ struct SystemIdentityKeychain: IdentityKeychain {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
+        // An item behind Face ID or the passcode exists but answers a query
+        // that may not prompt with errSecInteractionNotAllowed (#1737).
+        if status == errSecInteractionNotAllowed { return ProbedIdentity(mode: nil) }
         guard status == errSecSuccess, let attributes = item as? [String: Any] else {
             // Permission failures do not prove an item is absent.
             throw IdentityFailure.keychain(status)
         }
-        return (attributes[kSecAttrLabel as String] as? String).flatMap(IdentityMode.init(rawValue:)) ?? .biometry
+        let label = attributes[kSecAttrLabel as String] as? String
+        return ProbedIdentity(mode: label.flatMap(IdentityMode.init(rawValue:)) ?? .biometry)
     }
 
     func read(_ account: IdentityAccount, context: LAContext) throws -> Data {

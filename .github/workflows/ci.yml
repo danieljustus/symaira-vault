@@ -681,12 +681,15 @@ jobs:
             -derivedDataPath "$IOS_DERIVED_DATA" \
             -only-testing:SymvaultIOSTestsSimulator/MobileVaultCoreTests \
             -only-testing:SymvaultIOSTestsSimulator/VaultApprovalServiceTests \
+            -only-testing:SymvaultIOSTestsSimulator/DeviceIdentityStoreTests \
             | tee "$RUNNER_TEMP/ios-vaultcore-xctest.log"
           # A green run that ran nothing is not a pass: the eight vault-path
           # tests must have executed (the macOS-only case in
-          # MobileVaultCoreTests skips by design).
+          # MobileVaultCoreTests skips by design), and the 16 identity
+          # lifecycle tests with them (#1737: the launch probe broke on a
+          # device while these suites ran nowhere in CI).
           grep -qE "Executed 8 tests, with 1 test skipped and 0 failures" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
-          grep -qF "Test run with 5 tests in 1 suite passed" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
+          grep -qF "Test run with 21 tests in 2 suites passed" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
 
   ubuntu-editors:
     permissions:
