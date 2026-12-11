@@ -1,8 +1,13 @@
 //! MCP background-service installer (the darwin/launchd path).
 //!
 //! Mirrors the Go oracle's `internal/daemon` for macOS: the generated plist
-//! bytes, the `launchctl` invocation order and the CLI text are byte-compatible
+//! layout, the `launchctl` invocation order and the CLI text are byte-compatible
 //! with the oracle (verified against `wave3-go-plist-com.symvault.mcp.plist`).
+//! Two deliberate differences remain (#1738). The agent is installed under
+//! `~/Library/LaunchAgents` and a plist from the oracle's `~/LaunchAgents` layout
+//! is migrated, because launchd only loads per-user agents from the former. The
+//! two booleans are written as `<true/>`, because macOS 27's launchd rejects the
+//! oracle's `<true></true>` with "Load failed: 5: Input/output error".
 //!
 //! `launchctl` is resolved through the parent `PATH` and then started with a
 //! cleared environment (only `HOME`), so no secret-bearing variable reaches the
@@ -27,7 +32,12 @@ use symvault_core::error::{CauseKind, CliError, ErrorCause, ExitCode};
 const LABEL: &str = "com.symvault.mcp";
 #[cfg(target_os = "macos")]
 const PLIST_FILE: &str = "com.symvault.mcp.plist";
-#[cfg(any(target_os = "macos", test))]
+/// `~/Library/LaunchAgents` — launchd only loads per-user agents from there.
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENTS_DIR: &str = "Library/LaunchAgents";
+/// The pre-#1738 plist directory (`~/LaunchAgents`); launchd never loaded it.
+#[cfg(target_os = "macos")]
+const LEGACY_LAUNCH_AGENTS_DIR: &str = "LaunchAgents";
 #[cfg(any(target_os = "macos", test))]
 const LOG_FILE: &str = "symvault-mcp.log";
 #[cfg(any(target_os = "macos", test))]
@@ -109,8 +119,8 @@ impl Installer {
         &self.vault_dir
     }
 
-    /// `~/LaunchAgents/com.symvault.mcp.plist` — the oracle does not use
-    /// `~/Library/LaunchAgents` here.
+    /// `~/Library/LaunchAgents/com.symvault.mcp.plist` — the only per-user agent
+    /// directory launchd loads (#1738).
     pub fn service_file_path(&self) -> Result<PathBuf, CliError> {
         #[cfg(target_os = "linux")]
         let result = self.linux_service_file_path();
@@ -125,12 +135,34 @@ impl Installer {
         result
     }
     /// The launchd plist path.
-    #[cfg(any(target_os = "macos", test))]
     #[cfg(target_os = "macos")]
     fn plist_path(&self) -> Result<PathBuf, CliError> {
         let home = home_dir()
             .ok_or_else(|| CliError::new(ExitCode::General, home_dir_error_message(), None))?;
-        Ok(home.join("LaunchAgents").join(PLIST_FILE))
+        Ok(home.join(LAUNCH_AGENTS_DIR).join(PLIST_FILE))
+    }
+
+    /// The pre-#1738 plist path (`~/LaunchAgents/com.symvault.mcp.plist`), which
+    /// launchd never loaded. Install migrates it and uninstall removes it.
+    #[cfg(target_os = "macos")]
+    fn legacy_plist_path(&self) -> Result<PathBuf, CliError> {
+        let home = home_dir()
+            .ok_or_else(|| CliError::new(ExitCode::General, home_dir_error_message(), None))?;
+        Ok(home.join(LEGACY_LAUNCH_AGENTS_DIR).join(PLIST_FILE))
+    }
+
+    /// A leftover plist from the pre-#1738 layout, if one is still on disk. The
+    /// service report names it so the operator can migrate it with `install`.
+    #[must_use]
+    pub fn legacy_service_file(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            self.legacy_plist_path().ok().filter(|path| path.is_file())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
     }
 }
 
@@ -250,8 +282,8 @@ pub fn render_plist(installer: &Installer, home: &Path) -> String {
         xml_escape(&installer.vault_dir.to_string_lossy())
     ));
     out.push_str("        </dict>\n");
-    out.push_str("        <key>RunAtLoad</key>\n        <true></true>\n");
-    out.push_str("        <key>KeepAlive</key>\n        <true></true>\n");
+    out.push_str("        <key>RunAtLoad</key>\n        <true/>\n");
+    out.push_str("        <key>KeepAlive</key>\n        <true/>\n");
     out.push_str(&format!(
         "        <key>StandardOutPath</key>\n        <string>{}</string>\n",
         xml_escape(&installer.log_path.to_string_lossy())
@@ -491,6 +523,7 @@ impl Installer {
                 let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
                 combined.push_str(&String::from_utf8_lossy(&output.stderr));
                 if output.status.success() {
+                    self.migrate_legacy_plist();
                     Ok(())
                 } else {
                     Err(CliError::new(
@@ -509,6 +542,21 @@ impl Installer {
                 Some(ErrorCause::new(CauseKind::Other, err.to_string())),
             )),
         }
+    }
+
+    /// Removes the pre-#1738 agent once the new plist is loaded: launchd never
+    /// loaded the old path, so the unload is best effort and a missing file is
+    /// success.
+    #[cfg(target_os = "macos")]
+    fn migrate_legacy_plist(&self) {
+        let Ok(legacy) = self.legacy_plist_path() else {
+            return;
+        };
+        if !legacy.is_file() {
+            return;
+        }
+        let _ = run_launchctl(&["unload", &legacy.to_string_lossy()]);
+        let _ = fs::remove_file(&legacy);
     }
 
     /// Removes the background service for the running platform.
@@ -549,20 +597,21 @@ impl Installer {
         Ok(())
     }
 
-    /// Unloads the service (best effort) and removes the plist.
-    #[cfg(any(target_os = "macos", test))]
+    /// Unloads the service (best effort) and removes the plist, including a
+    /// leftover agent from the pre-#1738 `~/LaunchAgents` layout.
     #[cfg(target_os = "macos")]
     fn uninstall_darwin(&self) -> Result<(), CliError> {
         let plist_path = self.plist_path()?;
         let _ = run_launchctl(&["unload", &plist_path.to_string_lossy()]);
+        remove_service_file(&plist_path, "failed to remove launchd plist")?;
 
-        match fs::remove_file(&plist_path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(CliError::permission_denied(
-                "failed to remove launchd plist",
-            )),
+        if let Ok(legacy) = self.legacy_plist_path()
+            && legacy.is_file()
+        {
+            let _ = run_launchctl(&["unload", &legacy.to_string_lossy()]);
+            remove_service_file(&legacy, "failed to remove launchd plist")?;
         }
+        Ok(())
     }
 
     /// Returns `running`, `stopped` or `not installed`.
@@ -631,6 +680,16 @@ fn combined_output(output: &std::process::Output) -> String {
     let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));
     combined
+}
+
+/// Removes a service file, treating an already missing one as success.
+#[cfg(target_os = "macos")]
+fn remove_service_file(path: &Path, message: &str) -> Result<(), CliError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(CliError::permission_denied(message)),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -712,12 +771,22 @@ mod tests {
     }
 
     #[test]
-    fn render_plist_matches_the_go_oracle_byte_for_byte() {
+    fn render_plist_matches_the_pinned_native_plist() {
         let installer = fixture_installer();
         let rendered = render_plist(&installer, Path::new(TEST_HOME));
+        // #1738: macOS 27's launchd rejects `<true></true>` with
+        // "Load failed: 5: Input/output error"; the self-closing form loads. The
+        // pinned oracle bytes carry the explicit form, so the negative control
+        // below keeps that difference from silently disappearing.
+        assert!(
+            ORACLE_PLIST.contains("<true></true>"),
+            "oracle booleans moved"
+        );
         let expected = ORACLE_PLIST
+            .replace("<true></true>", "<true/>")
             .strip_suffix('\n')
-            .expect("old literal final LF");
+            .map(str::to_owned)
+            .expect("oracle literal final LF");
         if rendered != expected {
             let left: Vec<&str> = rendered.lines().collect();
             let right: Vec<&str> = expected.lines().collect();
@@ -793,13 +862,21 @@ mod tests {
     /// systemd unit path, which the byte test for the unit file covers.
     #[cfg(target_os = "macos")]
     #[test]
-    fn service_file_path_is_home_relative_not_library() {
-        // The oracle writes `~/LaunchAgents/...`, not `~/Library/LaunchAgents/...`.
-        let path = fixture_installer()
-            .service_file_path()
-            .expect("service path");
-        assert!(path.ends_with("LaunchAgents/com.symvault.mcp.plist"));
-        assert!(!path.to_string_lossy().contains("Library/LaunchAgents"));
+    fn service_file_path_is_library_launch_agents() {
+        // launchd only loads per-user agents from `~/Library/LaunchAgents`,
+        // so the oracle's `~/LaunchAgents/...` is not reproduced (#1738).
+        let installer = fixture_installer();
+        let path = installer.service_file_path().expect("service path");
+        assert!(
+            path.ends_with("Library/LaunchAgents/com.symvault.mcp.plist"),
+            "{path:?}"
+        );
+        let legacy = installer.legacy_plist_path().expect("legacy path");
+        assert!(
+            legacy.ends_with("LaunchAgents/com.symvault.mcp.plist"),
+            "{legacy:?}"
+        );
+        assert!(!legacy.to_string_lossy().contains("Library"), "{legacy:?}");
     }
 
     /// The systemd unit recorded from the pinned Go oracle in

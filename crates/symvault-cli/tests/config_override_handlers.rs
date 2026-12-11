@@ -117,7 +117,7 @@ fn mcp_service_honours_profile_for_install_status_and_uninstall() {
             fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let service_file = if cfg!(target_os = "macos") {
-            home.join("LaunchAgents/com.symvault.mcp.plist")
+            home.join("Library/LaunchAgents/com.symvault.mcp.plist")
         } else {
             home.join(".config/systemd/user/symvault-mcp.service")
         };
@@ -166,4 +166,77 @@ fn mcp_service_honours_profile_for_install_status_and_uninstall() {
             ));
         }
     }
+}
+
+/// #1738: launchd only loads per-user agents from `~/Library/LaunchAgents`. A
+/// plist from the old `~/LaunchAgents` layout is reported by `status`, migrated by
+/// `install` and removed by `uninstall`.
+#[cfg(target_os = "macos")]
+#[test]
+fn mcp_service_migrates_the_legacy_launch_agents_plist() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    let home = sandbox.home();
+    let bin = home.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let calls = home.join("calls");
+    let shim = bin.join("launchctl");
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let installed = home.join("Library/LaunchAgents/com.symvault.mcp.plist");
+    let legacy = home.join("LaunchAgents/com.symvault.mcp.plist");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, "legacy plist").unwrap();
+
+    // Status names the path launchd loads and reports the leftover old layout.
+    let text = success(&sandbox.run(&["mcp", "status"], &bin));
+    assert!(
+        text.contains(&format!("Service file: {}", installed.display())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("Legacy file:  {}", legacy.display())),
+        "{text}"
+    );
+
+    // Install writes and loads the Library agent, then migrates the old plist.
+    let text = success(&sandbox.run(&["mcp", "install"], &bin));
+    assert!(
+        text.contains(&format!("Service file: {}", installed.display())),
+        "{text}"
+    );
+    assert!(installed.is_file());
+    assert!(!legacy.exists(), "the legacy plist was not migrated");
+    let log = fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.contains(&format!("unload {}", installed.display())),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("load {}", installed.display())),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("unload {}", legacy.display())),
+        "{log}"
+    );
+    // The migrated install leaves no legacy report behind.
+    let text = success(&sandbox.run(&["mcp", "status"], &bin));
+    assert!(!text.contains("Legacy file:"), "{text}");
+
+    // Uninstall removes the Library agent and a legacy plist if one reappears.
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(&legacy, "legacy plist").unwrap();
+    success(&sandbox.run(&["mcp", "uninstall"], &bin));
+    assert!(!installed.exists(), "the Library plist survived uninstall");
+    assert!(!legacy.exists(), "the legacy plist survived uninstall");
 }

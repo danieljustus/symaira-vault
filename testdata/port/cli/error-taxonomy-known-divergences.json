@@ -1,5 +1,386 @@
 {
-  "cases": [],
-  "comment": "What the native CLI prints for the scenarios of error-taxonomy.json whose command body still differs from Go (see KNOWN_BODY_DIVERGENCES in crates/symvault-cli/tests/error_taxonomy.rs). Every entry pins the exact (sandbox-root-normalized) exit code, stdout and stderr: the replay fails when the native output changes in any way and when it starts matching Go, so an entry can neither outlive its cause nor hide another regression. Recorded from the native binary, never hand-edited: run the ignored test record_known_divergences.",
+  "cases": [
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_initialized_mcp_install_x1",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_initialized_mcp_install_x2",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_initialized_mcp_status_x1",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_initialized_mcp_status_x2",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_initialized_mcp_uninstall_x1",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_initialized_mcp_uninstall_x2",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_initialized_serve_install_x1",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_initialized_serve_install_x2",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_initialized_serve_status_x1",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_initialized_serve_status_x2",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_initialized_serve_uninstall_x1",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_initialized_serve_uninstall_x2",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "initialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_mcp_install_dd1",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_mcp_install_x1",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_mcp_install_x2",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_mcp_status_dd1",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_mcp_status_x1",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_mcp_status_x2",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_uninitialized_mcp_uninstall_dd1",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_uninitialized_mcp_uninstall_x1",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_uninitialized_mcp_uninstall_x2",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_serve_install_dd1",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_serve_install_x1",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist",
+          "launchctl load __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "Could not load config, using defaults: open __ROOT__/home/.symvault/config.yaml: no such file or directory\n",
+        "stdout": "Service installed successfully.\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_serve_install_x2",
+      "reason": "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_serve_status_dd1",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_serve_status_x1",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Status: not installed\n  Service file: __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist\n  Port:         8080\n  Bind:         127.0.0.1\n  Vault:        __ROOT__/xdg-data/symaira-vault\n"
+      },
+      "name": "extra_uninitialized_serve_status_x2",
+      "reason": "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_uninitialized_serve_uninstall_dd1",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_uninitialized_serve_uninstall_x1",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "uninitialized"
+    },
+    {
+      "expected_rust": {
+        "calls": [
+          "launchctl unload __ROOT__/home/Library/LaunchAgents/com.symvault.mcp.plist"
+        ],
+        "exit_code": 0,
+        "stderr": "",
+        "stdout": "Service uninstalled successfully.\n"
+      },
+      "name": "extra_uninitialized_serve_uninstall_x2",
+      "reason": "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)",
+      "state": "uninitialized"
+    }
+  ],
+  "comment": "What the native CLI prints for the scenarios of error-taxonomy.json whose command body still differs from Go (see KNOWN_BODY_DIVERGENCES in crates/symvault-cli/tests/error_taxonomy.rs). Every entry pins the exact (sandbox-root-normalized) exit code, stdout, stderr and service-manager calls: the replay fails when the native output or call list changes in any way and when it starts matching Go, so an entry can neither outlive its cause nor hide another regression. Recorded from the native binary, never hand-edited: run the ignored test record_known_divergences.",
   "schema_version": 1
 }

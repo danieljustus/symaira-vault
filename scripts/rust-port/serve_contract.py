@@ -185,7 +185,7 @@ def service_cases(binary, base):
     legacy.write_bytes(b"mcp:\n  port: 9091\n  bind: 127.0.0.2\n")
     helper_dir, log, state = service_fixture(home)
     env["PATH"] = str(helper_dir)+os.pathsep+env["PATH"]
-    relative = "LaunchAgents/com.symvault.mcp.plist" if platform.system() == "Darwin" else ".config/systemd/user/symvault-mcp.service"
+    relative = "Library/LaunchAgents/com.symvault.mcp.plist" if platform.system() == "Darwin" else ".config/systemd/user/symvault-mcp.service"
     service = home / relative
     records = []
     for name, args in [
@@ -362,8 +362,46 @@ def material_seed(files):
     return lambda home: observations.unpack_tree(files, home)
 
 
+# #1738: the launchd agent is installed under ~/Library/LaunchAgents, the only
+# per-user directory launchd loads. The frozen Go observation names ~/LaunchAgents.
+LEGACY_AGENT_DIR = "__HOME__/LaunchAgents/"
+LIBRARY_AGENT_DIR = "__HOME__/Library/LaunchAgents/"
+SERVICE_CASES = {"service-status-absent", "service-install", "service-status-running",
+                 "service-status-quiet", "service-uninstall", "service-status-removed",
+                 "canonical-service-status", "service-default-config"}
+
+
+def project_legacy_agent_dir(row):
+    """Rewrite the frozen Go service plist to what the native installer writes.
+
+    Two #1738 differences: the agent lives in `~/Library/LaunchAgents`, and the
+    booleans are self-closing (`<true/>`), the only form macOS 27's launchd loads.
+    The assertions keep the projection honest: once the recording carries neither
+    the legacy directory nor the explicit boolean form, this fails instead of
+    silently projecting nothing.
+    """
+    modes = row.get("directory_modes") or {}
+    assert (LEGACY_AGENT_DIR in row["stdout"]
+            or any(LEGACY_AGENT_DIR in call for call in row.get("helper_calls", []))
+            or "LaunchAgents" in modes), row["case"]
+    projected = dict(row)
+    projected["stdout"] = row["stdout"].replace(LEGACY_AGENT_DIR, LIBRARY_AGENT_DIR)
+    if "helper_calls" in row:
+        projected["helper_calls"] = [call.replace(LEGACY_AGENT_DIR, LIBRARY_AGENT_DIR)
+                                     for call in row["helper_calls"]]
+    if modes:
+        projected["directory_modes"] = {("Library/LaunchAgents" if key == "LaunchAgents" else key): value
+                                        for key, value in modes.items()}
+    if "service_bytes" in row:
+        assert "<true></true>" in row["service_bytes"], row["case"]
+        projected["service_bytes"] = row["service_bytes"].replace("<true></true>", "<true/>")
+    return projected
+
+
 def compare_observed(go_rows, rust_rows):
     for left, right in zip(go_rows, rust_rows, strict=True):
+        if platform.system() == "Darwin" and left["case"] in SERVICE_CASES:
+            left = project_legacy_agent_dir(left)
         if left["case"] in {"http-default-tls", "http-custom-tls"}:
             assert left["response"]["body"]["resource"] == "http://127.0.0.1:__PORT__/mcp"
             assert right["response"]["body"]["resource"] == "https://127.0.0.1:__PORT__/mcp"

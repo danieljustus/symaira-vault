@@ -232,8 +232,8 @@ const ENV_DISABLED_CONFIG_SUFFIX: &str = "security:\n    disable_env_passphrase:
 /// the vault.
 const CLIPBOARD_INVALID_CONFIG_SUFFIX: &str = "clipboard:\n    auto_clear_duration: -5\n";
 const SYNTAX_INVALID_CONFIG_SUFFIX: &str = "clipboard: [\n";
-const KNOWN_DIVERGENT_UNINITIALIZED: usize = 0;
-const KNOWN_DIVERGENT_INITIALIZED: usize = 0;
+const KNOWN_DIVERGENT_UNINITIALIZED: usize = 18;
+const KNOWN_DIVERGENT_INITIALIZED: usize = 12;
 /// Scenarios of the host-dependent commands (`mcp|serve install|status`, three
 /// variants uninitialized and two initialized each), skipped off darwin.
 const DARWIN_ONLY_UNINITIALIZED: usize = 12;
@@ -283,8 +283,33 @@ fn expected_skips(darwin_only: usize) -> usize {
 /// and fails when the native output moves in any way, when it starts to match
 /// Go (so a fix forces the entry out) or when an entry has no pinned observation.
 /// A different exit code, lost output or a parser regression therefore cannot hide
-/// behind an entry.
-const KNOWN_BODY_DIVERGENCES: &[(&str, &str, &str)] = &[];
+/// behind an entry. A scenario that pins service-manager calls is compared with
+/// them where the recording's calls are compared, so a moved `launchctl` argument
+/// cannot hide either.
+///
+/// #1738: the launchd agent moved from `~/LaunchAgents` (which launchd never
+/// loaded) to `~/Library/LaunchAgents`; the service scenarios below still carry
+/// the Go bytes.
+const LAUNCHD_INSTALL_REASON: &str =
+    "#1738: install writes ~/Library/LaunchAgents, the recording loads ~/LaunchAgents";
+const LAUNCHD_STATUS_REASON: &str =
+    "#1738: status names ~/Library/LaunchAgents, the recording names ~/LaunchAgents";
+const LAUNCHD_UNINSTALL_REASON: &str =
+    "#1738: uninstall unloads ~/Library/LaunchAgents (and a legacy ~/LaunchAgents plist)";
+const KNOWN_BODY_DIVERGENCES: &[(&str, &str, &str)] = &[
+    ("mcp_install", "uninitialized", LAUNCHD_INSTALL_REASON),
+    ("mcp_install", "initialized", LAUNCHD_INSTALL_REASON),
+    ("serve_install", "uninitialized", LAUNCHD_INSTALL_REASON),
+    ("serve_install", "initialized", LAUNCHD_INSTALL_REASON),
+    ("mcp_status", "uninitialized", LAUNCHD_STATUS_REASON),
+    ("mcp_status", "initialized", LAUNCHD_STATUS_REASON),
+    ("serve_status", "uninitialized", LAUNCHD_STATUS_REASON),
+    ("serve_status", "initialized", LAUNCHD_STATUS_REASON),
+    ("mcp_uninstall", "uninitialized", LAUNCHD_UNINSTALL_REASON),
+    ("mcp_uninstall", "initialized", LAUNCHD_UNINSTALL_REASON),
+    ("serve_uninstall", "uninitialized", LAUNCHD_UNINSTALL_REASON),
+    ("serve_uninstall", "initialized", LAUNCHD_UNINSTALL_REASON),
+];
 
 fn known_divergence(name: &str, state: &str) -> Option<&'static str> {
     KNOWN_BODY_DIVERGENCES
@@ -309,6 +334,10 @@ struct NativeObservation {
     exit_code: i32,
     stdout: String,
     stderr: String,
+    /// Service-manager calls the native binary made, compared where the fixture's
+    /// `host_tool_calls` are compared (the recording platform).
+    #[serde(default)]
+    calls: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -339,15 +368,35 @@ fn pinned_divergences() -> BTreeMap<String, PinnedDivergence> {
 
 /// The problems of one known-divergent scenario: none while the native output is
 /// exactly its pinned observation and still differs from Go.
+///
+/// A scenario that pins service-manager calls can only be confirmed as still
+/// divergent where the calls are compared (the recording platform); off it, a
+/// path-free output may legitimately match Go (the `uninstall` report names no
+/// path), so only the pinned observation is enforced there.
 fn check_known_divergence(
     name: &str,
     go: &Observation,
+    go_calls: &[String],
+    compare_calls: bool,
     pinned: &NativeObservation,
     actual: &(i32, String, String),
+    actual_calls: &[String],
 ) -> Vec<String> {
     let (code, stdout, stderr) = actual;
     let mut problems = Vec::new();
-    if *code == go.exit_code && *stdout == go.stdout && *stderr == go.stderr {
+    let pins_calls = !pinned.calls.is_empty();
+    if pins_calls && compare_calls && actual_calls != pinned.calls {
+        problems.push(format!(
+            "{name} no longer makes its pinned host-tool calls\n  pinned: {:?}\n  actual: {actual_calls:?}",
+            pinned.calls
+        ));
+    }
+    let output_matches_go = *code == go.exit_code && *stdout == go.stdout && *stderr == go.stderr;
+    // A call-pinned divergence (the `uninstall` report is path-free, only its
+    // `launchctl` arguments moved) is observable only where the calls are compared.
+    let can_observe_divergence = !pins_calls || compare_calls;
+    let matches_go = output_matches_go && (!pins_calls || actual_calls == go_calls);
+    if can_observe_divergence && matches_go {
         problems.push(format!(
             "{name} now matches Go; remove it from KNOWN_BODY_DIVERGENCES and the pinned file"
         ));
@@ -874,15 +923,30 @@ fn is_service_manager_case(case: &ScenarioCase) -> bool {
 
 /// What is wrong with the host-tool calls of one run, if anything. A scenario of a
 /// service-manager command is compared with the recorded calls where they were
-/// recorded (`recorded_here`); every other scenario must have made no call on any
-/// platform, so a new unrelated `systemctl`/`launchctl` call cannot slip through
-/// on the platform that has no recording.
+/// recorded (`recorded_here`), or with the pinned native calls of a known
+/// divergence; every other scenario must have made no call on any platform, so a
+/// new unrelated `systemctl`/`launchctl` call cannot slip through on the platform
+/// that has no recording.
 fn host_call_failure(case: &ScenarioCase, calls: &[String], recorded_here: bool) -> Option<String> {
+    host_call_failure_with_pinned(case, calls, recorded_here, None)
+}
+
+/// `known_calls` replaces the recorded calls of a known divergent scenario.
+fn host_call_failure_with_pinned(
+    case: &ScenarioCase,
+    calls: &[String],
+    recorded_here: bool,
+    known_calls: Option<&[String]>,
+) -> Option<String> {
     if is_service_manager_case(case) {
-        (recorded_here && calls != case.host_tool_calls).then(|| {
+        if !recorded_here {
+            return None;
+        }
+        let expected = known_calls.unwrap_or(&case.host_tool_calls);
+        (calls != expected).then(|| {
             format!(
-                "{} host-tool calls\n  go:   {:?}\n  rust: {:?}",
-                case.name, case.host_tool_calls, calls
+                "{} host-tool calls\n  expected: {expected:?}\n  rust:     {calls:?}",
+                case.name
             )
         })
     } else {
@@ -989,16 +1053,29 @@ fn replay_scenarios(
             continue;
         }
         let run = run_case_full(case, seed);
-        failures.extend(host_call_failure(case, &run.calls, compare_calls));
+        let divergence = known_divergence(&case.name, state);
+        let pinned_entry = divergence.and_then(|_| pinned.get(&case.name));
+        let known_calls = pinned_entry
+            .map(|entry| entry.expected_rust.calls.as_slice())
+            .filter(|calls| !calls.is_empty());
+        failures.extend(host_call_failure_with_pinned(
+            case,
+            &run.calls,
+            compare_calls,
+            known_calls,
+        ));
         failures.extend(config_rewrite_failure(case, &run));
         let actual = (run.code, run.stdout, run.stderr);
-        if known_divergence(&case.name, state).is_some() {
-            match pinned.get(&case.name) {
+        if divergence.is_some() {
+            match pinned_entry {
                 Some(entry) => failures.extend(check_known_divergence(
                     &case.name,
                     &case.observation,
+                    &case.host_tool_calls,
+                    compare_calls,
                     &entry.expected_rust,
                     &actual,
+                    &run.calls,
                 )),
                 None => failures.push(format!("{} has no pinned native observation", case.name)),
             }
@@ -1206,18 +1283,23 @@ fn record_known_divergences() {
         let Some(reason) = known_divergence(&case.name, &case.state) else {
             continue;
         };
-        let (exit_code, stdout, stderr) = run_case(case, &fixture.vault_seed);
+        let run = run_case_full(case, &fixture.vault_seed);
         cases.push(serde_json::json!({
             "name": case.name,
             "state": case.state,
             "reason": reason,
-            "expected_rust": {"exit_code": exit_code, "stdout": stdout, "stderr": stderr},
+            "expected_rust": {
+                "exit_code": run.code,
+                "stdout": run.stdout,
+                "stderr": run.stderr,
+                "calls": run.calls,
+            },
         }));
     }
     cases.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let file = serde_json::json!({
         "schema_version": 1,
-        "comment": "What the native CLI prints for the scenarios of error-taxonomy.json whose command body still differs from Go (see KNOWN_BODY_DIVERGENCES in crates/symvault-cli/tests/error_taxonomy.rs). Every entry pins the exact (sandbox-root-normalized) exit code, stdout and stderr: the replay fails when the native output changes in any way and when it starts matching Go, so an entry can neither outlive its cause nor hide another regression. Recorded from the native binary, never hand-edited: run the ignored test record_known_divergences.",
+        "comment": "What the native CLI prints for the scenarios of error-taxonomy.json whose command body still differs from Go (see KNOWN_BODY_DIVERGENCES in crates/symvault-cli/tests/error_taxonomy.rs). Every entry pins the exact (sandbox-root-normalized) exit code, stdout, stderr and service-manager calls: the replay fails when the native output or call list changes in any way and when it starts matching Go, so an entry can neither outlive its cause nor hide another regression. Recorded from the native binary, never hand-edited: run the ignored test record_known_divergences.",
         "cases": cases,
     });
     let mut text = serde_json::to_string_pretty(&file).expect("serialize");
@@ -2685,12 +2767,14 @@ fn stand_ins_log_their_calls_and_the_guard_flags_other_tools() {
     assert!(refused_calls(&calls[..2], host_tools()).is_empty());
 }
 
-/// On the recording platform the native service commands make exactly the
-/// launchctl calls Go made, in order, against the stand-in.
+/// On the recording platform the native service commands make the launchctl calls
+/// Go made, in order, against the stand-in — except for the #1738 scenarios, whose
+/// moved `~/Library/LaunchAgents` argument is pinned in the known-divergence file.
 #[cfg(target_os = "macos")]
 #[test]
 fn darwin_service_commands_make_the_recorded_launchctl_calls() {
     let fixture = fixture();
+    let pinned = pinned_divergences();
     let mut checked = 0;
     for case in fixture
         .extra_positionals
@@ -2698,8 +2782,22 @@ fn darwin_service_commands_make_the_recorded_launchctl_calls() {
         .filter(|case| case.name.contains("_install_x1") || case.name.contains("_uninstall_x1"))
     {
         assert!(!case.host_tool_calls.is_empty(), "{}", case.name);
+        let expected = known_divergence(&case.name, &case.state)
+            .and_then(|_| pinned.get(&case.name))
+            .map(|entry| entry.expected_rust.calls.clone())
+            .filter(|calls| !calls.is_empty())
+            .unwrap_or_else(|| case.host_tool_calls.clone());
         let run = run_case_full(case, &fixture.vault_seed);
-        assert_eq!(run.calls, case.host_tool_calls, "{}", case.name);
+        assert_eq!(run.calls, expected, "{}", case.name);
+        assert!(
+            run.calls
+                .iter()
+                .filter(|call| call.starts_with("launchctl unload ")
+                    || call.starts_with("launchctl load "))
+                .all(|call| call.contains("/Library/LaunchAgents/")),
+            "{} {run:?}",
+            case.name
+        );
         checked += 1;
     }
     assert_eq!(checked, 8);
@@ -2826,6 +2924,7 @@ fn known_divergence_pin_detects_unrelated_changes() {
             exit_code: actual.0,
             stdout: actual.1.clone(),
             stderr: actual.2.clone(),
+            calls: Vec::new(),
         },
     };
     let go = Observation {
@@ -2835,7 +2934,7 @@ fn known_divergence_pin_detects_unrelated_changes() {
         stderr: format!("{}Error: only Go prints this\n", case.observation.stderr),
     };
     let check = |actual: &(i32, String, String)| {
-        check_known_divergence(name, &go, &entry.expected_rust, actual)
+        check_known_divergence(name, &go, &[], true, &entry.expected_rust, actual, &[])
     };
     assert_eq!(
         check(&actual),
@@ -2880,7 +2979,7 @@ fn known_divergence_pin_detects_unrelated_changes() {
     let mut mutated_pin = entry.expected_rust.clone();
     mutated_pin.exit_code += 1;
     assert!(
-        !check_known_divergence(name, &go, &mutated_pin, &actual).is_empty(),
+        !check_known_divergence(name, &go, &[], true, &mutated_pin, &actual, &[]).is_empty(),
         "a mutated pinned exit code was not detected"
     );
 }

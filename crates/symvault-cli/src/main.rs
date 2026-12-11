@@ -6421,6 +6421,12 @@ fn run_mcp_service(
                 if let Ok(path) = installer.service_file_path() {
                     println!("  Service file: {}", path.display());
                 }
+                if let Some(legacy) = installer.legacy_service_file() {
+                    println!(
+                        "  Legacy file:  {} (leftover from an older install; re-run 'symvault mcp install' to migrate it)",
+                        legacy.display()
+                    );
+                }
                 println!("  Port:         {}", installer.port());
                 println!("  Bind:         {}", installer.bind());
                 println!("  Vault:        {}", installer.vault_dir().display());

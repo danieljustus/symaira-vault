@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `127.0.0.1` with the same port, TLS certificate and state, so the loopback-only
   enrollment and OAuth approval routes are reachable from the Mac. Minting still
   requires a loopback peer plus the vault-ownership proof (#1740).
+- `symvault mcp install` and `symvault serve install` install the launchd agent
+  under `~/Library/LaunchAgents`, where launchd loads per-user agents, and move
+  a plist left at the old `~/LaunchAgents` path; `status` shows the new path and
+  flags a leftover legacy file. The plist writes its booleans as `<true/>`,
+  because launchd on macOS 27 rejects `<true></true>` with `Load failed: 5:
+  Input/output error` (#1738).
 
 ## [v0.27.2] - 2026-12-11
 
