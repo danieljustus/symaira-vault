@@ -1033,7 +1033,11 @@ AREA_KDF_MIGRATION_TESTS := 10
 # 596 (0 failed). Without CI=1 the api_review tests reach the native macOS
 # approver and fail with approval_denied, so run it like CI. Since #1733 the
 # Linux area workflows also run on pushes to main.
-AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),596,594)
+# 596 on Linux, 598 on macOS from 89569b67 (+2: the loopback companion
+# listener tests of #1740, not platform-gated): the push-to-main area runs of
+# 89569b67 measured 596 on ubuntu; the macOS value is that plus the same two
+# macOS-only value_gate tests and was not re-measured locally.
+AREA_MCP_TEST_COUNT := $(if $(filter Darwin,$(shell uname -s)),598,596)
 
 # `make -s print-<VARIABLE>` prints a variable's value, for the workflows that must
 # not repeat the constants above.
