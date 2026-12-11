@@ -966,16 +966,19 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Replace `needle` only where it is a whole decimal number.
+/// Replace `needle` only where it is a whole decimal number. A digit run
+/// inside a word (a fresh bech32 age key, a hex id) is not a port even when
+/// its neighbours are letters, so any ASCII alphanumeric neighbour rejects the
+/// match (#1736).
 fn replace_number(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(haystack.len());
     let mut i = 0;
     while i < haystack.len() {
         let whole = haystack[i..].starts_with(needle)
-            && (i == 0 || !haystack[i - 1].is_ascii_digit())
+            && (i == 0 || !haystack[i - 1].is_ascii_alphanumeric())
             && haystack
                 .get(i + needle.len())
-                .is_none_or(|b| !b.is_ascii_digit());
+                .is_none_or(|b| !b.is_ascii_alphanumeric());
         if whole {
             out.extend_from_slice(with);
             i += needle.len();
@@ -1591,4 +1594,34 @@ fn run_real(command: &mut Command, stdin: Option<&[u8]>) -> std::io::Result<Outp
 /// that need to assert nothing leaks into the request.
 pub fn os(value: &str) -> OsString {
     OsString::from(value)
+}
+
+#[cfg(test)]
+mod replace_number_tests {
+    use super::{mask_volatile, replace_number};
+
+    #[test]
+    fn a_port_inside_a_fresh_age_key_stays_part_of_the_key() {
+        // A bech32 key whose digit run equals the port (#1736).
+        let key =
+            b"Public key: age1qq8n7ms5z54320q4mjrce3pe24mf89rfegxlwxvnhfn25g5840vag4n8ucay8fpf\n";
+        let normalized = replace_number(key, b"54320", b"<PORT:0>");
+        assert_eq!(normalized, key.to_vec());
+        assert_eq!(
+            mask_volatile(&normalized),
+            b"Public key: age1<masked>\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn a_printed_port_is_still_replaced() {
+        assert_eq!(
+            replace_number(
+                b"listening on 127.0.0.1:54321/mcp (54321)",
+                b"54321",
+                b"<PORT:0>"
+            ),
+            b"listening on 127.0.0.1:<PORT:0>/mcp (<PORT:0>)".to_vec()
+        );
+    }
 }
