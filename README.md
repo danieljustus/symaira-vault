@@ -109,6 +109,19 @@ For manual downloads, Linux packages, release verification (including Cosign sig
 | Linux | ✓ | ✓ | Release tarball, install script, Cargo, Manual, deb/rpm/apk |
 | Windows | Unsupported | Unsupported | None |
 | NixOS / Nix | ✓ | ✓ | Nix flake (`nix run github:danieljustus/symaira-vault`) |
+| Container | ✓ | ✓ | `ghcr.io/danieljustus/symvault` (Linux image) |
+
+### Container image
+
+Each release publishes a Linux image for amd64 and arm64, tagged with the
+version (`0.27.2`, `0.27`, `0`) and `latest`. Its entrypoint is `symvault`; keep
+the vault in a volume mounted at `/home/symvault/.symvault`:
+
+```bash
+docker pull ghcr.io/danieljustus/symvault:latest
+docker run --rm -it -v symvault-data:/home/symvault/.symvault ghcr.io/danieljustus/symvault:latest init
+docker run --rm -it -v symvault-data:/home/symvault/.symvault ghcr.io/danieljustus/symvault:latest list
+```
 
 ### Native macOS app (from source)
 

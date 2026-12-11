@@ -78,6 +78,20 @@ target/release/symvault --help
 cargo run -p symvault-cli --bin symvault -- --help
 ```
 
+### macOS and iOS Client (optional)
+
+The SwiftUI client needs full Xcode with the iOS SDK; `scripts/build-vaultcore.sh`
+selects `/Applications/Xcode-beta.app` when it exists and `DEVELOPER_DIR` is
+unset. Install `xcodegen` to regenerate `client/Symvault.xcodeproj` from
+`client/project.yml`.
+
+```bash
+bash scripts/build-vaultcore.sh       # SymvaultFFI framework for the Swift clients
+cp target/release/symvault symvault   # the app embeds ../symvault (client/project.yml)
+swift build --package-path client
+(cd client && xcodegen generate)      # Xcode project for the iOS app and its tests
+```
+
 ### Project Structure
 
 ```
@@ -265,6 +279,10 @@ Include in your PR description:
 - All CI checks must pass
 - Maintainer review; `main` currently requires zero GitHub approving reviews for the solo-maintained repository (GitHub does not count the author's own review)
 - No unresolved discussions
+- `main` is protected: the required check `CI Success` must pass on the
+  up-to-date head, history stays linear (squash or rebase merges, no merge
+  commits), conversations must be resolved, and force pushes and deletions are
+  blocked
 
 ## Release Standalone Evidence
 
@@ -337,6 +355,13 @@ For **feature requests**:
 - Use case / motivation
 - Potential alternatives considered
 - Whether you're willing to implement (optional)
+
+### Triage
+
+Issues carry a priority (`priority: urgent` through `priority: low`) and a type
+(`bug`, `feature`, `documentation`); the
+[labels page](https://github.com/danieljustus/symaira-vault/labels) lists the
+full taxonomy. To work on an issue, comment on it first.
 
 ### Security Issues
 
