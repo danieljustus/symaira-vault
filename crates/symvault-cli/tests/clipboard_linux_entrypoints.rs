@@ -30,7 +30,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -539,56 +539,43 @@ fn mcp_copy_to_clipboard_matches_go_on_linux_through_the_real_binary() {
         set_auto_clear(&sandbox, case.auto_clear_duration);
         set_approval_mode(&sandbox, &case.approval_mode);
         let label = case.name.replace('_', "");
-        let tools = install_tools(
-            &sandbox,
-            &label,
-            &with_overrides(&fixture.fake_tools, &case.tool_overrides),
-            case.path_tools.as_deref().unwrap_or_default(),
-            case.tool_exit,
-            &case.wayland_display,
-            "",
+        let tool_calls_sent = case
+            .input
+            .iter()
+            .filter(|line| {
+                serde_json::from_str::<Value>(line)
+                    .is_ok_and(|request| request["method"] == "tools/call")
+            })
+            .count();
+        // Go recorded every case with all requests written at once, so an
+        // earlier call's auto-clear timer never fired before a later call
+        // refreshed it. The server arms a timer only after it read a request
+        // and refreshes it before it answers the next one, so that order is
+        // guaranteed only when the last response arrives within one timer
+        // period of sending the requests. A slower run (debug build on a
+        // loaded runner) cannot reproduce the recorded order and is run again
+        // instead of being compared against it (#1735).
+        let timer = (tool_calls_sent > 1 && case.auto_clear_duration > 0)
+            .then(|| Duration::from_secs(case.auto_clear_duration));
+        let mut attempt = 0;
+        let run = loop {
+            attempt += 1;
+            let run = run_mcp_case(&sandbox, &fixture, case, &format!("{label}{attempt}"));
+            match timer {
+                Some(timer) if run.span >= timer && attempt < MCP_TIMER_ATTEMPTS => eprintln!(
+                    "{}: attempt {attempt} answered after {:?}, not within the {:?} auto-clear; running it again",
+                    case.name, run.span, timer
+                ),
+                _ => break run,
+            }
+        };
+        let context = format!(
+            "attempt {attempt}, last response after {:?} (auto-clear {:?}), recorded calls: {}",
+            run.span,
+            timer,
+            describe_calls(&run.calls)
         );
-        let window_start = unix_now();
-        let mut child = Command::new(binary())
-            .current_dir(&sandbox.work)
-            .env_clear()
-            .envs(tools.env.iter().map(|(k, v)| (k, v)))
-            .args([
-                "--vault",
-                sandbox.vault.to_str().unwrap(),
-                "mcp",
-                "--stdio",
-                "--agent",
-                "clip",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn mcp");
-        let mut stdin = child.stdin.take().unwrap();
-        for line in &case.input {
-            writeln!(stdin, "{line}").unwrap();
-        }
-        stdin.flush().unwrap();
-        // The auto-clear runs on a timer inside the live server; keep stdin
-        // open until the fake tools logged everything Go's did.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while call_count(&tools.rec) < case.want_calls && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // An unexpected extra call (a clear after a failed copy, a second
-        // clear for a refreshed timer) would show up shortly after.
-        std::thread::sleep(Duration::from_millis(400));
-        drop(stdin);
-        let output = child.wait_with_output().expect("mcp output");
-        let window_end = unix_now();
-        assert_success(&output, &case.name);
-        let responses: Vec<Value> = String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("JSON-RPC line"))
-            .collect();
+        let responses = &run.responses;
         // output[0] answers `initialize` (server identity differs by build).
         assert_eq!(
             responses.iter().skip(1).collect::<Vec<_>>(),
@@ -597,7 +584,7 @@ fn mcp_copy_to_clipboard_matches_go_on_linux_through_the_real_binary() {
             case.name
         );
         assert!(
-            !serde_json::to_string(&responses)
+            !serde_json::to_string(responses)
                 .unwrap()
                 .contains(MCP_PASSWORD),
             "{} returned its synthetic password",
@@ -606,7 +593,7 @@ fn mcp_copy_to_clipboard_matches_go_on_linux_through_the_real_binary() {
         // Go reads the system clock for TOTP and records a placeholder; the
         // real binary does too, so the copied code must be a code of the
         // window the run happened in (exactly what Go's generator proved).
-        let valid_codes = totp_codes(TOTP_SECRET, window_start, window_end);
+        let valid_codes = totp_codes(TOTP_SECRET, run.window_start, run.window_end);
         let expected: Vec<Call> = case
             .tool_calls
             .iter()
@@ -617,41 +604,143 @@ fn mcp_copy_to_clipboard_matches_go_on_linux_through_the_real_binary() {
                 stdin: call.stdin.clone(),
             })
             .collect();
-        let actual = read_calls(&tools.rec);
-        assert_eq!(actual.len(), expected.len(), "{} tool calls", case.name);
+        let actual = &run.calls;
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{} tool calls; {context}",
+            case.name
+        );
         for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
             if want.stdin == fixture.totp.code_placeholder {
                 assert_eq!(case.tool, "generate_totp", "{}", case.name);
                 assert!(
                     valid_codes.contains(&got.stdin),
-                    "{} call {index}: {:?} is no TOTP code of the window",
+                    "{} call {index}: {:?} is no TOTP code of the window; {context}",
                     case.name,
                     got.stdin
                 );
                 assert_eq!(
                     (&got.tool, &got.mode, &got.argv),
                     (&want.tool, &want.mode, &want.argv),
-                    "{} call {index}",
+                    "{} call {index}; {context}",
                     case.name
                 );
                 assert!(
-                    !serde_json::to_string(&responses)
+                    !serde_json::to_string(responses)
                         .unwrap()
                         .contains(&got.stdin),
                     "{} returned the TOTP code",
                     case.name
                 );
             } else {
-                assert_eq!(got, want, "{} call {index}", case.name);
+                assert_eq!(got, want, "{} call {index}; {context}", case.name);
             }
         }
         calls_total += case.tool_calls.len();
-        drop(tools.bin);
     }
     assert_eq!(
         calls_total, CALLS_TOTAL,
         "recorded tool invocations replayed"
     );
+}
+
+/// One run of an MCP case through the real binary.
+struct McpRun {
+    responses: Vec<Value>,
+    calls: Vec<Call>,
+    window_start: i64,
+    window_end: i64,
+    /// From writing the requests until the last response line arrived.
+    span: Duration,
+}
+
+/// Runs of a case whose answers came too slowly to keep Go's auto-clear
+/// order before the last one is compared anyway.
+const MCP_TIMER_ATTEMPTS: usize = 3;
+
+fn run_mcp_case(sandbox: &Sandbox, fixture: &McpFixture, case: &McpCase, label: &str) -> McpRun {
+    let tools = install_tools(
+        sandbox,
+        label,
+        &with_overrides(&fixture.fake_tools, &case.tool_overrides),
+        case.path_tools.as_deref().unwrap_or_default(),
+        case.tool_exit,
+        &case.wayland_display,
+        "",
+    );
+    let window_start = unix_now();
+    let mut child = Command::new(binary())
+        .current_dir(&sandbox.work)
+        .env_clear()
+        .envs(tools.env.iter().map(|(k, v)| (k, v)))
+        .args([
+            "--vault",
+            sandbox.vault.to_str().unwrap(),
+            "mcp",
+            "--stdio",
+            "--agent",
+            "clip",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    // Read responses as they arrive, so their timing is known.
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        BufReader::new(stdout)
+            .lines()
+            .map(|line| (Instant::now(), line.expect("mcp stdout line")))
+            .collect::<Vec<_>>()
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    let sent = Instant::now();
+    for line in &case.input {
+        writeln!(stdin, "{line}").unwrap();
+    }
+    stdin.flush().unwrap();
+    // The auto-clear runs on a timer inside the live server; keep stdin
+    // open until the fake tools logged everything Go's did.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while call_count(&tools.rec) < case.want_calls && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // An unexpected extra call (a clear after a failed copy, a second
+    // clear for a refreshed timer) would show up shortly after.
+    std::thread::sleep(Duration::from_millis(400));
+    drop(stdin);
+    let output = child.wait_with_output().expect("mcp output");
+    let window_end = unix_now();
+    assert_success(&output, &case.name);
+    let lines = reader.join().expect("mcp stdout reader");
+    McpRun {
+        span: lines
+            .last()
+            .map(|(at, _)| at.duration_since(sent))
+            .unwrap_or_default(),
+        responses: lines
+            .iter()
+            .map(|(_, line)| serde_json::from_str(line).expect("JSON-RPC line"))
+            .collect(),
+        calls: read_calls(&tools.rec),
+        window_start,
+        window_end,
+    }
+}
+
+/// Every recorded call as tool, mode and (shortened) stdin, for failures.
+fn describe_calls(calls: &[Call]) -> String {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| {
+            let stdin: String = call.stdin.chars().take(24).collect();
+            format!("{index}: {} {} {stdin:?}", call.tool, call.mode)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn unix_now() -> i64 {
