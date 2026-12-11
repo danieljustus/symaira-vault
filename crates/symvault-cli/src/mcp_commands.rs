@@ -272,6 +272,27 @@ pub fn run(
         let enroll_secret = ensure_enroll_secret(root)?;
         let listener = TcpListener::bind((address, port))
             .map_err(|error| format!("bind MCP HTTP loopback {address}:{port}: {error}"))?;
+        // #1740: pairing codes are minted for loopback peers only, and the
+        // local clients (`device approval-pair`, the OAuth approval) call
+        // 127.0.0.1. A server bound anywhere else therefore also listens there,
+        // on the same port and with the same TLS and state.
+        let companion = if let Some(loopback) = loopback_companion_address(address) {
+            let bound = listener
+                .local_addr()
+                .map_err(|error| format!("inspect MCP HTTP listener: {error}"))?
+                .port();
+            match TcpListener::bind((loopback, bound)) {
+                Ok(companion) => Some(companion),
+                Err(error) => {
+                    eprintln!(
+                        "Warning: could not also listen on {loopback}:{bound} ({error}); 'symvault device approval-pair' cannot mint pairing codes"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Go saves the runtime port (`cli.SaveRuntimePort`) before it prints
         // "listening", so a client started on that line finds the server.
         let server_working_dir = std::env::current_dir()
@@ -411,8 +432,9 @@ pub fn run(
         };
         // There is no passphrase verifier any more (design §5.12.4): a grant is
         // approved only by the S19 approval prompt, never by typed text here.
-        let result = symvault_mcp::http::serve_with_oauth_and_approval_options_until(
+        let result = symvault_mcp::http::serve_with_oauth_and_approval_on_until(
             listener,
+            companion,
             registry_path,
             handler_for_agent,
             oauth_agent_name,
@@ -738,6 +760,17 @@ fn remove_if_unchanged(path: &Path, expected: Option<&[u8]>) {
         == Some(expected)
     {
         let _ = fs::remove_file(path);
+    }
+}
+
+/// The loopback address a server bound to `address` also listens on (#1740),
+/// or `None` when `address` already is IPv4 loopback. Always `127.0.0.1`: the
+/// local clients (`device approval-pair`, the OAuth approval) dial it, and an
+/// IPv6 bind (`::1` included) leaves the IPv4 loopback port free.
+fn loopback_companion_address(address: std::net::IpAddr) -> Option<std::net::IpAddr> {
+    match address {
+        std::net::IpAddr::V4(v4) if v4.is_loopback() => None,
+        _ => Some(std::net::Ipv4Addr::LOCALHOST.into()),
     }
 }
 
@@ -1325,6 +1358,33 @@ fn load_policy_engine(root: &Path) -> Result<Option<Engine>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #1740: the companion must be where the local clients dial, 127.0.0.1,
+    // for IPv4 and IPv6 binds alike; an IPv4 loopback bind needs none.
+    #[test]
+    fn a_server_bound_off_loopback_also_listens_on_ipv4_loopback() {
+        let v4_loopback: std::net::IpAddr = std::net::Ipv4Addr::LOCALHOST.into();
+        for bind in [
+            "100.77.81.15",
+            "192.168.178.20",
+            "fd7a:115c:a1e0::1",
+            "fe80::1",
+            "::1",
+        ] {
+            assert_eq!(
+                loopback_companion_address(bind.parse().unwrap()),
+                Some(v4_loopback),
+                "{bind}"
+            );
+        }
+        for bind in ["127.0.0.1", "127.0.0.2"] {
+            assert_eq!(
+                loopback_companion_address(bind.parse().unwrap()),
+                None,
+                "{bind}"
+            );
+        }
+    }
 
     #[test]
     fn http_cold_handler_recovers_pending_journal_without_entry_decryption() {

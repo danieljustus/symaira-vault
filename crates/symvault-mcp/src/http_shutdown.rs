@@ -368,10 +368,21 @@ mod tests {
         timeouts: super::super::HttpTimeouts,
         shutdown: HttpShutdown,
     ) -> ServerProbe {
+        start_with_companion(listener, None, registry, timeouts, shutdown)
+    }
+
+    fn start_with_companion(
+        listener: TcpListener,
+        companion: Option<TcpListener>,
+        registry: std::path::PathBuf,
+        timeouts: super::super::HttpTimeouts,
+        shutdown: HttpShutdown,
+    ) -> ServerProbe {
         let worker_shutdown = shutdown.clone();
         let worker = thread::spawn(move || {
             super::super::serve_loopback_inner_with_shutdown(
                 listener,
+                companion,
                 &registry,
                 |_| panic!("unauthenticated discovery must not create an agent runtime"),
                 None,
@@ -421,6 +432,75 @@ mod tests {
         reader.read_exact(&mut body).expect("read discovery body");
         let body: serde_json::Value = serde_json::from_slice(&body).expect("discovery JSON");
         assert_eq!(body["resource"], format!("http://{address}/mcp"));
+    }
+
+    // #1740: a server bound off loopback also listens on loopback, so both
+    // endpoints must answer from the same state and stop with one drain.
+    #[test]
+    fn a_loopback_companion_serves_beside_the_listener_and_drains_with_it() {
+        let root = tempfile::tempdir().expect("isolated registry root");
+        let registry = root.path().join("tokens.json");
+        std::fs::write(&registry, br#"{"tokens":{}}"#).expect("empty synthetic registry");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+        let companion = TcpListener::bind("127.0.0.1:0").expect("bind companion");
+        let addresses = [
+            listener.local_addr().expect("listener address"),
+            companion.local_addr().expect("companion address"),
+        ];
+        let mut server = start_with_companion(
+            listener,
+            Some(companion),
+            registry,
+            super::super::HttpTimeouts::default(),
+            HttpShutdown::default(),
+        );
+        for _ in 0..2 {
+            for address in addresses {
+                let mut client = TcpStream::connect(address).expect("connect client");
+                discovery(&mut client);
+            }
+        }
+        assert!(server.shutdown.drain(HANG_BOUND).expect("drain"));
+        server
+            .worker
+            .take()
+            .expect("worker")
+            .join()
+            .expect("server join")
+            .expect("clean drain");
+        for address in addresses {
+            assert!(
+                TcpStream::connect(address).is_err(),
+                "a drained server must release {address}"
+            );
+        }
+    }
+
+    // #1740: the companion exists for loopback-only routes; a companion on
+    // any other address would widen them, so the server refuses to start.
+    #[test]
+    fn a_companion_off_loopback_is_refused_before_serving() {
+        let root = tempfile::tempdir().expect("isolated registry root");
+        let registry = root.path().join("tokens.json");
+        std::fs::write(&registry, br#"{"tokens":{}}"#).expect("empty synthetic registry");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+        let Ok(companion) = TcpListener::bind("0.0.0.0:0") else {
+            return; // no IPv4 wildcard on this host: nothing to refuse
+        };
+        let error = super::super::serve_loopback_inner_with_shutdown(
+            listener,
+            Some(companion),
+            &registry,
+            |_| panic!("a refused server must not create an agent runtime"),
+            None,
+            None,
+            None,
+            Some(HttpShutdown::default()),
+            super::super::HttpTimeouts::default(),
+            None,
+        )
+        .expect_err("a non-loopback companion must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn socket_cancellation_case(keep_alive: bool) {

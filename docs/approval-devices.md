@@ -16,7 +16,10 @@ vault entries and never touches vault content.
 ## How it works
 
 1. `symvault device approval-pair` asks the already-running server, over its
-   own loopback listener, to mint a short-lived pairing code. The server only
+   own loopback listener, to mint a short-lived pairing code. A server bound to
+   a LAN or overlay address (for example Tailscale) also listens on
+   `127.0.0.1` with the same port and TLS certificate for exactly this
+   purpose; the phone itself only ever reaches the bound address. The server only
    answers this request when it also carries proof that the caller can read
    the vault directory — see [Security model](#security-model) below.
 2. The command renders that code, the server's host/port, and the SHA-256

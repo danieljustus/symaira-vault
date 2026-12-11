@@ -809,6 +809,42 @@ where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
     C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
 {
+    serve_with_oauth_and_approval_on_until(
+        listener,
+        None,
+        registry_path,
+        handler_for_agent,
+        oauth_agent_name,
+        consent,
+        tls,
+        local_approval_api,
+        options,
+        shutdown,
+    )
+}
+
+/// Like [`serve_with_oauth_and_approval_options_until`], plus an optional
+/// loopback `companion` listener serving the same state. A server bound off
+/// loopback needs it: pairing-code minting answers loopback peers only, and
+/// the local CLI clients (`device approval-pair`, the OAuth approval) reach
+/// the server at `127.0.0.1` (#1740).
+#[allow(clippy::too_many_arguments)]
+pub fn serve_with_oauth_and_approval_on_until<F, C>(
+    listener: TcpListener,
+    companion: Option<TcpListener>,
+    registry_path: impl AsRef<Path>,
+    handler_for_agent: F,
+    oauth_agent_name: impl Into<String>,
+    consent: C,
+    tls: Option<Arc<ServerConfig>>,
+    local_approval_api: LocalApprovalApi,
+    options: HttpServerOptions,
+    shutdown: Option<HttpShutdown>,
+) -> Result<(), std::io::Error>
+where
+    F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
+    C: Fn(&str, &str) -> OAuthConsentDecision + Send + Sync + 'static,
+{
     let timeouts = options.timeouts()?;
     let rate_limiter =
         RateLimiter::from_config(options.rate_limit, &options.trusted_proxy_ips).map(Arc::new);
@@ -819,6 +855,7 @@ where
         .to_path_buf();
     serve_loopback_inner_with_shutdown(
         listener,
+        companion,
         registry_path.as_ref(),
         handler_for_agent,
         Some(
@@ -942,6 +979,7 @@ where
 {
     serve_loopback_inner_with_shutdown(
         listener,
+        None,
         registry_path.as_ref(),
         handler_for_agent,
         None,
@@ -966,6 +1004,7 @@ where
 {
     serve_loopback_inner_with_shutdown(
         listener,
+        None,
         registry_path,
         handler_for_agent,
         oauth,
@@ -980,6 +1019,7 @@ where
 #[allow(clippy::too_many_arguments)] // Existing transport inputs plus explicit lifecycle.
 fn serve_loopback_inner_with_shutdown<F>(
     listener: TcpListener,
+    companion: Option<TcpListener>,
     registry_path: &Path,
     handler_for_agent: F,
     oauth: Option<crate::oauth::OAuthState>,
@@ -993,8 +1033,22 @@ where
     F: FnMut(&str) -> Result<ProtocolHandler, String> + Send,
 {
     validate_listener_security(listener.local_addr()?, tls.is_some())?;
+    if let Some(companion) = &companion
+        && !companion.local_addr()?.ip().is_loopback()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the companion listener must be bound to loopback",
+        ));
+    }
     load_token_registry(registry_path)?;
-    listener.set_nonblocking(shutdown.is_some())?;
+    let listeners: Vec<TcpListener> = std::iter::once(listener).chain(companion).collect();
+    // A single listener without shutdown keeps its blocking accept; several
+    // listeners are polled like the cooperative shutdown path.
+    let polling = shutdown.is_some() || listeners.len() > 1;
+    for listener in &listeners {
+        listener.set_nonblocking(polling)?;
+    }
     let cooperative_io = shutdown.as_ref().is_some_and(HttpShutdown::cooperative_io);
     let registry_path = registry_path.to_path_buf();
     let state = Arc::new(Mutex::new(HttpServerState {
@@ -1023,19 +1077,24 @@ where
         };
         // Owned here so a drain releases the endpoint before it waits for the
         // in-flight requests: Go's `Shutdown` closes its listeners first.
-        let listener = listener;
+        let listeners = listeners;
+        let mut next_listener = 0;
         loop {
             if let Some(shutdown) = &shutdown
                 && shutdown.is_stopping()?
             {
                 break;
             }
-            let socket = match listener.accept() {
-                Ok((socket, _)) => socket,
+            let socket = match accept_any(&listeners, &mut next_listener) {
+                Ok(socket) => socket,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if let Some(shutdown) = &shutdown {
                         shutdown.wait_for_activity()?;
+                        continue;
+                    }
+                    if listeners.len() > 1 {
+                        thread::sleep(Duration::from_millis(10));
                         continue;
                     }
                     return Err(error);
@@ -1126,9 +1185,29 @@ where
                 return Err(error);
             }
         }
-        drop(listener);
+        drop(listeners);
         Ok(())
     })
+}
+
+/// A pending connection of `listeners`, or the last `WouldBlock`. The scan
+/// starts after the listener that served the previous connection, so a busy
+/// LAN listener cannot starve the loopback companion. One blocking listener
+/// blocks here exactly as a plain `accept` would.
+fn accept_any(listeners: &[TcpListener], next: &mut usize) -> std::io::Result<TcpStream> {
+    let mut idle = None;
+    for offset in 0..listeners.len() {
+        let index = (*next + offset) % listeners.len();
+        match listeners[index].accept() {
+            Ok((socket, _)) => {
+                *next = (index + 1) % listeners.len();
+                return Ok(socket);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => idle = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(idle.unwrap_or_else(|| std::io::ErrorKind::WouldBlock.into()))
 }
 
 fn validate_listener_security(
@@ -3576,6 +3655,7 @@ mod tests {
         let server = thread::spawn(move || {
             serve_loopback_inner_with_shutdown(
                 listener,
+                None,
                 &registry_path,
                 move |_| {
                     Ok(ProtocolHandler::with_tool_call_runtime(

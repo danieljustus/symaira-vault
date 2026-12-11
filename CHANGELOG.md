@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `symvault device approval-pair` now mints a pairing code when the server is
+  bound to a LAN or overlay address: the server also listens on
+  `127.0.0.1` with the same port, TLS certificate and state, so the loopback-only
+  enrollment and OAuth approval routes are reachable from the Mac. Minting still
+  requires a loopback peer plus the vault-ownership proof (#1740).
+
 ## [v0.27.2] - 2026-12-11
 
 ### Security
