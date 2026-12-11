@@ -25,6 +25,10 @@ use symvault_sync::GoTime;
 pub enum ExportFormat {
     Csv,
     Json,
+    Apple,
+    Chrome,
+    Firefox,
+    Cxf,
 }
 
 impl ExportFormat {
@@ -32,6 +36,10 @@ impl ExportFormat {
         match value {
             "csv" => Ok(Self::Csv),
             "json" => Ok(Self::Json),
+            "apple" => Ok(Self::Apple),
+            "chrome" => Ok(Self::Chrome),
+            "firefox" => Ok(Self::Firefox),
+            "cxf" => Ok(Self::Cxf),
             other => Err(format!("unsupported export format: {other}")),
         }
     }
@@ -90,21 +98,58 @@ pub(crate) fn go_timestamp_seconds() -> String {
 
 pub use symvault_sync::importer::parse_mapping;
 
-/// Renders the same JSON or CSV byte contract as the sync exporter.
+/// Renders the same JSON or CSV byte contract as the sync exporter, plus the
+/// Apple/Chrome/Firefox CSV profiles and the file-based CXF archive.
 ///
 /// The shared formatters own mapping order and attachment handling.
+#[allow(dead_code)] // The dispatcher renders through `render_with_notices`; tests use this form.
 pub fn render(
     format: ExportFormat,
     entries: &[ExportEntry],
     mapping: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, String> {
+    render_with_notices(format, entries, mapping).map(|(output, _)| output)
+}
+
+/// [`render`] plus the per-entry notices both the CSV attachment path and the
+/// profile exports print on stderr. The bytes are untouched: notices never
+/// reach the output stream.
+pub fn render_with_notices(
+    format: ExportFormat,
+    entries: &[ExportEntry],
+    mapping: &BTreeMap<String, String>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut output = Vec::new();
+    let mut notices = Vec::new();
     match format {
         ExportFormat::Json => export::json_with_mapping(&mut output, entries, mapping),
-        ExportFormat::Csv => export::csv_with_mapping(&mut output, entries, mapping, None),
+        ExportFormat::Csv => {
+            export::csv_with_mapping(&mut output, entries, mapping, Some(&mut notices))
+        }
+        ExportFormat::Apple => export::csv_profile(
+            &mut output,
+            entries,
+            export::Profile::Apple,
+            Some(&mut notices),
+        ),
+        ExportFormat::Chrome => export::csv_profile(
+            &mut output,
+            entries,
+            export::Profile::Chrome,
+            Some(&mut notices),
+        ),
+        ExportFormat::Firefox => export::csv_profile(
+            &mut output,
+            entries,
+            export::Profile::Firefox,
+            Some(&mut notices),
+        ),
+        ExportFormat::Cxf => {
+            symvault_sync::cxf_export::write(&mut output, entries, Some(&mut notices))
+        }
     }
     .map_err(|error| error.to_string())?;
-    Ok(output)
+    Ok((output, notices))
 }
 
 /// Runs export after the dispatcher has supplied the security-sensitive
@@ -185,7 +230,7 @@ where
             Err(error) => {
                 let prefix = match options.format {
                     ExportFormat::Json => "export entries: ",
-                    ExportFormat::Csv => "",
+                    _ => "",
                 };
                 let diagnostic =
                     format!("{prefix}read entry {path}: cannot read entry {path}: {error}");
@@ -219,17 +264,10 @@ where
         .as_deref()
         .map(OutputFile::open)
         .transpose()?;
-    if options.format == ExportFormat::Csv {
-        for entry in &entries {
-            if has_attachment(&entry.data) {
-                eprintln!(
-                    "attachment data omitted for entry {}; use --format json for a lossless export",
-                    entry.path
-                );
-            }
-        }
+    let (output, notices) = render_with_notices(options.format, &entries, &options.mapping)?;
+    for line in String::from_utf8_lossy(&notices).lines() {
+        eprintln!("{line}");
     }
-    let output = render(options.format, &entries, &options.mapping)?;
     // The values are read into memory and not one byte has left: the
     // fail-closed `released` row goes in here, so a refused row writes nothing
     // to stdout or to the output file (design §6.5).
@@ -246,12 +284,6 @@ where
         entries: entries.len(),
         wrote_output: true,
         canceled: false,
-    })
-}
-
-fn has_attachment(data: &BTreeMap<String, serde_json::Value>) -> bool {
-    data.keys().any(|key| {
-        key.starts_with("file_b64_") || matches!(key.as_str(), "chunk_count" | "chunk_size")
     })
 }
 
@@ -450,5 +482,67 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn profile_and_cxf_formats_are_importable_again() {
+        assert_eq!(ExportFormat::parse("apple").unwrap(), ExportFormat::Apple);
+        assert_eq!(ExportFormat::parse("chrome").unwrap(), ExportFormat::Chrome);
+        assert_eq!(
+            ExportFormat::parse("firefox").unwrap(),
+            ExportFormat::Firefox
+        );
+        assert_eq!(ExportFormat::parse("cxf").unwrap(), ExportFormat::Cxf);
+        assert_eq!(
+            ExportFormat::parse("yaml").unwrap_err(),
+            "unsupported export format: yaml"
+        );
+
+        let apple =
+            String::from_utf8(render(ExportFormat::Apple, &entries(), &BTreeMap::new()).unwrap())
+                .unwrap();
+        assert!(apple.starts_with("Title,URL,Username,Password,Notes,OTPAuth\n"));
+        assert!(apple.contains("work/example,,alice,secret,,\n"), "{apple}");
+        let imported = symvault_sync::importer::parse(
+            symvault_sync::importer::Format::Apple,
+            apple.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].path, "work/example");
+        assert_eq!(imported[0].data["username"], json!("alice"));
+        assert_eq!(imported[0].data["password"], json!("secret"));
+
+        let archive = render(ExportFormat::Cxf, &entries(), &BTreeMap::new()).unwrap();
+        let reimported = symvault_sync::importer::parse_cxf(&archive).unwrap();
+        assert_eq!(reimported.len(), 1);
+        assert_eq!(reimported[0].path, "work/example");
+        assert_eq!(reimported[0].data["username"], json!("alice"));
+        assert_eq!(reimported[0].data["password"], json!("secret"));
+    }
+
+    #[test]
+    fn profile_and_cxf_notices_stay_on_stderr_side() {
+        for format in [
+            ExportFormat::Apple,
+            ExportFormat::Chrome,
+            ExportFormat::Firefox,
+            ExportFormat::Cxf,
+        ] {
+            let (output, notices) =
+                render_with_notices(format, &entries(), &BTreeMap::new()).unwrap();
+            assert!(
+                String::from_utf8_lossy(&notices).contains("attachment data omitted"),
+                "{format:?} must warn about the omitted attachment"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output).contains("attachment"),
+                "{format:?} leaked a notice into the output"
+            );
+            if format != ExportFormat::Cxf {
+                assert!(!String::from_utf8_lossy(&output).contains("map["));
+                assert!(!String::from_utf8_lossy(&output).contains("<nil>"));
+            }
+        }
     }
 }

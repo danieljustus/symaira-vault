@@ -124,7 +124,8 @@ def axes(surfaces):
           declared('mcp', 'broker_egress', ('forward', 'fetch', 'write_response')))
     exact('backup/export APIs', by_axis.pop('backup-export'),
           declared('cli', 'backup_commands') + declared('cli', 'export_commands')
-          + declared('sync', 'backup_writer') + declared('sync', 'export'))
+          + declared('sync', 'backup_writer') + declared('sync', 'export')
+          + declared('sync', 'cxf_export'))
     exact('config APIs', by_axis.pop('config'),
           declared('cli', 'config') + declared('cli', 'config_secret_migration'))
     access = text('cli', 'src/access_commands.rs').split('const ACCESS_COMMANDS:', 1)[1].split('\n];', 1)[0]

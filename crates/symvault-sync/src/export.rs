@@ -11,6 +11,8 @@ pub enum ExportError {
     Json(#[from] serde_json::Error),
     #[error("export CSV failed: {0}")]
     Csv(#[from] csv::Error),
+    #[error("export zip failed: {0}")]
+    Zip(#[from] zip::result::ZipError),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -174,6 +176,250 @@ pub fn csv_with_mapping<W: Write>(
     }
 
     Ok(())
+}
+
+/// The built-in password-manager CSV export profiles. Each profile writes the
+/// header set and order of the importer profile of the same name
+/// (`crate::importer::default_csv_mapping`), so `symvault export --format
+/// apple|chrome|firefox` re-imports through `symvault import --format
+/// apple|chrome|firefox` without a mapping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Profile {
+    Apple,
+    Chrome,
+    Firefox,
+}
+
+impl Profile {
+    /// The columns written, in order.
+    #[must_use]
+    pub const fn headers(self) -> &'static [&'static str] {
+        match self {
+            Self::Apple => &["Title", "URL", "Username", "Password", "Notes", "OTPAuth"],
+            Self::Chrome => &["name", "url", "username", "password", "note"],
+            Self::Firefox => &[
+                "url",
+                "username",
+                "password",
+                "httpRealm",
+                "formActionOrigin",
+                "guid",
+                "timeCreated",
+                "timeLastUsed",
+                "timePasswordChanged",
+            ],
+        }
+    }
+
+    /// The profile name used in warnings and in the CLI.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Apple => "apple",
+            Self::Chrome => "chrome",
+            Self::Firefox => "firefox",
+        }
+    }
+
+    /// The stored entry fields the profile's columns can carry. Every other
+    /// field is skipped with a per-entry notice rather than flattened into a
+    /// cell (`map[...]`/`<nil>` never reaches the output).
+    const fn carries(self) -> &'static [&'static str] {
+        match self {
+            Self::Apple => &["url", "username", "password", "notes", "totp"],
+            Self::Chrome => &["url", "username", "password", "notes"],
+            Self::Firefox => &["url", "username", "password"],
+        }
+    }
+}
+
+/// Writes one built-in CSV profile: the fixed header row, then one row per
+/// entry. Structured or unmapped fields are omitted with a notice instead of
+/// being rendered as Go `map[...]` text.
+pub fn csv_profile<W: Write>(
+    mut output: W,
+    entries: &[ExportEntry],
+    profile: Profile,
+    mut notices: Option<&mut dyn Write>,
+) -> Result<(), ExportError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    write_csv_record(
+        &mut output,
+        &profile
+            .headers()
+            .iter()
+            .map(|header| (*header).to_owned())
+            .collect::<Vec<_>>(),
+    )?;
+    for entry in entries {
+        let (row, warnings) = profile_row(entry, profile);
+        write_csv_record(&mut output, &row)?;
+        if let Some(writer) = notices.as_mut() {
+            for warning in warnings {
+                writeln!(writer, "{warning}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn profile_row(entry: &ExportEntry, profile: Profile) -> (Vec<String>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let field = |name: &str| entry.data.get(name).and_then(cell).unwrap_or_default();
+    let mut row = Vec::with_capacity(profile.headers().len());
+    for header in profile.headers() {
+        row.push(match *header {
+            "Title" | "name" => entry.path.clone(),
+            "URL" | "url" => field("url"),
+            "Username" | "username" => field("username"),
+            "Password" | "password" => field("password"),
+            "Notes" | "note" => field("notes"),
+            "OTPAuth" => match entry.data.get("totp") {
+                None => String::new(),
+                Some(value) => match otpauth_uri(entry, value) {
+                    Ok(uri) => uri,
+                    Err(reason) => {
+                        warnings.push(format!(
+                            "export: entry {}: {reason}; OTPAuth left empty",
+                            entry.path
+                        ));
+                        String::new()
+                    }
+                },
+            },
+            _ => String::new(),
+        });
+    }
+    for (key, value) in &entry.data {
+        if is_attachment(key) {
+            warnings.push(format!(
+                "export: entry {}: attachment data omitted; use --format json for a lossless export",
+                entry.path
+            ));
+        } else if !profile.carries().contains(&key.as_str()) {
+            let reason = if key == "totp" {
+                format!(
+                    "TOTP seed omitted: the {} CSV profile has no OTPAuth column",
+                    profile.name()
+                )
+            } else if key == "notes" && profile == Profile::Firefox {
+                "notes omitted: the firefox CSV profile has no notes column".to_owned()
+            } else {
+                format!(
+                    "field \"{key}\" is not representable in the {} CSV profile and was omitted",
+                    profile.name()
+                )
+            };
+            warnings.push(format!("export: entry {}: {reason}", entry.path));
+        } else if key != "totp" && cell(value).is_none() {
+            // A structured value cannot be one cell. `totp` is rendered by the
+            // OTPAuth column above; anything else is skipped, never formatted.
+            warnings.push(format!(
+                "export: entry {}: field \"{key}\" has a structured value and was omitted",
+                entry.path
+            ));
+        }
+    }
+    (row, warnings)
+}
+
+/// A single CSV cell, or `None` when the value has no flat text form. `null`
+/// is an empty cell, never Go's `<nil>`.
+fn cell(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(go_float(number.as_f64().expect("finite JSON number"))),
+        Value::Bool(flag) => Some(flag.to_string()),
+        Value::Null | Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+/// Renders the stored structured TOTP seed as an `otpauth://totp/...` URI, the
+/// reverse of the importer's #734 normalizer. Only the parameter spelling is
+/// produced here; the importer owns validation.
+fn otpauth_uri(entry: &ExportEntry, value: &Value) -> Result<String, String> {
+    let mut issuer = String::new();
+    let (secret, algorithm, digits, period) = match value {
+        Value::Object(map) => {
+            let secret = map
+                .get("secret")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|secret| !secret.is_empty())
+                .ok_or("TOTP seed has no secret")?;
+            if let Some(name) = map.get("issuer").and_then(Value::as_str).map(str::trim) {
+                issuer = name.to_owned();
+            }
+            (
+                secret.to_owned(),
+                map.get("algorithm")
+                    .and_then(Value::as_str)
+                    .filter(|algorithm| !algorithm.is_empty())
+                    .map(str::to_ascii_uppercase)
+                    .unwrap_or_else(|| "SHA1".to_owned()),
+                map.get("digits")
+                    .and_then(Value::as_i64)
+                    .filter(|digits| *digits != 0)
+                    .unwrap_or(6),
+                map.get("period")
+                    .and_then(Value::as_i64)
+                    .filter(|period| *period != 0)
+                    .unwrap_or(30),
+            )
+        }
+        Value::String(text) if text.trim().to_ascii_lowercase().starts_with("otpauth://") => {
+            return Ok(text.trim().to_owned());
+        }
+        Value::String(text) if !text.trim().is_empty() => {
+            (text.trim().to_owned(), "SHA1".to_owned(), 6, 30)
+        }
+        _ => return Err("TOTP seed is not a structured value".to_owned()),
+    };
+    if issuer.is_empty() {
+        issuer = entry
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|segment| !segment.is_empty())
+            .unwrap_or_default()
+            .to_owned();
+    }
+    let account = entry
+        .data
+        .get("username")
+        .and_then(cell)
+        .unwrap_or_default();
+    let label = match (issuer.is_empty(), account.is_empty()) {
+        (false, false) => format!("{}:{}", otpauth_escape(&issuer), otpauth_escape(&account)),
+        (false, true) => otpauth_escape(&issuer),
+        (true, false) => otpauth_escape(&account),
+        (true, true) => otpauth_escape(&entry.path),
+    };
+    let mut uri = format!("otpauth://totp/{label}?secret={}", otpauth_escape(&secret));
+    if !issuer.is_empty() {
+        uri.push_str("&issuer=");
+        uri.push_str(&otpauth_escape(&issuer));
+    }
+    uri.push_str(&format!(
+        "&algorithm={algorithm}&digits={digits}&period={period}"
+    ));
+    Ok(uri)
+}
+
+/// Percent-encodes everything outside the RFC 3986 unreserved set, which is
+/// the canonical `otpauth://` label/query spelling.
+fn otpauth_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            escaped.push(char::from(byte));
+        } else {
+            escaped.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    escaped
 }
 
 fn value_string(value: &Value) -> String {

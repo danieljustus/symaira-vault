@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   iPhone pairing screen shows that command with a Copy button, the `--host`
   hint for overlay addresses such as Tailscale, and the macOS app's Pair iPhone
   item as the alternative (#1739).
+- `symvault export --format apple|chrome|firefox` writes CSV files with the
+  exact headers of the matching import profile and TOTP seeds as `otpauth://`
+  URIs, so a re-import keeps 2FA; `--format cxf` writes an unencrypted local
+  Credential Exchange Format archive that the CXF importer reads back, imported
+  passkeys included. Lossy fields are listed in `docs/migration.md` (#1741).
+- Optional Hermes `browser_vault` login backend under
+  `integrations/hermes/symvault-login-backend/`: an agent can fill a stored
+  password and the TOTP step of a website login through `symvault access`
+  without any value entering its context. Default off, never prompts, reads
+  only from an agent vault without a value gate (#1742).
 
 ### Fixed
 - `symvault device approval-pair` now mints a pairing code when the server is

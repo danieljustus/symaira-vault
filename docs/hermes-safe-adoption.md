@@ -194,6 +194,60 @@ Runner-profile operating rules:
 - Do not use runner profiles in broad/default Hermes profiles.
 - Disable or revoke the runner token when the specific maintenance window ends.
 
+## Browser login backend: a default-off, least-privilege opt-in
+
+Symaira Vault ships an optional Hermes `browser_vault` backend
+([`integrations/hermes/symvault-login-backend/`](../integrations/hermes/symvault-login-backend/README.md))
+that fills a stored password and mints the TOTP step for a website login without
+either value entering the agent's context. It widens what an agent can *use*
+even though it never widens what an agent can *see*, so treat it as its own
+adoption gate:
+
+1. Bundle or catalog-install the plugin; Hermes refuses a login-backend
+   registration from a plain local or Git install.
+2. Create a **separate agent vault** with `security.value_approval: off` and put
+   only the login entries the agent may fill in it. Do not point the plugin at
+   the human's main vault: on a `required` vault every read is refused, so the
+   plugin never prompts and never fills.
+3. Enable the backend in one named profile only, and keep it off everywhere else.
+4. Review the Symaira Vault audit rows and Hermes' tool log after the first
+   trial before widening the entry set.
+
+```yaml
+# Symaira Vault side: a dedicated agent vault, created and filled at a terminal.
+#   symvault init ~/.symvault-agent
+#   symvault --vault ~/.symvault-agent unlock --ttl 8h
+#   symvault --vault ~/.symvault-agent config set security.value_approval off
+security:
+  value_approval: off        # agent vault only; a `required` vault refuses reads
+```
+
+```yaml
+# Hermes side: future approved trial only, one profile, default off.
+vault:
+  symvault:
+    enabled: true
+    vault_path: ~/.symvault-agent
+    timeout: 30
+```
+
+What this profile does **not** grant:
+
+- No MCP tool exposure: the plugin reads through the `symvault` CLI's gated
+  `access` group, not the MCP metadata tools, so keep those out of the profile.
+- No `get_entry`, no raw-value read, no `run_command`: the only values that leave
+  the vault are the password and the code, and they go to the page.
+- No usernames or identifiers: they are values, so the agent asks the user.
+- No prompt from the agent process: the backend refuses a `required` vault rather
+  than raising Touch ID or a terminal prompt in the background.
+- No passphrase in an agent environment: unlock is the human's action, and the
+  agent process holds no `SYMVAULT_PASSPHRASE` (the backend drops it from the
+  child environment in any case).
+
+Add to the audit checklist: which agent vault path and `allowedPaths` the plugin
+targets, the exact entries with a `url` field, and the audit rows for each
+`access reveal`/`access totp` call during the trial.
+
 ## MCP transport defaults
 
 Prefer stdio for a local agent integration:

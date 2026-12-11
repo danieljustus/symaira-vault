@@ -8,6 +8,7 @@
 pub mod archive;
 pub mod autocommit;
 pub mod backup_writer;
+pub mod cxf_export;
 pub mod data_safety;
 pub mod device_sessions;
 pub mod devices;

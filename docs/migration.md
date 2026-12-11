@@ -207,6 +207,88 @@ Collection nesting is preserved: an item inside a collection imports under
 - Passkeys are stored opaquely; they are preserved byte-for-byte but cannot
   be used for WebAuthn ceremonies from Symaira Vault itself.
 
+## Export
+
+`symvault export` writes every entry as plaintext, so it keeps the same
+warning, confirmation prompt and `export` audit entry as before. Use
+`--output FILE` to write to a file; the default is stdout.
+
+```bash
+symvault export --format apple --output apple-passwords.csv
+symvault export --format chrome --output chrome-passwords.csv
+symvault export --format firefox --output logins.csv
+symvault export --format cxf --output symaira-vault.zip
+```
+
+`symvault export --format csv` and `--format json` are unchanged. `csv` is
+lossy (attachments are omitted) and `json` is the lossless internal shape; use
+`--format json` when a field below cannot be carried by a profile.
+
+### Apple Passwords
+
+| Column | Source |
+|--------|--------|
+| `Title` | entry path |
+| `URL` | `url` |
+| `Username` | `username` |
+| `Password` | `password` |
+| `Notes` | `notes` |
+| `OTPAuth` | `totp`, rendered as an `otpauth://totp/...` URI |
+
+The header set and order match the Apple import profile, so the output
+re-imports with `symvault import --format apple` (or is auto-detected).
+
+### Chrome / Chromium
+
+`name,url,username,password,note` — the same header set the Chrome import
+profile reads.
+
+### Firefox
+
+`url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged`,
+matching Firefox's `logins.csv`. The two import profiles carry fewer columns
+than Symaira Vault, so these fields are **lossy** and each affected entry gets
+a warning on stderr:
+
+| Profile | Dropped |
+|---------|---------|
+| Apple Passwords | any field other than `url`, `username`, `password`, `notes`, `totp` |
+| Chrome | `totp`, and any other field |
+| Firefox | entry path (re-derived from the URL host on import), `notes`, `totp`, and any other field |
+| all profiles | attachments (`file_b64_*`) |
+
+Structured values are never flattened into a cell: a skipped `totp` becomes an
+`OTPAuth` URI where the profile has that column, and otherwise the field is
+skipped with the warning above. No exported cell contains Go `map[...]` or
+`<nil>` text.
+
+### CXF
+
+`--format cxf` writes an unencrypted local CXF zip (`cxf.json`) that
+`symvault import --format cxf` reads back unchanged:
+
+| Symaira Vault Field | CXF Credential |
+|---------------------|----------------|
+| `username`, `password`, `url`/`urls` | `basic-auth` (+ item scope URLs) |
+| `totp` | `totp` |
+| `notes` | `note` |
+| `passkey` / `passkeys` | `passkey`, written back as the opaque JSON that was imported |
+| `card_number`, `cardholder`, `expiry_month`, `expiry_year`, `cvc` | `credit-card` |
+| `private_key` | `ssh-key` |
+| `tags` | item tags |
+
+The export is flat: every entry path becomes one item title and folder
+collections are not rebuilt (an item that was imported from `folder/item`
+re-imports as the same path, without a collection). A basic-auth entry that
+only had `url` re-imports with the canonical `urls` list the importer derives
+from it. Fields with no CXF representation are skipped with a per-entry
+warning, and passkeys stay opaque and cannot be used for WebAuthn ceremonies.
+
+Apple Passwords' CSV import of the `OTPAuth` column is verified by
+round-tripping through `symvault import --format apple`; confirm the column is
+accepted once against the current macOS before relying on Apple Passwords as a
+fallback.
+
 ## Common Options
 
 | Option | Description |

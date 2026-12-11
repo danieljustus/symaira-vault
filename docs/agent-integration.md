@@ -103,6 +103,65 @@ Symaira Vault exposes the following MCP tools for agent integration:
 - `get_auth_status` — Check unlock authentication status
 - `set_auth_method` — Change unlock method (passphrase / touchid)
 
+### Browser website login (`browser_vault` backend)
+
+Hermes' `browser_vault` tool fills a saved login into a page and can supply the
+2FA code. Its backends are the local store, 1Password and Bitwarden; Symaira
+Vault ships an optional plugin that registers a fourth one, backed by the
+`symvault` CLI's gated `access` group. With it an agent signs in to a website
+without the password or the code ever entering its context.
+
+The plugin lives in this repository at
+[`integrations/hermes/symvault-login-backend/`](../integrations/hermes/symvault-login-backend/README.md).
+It is default off, and no part of the Rust core, the CLI or the MCP server
+depends on it — see [`docs/product-boundaries.md`](product-boundaries.md) for
+the standalone-first rule it keeps.
+
+| `LoginBackend` | `symvault` command | What crosses the boundary |
+|---|---|---|
+| `is_unlocked` | `unlock --check` | Nothing; never prompts. |
+| `list_items` | `list` + `access fields` | Paths, field names, field kinds, ciphertext version. |
+| `get_meta` | `access fields` + one `access reveal --field url` | The exact origin the entry binds. |
+| `resolve_password` | `access reveal --field password --expect-version <token>` | The password, to the page only. |
+| `resolve_otp` | `access totp --expect-version <token>` | The one-time code, to the page only. |
+
+Rules the plugin keeps, all enforced in code and covered by its tests:
+
+- **Metadata first.** Listing returns paths, field names and kinds only; a
+  password, a username and a TOTP seed are values and never appear in list
+  output, an exception message or a log record (the suite asserts this with
+  canary values).
+- **The value gate is respected, never bypassed, never prompted.** Values are
+  read through `symvault access`, so each read goes through the value gate — an
+  approval where the vault requires one, an audited release where it does not —
+  and is attributable to the agent. The backend refuses to read at all unless the
+  vault's `access status` reports `value_gate: off`, so an agent process can
+  never raise a Touch ID or terminal prompt from the background.
+- **Exact origins.** An entry is fillable only when its `url` field names exactly
+  one `http(s)` origin; two origins, a non-web scheme or an unparsable value is
+  refused instead of matched loosely.
+- **A locked vault is reported as locked.** No items and no prompt; the human
+  unlocks from a terminal.
+
+Deploy it against a **dedicated agent vault** with
+`security.value_approval: off` (the unattended shape in
+[`docs/access-approval.md`](access-approval.md) § 5.3), not the main vault: a
+`required` vault refuses every value read from a background process by design,
+so nothing can be listed or filled from it. The plugin README has the
+create/enable steps, the entry shape (`url`, `password`, optional `totp`) and the
+Hermes admission rule (bundled plugin or catalog install at `verified`/`official`
+tier only).
+
+Its tests run without Hermes and without a vault:
+
+```bash
+cd integrations/hermes/symvault-login-backend
+PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider
+```
+
+The repository's CI has no Python test job, so this suite is not wired into
+`.github/workflows/ci.yml`; run it before touching the plugin.
+
 ## Consuming a Secret Without Seeing It
 
 A metadata-first profile (like `hermes-metadata` above) never returns plaintext
