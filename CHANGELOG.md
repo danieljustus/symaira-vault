@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.27.2] - 2026-12-11
+
 ### Security
 - Dependencies: `p521` moves to 0.14.1 for RUSTSEC-2026-0662 (ECDSA nonce reuse
   on long prehashes); crates.io yanked 0.14.0. Symaira Vault reaches `p521` only
@@ -2049,7 +2051,8 @@ Interactive TUI, vault management, and observability release.
 [v2.8.1]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.1
 [v2.8.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.0
 [v0.9.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v0.9.0
-[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.27.1...HEAD
+[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.27.2...HEAD
+[v0.27.2]: https://github.com/danieljustus/symaira-vault/compare/v0.27.1...v0.27.2
 [v0.27.1]: https://github.com/danieljustus/symaira-vault/compare/v0.27.0...v0.27.1
 [v0.27.0]: https://github.com/danieljustus/symaira-vault/compare/v0.26.2...v0.27.0
 [v0.26.2]: https://github.com/danieljustus/symaira-vault/compare/v0.26.1...v0.26.2
