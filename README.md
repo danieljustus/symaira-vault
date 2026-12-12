@@ -114,7 +114,7 @@ For manual downloads, Linux packages, release verification (including Cosign sig
 ### Container image
 
 Each release publishes a Linux image for amd64 and arm64, tagged with the
-version (`0.27.2`, `0.27`, `0`) and `latest`. Its entrypoint is `symvault`; keep
+version (`0.28.0`, `0.28`, `0`) and `latest`. Its entrypoint is `symvault`; keep
 the vault in a volume mounted at `/home/symvault/.symvault`:
 
 ```bash

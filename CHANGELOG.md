@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.28.0] - 2026-12-12
+
 ### Added
 - Pairing a phone needs one command: `symvault device approval-pair
   --start-server` starts `symvault serve` in the background on the selected
@@ -47,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   flags a leftover legacy file. The plist writes its booleans as `<true/>`,
   because launchd on macOS 27 rejects `<true></true>` with `Load failed: 5:
   Input/output error` (#1738).
+- iOS: the app opens again with a paired device identity stored behind Face ID
+  or the passcode; the launch check counted the keychain's
+  `errSecInteractionNotAllowed` answer as a failure and stopped before the
+  unlock (#1737).
 
 ## [v0.27.2] - 2026-12-11
 
@@ -2083,7 +2089,8 @@ Interactive TUI, vault management, and observability release.
 [v2.8.1]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.1
 [v2.8.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.0
 [v0.9.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v0.9.0
-[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.27.2...HEAD
+[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.28.0...HEAD
+[v0.28.0]: https://github.com/danieljustus/symaira-vault/compare/v0.27.2...v0.28.0
 [v0.27.2]: https://github.com/danieljustus/symaira-vault/compare/v0.27.1...v0.27.2
 [v0.27.1]: https://github.com/danieljustus/symaira-vault/compare/v0.27.0...v0.27.1
 [v0.27.0]: https://github.com/danieljustus/symaira-vault/compare/v0.26.2...v0.27.0
