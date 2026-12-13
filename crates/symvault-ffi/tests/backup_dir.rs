@@ -458,8 +458,8 @@ fn thread_override_resists_global_directory_interleaving() {
     });
     let chosen_text = chosen.to_str().unwrap();
     let mut err = empty();
-    // SAFETY: bytes and error pointer are valid for this call.
     assert_eq!(
+        // SAFETY: bytes and error pointer are valid for this call.
         unsafe {
             abi::symvault_set_thread_backup_dir(chosen_text.as_ptr(), chosen_text.len(), &mut err)
         },
@@ -471,8 +471,8 @@ fn thread_override_resists_global_directory_interleaving() {
         write(&vault, &identity, "site/example").unwrap();
     });
     assert!(archives(&xdg.join("symvault/backups")).is_empty());
-    // SAFETY: a null, zero-length path clears the calling thread's override.
     assert_eq!(
+        // SAFETY: a null, zero-length path clears the calling thread's override.
         unsafe { abi::symvault_set_thread_backup_dir(ptr::null(), 0, &mut err) },
         0
     );

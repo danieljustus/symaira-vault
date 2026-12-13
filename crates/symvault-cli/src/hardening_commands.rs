@@ -440,6 +440,8 @@ mod account_home {
         if record.is_null() {
             return None;
         }
+        // SAFETY: `record` is non-null (checked) and `pw_dir` NUL-terminated; it is
+        // copied before any other getpw* call can reuse the static record.
         unsafe { std::ffi::CStr::from_ptr((*record).pw_dir) }
             .to_str()
             .ok()

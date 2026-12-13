@@ -154,6 +154,7 @@ fn set_thread(dir: &str) -> i32 {
     let mut err = empty();
     // SAFETY: the path bytes and `err` are valid for the call.
     let status = unsafe { abi::symvault_set_thread_backup_dir(dir.as_ptr(), dir.len(), &mut err) };
+    // SAFETY: `err` is either empty or filled by the call above; freed once.
     unsafe { abi::symvault_buf_free(err) };
     status
 }
@@ -165,6 +166,7 @@ fn push_thread(dir: &str) -> (i32, u64) {
     let status = unsafe {
         abi::symvault_push_thread_backup_dir(dir.as_ptr(), dir.len(), &mut token, &mut err)
     };
+    // SAFETY: `err` is either empty or filled by the call above; freed once.
     unsafe { abi::symvault_buf_free(err) };
     (status, token)
 }

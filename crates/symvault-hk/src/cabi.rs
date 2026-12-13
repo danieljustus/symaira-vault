@@ -126,6 +126,8 @@ pub extern "C" fn svk_service_handle(
     if service.is_null() || request_json.is_null() || reply_json.is_null() {
         return 2;
     }
+    // SAFETY: `reply_json` is non-null (checked); by the C contract it points to
+    // a writable `char *` slot.
     unsafe {
         *reply_json = std::ptr::null_mut();
     }
@@ -133,7 +135,10 @@ pub extern "C" fn svk_service_handle(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let outcome = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: non-null (checked); by the C contract `service` comes from
+        // `svk_service_new` and is not yet freed. Requests are serialized above.
         let service = unsafe { &*service.cast::<ProductionService>() };
+        // SAFETY: non-null (checked); by the C contract a NUL-terminated string.
         let text = unsafe { CStr::from_ptr(request_json) }
             .to_str()
             .map_err(|_| HkError::new(Code::UnknownOperation))?;
@@ -146,6 +151,7 @@ pub extern "C" fn svk_service_handle(
     match outcome {
         Ok(Ok(json)) => match CString::new(json.as_str()) {
             Ok(value) => {
+                // SAFETY: same writable slot as above; the caller frees it with `svk_free`.
                 unsafe {
                     *reply_json = value.into_raw();
                 }
@@ -161,6 +167,8 @@ pub extern "C" fn svk_service_handle(
 #[unsafe(no_mangle)]
 pub extern "C" fn svk_free(value: *mut c_char) {
     if !value.is_null() {
+        // SAFETY: by the C contract `value` came from `svk_service_handle` (`into_raw`)
+        // and is freed once.
         drop(unsafe { CString::from_raw(value) });
     }
 }
@@ -169,6 +177,8 @@ pub extern "C" fn svk_free(value: *mut c_char) {
 #[unsafe(no_mangle)]
 pub extern "C" fn svk_service_free(service: *mut c_void) {
     if !service.is_null() {
+        // SAFETY: by the C contract `service` came from `svk_service_new`
+        // (`Box::into_raw`) and is freed once.
         drop(unsafe { Box::from_raw(service.cast::<ProductionService>()) });
     }
 }

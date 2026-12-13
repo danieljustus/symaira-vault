@@ -15,6 +15,9 @@ repository = "https://github.com/danieljustus/symaira-vault"
 # Raw-value functions are intentionally available to non-shipping fixture
 # targets. Product crate roots promote this lint to deny outside cfg(test).
 disallowed_methods = "allow"
+# Every unsafe block states its invariant in a `// SAFETY:` comment; crates
+# without any unsafe code forbid it at their crate root.
+undocumented_unsafe_blocks = "warn"
 
 [workspace.dependencies]
 clap = { version = "=4.6.10", features = ["derive"] }

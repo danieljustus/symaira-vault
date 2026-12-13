@@ -341,6 +341,7 @@ pub(crate) fn install_background_observer() {
             // intentionally do not use (the registration lives for the process).
             let centre: *mut AnyObject =
                 unsafe { msg_send![class!(NSNotificationCenter), defaultCenter] };
+            // SAFETY: as above; `mainQueue` returns the shared singleton.
             let main_queue: *mut AnyObject =
                 unsafe { msg_send![class!(NSOperationQueue), mainQueue] };
             let queue = if main_queue.is_null() {
@@ -349,6 +350,8 @@ pub(crate) fn install_background_observer() {
                 // SAFETY: the shared main queue outlives the process.
                 Some(unsafe { &*main_queue })
             };
+            // SAFETY: see the registration contract above; `name` and `block` are
+            // alive for the call and the centre copies the block.
             let token: *mut AnyObject = unsafe {
                 msg_send![
                     centre,

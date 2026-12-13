@@ -451,6 +451,7 @@ mod appkit {
         // SAFETY: alloc/initializer follow NSString's ownership rules. The
         // initializer copies precisely the UTF-8 buffer, including any NUL.
         let allocated: Allocated<AnyObject> = unsafe { msg_send![class!(NSString), alloc] };
+        // SAFETY: see above; `value` is valid for `value.len()` bytes during the call.
         unsafe {
             msg_send![allocated, initWithBytes: value.as_ptr().cast::<std::ffi::c_void>(),
                 length: value.len(), encoding: UTF8_ENCODING]
@@ -463,11 +464,14 @@ mod appkit {
         let data: Option<Retained<AnyObject>> =
             unsafe { msg_send![value, dataUsingEncoding: UTF8_ENCODING] };
         let data = data?;
+        // SAFETY: `data` is a retained NSData; `length` has no preconditions.
         let len: NSUInteger = unsafe { msg_send![&*data, length] };
         if len == 0 {
             return Some(zeroize::Zeroizing::new(String::new()));
         }
+        // SAFETY: `bytes` of a non-empty NSData is a non-null pointer to `len` bytes.
         let utf8: *const u8 = unsafe { msg_send![&*data, bytes] };
+        // SAFETY: valid for `len` bytes while `data` is retained (this scope).
         let bytes = unsafe { std::slice::from_raw_parts(utf8, len) };
         std::str::from_utf8(bytes)
             .ok()
@@ -511,19 +515,23 @@ mod appkit {
             let items: Option<Retained<AnyObject>> =
                 unsafe { msg_send![&*pasteboard, pasteboardItems] };
             let Some(items) = items else { return Ok(None) };
+            // SAFETY: `items` is a retained NSArray; `count` has no preconditions.
             let count: NSUInteger = unsafe { msg_send![&*items, count] };
             if count != 1 {
                 return Ok(None);
             }
+            // SAFETY: index 0 is in bounds because `count == 1`.
             let item: Retained<AnyObject> = unsafe { msg_send![&*items, objectAtIndex: 0_usize] };
             // SAFETY: `types` on NSPasteboardItem returns an array of NSStrings.
             let types: Retained<AnyObject> = unsafe { msg_send![&*item, types] };
+            // SAFETY: `types` is a retained NSArray; `count` has no preconditions.
             let len: NSUInteger = unsafe { msg_send![&*types, count] };
             if len != 3 {
                 return Ok(None);
             }
             let decoded = (0..len)
                 .map(|i| {
+                    // SAFETY: `i < len`, the array's count.
                     let kind: Retained<AnyObject> = unsafe { msg_send![&*types, objectAtIndex: i] };
                     utf8_string(&kind).map(|kind| kind.to_string())
                 })

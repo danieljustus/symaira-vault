@@ -109,6 +109,7 @@ pub fn executable_path() -> Result<PathBuf, BundlePathError> {
         let mut reported = size;
         // `_NSGetExecutablePath` returns -1 and writes the needed size when the
         // buffer is too small, otherwise 0 with a NUL-terminated path.
+        // SAFETY: `buffer` is writable for `reported` bytes, which equals its length.
         if unsafe { _NSGetExecutablePath(buffer.as_mut_ptr().cast::<c_char>(), &mut reported) } == 0
         {
             let end = buffer

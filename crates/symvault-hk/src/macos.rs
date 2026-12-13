@@ -35,24 +35,27 @@ const ERR_USER_CANCELLED: i32 = -128;
 const ERR_AUTH_CANCELLED: i32 = -25293;
 const K_SEC_ACCESS_CONTROL_USER_PRESENCE: usize = 1 << 0;
 
+// The `k*` keys are immutable CFString constants that Security framework
+// initialises before the process runs, so reading them is declared `safe`;
+// only the calls below keep a per-call contract.
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
-    static kSecClass: CFStringRef;
-    static kSecClassGenericPassword: CFStringRef;
-    static kSecAttrService: CFStringRef;
-    static kSecAttrAccount: CFStringRef;
-    static kSecAttrAccessGroup: CFStringRef;
-    static kSecAttrAccessible: CFStringRef;
-    static kSecAttrAccessControl: CFStringRef;
-    static kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly: CFStringRef;
-    static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
-    static kSecValueData: CFStringRef;
-    static kSecReturnData: CFStringRef;
-    static kSecReturnAttributes: CFStringRef;
-    static kSecMatchLimit: CFStringRef;
-    static kSecMatchLimitOne: CFStringRef;
-    static kSecUseDataProtectionKeychain: CFStringRef;
-    static kSecUseAuthenticationContext: CFStringRef;
+    safe static kSecClass: CFStringRef;
+    safe static kSecClassGenericPassword: CFStringRef;
+    safe static kSecAttrService: CFStringRef;
+    safe static kSecAttrAccount: CFStringRef;
+    safe static kSecAttrAccessGroup: CFStringRef;
+    safe static kSecAttrAccessible: CFStringRef;
+    safe static kSecAttrAccessControl: CFStringRef;
+    safe static kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly: CFStringRef;
+    safe static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
+    safe static kSecValueData: CFStringRef;
+    safe static kSecReturnData: CFStringRef;
+    safe static kSecReturnAttributes: CFStringRef;
+    safe static kSecMatchLimit: CFStringRef;
+    safe static kSecMatchLimitOne: CFStringRef;
+    safe static kSecUseDataProtectionKeychain: CFStringRef;
+    safe static kSecUseAuthenticationContext: CFStringRef;
 
     fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
     fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
@@ -86,6 +89,8 @@ impl Query {
 
     /// Adds a CFString value owned by this query.
     fn string(&mut self, key: CFStringRef, text: &str) -> HkResult<()> {
+        // SAFETY: `text` is valid for `text.len()` bytes during the call; CF copies
+        // them into a new string that this query owns and releases in `Drop`.
         let value = unsafe {
             CFStringCreateWithBytes(
                 ptr::null(),
@@ -115,6 +120,8 @@ impl Query {
 
     /// Adds a CFData value owned by this query.
     fn data(&mut self, key: CFStringRef, bytes: &[u8]) -> HkResult<()> {
+        // SAFETY: `bytes` is valid for `bytes.len()` bytes during the call; CF copies
+        // them into a new CFData that this query owns and releases in `Drop`.
         let value = unsafe {
             core_foundation_sys::data::CFDataCreate(
                 ptr::null(),
@@ -136,6 +143,8 @@ impl Query {
 
     /// Builds the dictionary after all keys/values are present.
     fn finish(mut self) -> HkResult<Self> {
+        // SAFETY: `keys` and `values` have the same length and outlive the call; the
+        // CFType callbacks retain every key and value for the dictionary's lifetime.
         let dictionary = unsafe {
             CFDictionaryCreate(
                 ptr::null(),
@@ -156,8 +165,10 @@ impl Query {
     /// True values are `kCFBooleanTrue`, retained for the query lifetime.
     fn boolean(&mut self, key: CFStringRef, value: bool) {
         let boolean = if value {
+            // SAFETY: reads an immutable CoreFoundation constant.
             unsafe { core_foundation_sys::number::kCFBooleanTrue }
         } else {
+            // SAFETY: reads an immutable CoreFoundation constant.
             unsafe { core_foundation_sys::number::kCFBooleanFalse }
         };
         self.constant(key, boolean as CFTypeRef);
@@ -171,10 +182,13 @@ impl Query {
 impl Drop for Query {
     fn drop(&mut self) {
         if !self.dictionary.is_null() {
+            // SAFETY: non-null (checked) and owned by this query since `finish`.
             unsafe { CFRelease(self.dictionary as CFTypeRef) };
         }
         for value in &self.values {
             if !self.borrowed.contains(value) {
+                // SAFETY: every value not marked borrowed was created by this query
+                // (`string`, `data`, `owned`) and is released exactly once, here.
                 unsafe { CFRelease(*value) };
             }
         }
@@ -194,12 +208,12 @@ fn status_error(status: i32) -> HkError {
 
 fn accessibility(item: &ItemRef) -> CFStringRef {
     match item.accessibility {
-        Accessibility::WhenPasscodeSetThisDeviceOnly => unsafe {
+        Accessibility::WhenPasscodeSetThisDeviceOnly => {
             kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
-        },
-        Accessibility::AfterFirstUnlockThisDeviceOnly => unsafe {
+        }
+        Accessibility::AfterFirstUnlockThisDeviceOnly => {
             kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        },
+        }
     }
 }
 
@@ -208,8 +222,10 @@ fn accessibility(item: &ItemRef) -> CFStringRef {
 /// (§4.2.8); the ACL, not a caller boolean, grants presence.
 fn presence_context(reason: &str) -> Retained<AnyObject> {
     let reason = CString::new(reason.replace('\0', "")).expect("NUL removed");
+    // SAFETY: `+[LAContext new]` returns a +1 object; `Retained` takes that ownership.
     let context: Retained<AnyObject> = unsafe { msg_send![class!(LAContext), new] };
     let ns_reason: Retained<AnyObject> =
+        // SAFETY: `reason` is NUL-terminated and alive for the call; NSString copies it.
         unsafe { msg_send![class!(NSString), stringWithUTF8String: reason.as_ptr()] };
     // SAFETY: both objects are retained for the lifetime of this function;
     // `setLocalizedReason:` copies the string into the context.
@@ -347,13 +363,11 @@ const DEFAULT_PRESENCE_TIMEOUT_SECS: u64 = 60;
 
 fn base_query(item: &ItemRef) -> HkResult<Query> {
     let mut query = Query::new();
-    query.constant(unsafe { kSecClass }, unsafe {
-        kSecClassGenericPassword as CFTypeRef
-    });
-    query.string(unsafe { kSecAttrService }, &item.service)?;
-    query.string(unsafe { kSecAttrAccount }, &item.account)?;
-    query.string(unsafe { kSecAttrAccessGroup }, crate::store::ACCESS_GROUP)?;
-    query.boolean(unsafe { kSecUseDataProtectionKeychain }, true);
+    query.constant(kSecClass, kSecClassGenericPassword as CFTypeRef);
+    query.string(kSecAttrService, &item.service)?;
+    query.string(kSecAttrAccount, &item.account)?;
+    query.string(kSecAttrAccessGroup, crate::store::ACCESS_GROUP)?;
+    query.boolean(kSecUseDataProtectionKeychain, true);
     Ok(query)
 }
 
@@ -378,24 +392,26 @@ impl KeychainBackend for SecurityKeychain {
         let mut query = base_query(item)?;
         if let Some(context) = &context {
             query.constant(
-                unsafe { kSecUseAuthenticationContext },
+                kSecUseAuthenticationContext,
                 (&**context as *const AnyObject).cast::<c_void>(),
             );
         }
-        query.boolean(unsafe { kSecReturnData }, true);
-        query.constant(unsafe { kSecMatchLimit }, unsafe {
-            kSecMatchLimitOne as CFTypeRef
-        });
+        query.boolean(kSecReturnData, true);
+        query.constant(kSecMatchLimit, kSecMatchLimitOne as CFTypeRef);
         let query = query.finish()?;
         let mut result: CFTypeRef = ptr::null();
+        // SAFETY: `query` holds a finished dictionary; `result` is a valid out-pointer.
         let status = unsafe { SecItemCopyMatching(query.as_ptr(), &mut result) };
         if status != 0 {
             return Err(status_error(status));
         }
+        // SAFETY: `result` is non-null (checked first) and a CFType from SecItemCopyMatching.
         if result.is_null() || unsafe { CFGetTypeID(result) } != unsafe { CFDataGetTypeID() } {
             return Err(HkError::new(Code::Io));
         }
         let data = result as CFDataRef;
+        // SAFETY: `data` is a CFData (type checked above); pointer and length describe
+        // its buffer, which is copied before the single `CFRelease` of the +1 result.
         let mut bytes = Zeroizing::new(unsafe {
             let pointer = CFDataGetBytePtr(data);
             let length = CFDataGetLength(data) as usize;
@@ -409,10 +425,12 @@ impl KeychainBackend for SecurityKeychain {
 
     fn write(&self, item: &ItemRef, value: &[u8]) -> HkResult<()> {
         let mut add = base_query(item)?;
-        add.data(unsafe { kSecValueData }, value)?;
+        add.data(kSecValueData, value)?;
         if item.presence {
             // kSecAttrAccessible and kSecAttrAccessControl are mutually
             // exclusive; the ACL supplies the protection class (I-6).
+            // SAFETY: valid protection constant and flag; null allocator and error
+            // pointer are allowed. The +1 result is handed to the query via `owned`.
             let access = unsafe {
                 SecAccessControlCreateWithFlags(
                     ptr::null(),
@@ -424,19 +442,18 @@ impl KeychainBackend for SecurityKeychain {
             if access.is_null() {
                 return Err(HkError::new(Code::Io));
             }
-            add.owned(unsafe { kSecAttrAccessControl }, access);
+            add.owned(kSecAttrAccessControl, access);
         } else {
-            add.constant(
-                unsafe { kSecAttrAccessible },
-                accessibility(item) as CFTypeRef,
-            );
+            add.constant(kSecAttrAccessible, accessibility(item) as CFTypeRef);
         }
         let add = add.finish()?;
+        // SAFETY: `add` holds a finished dictionary; a null result pointer is allowed.
         let status = unsafe { SecItemAdd(add.as_ptr(), ptr::null_mut()) };
         if status == ERR_DUPLICATE_ITEM {
             // Delete-then-add matches HK0 and the HK1 probe; an update keeps
             // the same ACL for an item written by a previous build.
             self.delete(item)?;
+            // SAFETY: as above; `add` is still alive.
             let status = unsafe { SecItemAdd(add.as_ptr(), ptr::null_mut()) };
             if status != 0 {
                 return Err(status_error(status));
@@ -451,6 +468,7 @@ impl KeychainBackend for SecurityKeychain {
 
     fn delete(&self, item: &ItemRef) -> HkResult<()> {
         let query = base_query(item)?.finish()?;
+        // SAFETY: `query` holds a finished dictionary.
         let status = unsafe { SecItemDelete(query.as_ptr()) };
         if status == 0 || status == ERR_ITEM_NOT_FOUND {
             Ok(())
@@ -461,14 +479,14 @@ impl KeychainBackend for SecurityKeychain {
 
     fn exists(&self, item: &ItemRef) -> HkResult<bool> {
         let mut query = base_query(item)?;
-        query.boolean(unsafe { kSecReturnAttributes }, true);
-        query.constant(unsafe { kSecMatchLimit }, unsafe {
-            kSecMatchLimitOne as CFTypeRef
-        });
+        query.boolean(kSecReturnAttributes, true);
+        query.constant(kSecMatchLimit, kSecMatchLimitOne as CFTypeRef);
         let query = query.finish()?;
         let mut result: CFTypeRef = ptr::null();
+        // SAFETY: `query` holds a finished dictionary; `result` is a valid out-pointer.
         let status = unsafe { SecItemCopyMatching(query.as_ptr(), &mut result) };
         if !result.is_null() {
+            // SAFETY: non-null +1 result of SecItemCopyMatching, released once.
             unsafe { CFRelease(result) };
         }
         match status {
@@ -484,6 +502,8 @@ pub fn mlock_buffer(bytes: &mut [u8]) {
     if bytes.is_empty() {
         return;
     }
+    // SAFETY: the range is exactly the live, non-empty `bytes` slice; mlock only
+    // pins pages and never reads or writes them.
     unsafe {
         let _ = mlock(bytes.as_ptr().cast::<c_void>(), bytes.len());
     }
@@ -496,6 +516,8 @@ pub fn harden_process() {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    // SAFETY: `core` is a valid `struct rlimit` for the call; PT_DENY_ATTACH takes
+    // no pointers (both null). Neither call touches Rust-managed memory.
     unsafe {
         let _ = setrlimit(RLIMIT_CORE, &core);
         let _ = ptrace(
