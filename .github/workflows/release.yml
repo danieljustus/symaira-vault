@@ -767,9 +767,13 @@ jobs:
       - name: Fetch Homebrew cask from the release PR branch
         run: |
           # Tap main is PR-protected; the wrapper cask is published on branch
-          # symvault-cask-<version> by the macos-wrapper job.
+          # symvault-cask-<version> by the macos-wrapper job. Once that PR is
+          # merged the branch is gone, so fall back to main; the version check
+          # in the next step rejects a main that still carries an older cask.
           TAG="${{ steps.tag.outputs.tag }}"
-          curl -fsSL "https://raw.githubusercontent.com/danieljustus/homebrew-tap/symvault-cask-${TAG#v}/Casks/symvault.rb" -o symvault.rb
+          raw="https://raw.githubusercontent.com/danieljustus/homebrew-tap"
+          curl -fsSL "${raw}/symvault-cask-${TAG#v}/Casks/symvault.rb" -o symvault.rb ||
+            curl -fsSL "${raw}/main/Casks/symvault.rb" -o symvault.rb
 
       - name: Verify cask exists, version and wrapper requirements
         run: |
