@@ -142,7 +142,9 @@ fn a_hardened_unlock_uses_the_helper_and_reports_the_eight_hour_maximum() {
 }
 
 /// Issue #1648 point 1: an `unlock --check` without a helper session is the
-/// shipping `locked` answer (exit 4) and does not prompt.
+/// shipping `locked` answer (exit 4) and does not prompt. The check reads the
+/// helper's typed `status` reply — the one operation that answers with the
+/// session window and never asks for presence.
 #[test]
 fn a_hardened_check_without_a_session_is_locked_and_does_not_prompt() {
     let sandbox = Sandbox::new(true);
@@ -152,8 +154,8 @@ fn a_hardened_check_without_a_session_is_locked_and_does_not_prompt() {
     assert!(err.contains("no active session"), "{err}");
     assert_eq!(
         sandbox.session_ops(),
-        vec!["identity"],
-        "--check asks for the identity and never prompts"
+        vec!["status"],
+        "--check asks the helper for its status and never prompts"
     );
 }
 

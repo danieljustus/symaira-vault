@@ -67,7 +67,9 @@ struct SessionReachability;
 impl HelperReachability for SessionReachability {
     fn probe(&self, vault: &Path) -> symvault_hk::HkResult<()> {
         match crate::hardened_session::session() {
-            Some(session) => session.status(vault),
+            // The typed window is irrelevant to a reachability probe; only the
+            // answer (`Ok`) or its typed failure matters here.
+            Some(session) => session.status(vault).map(|_status| ()),
             None => Err(symvault_hk::HkError::new(Code::HelperUnsupported)),
         }
     }

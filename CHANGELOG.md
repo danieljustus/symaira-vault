@@ -16,6 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `symvault unlock --check --json` (also `--output json`) prints one
+  machine-readable line describing the session:
+  `{"unlocked":<bool>,"expires_in_s":<u64|null>,"idle_lock":"none","session":"helper"|"agent"|"legacy"}`.
+  `expires_in_s` is the seconds left of the fixed eight-hour maximum, read from
+  the hardened helper's `status` reply or the agent vault's `agent-session`
+  window; the legacy cache reports `null` because it stores presence, not a
+  remaining lifetime. `--check` still never prompts and never changes state,
+  and text mode (the `Session active` line, the exit codes and the locked
+  stderr) is unchanged. Every other `unlock` form keeps refusing `--json`
+  (exit 9). Documented in `docs/scripting-contract.md`.
+
 ## [v0.28.0] - 2026-12-12
 
 ### Added

@@ -177,13 +177,96 @@ pub fn session_active(manager: &SessionManager, vault: &Path) -> bool {
     !manager.is_session_expired(vault) || !manager.is_identity_expired(vault)
 }
 
-/// Implements `unlock --check` without reading or printing credentials.
-pub fn check(manager: &SessionManager, vault: &Path) -> Result<(), String> {
-    if session_active(manager, vault) {
-        Ok(())
-    } else {
-        Err("no active session".to_owned())
+/// The vault kind that answered `unlock --check`, as the `session` field of the
+/// machine-readable document spells it.
+pub const SESSION_HELPER: &str = "helper";
+/// See [`SESSION_HELPER`].
+pub const SESSION_AGENT: &str = "agent";
+/// See [`SESSION_HELPER`].
+pub const SESSION_LEGACY: &str = "legacy";
+
+/// The answer of `unlock --check`: the session window a caller may report
+/// without a prompt and without changing state.
+///
+/// `expires_in_s` is the seconds left before the session auto-locks. It is
+/// `None` when the answering source keeps presence rather than a remaining
+/// lifetime: the legacy `symvault:<vault>` cache stores two independently
+/// renewed windows (passphrase and identity) and refreshes `last_access` on
+/// use, so it can answer *whether* a session is active but not *when* it ends.
+/// Nothing is invented for that case.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnlockCheck {
+    /// A session is active for this vault right now.
+    pub unlocked: bool,
+    /// Seconds left of the fixed maximum, when the source knows it.
+    pub expires_in_s: Option<u64>,
+    /// The session kind's `idle_lock` policy (D8: `none` for every kind).
+    pub idle_lock: &'static str,
+    /// One of [`SESSION_HELPER`], [`SESSION_AGENT`], [`SESSION_LEGACY`].
+    pub session: &'static str,
+}
+
+impl UnlockCheck {
+    /// An active session of `session` with the seconds it has left.
+    #[must_use]
+    pub const fn active(
+        session: &'static str,
+        expires_in_s: Option<u64>,
+        idle_lock: &'static str,
+    ) -> Self {
+        Self {
+            unlocked: true,
+            expires_in_s,
+            idle_lock,
+            session,
+        }
     }
+
+    /// A locked (or expired) session of `session`.
+    #[must_use]
+    pub const fn locked(session: &'static str, idle_lock: &'static str) -> Self {
+        Self {
+            unlocked: false,
+            expires_in_s: None,
+            idle_lock,
+            session,
+        }
+    }
+}
+
+/// The one-line JSON document `unlock --check --json` prints.
+///
+/// Field order is the contract's (`unlocked`, `expires_in_s`, `idle_lock`,
+/// `session`) and the line carries exactly one trailing newline. The document is
+/// additive: text mode is unchanged and every command that refuses `--json`
+/// still does (see `docs/scripting-contract.md`).
+fn unlock_check_document(check: &UnlockCheck) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct Document<'a> {
+        unlocked: bool,
+        expires_in_s: Option<u64>,
+        idle_lock: &'a str,
+        session: &'a str,
+    }
+    let mut rendered = serde_json::to_string(&Document {
+        unlocked: check.unlocked,
+        expires_in_s: check.expires_in_s,
+        idle_lock: check.idle_lock,
+        session: check.session,
+    })
+    .map_err(|error| error.to_string())?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+/// Renders `unlock --check` in the requested mode: the one-line JSON document
+/// for `--json` / `--output json`, nothing for text mode (which keeps the
+/// frozen `Session active` stderr line and the shipped exit classes).
+pub fn render_unlock_check(check: &UnlockCheck, json: bool) -> Result<String, String> {
+    if json {
+        return unlock_check_document(check);
+    }
+    Ok(String::new())
 }
 
 /// Loads the passphrase stored by Go's macOS Touch ID provider.

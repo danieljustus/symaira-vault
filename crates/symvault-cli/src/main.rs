@@ -3154,6 +3154,10 @@ fn run_cli_with_args(args: Vec<OsString>) -> ExitCode {
             cli._profile.as_deref(),
             check,
             ttl.as_deref(),
+            // `--json` and `--output json` reach `unlock` only together with
+            // `--check`; the output-format gate refuses every other combination
+            // (docs/scripting-contract.md).
+            cli.json || cli.output.as_deref() == Some("json"),
         ),
         Some(Command::Auth { command }) => match command {
             AuthCommand::Status { .. } => run_auth_status(
@@ -6975,6 +6979,7 @@ fn run_unlock(
     profile: Option<&str>,
     check: bool,
     ttl_override: Option<&str>,
+    json: bool,
 ) -> ExitCode {
     let result = (|| {
         let vault = resolve_vault(explicit_vault, profile)?;
@@ -6987,22 +6992,25 @@ fn run_unlock(
             .transpose()?
             .flatten();
         if check {
-            // Issue #1648: a hardened vault asks the helper, never the legacy
-            // session cache. An active session answers `identity` without a
-            // prompt; otherwise the answer is `locked` (exit 4).
-            if crate::hardened_session::required(&vault)? {
-                return hardened_unlock_check(&vault);
+            // Issue #1648: each vault kind answers from the session it owns —
+            // the helper's typed `status` reply for a hardened main vault, the
+            // presence-free `agent-session` item for an agent vault, the legacy
+            // cache otherwise. None of them prompts and none changes state.
+            let answer = unlock_check(&vault, &runtime)?;
+            // `--json` prints exactly one document on stdout; text mode keeps
+            // the frozen `Session active` stderr line and exit classes.
+            if json {
+                print!("{}", session_commands::render_unlock_check(&answer, json)?);
             }
-            // Issue #1648 round 2: the agent vault answers from its own
-            // presence-free session window (§4.5), never from the legacy cache.
-            if crate::hardened_agent::required(&vault)? {
-                return agent_unlock_check(&vault);
+            if answer.unlocked {
+                // Go writes this with `fmt.Fprintln(os.Stderr, ...)`: `--quiet` does not
+                // silence it (ADR 0037 R15 recording).
+                eprintln!("Session active");
+                return Ok::<(), String>(());
             }
-            session_commands::check(&runtime.manager, &vault)?;
-            // Go writes this with `fmt.Fprintln(os.Stderr, ...)`: `--quiet` does not
-            // silence it (ADR 0037 R15 recording).
-            eprintln!("Session active");
-            return Ok::<(), String>(());
+            // The shipped locked answer of every vault kind: exit 4, the doubled
+            // `no active session: vault locked` line and the unlock hint.
+            return Err("no active session".to_owned());
         }
         // Issue #1648 point 1: a hardened vault unlocks through the helper
         // session (§4.2.2) — exactly one presence sheet, an 8-hour maximum, no
@@ -7087,17 +7095,73 @@ fn session_ttl_text() -> String {
     session_commands::session_ttl_text()
 }
 
-/// Issue #1648 round 2 / §4.5: `unlock --check` for a hardened agent vault. The
-/// answer comes from the `agent-session` item; the identity is not decrypted
-/// (zero decrypts on the locked path).
-fn agent_unlock_check(vault: &Path) -> Result<(), String> {
-    match crate::hardened_agent::status(vault)? {
-        crate::hardened_agent::AgentSession::Active { .. } => {
-            eprintln!("Session active");
-            Ok(())
-        }
-        crate::hardened_agent::AgentSession::Locked => Err("no active session".to_owned()),
+/// `unlock --check`: the session window of `vault`, read from the source that
+/// owns it for this vault kind.
+///
+/// * a hardened main vault asks the helper's typed `status` request — never
+///   prompts, never changes state, and answers with the seconds left;
+/// * a hardened agent vault reads its presence-free `agent-session` window;
+/// * every other vault reads the legacy `symvault:<vault>` cache, which knows
+///   presence but not a remaining lifetime (`expires_in_s: null`).
+fn unlock_check(
+    vault: &Path,
+    runtime: &RuntimeSession,
+) -> Result<session_commands::UnlockCheck, String> {
+    use session_commands::{SESSION_AGENT, SESSION_HELPER, SESSION_LEGACY, UnlockCheck};
+
+    if crate::hardened_session::required(vault)? {
+        let session = crate::hardened_session::require_session()?;
+        let status = match session.status(vault) {
+            Ok(status) => status,
+            // `status` reports a closed session instead of failing, but a typed
+            // `locked` refusal (the state policy declining the request) is the
+            // same locked answer the identity request produced before, not an
+            // error with a different exit class.
+            Err(error) => {
+                let refusal = crate::hardened_session::refusal_for(error);
+                if crate::hardened_session::split_refusal(&refusal)
+                    .is_some_and(|(code, _)| code == 4)
+                {
+                    return Ok(UnlockCheck::locked(
+                        SESSION_HELPER,
+                        session_commands::IDLE_LOCK,
+                    ));
+                }
+                return Err(refusal);
+            }
+        };
+        return Ok(if status.unlocked {
+            UnlockCheck::active(
+                SESSION_HELPER,
+                Some(status.expires_in_s),
+                session_commands::IDLE_LOCK,
+            )
+        } else {
+            UnlockCheck::locked(SESSION_HELPER, session_commands::IDLE_LOCK)
+        });
     }
+    if crate::hardened_agent::required(vault)? {
+        return Ok(match crate::hardened_agent::status(vault)? {
+            crate::hardened_agent::AgentSession::Active { expires_in_s } => UnlockCheck::active(
+                SESSION_AGENT,
+                Some(expires_in_s),
+                session_commands::IDLE_LOCK,
+            ),
+            crate::hardened_agent::AgentSession::Locked => {
+                UnlockCheck::locked(SESSION_AGENT, session_commands::IDLE_LOCK)
+            }
+        });
+    }
+    Ok(
+        if session_commands::session_active(&runtime.manager, vault) {
+            // The legacy cache stores two independently renewed windows and no
+            // single remaining lifetime, so the countdown stays unknown rather than
+            // guessed.
+            UnlockCheck::active(SESSION_LEGACY, None, session_commands::IDLE_LOCK)
+        } else {
+            UnlockCheck::locked(SESSION_LEGACY, session_commands::IDLE_LOCK)
+        },
+    )
 }
 
 /// Issue #1648 round 2 / §4.5 + C-2: `unlock` for a hardened agent vault.
@@ -7130,23 +7194,6 @@ fn unlock_agent(vault: &Path, ttl_override: Option<std::time::Duration>) -> Resu
         );
     }
     Ok(())
-}
-
-fn hardened_unlock_check(vault: &Path) -> Result<(), String> {
-    let session = crate::hardened_session::require_session()?;
-    match crate::hardened_session::identity_with(session.as_ref(), vault) {
-        Ok(_) => {
-            eprintln!("Session active");
-            Ok(())
-        }
-        Err(error)
-            if crate::hardened_session::split_refusal(&error)
-                .is_some_and(|(code, _)| code == 4) =>
-        {
-            Err("no active session".to_owned())
-        }
-        Err(error) => Err(error),
-    }
 }
 
 /// Issue #1648 / design §4.2.2 + D8: `unlock` for a hardened vault.

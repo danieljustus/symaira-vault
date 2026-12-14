@@ -72,14 +72,46 @@ The `--output json` flag is supported on the following commands:
 - `symvault remote`
 - `symvault share`
 - `symvault template generate`
+- `symvault unlock --check`
 
-Passing `--output json` or `--output yaml` to any other command exits with `ExitInvalidInput` / `ExitUsage` (exit code 9) and lists the supported commands.
+Passing `--output json` or `--output yaml` to any other command — including
+`symvault unlock` without `--check` — exits with `ExitInvalidInput` /
+`ExitUsage` (exit code 9) and lists the supported commands.
 
 | Condition       | stdout                              | stderr                | Exit Code      |
 | --------------- | ----------------------------------- | --------------------- | -------------- |
 | Success         | JSON object                         | Empty                 | 0              |
 | Entry not found | Empty                               | JSON error or message | `ExitNotFound` |
 | Vault locked    | Empty                               | Error message         | `ExitLocked`   |
+
+### `symvault unlock --check` (session window)
+
+`symvault unlock --check --json` (or `--output json`) answers whether a session
+is active and how long it has left, without prompting and without changing
+state. stdout carries exactly one line — the object below and a newline — and
+nothing else:
+
+```json
+{"unlocked":true,"expires_in_s":28800,"idle_lock":"none","session":"helper"}
+```
+
+| Field | Type | Meaning |
+| ----- | ---- | ------- |
+| `unlocked` | boolean | A session is active for this vault right now. |
+| `expires_in_s` | integer or `null` | Seconds left until the session auto-locks. `null` when locked, and for the legacy cache, which stores presence rather than a remaining lifetime. |
+| `idle_lock` | string | The session's idle-lock policy. Always `"none"`: every vault kind uses the fixed eight-hour maximum (D8) and is never extended by activity. |
+| `session` | string | Where the answer came from: `"helper"` (hardened main vault, the helper's `status` reply), `"agent"` (hardened agent vault, its `agent-session` item) or `"legacy"` (the `symvault:<vault>` session cache). |
+
+The exit code and stderr of the text form are unchanged: an active session
+prints `Session active` on stderr and exits 0; a locked one keeps its per-kind
+exit code (4) and the `no active session: vault locked` line with the unlock
+hint. A locked JSON run prints the `"unlocked":false` document on stdout *and*
+those bytes on stderr. Errors that are not "locked" — an uninitialised vault, an
+unreadable hardening record, an unreachable helper — are reported as before
+(stderr plus their exit code) and print no document.
+
+`symvault unlock` without `--check` is interactive; it keeps refusing `--json`
+and `--output json` with exit 9.
 
 ## Environment Variables
 

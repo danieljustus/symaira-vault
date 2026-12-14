@@ -169,6 +169,21 @@ pub(crate) struct UnlockOutcome {
     pub idle_lock: String,
 }
 
+/// What the protocol's `status` request reported (issue #1648 round 3).
+///
+/// `status` never prompts and changes nothing; it is the one operation that
+/// answers with the live session window, so `unlock --check` reads the seconds
+/// left from it instead of taking an identity it does not need. The reply's
+/// `idle_lock` is not carried: D8 fixes that policy to `none` for every vault
+/// kind, and the JSON document states it from the one constant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HelperStatus {
+    /// A session is active for this vault right now.
+    pub unlocked: bool,
+    /// Seconds left of the fixed maximum (`0` when locked).
+    pub expires_in_s: u64,
+}
+
 /// The helper operations a CLI process may use. Never a passphrase, wrap key,
 /// presence-slot content or raw session key (design §4.2.3).
 pub(crate) trait HelperSession {
@@ -182,9 +197,9 @@ pub(crate) trait HelperSession {
     fn lock(&self, vault: &Path) -> HkResult<()>;
     /// Answers the protocol's `status` request: never prompts and changes
     /// nothing. Issues #1641/#1654 use it as the reachability probe that tells
-    /// a registered helper from a loaded one; the protocol needs no new
-    /// operation for that.
-    fn status(&self, vault: &Path) -> HkResult<()>;
+    /// a registered helper from a loaded one; `unlock --check` reads the session
+    /// window from the same typed reply. The protocol needs no new operation.
+    fn status(&self, vault: &Path) -> HkResult<HelperStatus>;
 }
 
 /// The protocol client is the production helper session; a test supplies a
@@ -224,9 +239,16 @@ impl<T: XpcTransport> HelperSession for XpcClient<T> {
         }
     }
 
-    fn status(&self, vault: &Path) -> HkResult<()> {
+    fn status(&self, vault: &Path) -> HkResult<HelperStatus> {
         match XpcClient::status(self, vault)? {
-            Response::Status { .. } => Ok(()),
+            Response::Status {
+                unlocked,
+                expires_in_s,
+                ..
+            } => Ok(HelperStatus {
+                unlocked,
+                expires_in_s,
+            }),
             other => Err(unexpected_reply(&other)),
         }
     }
@@ -661,6 +683,54 @@ mod tests {
             ops_of(&transport.requests()),
             vec!["identity"],
             "a locked read must not ask for presence"
+        );
+    }
+
+    /// Issue #1648 round 3: `status` answers with the typed session window, so
+    /// `unlock --check` reads the seconds left from it instead of taking an
+    /// identity it does not need. A closed window is `unlocked: false`, not a
+    /// `locked` error, because `status` never fails on the session.
+    #[test]
+    fn a_status_reply_carries_the_typed_session_window() {
+        let status_reply = |unlocked: bool, expires_in_s: u64| {
+            envelope(Response::Status {
+                unlocked,
+                expires_in_s,
+                idle_lock: IDLE_LOCK.to_owned(),
+                ttl_s: SESSION_TTL.as_secs(),
+                rotation: "none".to_owned(),
+                phase: String::new(),
+                generation: 0,
+                presence_slots: 0,
+                passphrase_presence: "absent".to_owned(),
+            })
+        };
+
+        let transport = symvault_hk::RecordingTransport::new(vec![status_reply(true, 28_800)]);
+        let client = XpcClient::new(transport.clone());
+        let status = HelperSession::status(&client, Path::new("/vault")).expect("status");
+        assert_eq!(
+            status,
+            HelperStatus {
+                unlocked: true,
+                expires_in_s: 28_800,
+            }
+        );
+        assert_eq!(
+            ops_of(&transport.requests()),
+            vec!["status"],
+            "one status request, no identity and no presence prompt"
+        );
+
+        let transport = symvault_hk::RecordingTransport::new(vec![status_reply(false, 0)]);
+        let client = XpcClient::new(transport.clone());
+        let status = HelperSession::status(&client, Path::new("/vault")).expect("status");
+        assert_eq!(
+            status,
+            HelperStatus {
+                unlocked: false,
+                expires_in_s: 0,
+            }
         );
     }
 

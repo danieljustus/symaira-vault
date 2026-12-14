@@ -627,16 +627,34 @@ fn arity_message(path: &str, count: usize, flags: ValidatorFlags) -> Option<Stri
 
 /// The format the gate refuses for this command, if any: `--json` wins over
 /// `--output`, exactly like the persistent flags it models.
-fn refused_format(path: &str, json_flag: bool, output: Option<&str>) -> Option<String> {
+fn refused_format(
+    path: &str,
+    json_flag: bool,
+    output: Option<&str>,
+    check: bool,
+) -> Option<String> {
     // cobra's generated `completion <shell>` commands support no other format.
     let builtin = path.starts_with("completion ");
-    if json_flag && (builtin || JSON_REFUSED.contains(&path)) {
+    if json_flag && (builtin || (JSON_REFUSED.contains(&path) && !check_document(path, check))) {
         return Some("json".to_owned());
     }
     output
         .filter(|value| *value != "text")
-        .filter(|_| builtin || OUTPUT_REFUSED.contains(&path))
+        .filter(|value| {
+            builtin
+                || (OUTPUT_REFUSED.contains(&path)
+                    && !(*value == "json" && check_document(path, check)))
+        })
         .map(str::to_owned)
+}
+
+/// The one additive machine-readable form of a command the Go gate refused:
+/// `symvault unlock --check --json` (and `--output json`) reports the session
+/// window. Both path lists keep `unlock`, so every recorded refusal — all of
+/// them without `--check` — stays byte-identical; only the documented
+/// `--check` form passes.
+fn check_document(path: &str, check: bool) -> bool {
+    path == "unlock" && check
 }
 
 /// The shells cobra generates a `completion <shell>` subcommand for.
@@ -1234,6 +1252,9 @@ struct Parsed {
     validator: ValidatorFlags,
     json_flag: bool,
     output: Option<String>,
+    /// pflag's final value of `unlock --check`, the one flag that widens the
+    /// output-format gate to `--json` (the machine-readable session document).
+    check: bool,
     /// The last `--vault` / `--profile` value (the agent-mode gate resolves the vault).
     vault: Option<String>,
     profile: Option<String>,
@@ -1260,6 +1281,7 @@ fn parse_flags(
         validator: ValidatorFlags::default(),
         json_flag: false,
         output: None,
+        check: false,
         vault: None,
         profile: None,
         help: false,
@@ -1348,6 +1370,11 @@ fn parse_flags(
                 let enabled = inline.is_none_or(bool_enabled);
                 if arg.get_long() == Some("json") {
                     parsed.json_flag = enabled;
+                }
+                // `unlock --check` decides whether the session document is
+                // reachable at all; `--check=false` keeps the frozen refusal.
+                if arg.get_long() == Some("check") {
+                    parsed.check = enabled;
                 }
             }
         } else if token.starts_with('-') && token.len() > 1 {
@@ -1651,7 +1678,12 @@ fn evaluate_stages(args: &[String], mut root: Command, required: bool) -> Verdic
         return fail(&message, 1);
     }
     let command_path = shell_path.as_deref().unwrap_or(&path_text);
-    if let Some(format) = refused_format(command_path, parsed.json_flag, parsed.output.as_deref()) {
+    if let Some(format) = refused_format(
+        command_path,
+        parsed.json_flag,
+        parsed.output.as_deref(),
+        parsed.check,
+    ) {
         return fail(&gate_message(&format, command_path), 9);
     }
     // Root PersistentPreRunE's last step: the agent-mode gate, before cobra's

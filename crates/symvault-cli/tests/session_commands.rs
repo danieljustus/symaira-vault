@@ -70,17 +70,12 @@ fn lock_revokes_all_entries_and_check_tracks_identity() {
         )
         .unwrap();
     assert!(session_commands::session_active(&manager, vault));
-    assert!(session_commands::check(&manager, vault).is_ok());
 
     assert_eq!(
         session_commands::lock(&manager, vault, false).unwrap(),
         "Vault locked\n"
     );
     assert!(!session_commands::session_active(&manager, vault));
-    assert_eq!(
-        session_commands::check(&manager, vault).unwrap_err(),
-        "no active session"
-    );
 
     manager
         .save_identity(
@@ -105,4 +100,38 @@ fn malformed_vault_path_is_rejected_before_keyring_access() {
         let error = session_commands::lock(&manager, &path, false).unwrap_err();
         assert_eq!(error, "vault path is not valid UTF-8");
     }
+}
+
+/// `unlock --check --json` is one document per session kind, and text mode
+/// prints none: the shipped `Session active` stderr line stays the only text
+/// output.
+#[test]
+fn unlock_check_renders_one_document_per_session_kind() {
+    use session_commands::{IDLE_LOCK, SESSION_AGENT, SESSION_HELPER, SESSION_LEGACY, UnlockCheck};
+
+    let active_helper = UnlockCheck::active(SESSION_HELPER, Some(28_800), IDLE_LOCK);
+    assert_eq!(
+        session_commands::render_unlock_check(&active_helper, true).unwrap(),
+        "{\"unlocked\":true,\"expires_in_s\":28800,\"idle_lock\":\"none\",\"session\":\"helper\"}\n"
+    );
+    // The legacy cache has no single remaining lifetime: `null`, not a guess.
+    let active_legacy = UnlockCheck::active(SESSION_LEGACY, None, IDLE_LOCK);
+    assert_eq!(
+        session_commands::render_unlock_check(&active_legacy, true).unwrap(),
+        "{\"unlocked\":true,\"expires_in_s\":null,\"idle_lock\":\"none\",\"session\":\"legacy\"}\n"
+    );
+    let locked_agent = UnlockCheck::locked(SESSION_AGENT, IDLE_LOCK);
+    assert_eq!(
+        session_commands::render_unlock_check(&locked_agent, true).unwrap(),
+        "{\"unlocked\":false,\"expires_in_s\":null,\"idle_lock\":\"none\",\"session\":\"agent\"}\n"
+    );
+    // Text mode renders nothing: its lines are the frozen stderr ones.
+    assert_eq!(
+        session_commands::render_unlock_check(&active_helper, false).unwrap(),
+        ""
+    );
+    assert_eq!(
+        session_commands::render_unlock_check(&locked_agent, false).unwrap(),
+        ""
+    );
 }

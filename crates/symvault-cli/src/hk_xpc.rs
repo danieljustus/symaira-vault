@@ -248,12 +248,23 @@ impl HelperSession for SeamSession {
         Ok(())
     }
 
-    fn status(&self, vault: &Path) -> symvault_hk::HkResult<()> {
+    fn status(&self, vault: &Path) -> symvault_hk::HkResult<crate::hardened_session::HelperStatus> {
         self.record("status", vault);
         if self.unreachable() {
             return Err(symvault_hk::HkError::new(symvault_hk::Code::Io));
         }
-        Ok(())
+        // The seam knows the two states a real helper reports: a live session
+        // (the fixed maximum, never extended) and no session at all. `status`
+        // never prompts, so a `locked` seam answers locked instead of failing.
+        let locked = self.mode == DebugSessionSeam::Locked || self.session_ended();
+        Ok(crate::hardened_session::HelperStatus {
+            unlocked: !locked,
+            expires_in_s: if locked {
+                0
+            } else {
+                crate::hardened_session::SESSION_TTL.as_secs()
+            },
+        })
     }
 }
 
@@ -407,7 +418,10 @@ mod tests {
             fn lock(&self, _: &Path) -> symvault_hk::HkResult<()> {
                 Err(HkError::new(Code::Io))
             }
-            fn status(&self, _: &Path) -> symvault_hk::HkResult<()> {
+            fn status(
+                &self,
+                _: &Path,
+            ) -> symvault_hk::HkResult<crate::hardened_session::HelperStatus> {
                 Err(HkError::new(Code::Io))
             }
         }
