@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.29.0] - 2026-12-14
+
 ### Added
 - `symvault unlock --check --json` (also `--output json`) prints one
   machine-readable line describing the session:
@@ -2101,7 +2103,8 @@ Interactive TUI, vault management, and observability release.
 [v2.8.1]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.1
 [v2.8.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v2.8.0
 [v0.9.0]: https://github.com/danieljustus/symaira-vault/releases/tag/v0.9.0
-[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/danieljustus/symaira-vault/compare/v0.29.0...HEAD
+[v0.29.0]: https://github.com/danieljustus/symaira-vault/compare/v0.28.0...v0.29.0
 [v0.28.0]: https://github.com/danieljustus/symaira-vault/compare/v0.27.2...v0.28.0
 [v0.27.2]: https://github.com/danieljustus/symaira-vault/compare/v0.27.1...v0.27.2
 [v0.27.1]: https://github.com/danieljustus/symaira-vault/compare/v0.27.0...v0.27.1
