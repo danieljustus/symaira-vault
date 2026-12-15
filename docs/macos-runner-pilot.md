@@ -47,14 +47,25 @@ The router cannot see the runner's free space. When the job-started hook
 fails in "Set up runner" before any step runs. A self-hosted leg therefore
 records `started` in its first step and `passed` in its last, and runs with
 `continue-on-error` only when it was routed to the self-hosted runner. A
-fallback job (`ci.yml / rust-native-fallback`, `macos-routing-check.yml /
-native-fallback`) then decides:
+fallback job (`ci.yml / rust-native-fallback`, `ci.yml / ios-vaultcore-fallback`,
+`macos-routing-check.yml / native-fallback`) then decides:
 
 | Self-hosted leg | Fallback |
 | --- | --- |
 | passed | skipped |
 | refused before its first step (no `started`) | runs the same suite on a hosted image (`.github/actions/rust-native-suite`) |
 | started and failed | fails on Ubuntu, so the run stays red without a macOS minute |
+
+`ci.yml / ios-vaultcore` (iOS Simulator vault-path suite) joined the router on
+2026-12-15. The hosted `xcode-27` pool had left it unassigned until GitHub
+cancelled it after 15 minutes. A probe on the MacBook runner booted a
+simulator and passed the suite (8 + 21 tests) in its SessionCreate session;
+the same probe showed that the login Keychain is locked there (`User
+interaction is not allowed`), so `macos-vaultcore` stays hosted. The suite
+lives in `.github/actions/ios-vaultcore-suite` for both legs; it reads the
+framework from `CARGO_TARGET_DIR` and reuses the owner's XcodeGen on the
+runner. The job is outside `CI Success`, so its fallback decides only the run
+result.
 
 `CI Success` derives the native verdict from these outputs, not from the
 continue-on-error result, and its self-test pins every row. Dispatch
@@ -73,6 +84,7 @@ is not VM isolation and must never be trusted with arbitrary external code.
 | --- | --- | --- |
 | `ci.yml / rust-native` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | CI pilot |
 | `ci.yml / macos-vaultcore` | `xcode-27` | CI pilot |
+| `ci.yml / ios-vaultcore` | `xcode-27` | Routed since 2026-12-15 (added after pilot creation) |
 | `ci.yml / test` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | CI pilot |
 | `codeql.yml / analyze` | `${{ matrix.language == 'swift' && 'macos-latest' || 'ubuntu-latest' }}` | Unchanged: expand after pilot acceptance |
 | `kdf-resource-policy.yml / native-policy` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |

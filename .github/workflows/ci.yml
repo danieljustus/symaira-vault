@@ -612,7 +612,7 @@ jobs:
       contents: read
       security-events: write
     name: Vaultcore (iOS Simulator)
-    needs: [changes, ubuntu-editors]
+    needs: [changes, ubuntu-editors, decide]
     # Same gates as `macos-vaultcore` (the `changes` code flag plus the
     # `ubuntu-editors` client/FFI path table), extended to main pushes and the
     # weekly schedule: on those events `ubuntu-editors` does not run, so its
@@ -621,75 +621,72 @@ jobs:
       always() &&
       needs.changes.result == 'success' &&
       needs.changes.outputs.code != 'false' &&
+      needs.decide.result == 'success' &&
       (github.event_name != 'pull_request' || needs.ubuntu-editors.outputs.client_changed == 'true')
-    # Stays hosted for the same reason as macos-vaultcore: a simulator run needs
-    # a hosted runner's CoreSimulator, not the self-hosted security session.
-    runs-on: xcode-27
+    # Prefers the idle MacBook runner: the hosted xcode-27 pool can leave this
+    # job unassigned until GitHub cancels it (observed: 15 minutes, "not
+    # acquired by Runner of type hosted"). The simulator suite needs no
+    # Keychain (unlike `macos-vaultcore`) and passes in the runner's
+    # SessionCreate session. A refusal before the first step (volume below the
+    # job-start reserve) reruns the suite hosted in ios-vaultcore-fallback,
+    # with the same started/passed contract as rust-native.
+    runs-on: ${{ fromJSON(needs.decide.outputs.runs_on) }}
+    continue-on-error: ${{ contains(needs.decide.outputs.runs_on, 'self-hosted') }}
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+      passed: ${{ steps.passed.outputs.passed }}
     timeout-minutes: 60
     steps:
+      - name: Record that the runner accepted the job
+        id: started
+        run: echo started=true >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: ${{ runner.environment != 'self-hosted' }}
           persist-credentials: false
 
-      - name: Select newest stable Xcode
+      - name: iOS Simulator vault-path suite
+        uses: ./.github/actions/ios-vaultcore-suite
+
+      - name: Record success
+        id: passed
+        run: echo passed=true >> "$GITHUB_OUTPUT"
+
+  ios-vaultcore-fallback:
+    permissions:
+      contents: read
+      security-events: write
+    name: Vaultcore (iOS Simulator, hosted fallback)
+    needs: [changes, decide, ios-vaultcore]
+    # Only after a self-hosted leg that did not pass. Refused before its first
+    # step (no `started`): run the suite hosted. Started and failed: fail here
+    # on Ubuntu so the run reports the real failure without a macOS minute.
+    if: >-
+      !cancelled() &&
+      contains(needs.decide.outputs.runs_on, 'self-hosted') &&
+      needs.ios-vaultcore.result != 'skipped' && needs.ios-vaultcore.result != 'cancelled' &&
+      needs.ios-vaultcore.outputs.passed != 'true'
+    runs-on: ${{ needs.ios-vaultcore.outputs.started == 'true' && 'ubuntu-latest' || 'xcode-27' }}
+    timeout-minutes: 60
+    steps:
+      - name: Keep a real self-hosted failure red
+        if: needs.ios-vaultcore.outputs.started == 'true'
         run: |
-          XCODE=$(find /Applications -maxdepth 1 -name 'Xcode_[0-9]*.app' ! -iname '*beta*' | sort -V | tail -1)
-          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$XCODE/Contents/Developer" xcodebuild -version
+          echo "::error::Vaultcore (iOS Simulator) started on the self-hosted runner and failed; see that job." >&2
+          exit 1
 
-      - name: Set up Rust (pinned toolchain + Apple targets for SymvaultFFI)
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal \
-            --target aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
-          rustc --version
+      - name: Note the hosted rerun
+        run: echo "::notice::The self-hosted runner refused the job before its first step; running the iOS Simulator suite hosted."
 
-      - name: Build the SymvaultFFI XCFramework (iOS Simulator slice)
-        run: |
-          set -euo pipefail
-          make ffi-xcframework
-          # client/Package.swift resolves `CSymvaultFFI` from this copy
-          # (git-ignored). scripts/build-vaultcore.sh performs the same copy
-          # for local builds; the swap keeps a half-written framework from
-          # being resolved.
-          mkdir -p client/.build/mobilecore
-          rm -rf client/.build/mobilecore/SymvaultFFI.xcframework
-          cp -R target/xcframework/SymvaultFFI.xcframework client/.build/mobilecore/
-          test -d client/.build/mobilecore/SymvaultFFI.xcframework/ios-arm64-simulator
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate the Xcode project
-        run: xcodegen --spec client/project.yml --project client
-
-      - name: Run the vault-path tests on an iOS Simulator
-        run: |
-          set -euo pipefail
-          IOS_DERIVED_DATA="$RUNNER_TEMP/SymvaultIOSTestsDerivedData"
-          # The helper picks the newest available iOS runtime's iPhone by UDID:
-          # device names shift with the Xcode image, and a nameless
-          # `platform=iOS Simulator` destination matches nothing. The scheme is
-          # unhosted, so no signing and no host app are involved.
-          DESTINATION="$(scripts/rust-port/ios-simulator-destination.sh)"
-          xcodebuild test \
-            -project client/Symvault.xcodeproj \
-            -scheme SymvaultIOSTestsSimulator \
-            -destination "$DESTINATION" \
-            -derivedDataPath "$IOS_DERIVED_DATA" \
-            -only-testing:SymvaultIOSTestsSimulator/MobileVaultCoreTests \
-            -only-testing:SymvaultIOSTestsSimulator/VaultApprovalServiceTests \
-            -only-testing:SymvaultIOSTestsSimulator/DeviceIdentityStoreTests \
-            | tee "$RUNNER_TEMP/ios-vaultcore-xctest.log"
-          # A green run that ran nothing is not a pass: the eight vault-path
-          # tests must have executed (the macOS-only case in
-          # MobileVaultCoreTests skips by design), and the 16 identity
-          # lifecycle tests with them (#1737: the launch probe broke on a
-          # device while these suites ran nowhere in CI).
-          grep -qE "Executed 8 tests, with 1 test skipped and 0 failures" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
-          grep -qF "Test run with 21 tests in 2 suites passed" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
+      - name: iOS Simulator vault-path suite
+        uses: ./.github/actions/ios-vaultcore-suite
 
   ubuntu-editors:
     permissions:

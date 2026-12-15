@@ -1,0 +1,83 @@
+name: iOS Simulator vault-path suite
+description: >-
+  Builds the SymvaultFFI iOS Simulator slice and runs the vault-path XCTest
+  suites on an iOS Simulator. Shared by the CI ios-vaultcore job (self-hosted
+  MacBook runner or hosted image) and its hosted fallback. Run after
+  actions/checkout.
+
+runs:
+  using: composite
+  steps:
+    # Hosted images ship versioned Xcode_<n>.app bundles; the self-hosted
+    # MacBook runner has a plain Xcode.app. `Xcode.app` sorts before
+    # `Xcode_<n>.app`, so hosted images keep picking the versioned bundle.
+    - name: Select newest stable Xcode
+      shell: bash
+      run: |
+        XCODE=$(find /Applications -maxdepth 1 \( -name 'Xcode_[0-9]*.app' -o -name 'Xcode.app' \) ! -iname '*beta*' | sort -V | tail -1)
+        echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+        DEVELOPER_DIR="$XCODE/Contents/Developer" xcodebuild -version
+
+    - name: Set up Rust (pinned toolchain + Apple targets for SymvaultFFI)
+      shell: bash
+      run: |
+        set -euo pipefail
+        rustup toolchain install 1.100.1 --profile minimal \
+          --target aarch64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim
+        rustc --version
+
+    - name: Build the SymvaultFFI XCFramework (iOS Simulator slice)
+      shell: bash
+      run: |
+        set -euo pipefail
+        make ffi-xcframework
+        # client/Package.swift resolves `CSymvaultFFI` from this copy
+        # (git-ignored). scripts/build-vaultcore.sh performs the same copy
+        # for local builds; the swap keeps a half-written framework from
+        # being resolved. The self-hosted runner shares one CARGO_TARGET_DIR
+        # across jobs, so the framework is not under ./target there.
+        mkdir -p client/.build/mobilecore
+        rm -rf client/.build/mobilecore/SymvaultFFI.xcframework
+        cp -R "${CARGO_TARGET_DIR:-target}/xcframework/SymvaultFFI.xcframework" client/.build/mobilecore/
+        test -d client/.build/mobilecore/SymvaultFFI.xcframework/ios-arm64-simulator
+
+    # The self-hosted runner reuses the owner's XcodeGen instead of changing
+    # its Homebrew; hosted images install it.
+    - name: Install XcodeGen
+      shell: bash
+      run: |
+        if command -v xcodegen >/dev/null; then :
+        elif [ -x "$HOME/.local/bin/xcodegen" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        else brew install xcodegen
+        fi
+
+    - name: Generate the Xcode project
+      shell: bash
+      run: xcodegen --spec client/project.yml --project client
+
+    - name: Run the vault-path tests on an iOS Simulator
+      shell: bash
+      run: |
+        set -euo pipefail
+        IOS_DERIVED_DATA="$RUNNER_TEMP/SymvaultIOSTestsDerivedData"
+        # The helper picks the newest available iOS runtime's iPhone by UDID:
+        # device names shift with the Xcode image, and a nameless
+        # `platform=iOS Simulator` destination matches nothing. The scheme is
+        # unhosted, so no signing and no host app are involved.
+        DESTINATION="$(scripts/rust-port/ios-simulator-destination.sh)"
+        xcodebuild test \
+          -project client/Symvault.xcodeproj \
+          -scheme SymvaultIOSTestsSimulator \
+          -destination "$DESTINATION" \
+          -derivedDataPath "$IOS_DERIVED_DATA" \
+          -only-testing:SymvaultIOSTestsSimulator/MobileVaultCoreTests \
+          -only-testing:SymvaultIOSTestsSimulator/VaultApprovalServiceTests \
+          -only-testing:SymvaultIOSTestsSimulator/DeviceIdentityStoreTests \
+          | tee "$RUNNER_TEMP/ios-vaultcore-xctest.log"
+        # A green run that ran nothing is not a pass: the eight vault-path
+        # tests must have executed (the macOS-only case in
+        # MobileVaultCoreTests skips by design), and the 16 identity
+        # lifecycle tests with them (#1737: the launch probe broke on a
+        # device while these suites ran nowhere in CI).
+        grep -qE "Executed 8 tests, with 1 test skipped and 0 failures" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
+        grep -qF "Test run with 21 tests in 2 suites passed" "$RUNNER_TEMP/ios-vaultcore-xctest.log"
