@@ -435,10 +435,52 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    name: Keychain native (macOS, hosted)
+    name: Keychain native (macOS)
     needs: [changes, decide]
-    # Runs only when rust-native went to the self-hosted runner, which skips it.
+    # Runs only when rust-native went to the self-hosted runner, which skips
+    # this one test. It follows the same router: the idle MacBook runner
+    # first, because the hosted xcode-27 pool has left it unassigned for over
+    # an hour. The runner's own security session (SessionCreate) has failed
+    # this test before (-25308, 2026-10-29) and passed it since (2026-12-15),
+    # so a self-hosted pass is accepted, but any other self-hosted outcome
+    # defers to keychain-native-fallback on a hosted image.
     if: needs.changes.outputs.code != 'false' && contains(needs.decide.outputs.runs_on, 'self-hosted')
+    runs-on: ${{ fromJSON(needs.decide.outputs.runs_on) }}
+    continue-on-error: true
+    outputs:
+      passed: ${{ steps.passed.outputs.passed }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Disposable keychain parity
+        run: cargo test --locked -p symvault-platform --test native_biometric_item -- --exact security_framework_items_match_go_layout_on_disposable_keychains
+
+      - name: Record success
+        id: passed
+        run: echo passed=true >> "$GITHUB_OUTPUT"
+
+  keychain-native-fallback:
+    permissions:
+      contents: read
+      security-events: write
+    name: Keychain native (macOS, hosted fallback)
+    needs: [changes, decide, keychain-native]
+    # The hosted image is the authoritative environment for this test: run it
+    # there whenever the self-hosted leg did not pass (refused, or failed in
+    # the runner's security session). A real failure stays red here.
+    if: >-
+      !cancelled() && needs.changes.outputs.code != 'false' &&
+      contains(needs.decide.outputs.runs_on, 'self-hosted') &&
+      needs.keychain-native.result != 'skipped' && needs.keychain-native.result != 'cancelled' &&
+      needs.keychain-native.outputs.passed != 'true'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
@@ -942,6 +984,7 @@ jobs:
       - rust-native
       - rust-native-fallback
       - keychain-native
+      - keychain-native-fallback
       - build-pr
       - macos-vaultcore
       - ubuntu-editors
@@ -979,6 +1022,8 @@ jobs:
           RES_RUST_NATIVE_PASSED: ${{ needs.rust-native.outputs.passed }}
           RES_RUST_NATIVE_FALLBACK: ${{ needs.rust-native-fallback.result }}
           RES_KEYCHAIN_NATIVE: ${{ needs.keychain-native.result }}
+          RES_KEYCHAIN_NATIVE_PASSED: ${{ needs.keychain-native.outputs.passed }}
+          RES_KEYCHAIN_NATIVE_FALLBACK: ${{ needs.keychain-native-fallback.result }}
           RES_KEYCHAIN_ROUTED: ${{ contains(needs.decide.outputs.runs_on, 'self-hosted') }}
           RES_BUILD_PR: ${{ needs.build-pr.result }}
           RES_MACOS_VAULTCORE: ${{ needs.macos-vaultcore.result }}
@@ -1085,9 +1130,36 @@ jobs:
           expect_native cancelled cancelled true '' skipped
           echo "Native gate regression passed (refusal before the first step defers to the hosted fallback)"
           check_code "$RES_CODE_CHANGED" "$(native_effective "$RES_RUST_NATIVE" "$RES_RUST_NATIVE_STARTED" "$RES_RUST_NATIVE_PASSED" "$RES_RUST_NATIVE_FALLBACK")" rust-native
-          # keychain-native covers the one test rust-native skips on the self-hosted runner.
+          # keychain-native covers the one test rust-native skips on the
+          # self-hosted runner. It is continue-on-error and runs self-hosted
+          # first: a self-hosted pass is success; anything else defers to the
+          # hosted keychain-native-fallback.
+          keychain_effective() {
+            local result="$1" passed="$2" fallback="$3"
+            case "$result" in skipped|cancelled) echo "$result"; return 0 ;; esac
+            if [ "$passed" = true ]; then echo success
+            else echo "${fallback:-missing}"
+            fi
+          }
+          expect_keychain() {
+            local expected="$1" actual
+            actual=$(keychain_effective "$2" "$3" "$4")
+            if [ "$actual" != "$expected" ]; then
+              echo "Gate regression: keychain result=$2 passed=$3 fallback=$4 expected ${expected}, got ${actual}" >&2
+              exit 1
+            fi
+          }
+          expect_keychain success success true skipped
+          expect_keychain success success '' success
+          expect_keychain failure success '' failure
+          expect_keychain failure failure '' failure
+          expect_keychain missing failure '' ''
+          expect_keychain cancelled success '' cancelled
+          expect_keychain skipped skipped '' skipped
+          expect_keychain cancelled cancelled true skipped
+          echo "Keychain gate regression passed (only a self-hosted pass or the hosted fallback decides)"
           if [ "$RES_KEYCHAIN_ROUTED" = true ]; then
-            check_code "$RES_CODE_CHANGED" "$RES_KEYCHAIN_NATIVE" keychain-native
+            check_code "$RES_CODE_CHANGED" "$(keychain_effective "$RES_KEYCHAIN_NATIVE" "$RES_KEYCHAIN_NATIVE_PASSED" "$RES_KEYCHAIN_NATIVE_FALLBACK")" keychain-native
           else
             check_path_gated "$RES_KEYCHAIN_NATIVE" keychain-native
           fi
