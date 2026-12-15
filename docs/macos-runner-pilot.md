@@ -55,6 +55,7 @@ fallback job (`ci.yml / rust-native-fallback`, `ci.yml / ios-vaultcore-fallback`
 | passed | skipped |
 | refused before its first step (no `started`) | runs the same suite on a hosted image (`.github/actions/rust-native-suite`) |
 | started and failed | fails on Ubuntu, so the run stays red without a macOS minute |
+| routed hosted, cancelled before its first step (no hosted machine assigned) | runs the same suite on the MacBook runner; trusted events only |
 
 `ci.yml / ios-vaultcore` (iOS Simulator vault-path suite) joined the router on
 2026-12-15. The hosted `xcode-27` pool had left it unassigned until GitHub
@@ -66,6 +67,15 @@ lives in `.github/actions/ios-vaultcore-suite` for both legs; it reads the
 framework from `CARGO_TARGET_DIR` and reuses the owner's XcodeGen on the
 runner. The job is outside `CI Success`, so its fallback decides only the run
 result.
+
+The second direction exists because the hosted macOS pool is not always
+available: on 2026-12-15 GitHub left several `xcode-27` jobs unassigned until
+it cancelled them after 15 minutes ("not acquired by Runner of type
+hosted"), including runs where the router had picked hosted only because the
+MacBook runner was busy. The hosted leg's own cancellation still marks the run
+as failed; `CI Success` reads the fallback instead. Known gap: a local
+rust-native fallback skips the disposable-keychain test, and keychain-native
+does not run on a hosted route, so that one test is not covered in such a run.
 
 `CI Success` derives the native verdict from these outputs, not from the
 continue-on-error result, and its self-test pins every row. Dispatch

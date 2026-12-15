@@ -390,17 +390,27 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    name: Rust native (macOS, hosted fallback)
+    name: Rust native (macOS, fallback)
     needs: [changes, decide, rust-native]
-    # Only after a self-hosted leg that did not pass. Refused before its first
-    # step (no `started`): run the suite hosted. Started and failed: fail here
-    # on Ubuntu so the run reports the real failure without a macOS minute.
+    # Two directions, both only when the leg did not pass:
+    # - routed to the MacBook runner, which refused it before its first step
+    #   (no `started`): rerun hosted. Started and failed: fail here on Ubuntu
+    #   so the run reports the real failure without a macOS minute.
+    # - routed hosted (runner busy or offline at selection) and GitHub
+    #   cancelled it before its first step because no hosted machine was
+    #   assigned ("not acquired by Runner of type hosted"): run it on the
+    #   MacBook runner instead. Trusted events only, never fork code.
+    # The local direction skips the disposable-keychain test like every
+    # self-hosted leg, and keychain-native does not run for a hosted route.
     if: >-
       !cancelled() && needs.changes.outputs.code != 'false' &&
-      contains(needs.decide.outputs.runs_on, 'self-hosted') &&
-      needs.rust-native.result != 'skipped' && needs.rust-native.result != 'cancelled' &&
-      needs.rust-native.outputs.passed != 'true'
-    runs-on: ${{ needs.rust-native.outputs.started == 'true' && 'ubuntu-latest' || 'xcode-27' }}
+      needs.rust-native.result != 'skipped' && needs.rust-native.outputs.passed != 'true' &&
+      ((contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.rust-native.result != 'cancelled') ||
+       (!contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.rust-native.result == 'cancelled' &&
+        needs.rust-native.outputs.started != 'true' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
+        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))))
+    runs-on: ${{ !contains(needs.decide.outputs.runs_on, 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","macbook-symaira"]') || (needs.rust-native.outputs.started == 'true' && 'ubuntu-latest' || 'xcode-27') }}
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: '2'
@@ -412,19 +422,27 @@ jobs:
           echo "::error::Rust native (macos-latest) started on the self-hosted runner and failed; see that job." >&2
           exit 1
 
-      - name: Assert hosted native macOS arm64
+      - name: Assert native macOS arm64 for the fallback
         shell: bash
+        env:
+          ROUTED_LOCAL: ${{ contains(needs.decide.outputs.runs_on, 'self-hosted') }}
         run: |
           set -euo pipefail
-          echo "::notice::The self-hosted runner refused the job before its first step; running the native suite hosted."
+          if [ "$ROUTED_LOCAL" = true ]; then
+            echo "::notice::The self-hosted runner refused the job before its first step; running the native suite hosted."
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+          else
+            echo "::notice::GitHub assigned no hosted macOS runner; running the native suite on the MacBook runner."
+            test "$RUNNER_ENVIRONMENT" = self-hosted
+          fi
           test "$RUNNER_OS" = macOS
-          test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(uname -m)" = arm64
           sw_vers
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: ${{ runner.environment != 'self-hosted' }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -700,17 +718,25 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    name: Vaultcore (iOS Simulator, hosted fallback)
+    name: Vaultcore (iOS Simulator, fallback)
     needs: [changes, decide, ios-vaultcore]
-    # Only after a self-hosted leg that did not pass. Refused before its first
-    # step (no `started`): run the suite hosted. Started and failed: fail here
-    # on Ubuntu so the run reports the real failure without a macOS minute.
+    # Two directions, both only when the leg did not pass:
+    # - routed to the MacBook runner, which refused it before its first step
+    #   (no `started`): rerun hosted. Started and failed: fail here on Ubuntu
+    #   so the run reports the real failure without a macOS minute.
+    # - routed hosted (runner busy or offline at selection) and GitHub
+    #   cancelled it before its first step because no hosted machine was
+    #   assigned ("not acquired by Runner of type hosted"): run it on the
+    #   MacBook runner instead. Trusted events only, never fork code.
     if: >-
       !cancelled() &&
-      contains(needs.decide.outputs.runs_on, 'self-hosted') &&
-      needs.ios-vaultcore.result != 'skipped' && needs.ios-vaultcore.result != 'cancelled' &&
-      needs.ios-vaultcore.outputs.passed != 'true'
-    runs-on: ${{ needs.ios-vaultcore.outputs.started == 'true' && 'ubuntu-latest' || 'xcode-27' }}
+      needs.ios-vaultcore.result != 'skipped' && needs.ios-vaultcore.outputs.passed != 'true' &&
+      ((contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.ios-vaultcore.result != 'cancelled') ||
+       (!contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.ios-vaultcore.result == 'cancelled' &&
+        needs.ios-vaultcore.outputs.started != 'true' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' ||
+        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))))
+    runs-on: ${{ !contains(needs.decide.outputs.runs_on, 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","macbook-symaira"]') || (needs.ios-vaultcore.outputs.started == 'true' && 'ubuntu-latest' || 'xcode-27') }}
     timeout-minutes: 60
     steps:
       - name: Keep a real self-hosted failure red
@@ -719,12 +745,27 @@ jobs:
           echo "::error::Vaultcore (iOS Simulator) started on the self-hosted runner and failed; see that job." >&2
           exit 1
 
-      - name: Note the hosted rerun
-        run: echo "::notice::The self-hosted runner refused the job before its first step; running the iOS Simulator suite hosted."
+      - name: Assert native macOS arm64 for the fallback
+        shell: bash
+        env:
+          ROUTED_LOCAL: ${{ contains(needs.decide.outputs.runs_on, 'self-hosted') }}
+        run: |
+          set -euo pipefail
+          if [ "$ROUTED_LOCAL" = true ]; then
+            echo "::notice::The self-hosted runner refused the job before its first step; running the iOS Simulator suite hosted."
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+          else
+            echo "::notice::GitHub assigned no hosted macOS runner; running the iOS Simulator suite on the MacBook runner."
+            test "$RUNNER_ENVIRONMENT" = self-hosted
+          fi
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = arm64
+          sw_vers
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: ${{ runner.environment != 'self-hosted' }}
           persist-credentials: false
 
       - name: iOS Simulator vault-path suite
@@ -1103,9 +1144,19 @@ jobs:
           # result alone is not a verdict. Passed is success; started without
           # passed is a failure; refused before the first step defers to the
           # hosted fallback.
+          # A leg cancelled before its first step (hosted route, no machine
+          # assigned) also defers to the fallback, which then ran locally.
           native_effective() {
             local result="$1" started="$2" passed="$3" fallback="$4"
-            case "$result" in skipped|cancelled) echo "$result"; return 0 ;; esac
+            case "$result" in skipped) echo skipped; return 0 ;; esac
+            if [ "$result" = cancelled ]; then
+              if [ "$started" != true ] && [ -n "$fallback" ] && [ "$fallback" != skipped ]; then
+                echo "$fallback"
+              else
+                echo cancelled
+              fi
+              return 0
+            fi
             if [ "$passed" = true ]; then echo success
             elif [ "$started" = true ]; then echo failure
             else echo "${fallback:-missing}"
@@ -1128,7 +1179,12 @@ jobs:
           expect_native skipped failure '' '' skipped
           expect_native skipped skipped '' '' skipped
           expect_native cancelled cancelled true '' skipped
-          echo "Native gate regression passed (refusal before the first step defers to the hosted fallback)"
+          expect_native success cancelled '' '' success
+          expect_native failure cancelled '' '' failure
+          expect_native cancelled cancelled '' '' skipped
+          expect_native cancelled cancelled '' '' ''
+          expect_native cancelled cancelled true '' success
+          echo "Native gate regression passed (refusal or an unassigned hosted leg defers to the fallback)"
           check_code "$RES_CODE_CHANGED" "$(native_effective "$RES_RUST_NATIVE" "$RES_RUST_NATIVE_STARTED" "$RES_RUST_NATIVE_PASSED" "$RES_RUST_NATIVE_FALLBACK")" rust-native
           # keychain-native covers the one test rust-native skips on the
           # self-hosted runner. It is continue-on-error and runs self-hosted

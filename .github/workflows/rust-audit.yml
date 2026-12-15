@@ -124,17 +124,19 @@ jobs:
       RUNNER_INVENTORY_TOKEN: ${{ secrets.RUNNER_INVENTORY_TOKEN }}
 
   audit-native-fallback:
-    name: Audit differential (macOS, hosted fallback)
+    name: Audit differential (macOS, fallback)
     needs: [decide, audit-native]
-    # Only after a self-hosted macOS leg that did not pass (pull requests run
-    # no macOS leg). Refused before its first step: rerun hosted. Started and
-    # failed: fail on Ubuntu so the run stays red without a macOS minute.
+    # Only after a macOS leg that did not pass (pull requests run no macOS
+    # leg; every other trigger is trusted). Routed to the MacBook runner and
+    # refused before its first step: rerun hosted; started and failed: fail
+    # on Ubuntu. Routed hosted and never started (no hosted machine
+    # assigned): run it on the MacBook runner instead.
     if: >-
       !cancelled() && github.event_name != 'pull_request' &&
-      contains(needs.decide.outputs.runs_on, 'self-hosted') &&
-      needs.audit-native.result != 'skipped' && needs.audit-native.result != 'cancelled' &&
-      needs.audit-native.outputs.mac_passed != 'true'
-    runs-on: ${{ needs.audit-native.outputs.mac_started == 'true' && 'ubuntu-latest' || 'xcode-27' }}
+      needs.audit-native.result != 'skipped' && needs.audit-native.outputs.mac_passed != 'true' &&
+      ((contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.audit-native.result != 'cancelled') ||
+       (!contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.audit-native.outputs.mac_started != 'true'))
+    runs-on: ${{ !contains(needs.decide.outputs.runs_on, 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","macbook-symaira"]') || (needs.audit-native.outputs.mac_started == 'true' && 'ubuntu-latest' || 'xcode-27') }}
     steps:
       - name: Keep a real self-hosted failure red
         if: needs.audit-native.outputs.mac_started == 'true'
@@ -142,19 +144,27 @@ jobs:
           echo "::error::Audit differential (macos-latest) started on the self-hosted runner and failed; see that job." >&2
           exit 1
 
-      - name: Assert hosted native macOS arm64
+      - name: Assert native macOS arm64 for the fallback
         shell: bash
+        env:
+          ROUTED_LOCAL: ${{ contains(needs.decide.outputs.runs_on, 'self-hosted') }}
         run: |
           set -euo pipefail
-          echo "::notice::The self-hosted runner refused the job before its first step; running the audit differential hosted."
+          if [ "$ROUTED_LOCAL" = true ]; then
+            echo "::notice::The self-hosted runner refused the job before its first step; running the audit differential hosted."
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+          else
+            echo "::notice::GitHub assigned no hosted macOS runner; running the audit differential on the MacBook runner."
+            test "$RUNNER_ENVIRONMENT" = self-hosted
+          fi
           test "$RUNNER_OS" = macOS
-          test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(uname -m)" = arm64
           sw_vers
 
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: ${{ runner.environment != 'self-hosted' }}
           persist-credentials: false
           fetch-depth: 0
 

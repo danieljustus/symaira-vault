@@ -163,17 +163,19 @@ ROUTER_TAIL = (
     '      RUNNER_INVENTORY_TOKEN: ${{ secrets.RUNNER_INVENTORY_TOKEN }}\n'
     '\n'
     '  audit-native-fallback:\n'
-    '    name: Audit differential (macOS, hosted fallback)\n'
+    '    name: Audit differential (macOS, fallback)\n'
     '    needs: [decide, audit-native]\n'
-    '    # Only after a self-hosted macOS leg that did not pass (pull requests run\n'
-    '    # no macOS leg). Refused before its first step: rerun hosted. Started and\n'
-    '    # failed: fail on Ubuntu so the run stays red without a macOS minute.\n'
+    '    # Only after a macOS leg that did not pass (pull requests run no macOS\n'
+    '    # leg; every other trigger is trusted). Routed to the MacBook runner and\n'
+    '    # refused before its first step: rerun hosted; started and failed: fail\n'
+    '    # on Ubuntu. Routed hosted and never started (no hosted machine\n'
+    '    # assigned): run it on the MacBook runner instead.\n'
     '    if: >-\n'
     "      !cancelled() && github.event_name != 'pull_request' &&\n"
-    "      contains(needs.decide.outputs.runs_on, 'self-hosted') &&\n"
-    "      needs.audit-native.result != 'skipped' && needs.audit-native.result != 'cancelled' &&\n"
-    "      needs.audit-native.outputs.mac_passed != 'true'\n"
-    "    runs-on: ${{ needs.audit-native.outputs.mac_started == 'true' && 'ubuntu-latest' || 'xcode-27' }}\n"
+    "      needs.audit-native.result != 'skipped' && needs.audit-native.outputs.mac_passed != 'true' &&\n"
+    "      ((contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.audit-native.result != 'cancelled') ||\n"
+    "       (!contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.audit-native.outputs.mac_started != 'true'))\n"
+    '    runs-on: ${{ !contains(needs.decide.outputs.runs_on, \'self-hosted\') && fromJSON(\'["self-hosted","macOS","ARM64","macbook-symaira"]\') || (needs.audit-native.outputs.mac_started == \'true\' && \'ubuntu-latest\' || \'xcode-27\') }}\n'
     '    steps:\n'
     '      - name: Keep a real self-hosted failure red\n'
     "        if: needs.audit-native.outputs.mac_started == 'true'\n"
@@ -181,19 +183,27 @@ ROUTER_TAIL = (
     '          echo "::error::Audit differential (macos-latest) started on the self-hosted runner and failed; see that job." >&2\n'
     '          exit 1\n'
     '\n'
-    '      - name: Assert hosted native macOS arm64\n'
+    '      - name: Assert native macOS arm64 for the fallback\n'
     '        shell: bash\n'
+    '        env:\n'
+    "          ROUTED_LOCAL: ${{ contains(needs.decide.outputs.runs_on, 'self-hosted') }}\n"
     '        run: |\n'
     '          set -euo pipefail\n'
-    '          echo "::notice::The self-hosted runner refused the job before its first step; running the audit differential hosted."\n'
+    '          if [ "$ROUTED_LOCAL" = true ]; then\n'
+    '            echo "::notice::The self-hosted runner refused the job before its first step; running the audit differential hosted."\n'
+    '            test "$RUNNER_ENVIRONMENT" = github-hosted\n'
+    '          else\n'
+    '            echo "::notice::GitHub assigned no hosted macOS runner; running the audit differential on the MacBook runner."\n'
+    '            test "$RUNNER_ENVIRONMENT" = self-hosted\n'
+    '          fi\n'
     '          test "$RUNNER_OS" = macOS\n'
-    '          test "$RUNNER_ENVIRONMENT" = github-hosted\n'
     '          test "$(uname -m)" = arm64\n'
     '          sw_vers\n'
     '\n'
     '      - name: Checkout code\n'
     '        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n'
     '        with:\n'
+    "          clean: ${{ runner.environment != 'self-hosted' }}\n"
     '          persist-credentials: false\n'
     '          fetch-depth: 0\n'
     '\n'
@@ -211,7 +221,8 @@ ROUTER_TAIL = (
     '        shell: bash\n'
     '        run: |\n'
     '          set -euo pipefail\n'
-    '          make audit-differential\n')
+    '          make audit-differential\n'
+)
 ROUTER_STEP_NAMES = {"Record that the runner accepted the job", "Record success"}
 ROUTER_RUNS_ON = ("${{ fromJSON(matrix.os == 'macos-latest' && "
                   "needs.decide.outputs.runs_on || toJSON(matrix.os)) }}")
