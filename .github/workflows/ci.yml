@@ -1011,7 +1011,10 @@ jobs:
       contents: read
       security-events: write
     name: Binary Smoke Test
-    if: github.event_name != 'pull_request'
+    # Uses only the linux-amd64 artifact: a cancelled darwin leg (rerun by
+    # build-darwin-fallback) must not skip it. A missing artifact still fails
+    # the download step.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     needs: [build]
     steps:
