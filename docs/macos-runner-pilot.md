@@ -96,6 +96,7 @@ is not VM isolation and must never be trusted with arbitrary external code.
 | `ci.yml / macos-vaultcore` | `xcode-27` | CI pilot |
 | `ci.yml / ios-vaultcore` | `xcode-27` | Routed since 2026-12-15 (added after pilot creation) |
 | `ci.yml / keychain-native` | `xcode-27` | Routed since 2026-12-15; hosted fallback on any non-pass |
+| `ci.yml / build` (darwin leg) | `macos-latest` | Routed since 2026-12-15; hosted route uses `xcode-27`; `build-darwin-fallback` |
 | `ci.yml / test` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | CI pilot |
 | `codeql.yml / analyze` | `${{ matrix.language == 'swift' && 'macos-latest' || 'ubuntu-latest' }}` | Unchanged: expand after pilot acceptance |
 | `kdf-resource-policy.yml / native-policy` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |

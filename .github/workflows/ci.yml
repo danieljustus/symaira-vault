@@ -885,8 +885,16 @@ jobs:
       security-events: write
     name: Build
     if: github.event_name != 'pull_request'
-    needs: [lint, dependency-scan]
-    runs-on: ${{ matrix.runner }}
+    needs: [lint, dependency-scan, decide]
+    # The darwin leg follows the macOS router (MacBook runner first; hosted
+    # xcode-27 when it is busy). Only that leg sets darwin_started and
+    # darwin_passed, so the Linux legs cannot overwrite them; build-darwin-
+    # fallback reads them like the other routed jobs.
+    runs-on: ${{ fromJSON(matrix.goos == 'darwin' && needs.decide.outputs.runs_on || toJSON(matrix.runner)) }}
+    continue-on-error: ${{ matrix.goos == 'darwin' && contains(needs.decide.outputs.runs_on, 'self-hosted') }}
+    outputs:
+      darwin_started: ${{ steps.started.outputs.started }}
+      darwin_passed: ${{ steps.passed.outputs.passed }}
     strategy:
       fail-fast: false
       matrix:
@@ -901,9 +909,15 @@ jobs:
             goarch: arm64
             runner: macos-latest
     steps:
+      - name: Record that the runner accepted the job
+        id: started
+        if: matrix.goos == 'darwin'
+        run: echo started=true >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          clean: ${{ runner.environment != 'self-hosted' }}
           persist-credentials: false
 
       - name: Install pinned Rust toolchain
@@ -915,7 +929,8 @@ jobs:
         run: |
           output_name="symvault-${{ matrix.goos }}-${{ matrix.goarch }}"
           cargo build --release --locked -p symvault-cli --bin symvault
-          cp target/release/symvault "$output_name"
+          # The self-hosted runner shares one CARGO_TARGET_DIR across jobs.
+          cp "${CARGO_TARGET_DIR:-target}/release/symvault" "$output_name"
           echo "Built: $output_name"
 
       - name: Upload artifact
@@ -923,6 +938,72 @@ jobs:
         with:
           name: symvault-${{ matrix.goos }}-${{ matrix.goarch }}
           path: symvault-${{ matrix.goos }}-${{ matrix.goarch }}
+          retention-days: 7
+
+      - name: Record success
+        id: passed
+        if: matrix.goos == 'darwin'
+        run: echo passed=true >> "$GITHUB_OUTPUT"
+
+  build-darwin-fallback:
+    permissions:
+      contents: read
+      security-events: write
+    name: Build (darwin, arm64, fallback)
+    needs: [decide, build]
+    # Same two directions as rust-native-fallback. Every event that runs
+    # `build` is trusted (push, workflow_dispatch, schedule).
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' &&
+      needs.build.result != 'skipped' && needs.build.outputs.darwin_passed != 'true' &&
+      ((contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.build.result != 'cancelled') ||
+       (!contains(needs.decide.outputs.runs_on, 'self-hosted') && needs.build.outputs.darwin_started != 'true'))
+    runs-on: ${{ !contains(needs.decide.outputs.runs_on, 'self-hosted') && fromJSON('["self-hosted","macOS","ARM64","macbook-symaira"]') || (needs.build.outputs.darwin_started == 'true' && 'ubuntu-latest' || 'xcode-27') }}
+    steps:
+      - name: Keep a real self-hosted failure red
+        if: needs.build.outputs.darwin_started == 'true'
+        run: |
+          echo "::error::Build (darwin, arm64) started on the self-hosted runner and failed; see that job." >&2
+          exit 1
+
+      - name: Assert native macOS arm64 for the fallback
+        shell: bash
+        env:
+          ROUTED_LOCAL: ${{ contains(needs.decide.outputs.runs_on, 'self-hosted') }}
+        run: |
+          set -euo pipefail
+          if [ "$ROUTED_LOCAL" = true ]; then
+            echo "::notice::The self-hosted runner refused the job before its first step; building darwin hosted."
+            test "$RUNNER_ENVIRONMENT" = github-hosted
+          else
+            echo "::notice::GitHub assigned no hosted macOS runner; building darwin on the MacBook runner."
+            test "$RUNNER_ENVIRONMENT" = self-hosted
+          fi
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = arm64
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: ${{ runner.environment != 'self-hosted' }}
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Build binary
+        env:
+          SYMVAULT_VERSION: dev
+        run: |
+          cargo build --release --locked -p symvault-cli --bin symvault
+          cp "${CARGO_TARGET_DIR:-target}/release/symvault" symvault-darwin-arm64
+          echo "Built: symvault-darwin-arm64"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: symvault-darwin-arm64
+          path: symvault-darwin-arm64
           retention-days: 7
 
   smoke-test:
