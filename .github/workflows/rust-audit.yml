@@ -53,7 +53,16 @@ env:
 jobs:
   audit-native:
     name: Audit differential (${{ matrix.os }})
-    runs-on: ${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}
+    needs: decide
+    # macOS follows the router in macos-runner.yml: the idle MacBook runner
+    # first, a hosted image when it is busy or refuses the job (#1725 contract:
+    # mac_started/mac_passed, audit-native-fallback). Only the macOS leg sets
+    # these outputs, so the Ubuntu leg cannot overwrite them.
+    runs-on: ${{ fromJSON(matrix.os == 'macos-latest' && needs.decide.outputs.runs_on || toJSON(matrix.os)) }}
+    continue-on-error: ${{ matrix.os == 'macos-latest' && contains(needs.decide.outputs.runs_on, 'self-hosted') }}
+    outputs:
+      mac_started: ${{ steps.started.outputs.started }}
+      mac_passed: ${{ steps.passed.outputs.passed }}
     strategy:
       fail-fast: false
       # FreeBSD and other targets are intentionally absent: no native runner
@@ -61,6 +70,10 @@ jobs:
       matrix:
         os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
     steps:
+      - name: Record that the runner accepted the job
+        id: started
+        if: matrix.os == 'macos-latest'
+        run: echo started=true >> "$GITHUB_OUTPUT"
       - name: Assert actual native macOS arm64
         if: matrix.os == 'macos-latest'
         shell: bash
@@ -92,4 +105,71 @@ jobs:
           set -euo pipefail
           # Replays the frozen Go fixture and the recorded Go verdict on the Rust-written
           # log (static attestation, Go is not re-run); no Go-produced output file exists.
+          make audit-differential
+
+      - name: Record success
+        id: passed
+        if: matrix.os == 'macos-latest'
+        run: echo passed=true >> "$GITHUB_OUTPUT"
+
+  decide:
+    name: Select macOS capacity
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/macos-runner.yml
+    with:
+      hosted: xcode-27
+    secrets:
+      RUNNER_INVENTORY_TOKEN: ${{ secrets.RUNNER_INVENTORY_TOKEN }}
+
+  audit-native-fallback:
+    name: Audit differential (macOS, hosted fallback)
+    needs: [decide, audit-native]
+    # Only after a self-hosted macOS leg that did not pass (pull requests run
+    # no macOS leg). Refused before its first step: rerun hosted. Started and
+    # failed: fail on Ubuntu so the run stays red without a macOS minute.
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' &&
+      contains(needs.decide.outputs.runs_on, 'self-hosted') &&
+      needs.audit-native.result != 'skipped' && needs.audit-native.result != 'cancelled' &&
+      needs.audit-native.outputs.mac_passed != 'true'
+    runs-on: ${{ needs.audit-native.outputs.mac_started == 'true' && 'ubuntu-latest' || 'xcode-27' }}
+    steps:
+      - name: Keep a real self-hosted failure red
+        if: needs.audit-native.outputs.mac_started == 'true'
+        run: |
+          echo "::error::Audit differential (macos-latest) started on the self-hosted runner and failed; see that job." >&2
+          exit 1
+
+      - name: Assert hosted native macOS arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice::The self-hosted runner refused the job before its first step; running the audit differential hosted."
+          test "$RUNNER_OS" = macOS
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = arm64
+          sw_vers
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Verify toolchain identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(rustc --version | awk '{print $2}')" = "1.100.1"
+
+      - name: Run clean audit differential
+        shell: bash
+        run: |
+          set -euo pipefail
           make audit-differential

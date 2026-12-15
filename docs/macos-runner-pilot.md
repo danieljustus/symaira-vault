@@ -85,6 +85,7 @@ is not VM isolation and must never be trusted with arbitrary external code.
 | `ci.yml / rust-native` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | CI pilot |
 | `ci.yml / macos-vaultcore` | `xcode-27` | CI pilot |
 | `ci.yml / ios-vaultcore` | `xcode-27` | Routed since 2026-12-15 (added after pilot creation) |
+| `ci.yml / keychain-native` | `xcode-27` | Routed since 2026-12-15; hosted fallback on any non-pass |
 | `ci.yml / test` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | CI pilot |
 | `codeql.yml / analyze` | `${{ matrix.language == 'swift' && 'macos-latest' || 'ubuntu-latest' }}` | Unchanged: expand after pilot acceptance |
 | `kdf-resource-policy.yml / native-policy` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
@@ -94,7 +95,7 @@ is not VM isolation and must never be trusted with arbitrary external code.
 | `release.yml / smoke-test-macos` | `macos-latest` | Unchanged: release/signing excluded |
 | `release.yml / smoke-test-homebrew` | `macos-latest` | Unchanged: release/signing excluded |
 | `rust-api-transport.yml / api-transport` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
-| `rust-audit.yml / audit-native` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
+| `rust-audit.yml / audit-native` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Routed since 2026-12-15 (macOS leg; `audit-native-fallback`) |
 | `rust-broker-connect.yml / connect` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
 | `rust-broker-egress.yml / egress` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
 | `rust-cli-artifacts.yml / artifacts` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
@@ -105,12 +106,12 @@ is not VM isolation and must never be trusted with arbitrary external code.
 | `rust-macos-satellites.yml / macos-rest` | `xcode-27` | Unchanged: expand after pilot acceptance |
 | `rust-mcp-http-process.yml / http-process` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
 | `rust-mcp-process.yml / mcp-process` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
-| `rust-pairing.yml / pairing-native` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
+| `rust-pairing.yml / pairing-native` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Never routed: disposable-runner tests (see Measured constraints) |
 | `rust-serve-cli.yml / serve` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
 | `rust-store-observations.yml / observations` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
 | `rust-store.yml / storage-native` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
 | `rust-sync-observations.yml / observations` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
-| `rust-tui.yml / browser` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
+| `rust-tui.yml / browser` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Never routed: disposable-runner tests (see Measured constraints) |
 | `vault-read-resource-policy.yml / policy` | `${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}` | Unchanged: expand after pilot acceptance |
 
 Default CodeQL setup is not configured. Advanced CodeQL Swift analysis remains unchanged until pilot acceptance.
@@ -122,11 +123,21 @@ Default CodeQL setup is not configured. Advanced CodeQL Swift analysis remains u
   30-min package timeouts. With `ProcessType=Standard`, `Nice=5` it took 1:57
   (hosted `xcode-27`: about 8 min).
 - **Keychain.** The runner runs in its own security session (`SessionCreate`),
-  so tests that create or store Keychain items fail there (status 100000 /
+  so tests that create or store Keychain items failed there (status 100000 /
   -25308). Rust native skips the one disposable-keychain test on the
-  self-hosted runner and the hosted `keychain-native` job runs it; the CI gate
-  requires that job whenever Rust native was routed locally. Vaultcore (Swift
+  self-hosted runner and the `keychain-native` job runs it; the CI gate
+  requires that job whenever Rust native was routed locally. Since 2026-12-15
+  `keychain-native` itself runs on the runner first (it passed there that day,
+  the login Keychain stayed untouched), but only a self-hosted pass counts:
+  any other outcome reruns it on hosted `xcode-27` in
+  `keychain-native-fallback`, the authoritative environment. Vaultcore (Swift
   Keychain tests) stays on hosted `xcode-27`.
+- **Disposable-runner tests never run here.** `rust-pairing` (native keyring,
+  launchd and clipboard closeout) and `rust-tui` (native browser) set
+  `SYMVAULT_DISPOSABLE_NATIVE_RUNNER` and change the owner's keychain, launchd
+  domain or pasteboard. A 2026-12-15 probe on the runner cleared the owner's
+  clipboard. Both stay hosted; `native_closeout.py` and the browser step refuse
+  `RUNNER_ENVIRONMENT=self-hosted`.
 - **Locale.** Git diagnostics follow the host locale; the runner `.env` sets
   `LANG`/`LC_ALL=en_US.UTF-8`. The product defect is tracked in #1555.
 - **Persistent workspace.** Checkout keeps ignored files for the Cargo cache, so

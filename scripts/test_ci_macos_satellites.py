@@ -122,6 +122,113 @@ def restore_recorded_trigger_text(text, consolidated_line):
     return text.replace(MATRIX_LINE_PUSH, consolidated_line, 1)
 
 
+# 2026-12-15: rust-audit's macOS leg follows the macOS router (MacBook runner
+# first, hosted fallback, #1725 contract). The receipt stays the untouched
+# original: these exact blocks are removed again before hashing and step
+# comparison, so any other change to the file still fails.
+ROUTED_KEYS = {"audit"}
+ROUTER_RUNS_ON_ORIGINAL = "    runs-on: ${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}\n"
+ROUTER_HEADER = (
+    '    needs: decide\n'
+    '    # macOS follows the router in macos-runner.yml: the idle MacBook runner\n'
+    '    # first, a hosted image when it is busy or refuses the job (#1725 contract:\n'
+    '    # mac_started/mac_passed, audit-native-fallback). Only the macOS leg sets\n'
+    '    # these outputs, so the Ubuntu leg cannot overwrite them.\n'
+    "    runs-on: ${{ fromJSON(matrix.os == 'macos-latest' && needs.decide.outputs.runs_on || toJSON(matrix.os)) }}\n"
+    "    continue-on-error: ${{ matrix.os == 'macos-latest' && contains(needs.decide.outputs.runs_on, 'self-hosted') }}\n"
+    '    outputs:\n'
+    '      mac_started: ${{ steps.started.outputs.started }}\n'
+    '      mac_passed: ${{ steps.passed.outputs.passed }}\n')
+ROUTER_FIRST_STEP = (
+    '      - name: Record that the runner accepted the job\n'
+    '        id: started\n'
+    "        if: matrix.os == 'macos-latest'\n"
+    '        run: echo started=true >> "$GITHUB_OUTPUT"\n')
+ROUTER_TAIL = (
+    '\n'
+    '      - name: Record success\n'
+    '        id: passed\n'
+    "        if: matrix.os == 'macos-latest'\n"
+    '        run: echo passed=true >> "$GITHUB_OUTPUT"\n'
+    '\n'
+    '  decide:\n'
+    '    name: Select macOS capacity\n'
+    '    permissions:\n'
+    '      contents: read\n'
+    '      actions: read\n'
+    '    uses: ./.github/workflows/macos-runner.yml\n'
+    '    with:\n'
+    '      hosted: xcode-27\n'
+    '    secrets:\n'
+    '      RUNNER_INVENTORY_TOKEN: ${{ secrets.RUNNER_INVENTORY_TOKEN }}\n'
+    '\n'
+    '  audit-native-fallback:\n'
+    '    name: Audit differential (macOS, hosted fallback)\n'
+    '    needs: [decide, audit-native]\n'
+    '    # Only after a self-hosted macOS leg that did not pass (pull requests run\n'
+    '    # no macOS leg). Refused before its first step: rerun hosted. Started and\n'
+    '    # failed: fail on Ubuntu so the run stays red without a macOS minute.\n'
+    '    if: >-\n'
+    "      !cancelled() && github.event_name != 'pull_request' &&\n"
+    "      contains(needs.decide.outputs.runs_on, 'self-hosted') &&\n"
+    "      needs.audit-native.result != 'skipped' && needs.audit-native.result != 'cancelled' &&\n"
+    "      needs.audit-native.outputs.mac_passed != 'true'\n"
+    "    runs-on: ${{ needs.audit-native.outputs.mac_started == 'true' && 'ubuntu-latest' || 'xcode-27' }}\n"
+    '    steps:\n'
+    '      - name: Keep a real self-hosted failure red\n'
+    "        if: needs.audit-native.outputs.mac_started == 'true'\n"
+    '        run: |\n'
+    '          echo "::error::Audit differential (macos-latest) started on the self-hosted runner and failed; see that job." >&2\n'
+    '          exit 1\n'
+    '\n'
+    '      - name: Assert hosted native macOS arm64\n'
+    '        shell: bash\n'
+    '        run: |\n'
+    '          set -euo pipefail\n'
+    '          echo "::notice::The self-hosted runner refused the job before its first step; running the audit differential hosted."\n'
+    '          test "$RUNNER_OS" = macOS\n'
+    '          test "$RUNNER_ENVIRONMENT" = github-hosted\n'
+    '          test "$(uname -m)" = arm64\n'
+    '          sw_vers\n'
+    '\n'
+    '      - name: Checkout code\n'
+    '        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n'
+    '        with:\n'
+    '          persist-credentials: false\n'
+    '          fetch-depth: 0\n'
+    '\n'
+    '      - name: Install pinned Rust toolchain\n'
+    '        shell: bash\n'
+    '        run: rustup toolchain install 1.100.1 --profile minimal\n'
+    '\n'
+    '      - name: Verify toolchain identity\n'
+    '        shell: bash\n'
+    '        run: |\n'
+    '          set -euo pipefail\n'
+    '          test "$(rustc --version | awk \'{print $2}\')" = "1.100.1"\n'
+    '\n'
+    '      - name: Run clean audit differential\n'
+    '        shell: bash\n'
+    '        run: |\n'
+    '          set -euo pipefail\n'
+    '          make audit-differential\n')
+ROUTER_STEP_NAMES = {"Record that the runner accepted the job", "Record success"}
+ROUTER_RUNS_ON = ("${{ fromJSON(matrix.os == 'macos-latest' && "
+                  "needs.decide.outputs.runs_on || toJSON(matrix.os)) }}")
+
+
+def restore_recorded_router_text(text):
+    """Undo the macOS router blocks in a routed workflow's text."""
+    for block in (ROUTER_HEADER, ROUTER_FIRST_STEP):
+        if text.count(block) != 1:
+            raise AssertionError("router block missing or repeated")
+    if not text.endswith(ROUTER_TAIL):
+        raise AssertionError("router tail missing")
+    text = text[: -len(ROUTER_TAIL)]
+    text = text.replace(ROUTER_HEADER, ROUTER_RUNS_ON_ORIGINAL, 1)
+    return text.replace(ROUTER_FIRST_STEP, "", 1)
+
+
 def restore_recorded_python_with(with_):
     """Undo the python-version bump in a step's parsed `with` mapping."""
     if not isinstance(with_, dict):
@@ -580,6 +687,8 @@ class LiveWorkflowTests(unittest.TestCase):
                     self.assertEqual(text.count(PUSH_TRIGGER_LINES), 1)
                     text = restore_recorded_trigger_text(text, new)
                 self.assertEqual(text.count(new), 1)
+                if key in ROUTED_KEYS:
+                    text = restore_recorded_router_text(text)
                 reverted = text.replace(new, old, 1)
                 reverted = restore_recorded_python_text(reverted)
                 self.assertEqual(hashlib.sha256(reverted.encode("utf-8")).hexdigest(),
@@ -591,9 +700,14 @@ class LiveWorkflowTests(unittest.TestCase):
             with self.subTest(file=file):
                 doc = yaml.safe_load(read(f".github/workflows/{file}"))
                 job = list(doc["jobs"].values())[0]
-                self.assertEqual(restore_recorded_python_steps(job["steps"]),
+                steps = job["steps"]
+                runs_on = "${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}"
+                if key in ROUTED_KEYS:
+                    steps = [s for s in steps if s.get("name") not in ROUTER_STEP_NAMES]
+                    runs_on = ROUTER_RUNS_ON
+                self.assertEqual(restore_recorded_python_steps(steps),
                                  bl["satellites"][key]["steps"])
-                self.assertEqual(job["runs-on"], "${{ matrix.os == 'macos-latest' && 'xcode-27' || matrix.os }}")
+                self.assertEqual(job["runs-on"], runs_on)
                 expr = doc["jobs"][list(doc["jobs"].keys())[0]]["strategy"]["matrix"]["os"]
                 if key in PUSH_TRIGGER_KEYS:
                     # macOS only on workflow_dispatch: off pull_request and push.
@@ -602,6 +716,20 @@ class LiveWorkflowTests(unittest.TestCase):
                 self.assertIn("github.event_name == 'pull_request'", expr)
                 self.assertIn('fromJSON(\'["ubuntu-latest","macos-latest"]\')', expr)
                 self.assertIn('fromJSON(\'["ubuntu-latest"]\')', expr)
+
+    def test_routed_audit_still_detects_any_other_change(self):
+        text = read(".github/workflows/rust-audit.yml")
+        restored = restore_recorded_router_text(text)
+        self.assertNotIn("needs.decide", restored)
+        mutated = text.replace("make audit-differential\n", "make audit-differential || true\n", 1)
+        bl = load_baseline()
+        old = bl["matrix_line_original"]
+        new = bl["matrix_line_consolidated"].replace(',"windows-latest"', "")
+        digest = hashlib.sha256(restore_recorded_python_text(
+            restore_recorded_router_text(mutated).replace(new, old, 1)).encode("utf-8")).hexdigest()
+        self.assertNotEqual(digest, bl["satellites"]["audit"]["file_sha256"])
+        with self.assertRaises(AssertionError):
+            restore_recorded_router_text(text.replace(ROUTER_FIRST_STEP, "", 1))
 
     def test_contract_workflows_also_run_on_push_to_main(self):
         # #1733: direct pushes to main skipped these contracts entirely.

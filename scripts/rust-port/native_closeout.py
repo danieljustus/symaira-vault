@@ -71,6 +71,9 @@ def main():
     if args.mode != "portable":
         assert env.get("GITHUB_ACTIONS") == "true"
         assert env.get("SYMVAULT_DISPOSABLE_NATIVE_RUNNER") == "1"
+        # A self-hosted runner is a real workstation: keychain, launchd and the
+        # pasteboard belong to its owner (a 2026-12-15 probe cleared one).
+        assert env.get("RUNNER_ENVIRONMENT") != "self-hosted", "disposable native acceptance never runs on a self-hosted runner"
     head = checked(["git", "rev-parse", "HEAD"], root, env)
     assert not checked(["git", "status", "--porcelain"], root, env), "native acceptance requires clean source"
     if env.get("GITHUB_SHA"):
