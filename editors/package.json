@@ -18,11 +18,11 @@
     "clean": "npm run clean --workspaces"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@types/node": "^26.6.12",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
     "@typescript-eslint/parser": "^8.74.0",
     "@vscode/vsce": "4.1.1",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "typescript": "^5.4.0"
   },
   "overrides": {
