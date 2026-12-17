@@ -3866,7 +3866,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "symaira-core-version"
 version = "0.0.0"
-source = "git+https://github.com/danieljustus/symaira-corekit?tag=v0.31.2#5e000601e4b38cc5d62c45d894030a5750ccbccd"
+source = "git+https://github.com/danieljustus/symaira-corekit?tag=v0.31.4#68bbc847d262c2d08f94d101db0d6d19d25a1fda"
 dependencies = [
  "serde",
  "serde_json",
