@@ -1,6 +1,6 @@
 # Symaira product and execution boundaries
 
-**Contract ID: PB-2026-09-09. Revision: 11 (the unified primary product is named Symaira, command `symaira`, 2026-11-26). Status: accepted architecture; section 10 is an accepted target whose implementation is staged and not yet released; Browse, Operate and Scope source/consumer cutover completed 2026-09-13; release-distribution migration remains pending.**
+**Contract ID: PB-2026-09-09. Revision: 12 (the name Symaira, the command `symaira` and its directories move to the new Symaira; the revision 11 product becomes Symaira Legacy, 2026-12-18). Status: accepted architecture; section 10 is an accepted target whose implementation is staged and not yet released; Browse, Operate and Scope source/consumer cutover completed 2026-09-13; release-distribution migration remains pending.**
 
 This decision governs product ownership, optional modules, credential UI, distribution and migration gates. Browse, Operate and Scope sources are now in Brain; `symaira-browse` is archived and Cockpit is tune-only. No signed Brain-built module release artifact, package-manager replacement or Vault-management-UI retirement is claimed by this revision. Existing tagged artifacts remain supported migration inputs until their explicit release cutovers.
 
@@ -17,6 +17,8 @@ The canonical workspace text is `docs/product-boundaries.md`. Repository-local c
 | **Symaira EraseMe** (`symeraseme`) | Privacy/data-broker removal workflows and their user interface | Generic agent context or machine management |
 | **Symaira Fritz** (`symfritz`) | FRITZ!Box/network-device administration | Generic agent context or a mandatory Brain dependency |
 | **Symaira Media** (`symmedia`) | Self-hosted media platform any household can run: acquisition, library, streaming server, web administration, accounts and invitations, CLI/MCP; App Store client apps for iOS, iPadOS, macOS and tvOS; absorbs Symaira Watch (`symaira-watch`) | Documents, agent memory, credential master-key storage, hosted content, bundled indexer or source lists |
+| **Symaira** (`symaira`) | Intents, checks, cases, evidence, decisions, permissions and the protocol of a tenant (household or business); one responsible instance per tenant with devices as windows; human apps on macOS, iOS and web plus CLI and MCP | Document ownership (until its stages 3 to 6 decide otherwise), credential cryptography or master-key storage of the credential service, Mac hardware control |
+| **Symaira Legacy** (`symaira-legacy`) | The unified Desktop and Brain product of section 10 under revision 11 until its data migration into Symaira | New product scope; its documents, retrieval and memory become building blocks of Symaira by later decision |
 
 Desktop and Brain are the two primary products until the unification in section 10 completes; the target is one primary product named Symaira Desktop. Cockpit, EraseMe, Fritz and Media remain specialized products. Browse, Operate and Scope are optional Brain capabilities, not additional primary products. Vault remains an independently distributable technical service/CLI; its normal graphical management experience belongs to Brain. CoreKit, including its Swift AppKit package, is an infrastructure library, not a user-facing application.
 
@@ -122,6 +124,8 @@ Revision 10 (2026-11-26, Daniel) adds the naming convention in section 11 and re
 
 Revision 11 (2026-11-26, Daniel) names the unified primary product of section 10 **Symaira** with the single command `symaira`, which absorbs `symbrain`. Unlike revision 10, this is a deliberate rename of shipped names and identifiers with migration: `symdesk`, `symbrain` and `symroom` stay for exactly one release as hidden aliases with a deprecation notice on stderr and are removed in the following release; bundle identifiers, configuration and data directories and environment variables move to the new name with a one-time migration and a documented way back. The repository `symaira-desktop` becomes `symaira`. No ownership changes.
 
+Revision 12 (2026-12-18, Daniel) gives the name Symaira, the command `symaira`, the Homebrew formula `symaira`, the MCP server name and the directory stem `symaira` to the new Symaira built in the repository `Symaira` (planning baseline 1.0 and architecture baseline 1.0 there). The unified product of revision 11 becomes Symaira Legacy with the command `symaira-legacy`; like revision 11 this is a deliberate rename of shipped names with migration and a documented way back, an exception to section 11 (tracked in symaira-legacy#1626). The bundle identifiers `com.symaira` and `com.symaira.ios` stay with Symaira Legacy until the data migration and then move to Symaira, which ships as `com.symaira.next` until then; the credential service accepts that identifier as a caller. Documents, retrieval and memory of Symaira Legacy become building blocks of Symaira by later decision; until then Symaira Legacy remains authoritative for documents. The credential service remains a separate service; Symaira stores a tenant's master key there and receives no key material of the credential service. Section 10 gates apply unchanged.
+
 Revision 8 (2026-11-18, Daniel) replaces separately installable modules and companion apps with built-in capabilities, folds the Meet agent into the Desktop app and sets the staged unification of Desktop and Brain into one primary product as the target (section 10). The credential service keeps its repository, process and CLI. Where sections 1 to 8 conflict with section 10, section 10 applies; their gates and safety rules remain in force.
 
 ## 10. Revision 8: built-in capabilities and one primary product
@@ -134,7 +138,7 @@ A process boundary may remain where it serves permission identity, session lifec
 
 **Brain.** Browse, Operate and Scope ship in every release for the platforms that support them. The managed download and the per-module installation choice are retired once a release that bundles them is published and verified. `symbrowse`, `symoperate` and `symscope` remain the documented worker names for direct consumers and keep their own processes.
 
-**Unification.** The target is one primary product, named Symaira by revision 11: one macOS app, one iOS app, one repository and one release. The order is fixed:
+**Unification.** The target is one primary product, named Symaira by revision 11 and Symaira Legacy by revision 12: one macOS app, one iOS app, one repository and one release. The order is fixed:
 
 1. Built-in delivery in Desktop and in Brain.
 2. The Brain sources move with their full history into the Desktop repository; one tag produces every artifact.
@@ -151,7 +155,7 @@ The command names `symdesk` and `symbrain`, MCP tool names, configuration and da
 
 ## 11. Naming
 
-Every Symaira product uses one scheme: product name `Symaira <Name>`, repository `symaira-<name>` and command `sym<stem>`. The stem is the lowercase product name. It is shortened only when the full name is impractical to type; a shortened stem is then used identically for the command, the MCP server name and the configuration and data directory names. The unified primary product is the one exception to the `Symaira <Name>` form: it carries the brand name alone, **Symaira**, with command, MCP server name and directory stem `symaira` (revision 11). `symdesk` is a retired stem kept only as a one-release alias. Products outside section 1 follow the same scheme; naming them does not add them to this contract.
+Every Symaira product uses one scheme: product name `Symaira <Name>`, repository `symaira-<name>` and command `sym<stem>`. The stem is the lowercase product name. It is shortened only when the full name is impractical to type; a shortened stem is then used identically for the command, the MCP server name and the configuration and data directory names. The unified primary product is the one exception to the `Symaira <Name>` form: it carries the brand name alone, **Symaira**, with command, MCP server name and directory stem `symaira` (revision 11). `symdesk` is a retired stem kept only as a one-release alias. Products outside section 1 follow the same scheme; naming them does not add them to this contract. Revision 12 moves the brand name and the stem `symaira` to the new Symaira; the revision 11 product carries `symaira-legacy` until its migration.
 
 macOS apps, App Store records, the website and window titles show the full product name. On iOS, iPadOS and tvOS the home-screen name (`CFBundleDisplayName`) is the product word alone, for example `Vault` or `Media`, because the full name is truncated there; the icon carries the brand.
 
