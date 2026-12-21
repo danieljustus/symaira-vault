@@ -1,5 +1,8 @@
 # Symaira Vault
 
+> [!IMPORTANT]
+> **Archived on 21 December 2026.** Development moved into the Symaira monorepo (folder `vault/`). This repository stays readable for its history, tags and releases. Open issues were transferred.
+
 > **Accepted product direction — implementation pending:** The independent symvault CLI/service and repository remain. Brain GUI/CLI become the normal integrated credential-management entrypoints. The separate management app remains transitional and is retired only after verified replacement, secure input/approval, data migration and rollback. This is not a removal of the credential service or a requirement to install Brain for CLI use. See [PB-2026-09-09](docs/product-boundaries.md).
 
 [![CI](https://github.com/danieljustus/symaira-vault/actions/workflows/ci.yml/badge.svg)](https://github.com/danieljustus/symaira-vault/actions/workflows/ci.yml)
